@@ -76,6 +76,13 @@ pub struct Listener {
 }
 
 struct ListenerInner {
+    /// rd8yj④ 判不改（与 Go 同形，收紧会偏离 parity 口径）：本表无条目上界，
+    /// 任意「源地址+conv」首包即建表项——Go 26.10.17
+    /// `transport/internet/kcp/listener.go:21` `sessions map[ConnectionID]*Connection`
+    /// 同样无界（`OnReceive` :86-133 首包建表项亦无上界/每源配额）；摘表仅
+    /// `Writer.Close → Remove`（Go :167-170 同源）与 `Close`。Go 的
+    /// `udp.HubCapacity(1024)`（listener.go:60）只是收包队列长度，不构成会话上界。
+    /// 属内存放大增强项而非 parity 缺口；如需收紧须另行出票并接受行为偏离 Go。
     sessions: HashMap<ConnectionId, Arc<Connection>>,
     closed: bool,
 }
@@ -110,6 +117,8 @@ impl Listener {
     pub fn on_receive(&self, payload: &[u8], src: SocketAddr) -> bool {
         let segments = self.reader.read(payload);
         if segments.is_empty() {
+            // Go listener.go:75-77：无效载荷丢弃打 Info，不静默（bd z5x9v）。
+            tracing::info!(%src, len = payload.len(), "discarding invalid payload");
             return false;
         }
 
@@ -319,10 +328,17 @@ mod tests {
         (listener, hub, handler)
     }
 
+    /// 合法 Data 包：带 1 字节载荷——Go `DataSegment.parse` 要求 body ≥ 15
+    /// （segment.go:61），无载荷的 14 字节纯头会被 Go 对端拒收（GH #588）。
     fn make_data_packet(conv: u16, number: u32) -> Vec<u8> {
+        make_data_packet_with(conv, number, b"x")
+    }
+
+    fn make_data_packet_with(conv: u16, number: u32, payload: &[u8]) -> Vec<u8> {
         let mut seg = DataSegment::new();
         seg.conv = conv;
         seg.number = number;
+        seg.data().write_from(payload);
         let mut buf = vec![0u8; seg.byte_size()];
         seg.serialize(&mut buf);
         buf
@@ -355,6 +371,65 @@ mod tests {
         let src = "127.0.0.1:8080".parse().unwrap();
         assert!(!listener.on_receive(&[], src));
         assert_eq!(handler.count.load(Ordering::SeqCst), 0);
+    }
+
+    /// 被拒数据报不建会话（Go `Listener.OnReceive`：`len(segments) == 0` 即记
+    /// "discarding invalid payload" 返回，listener.go:74-77）。已建会话收到被拒
+    /// 数据报时状态机不动，后续按序数据照常交付。
+    #[tokio::test]
+    async fn rejected_datagrams_create_no_session_and_leave_existing_one_active() {
+        let (listener, _, handler) = make_listener();
+        let src = "127.0.0.1:8080".parse().unwrap();
+        let mut zero_len = DataSegment::new();
+        zero_len.conv = 42;
+        let mut zero_len_header = vec![0u8; zero_len.byte_size()];
+        zero_len.serialize(&mut zero_len_header);
+        let truncate = |packet: &[u8]| packet[..packet.len() - 1].to_vec();
+        let rejected = [
+            zero_len_header,                               // 14 字节纯头 + data_len=0（GH #588）
+            truncate(&make_data_packet(42, 0)),            // 声明 1 字节载荷却没带
+            truncate(&make_cmd_packet(42, Command::Ping)), // CmdOnly body 11 < 12
+            truncate(&make_cmd_packet(42, Command::Terminate)), // 截断的 Terminate 同样拒
+        ];
+
+        for datagram in &rejected {
+            assert!(!listener.on_receive(datagram, src), "{datagram:x?}");
+        }
+        assert_eq!(handler.count.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.active_connections(), 0);
+
+        assert!(listener.on_receive(&make_data_packet(42, 0), src));
+        let conn = handler.conns.lock()[0].clone();
+        for datagram in &rejected {
+            assert!(!listener.on_receive(datagram, src), "{datagram:x?}");
+        }
+        assert_eq!(listener.active_connections(), 1);
+        assert_eq!(conn.state(), crate::state::State::Active);
+
+        assert!(listener.on_receive(&make_data_packet(42, 1), src));
+        let mut buf = [0u8; 16];
+        assert_eq!(conn.read(&mut buf).unwrap(), 2, "接收序号未被扰动：#0、#1 按序读出");
+        assert_eq!(&buf[..2], b"xx");
+    }
+
+    /// 分片乱序到达时，后一片的有效载荷留在接收窗口，直到前一片凑齐才按序交付
+    /// （issue #588 回归项 3；Go `ReceivingWorker.ReadMultiBuffer`，receiving.go:196-204）。
+    #[tokio::test]
+    async fn out_of_order_payload_stays_buffered_until_the_gap_is_filled() {
+        let (listener, _, handler) = make_listener();
+        let src = "127.0.0.1:8080".parse().unwrap();
+        listener.on_receive(&make_data_packet_with(42, 0, b"ab"), src);
+        listener.on_receive(&make_data_packet_with(42, 2, b"ef"), src);
+        let conn = handler.conns.lock()[0].clone();
+
+        let mut buf = [0u8; 16];
+        assert_eq!(conn.read(&mut buf).unwrap(), 2, "#2 在窗内缓冲，未凑齐不交付");
+        assert_eq!(&buf[..2], b"ab");
+        assert_eq!(conn.read(&mut buf).unwrap(), 0, "#1 未到：无可读数据");
+
+        listener.on_receive(&make_data_packet_with(42, 1, b"cd"), src);
+        assert_eq!(conn.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"cdef", "凑齐后按序交付 #1 + #2");
     }
 
     #[tokio::test]
@@ -398,6 +473,18 @@ mod tests {
         assert!(!listener.on_receive(&payload, src));
         assert_eq!(handler.count.load(Ordering::SeqCst), 0);
         assert_eq!(listener.active_connections(), 0);
+    }
+
+    /// GH #588 对拍：未知 cmd 首包在 Go 不是 Terminate ⇒ 正常建会话（CmdOnly 接受）。
+    #[test]
+    fn on_receive_unknown_cmd_creates_session_like_go() {
+        let (listener, _, handler) = make_listener();
+        let src = "127.0.0.1:8080".parse().unwrap();
+        let payload = make_cmd_packet(42, Command::Unknown(99));
+        assert!(listener.on_receive(&payload, src), "未知 cmd 必须被接受而非丢弃");
+        assert_eq!(handler.count.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.active_connections(), 1);
+        assert_eq!(handler.conns.lock()[0].state(), crate::state::State::Active);
     }
 
     #[tokio::test]

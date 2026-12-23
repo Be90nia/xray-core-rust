@@ -30,16 +30,18 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use parking_lot::{Mutex, RwLock};
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
-    sync::{Mutex as AsyncMutex, mpsc, watch},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::interval,
 };
 use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination};
+use xray_frame::{PluginContext, scope::ComponentScope};
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketReader, PacketWriter};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     dispatcher::{apply_reserved, clear_reserved},
@@ -55,11 +57,53 @@ const TIMER_INTERVAL: Duration = Duration::from_millis(100);
 /// UDP socket 接收缓冲。
 const UDP_RECV_BUF_SIZE: usize = 65535;
 
-/// 原始 WG 数据报队列容量（Go readQueue 为无缓冲 chan；此处有界背压）。
+/// 原始 WG 数据报队列条目容量（Go readQueue 为无缓冲 chan；此处有界背压）。
 const READ_QUEUE_CAP: usize = 1024;
 
-/// 原始 WG 数据报（reserved 已清零）+ 来源地址。
-type WgDatagram = (Vec<u8>, SocketAddr);
+/// readQueue 保留字节预算（GH #242）：只封条目数时最坏 1024 × 65,535 ≈ 64MiB/driver，
+/// 突发大包可整段滞留。正常 MTU（1420B）下 1024 条仅 ~1.4MiB，本上限不压常态队列。
+///
+/// 单一事实源 = 本常量（4194304 B = 4 MiB）：`memory_budget` 账本按配置的 wireguard 端点数 ×
+/// 本常量登记。
+pub const READ_QUEUE_BYTES_CAP: usize = 4 * 1024 * 1024;
+
+/// 拨号连接单次写入上限（bd cinni：写无界 = 半死连接永久占住发送路径）。
+/// Go 侧 UDP `WriteTo` 不阻塞，5s 已远超正常排队延迟。
+const DIALED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// server 模式 addr→peer 路由缓存条目上限 1024（GH #243）：防漫游源地址无界增长。
+/// 超限先清空再写入（miss 走遍历全部 peer 的解密路径，正确性不变）。
+const ADDR_ROUTE_MAX_ENTRIES: usize = 1024;
+
+/// 原始 WG 数据报（reserved 已清零）+ 来源地址 + 队列字节预算许可。
+struct WgDatagram {
+    data: Vec<u8>,
+    src: SocketAddr,
+    /// 字节预算许可：条目 Drop 即归还——出队处理完、队列关闭、driver 停机同一条路径
+    /// （GH #242：charge 在入队前，release 只此一处）。
+    _budget: OwnedSemaphorePermit,
+}
+
+/// readQueue 句柄：条目数由 mpsc 通道封顶，保留字节由信号量封顶（GH #242）。
+#[derive(Clone)]
+struct DatagramQueue {
+    tx: mpsc::Sender<WgDatagram>,
+    /// 待消费字节预算（permits = 字节）。入队前按载荷长度扣减，条目 Drop 归还。
+    budget: Arc<Semaphore>,
+}
+
+impl DatagramQueue {
+    /// 取字节预算后入队——预算不足时**等待**（有界背压，不丢包）。
+    ///
+    /// `Err` = 队列已关闭（driver 停机 / 接收端已丢）。
+    async fn send(&self, data: Vec<u8>, src: SocketAddr) -> std::result::Result<(), ()> {
+        // 载荷来自 `UDP_RECV_BUF_SIZE` 缓冲 ⇒ 恒 ≤ 预算，单条目不会等成死锁。
+        debug_assert!(data.len() <= READ_QUEUE_BYTES_CAP, "datagram exceeds queue byte budget");
+        let permit =
+            self.budget.clone().acquire_many_owned(data.len() as u32).await.map_err(|_| ())?;
+        self.tx.send(WgDatagram { data, src, _budget: permit }).await.map_err(|_| ())
+    }
+}
 
 /// Go bind.go:94-100 `Open` 的 worker 数语义：<=0 → CPU 数；仍 <=0 → 1。
 fn effective_workers(num_workers: i32) -> usize {
@@ -88,29 +132,53 @@ pub enum WgTransport {
 pub struct DialedUdp {
     /// system dialer（Go `internet.Dialer`，经出站链拨 UDP dest）。
     dialer: DialFn,
+    /// 托管句柄（坑约束 5）：读 task 经 `ctx.spawn` 落 FxScope 记账。
+    ctx: Arc<PluginContext>,
     /// WG peer endpoint（UDP，IP 已解析）。
     dest: Destination,
-    /// 当前连接写半边；`None` = 未连接/已死，下次 send 重拨。
-    writer: AsyncMutex<Option<tokio::io::WriteHalf<Box<dyn Connection>>>>,
+    /// 当前连接；`None` = 未连接/已死，下次 send 重拨。**sync 锁只在取槽/
+    /// 置槽瞬间持有，绝不跨 await**（bd cinni：旧实现单把异步锁跨拨号与
+    /// `write_all`，读侧判死要同一把锁 → 互锁 → 死连接继续写、永不重拨）。
+    conn: Mutex<Option<Arc<ConnWriter>>>,
+    /// 拨号单飞：N 个 worker 并发 send 只拨一条连接。
+    dialing: AsyncMutex<()>,
     /// 读 task 入队句柄（[`WgDriver::with_transport`] 注入）。
-    queue_tx: Mutex<Option<mpsc::Sender<WgDatagram>>>,
+    queue_tx: Mutex<Option<DatagramQueue>>,
     /// 关停信号（main_loop 注入；`None` 时读 task 不受关停控制）。
     shutdown: Mutex<Option<watch::Receiver<bool>>>,
 }
 
+/// 一条拨号连接的写半边。
+///
+/// 槽里存 `Arc`：读侧判死可以就地作废旧连接，不必等仍在飞的写入（写侧只
+/// 持本连接自己的写锁，与槽锁无关）。
+struct ConnWriter {
+    write: AsyncMutex<tokio::io::WriteHalf<Box<dyn Connection>>>,
+}
+
 impl DialedUdp {
     /// 构造（拨号发生在首次 send——Go connectTo 惰性语义）。
-    pub fn new(dialer: DialFn, dest: Destination) -> Self {
+    pub fn new(ctx: Arc<PluginContext>, dialer: DialFn, dest: Destination) -> Self {
         Self {
             dialer,
+            ctx,
             dest,
-            writer: AsyncMutex::new(None),
+            conn: Mutex::new(None),
+            dialing: AsyncMutex::new(()),
             queue_tx: Mutex::new(None),
             shutdown: Mutex::new(None),
         }
     }
 
-    fn set_queue_tx(&self, tx: mpsc::Sender<WgDatagram>) {
+    /// 作废槽里的连接——仅当槽里仍是它（否则会误清重拨后的新连接）。
+    fn drop_conn(&self, dead: &Arc<ConnWriter>) {
+        let mut slot = self.conn.lock();
+        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, dead)) {
+            *slot = None;
+        }
+    }
+
+    fn set_queue_tx(&self, tx: DatagramQueue) {
         *self.queue_tx.lock() = Some(tx);
     }
 
@@ -119,43 +187,84 @@ impl DialedUdp {
     }
 
     /// 拨号 + spawn 读 task（Go bind.go:126-166 connectTo：dial → 读 goroutine → readQueue）。
-    async fn connect(
-        self: Arc<Self>,
-    ) -> std::result::Result<tokio::io::WriteHalf<Box<dyn Connection>>, String> {
+    ///
+    /// 单飞：并发 send 只拨一条连接（槽已有则直接复用）。
+    async fn connect(self: Arc<Self>) -> std::result::Result<Arc<ConnWriter>, String> {
+        let _single = self.dialing.lock().await;
+        if let Some(c) = self.conn.lock().clone() {
+            return Ok(c);
+        }
         let conn = (self.dialer)(&self.dest).await?;
         let (read, write) = tokio::io::split(conn);
+        let cw = Arc::new(ConnWriter { write: AsyncMutex::new(write) });
+        // 先置槽再 spawn 读 task：读侧判死（drop_conn）必然发生在置槽之后，
+        // 死连接不会被读侧漏掉而留在槽里（否则下次 send 拿死连接继续黑洞）。
+        *self.conn.lock() = Some(Arc::clone(&cw));
         let d = Arc::clone(&self);
-        tokio::spawn(async move {
-            d.read_loop(read).await;
-        });
-        Ok(write)
+        let read_conn = Arc::clone(&cw);
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：读 task 缺位 = 连接只写不读
+        // （槽里留死连接），拔槽后禁 panic。
+        if let Err(err) = self.ctx.spawn_conn(async move {
+            d.read_loop(read, read_conn).await;
+        }) {
+            self.drop_conn(&cw);
+            return Err(format!("wireguard read task spawn rejected: {err}"));
+        }
+        Ok(cw)
+    }
+
+    /// 槽里是否仍是这条连接（等待写锁期间可能已被读侧/他人判死）。
+    fn is_current(&self, conn: &Arc<ConnWriter>) -> bool {
+        self.conn.lock().as_ref().is_some_and(|c| Arc::ptr_eq(c, conn))
     }
 
     /// 发送一个 WG 数据报（XUDP 帧，target = WG endpoint）。
+    ///
+    /// 临界区只有「取槽」与「本连接写锁」两段，拨号与 `write_all` 都在锁外；
+    /// 写入有界（[`DIALED_WRITE_TIMEOUT`]），超时即作废连接让下次 send 重拨。
     pub(crate) async fn send(self: Arc<Self>, wg: &[u8]) -> std::result::Result<(), String> {
-        let mut guard = self.writer.lock().await;
-        if guard.is_none() {
-            *guard = Some(Arc::clone(&self).connect().await?);
-        }
         let mut frame = Vec::with_capacity(wg.len() + 64);
         let mut pw = PacketWriter::new(&mut frame, self.dest.clone(), [0u8; 8]);
         pw.write_packet(wg).map_err(|e| format!("wg dialed xudp frame: {e}"))?;
-        let res = match guard.as_mut() {
-            Some(w) => w.write_all(&frame).await,
-            None => unreachable!("connect() filled writer"),
+        let cached = self.conn.lock().clone();
+        let conn = match cached {
+            Some(c) => c,
+            None => Arc::clone(&self).connect().await?,
         };
-        if res.is_err() {
-            *guard = None; // 连接死——下次 send 重拨
+        let res = {
+            let mut w = conn.write.lock().await;
+            // 等写锁期间本连接可能已被判死：不再往死连接写，否则每个等待者
+            // 各付一次写超时、串行堆叠。
+            if self.is_current(&conn) {
+                Some(tokio::time::timeout(DIALED_WRITE_TIMEOUT, w.write_all(&frame)).await)
+            } else {
+                None
+            }
+        };
+        match res {
+            Some(Ok(Ok(()))) => Ok(()),
+            Some(Ok(Err(e))) => {
+                self.drop_conn(&conn); // 连接死——下次 send 重拨
+                Err(format!("wg dialed conn write: {e}"))
+            },
+            Some(Err(_)) => {
+                self.drop_conn(&conn);
+                Err(format!("wg dialed conn write stalled > {DIALED_WRITE_TIMEOUT:?}"))
+            },
+            None => Err("wg dialed conn already retired".to_string()),
         }
-        res.map_err(|e| format!("wg dialed conn write: {e}"))
     }
 
     /// 读循环：XUDP 帧 → readQueue（Go connectTo 的读 goroutine，bind.go:133-163）。
     ///
-    /// reserved 清零在入队前（Go bind.go:145-149）。连接 EOF/错误 → 清空 writer
-    /// 促使下次 send 重拨。
-    async fn read_loop(self: Arc<Self>, mut read: tokio::io::ReadHalf<Box<dyn Connection>>) {
-        let Some(tx) = self.queue_tx.lock().clone() else {
+    /// reserved 清零在入队前（Go bind.go:145-149）。连接 EOF/错误 → 作废槽内
+    /// 连接促使下次 send 重拨（槽锁不跨 await，在飞写入不受影响）。
+    async fn read_loop(
+        self: Arc<Self>,
+        mut read: tokio::io::ReadHalf<Box<dyn Connection>>,
+        conn: Arc<ConnWriter>,
+    ) {
+        let Some(queue) = self.queue_tx.lock().clone() else {
             return;
         };
         let mut shut = self.shutdown.lock().clone();
@@ -174,30 +283,41 @@ impl DialedUdp {
                 break;
             }
             acc.extend_from_slice(&buf[..n]);
+            // 消费游标（GH #202）：一次读可能含多条合帧，逐帧 `drain` 会反复搬移
+            // 未消费后缀 = O(n²)。游标只前进，每轮读结束压缩一次。
+            let mut off = 0;
             loop {
-                let frame = {
-                    let mut cursor = std::io::Cursor::new(&acc[..]);
-                    let mut reader = PacketReader::new(&mut cursor);
-                    match reader.read_packet() {
-                        Ok(Some(pkt)) => Some((cursor.position() as usize, pkt)),
-                        Ok(None) => None, // 半帧，等更多字节
-                        Err(_) => {
-                            acc.clear(); // 坏帧：丢弃重同步
-                            None
-                        },
-                    }
+                let pkt = match classify_frame(&acc[off..]) {
+                    ParsedFrame::Frame(pkt) => pkt,
+                    // 流结束帧（XUDP End）：与连接 EOF 同路径收尾（作废连接，下次 send 重拨）
+                    ParsedFrame::Ended => {
+                        self.drop_conn(&conn);
+                        return;
+                    },
+                    // 半帧：等更多字节
+                    ParsedFrame::NeedMore => break,
+                    // 坏帧：记日志后丢弃重同步
+                    ParsedFrame::Invalid(e, _) => {
+                        crate::WG_LOG.warn(format!(
+                            "wg dialed udp read: invalid XUDP frame, dropping accumulated bytes: {e}"
+                        ));
+                        acc.clear();
+                        off = 0;
+                        break;
+                    },
                 };
-                let Some((consumed, pkt)) = frame else { break };
-                let (mut payload, _) = pkt.into_parts();
+                // 读队列要拥有型载荷（与旧路径的载荷 Vec 同成本）
+                let mut payload = pkt.data.to_vec();
+                off += pkt.consumed;
                 clear_reserved(&mut payload);
-                if tx.send((payload, src)).await.is_err() {
-                    *self.writer.lock().await = None;
+                if queue.send(payload, src).await.is_err() {
+                    self.drop_conn(&conn);
                     return;
                 }
-                acc.drain(..consumed);
             }
+            acc.drain(..off);
         }
-        *self.writer.lock().await = None; // 连接死——下次 send 重拨
+        self.drop_conn(&conn); // 连接死——下次 send 重拨
     }
 }
 
@@ -253,9 +373,12 @@ pub struct WgDriver {
     /// worker 数（Go `netBind.workers` ← config.proto `num_workers`；
     /// <=0 → CPU 数，见 [`effective_workers`]）。
     num_workers: i32,
-    /// 原始 WG 数据报队列（Go `netBind.readQueue`）。
-    queue_tx: mpsc::Sender<WgDatagram>,
+    /// 原始 WG 数据报队列（Go `netBind.readQueue`；条目数 + 保留字节双上限，GH #242）。
+    queue_tx: DatagramQueue,
     queue_rx: AsyncMutex<Option<mpsc::Receiver<WgDatagram>>>,
+    /// 组件内自持托管 scope（B6，bd t975）：`spawn` 主任务经此托管——
+    /// 生命周期记账 + driver 释放兜底 abort；不接 close，闸关不可达。
+    fx: ComponentScope,
 }
 
 impl WgDriver {
@@ -295,8 +418,9 @@ impl WgDriver {
         netstack: Arc<AsyncMutex<WgNetStack>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(READ_QUEUE_CAP);
+        let queue = DatagramQueue { tx, budget: Arc::new(Semaphore::new(READ_QUEUE_BYTES_CAP)) };
         if let WgTransport::Dialed(d) = &transport {
-            d.set_queue_tx(tx.clone());
+            d.set_queue_tx(queue.clone());
         }
         Self {
             peer_table: RwLock::new(PeerTable { peers, allowed_cidrs }),
@@ -306,8 +430,9 @@ impl WgDriver {
             addr_route: Mutex::new(HashMap::new()),
             reserved: Mutex::new(Vec::new()),
             num_workers: 0,
-            queue_tx: tx,
+            queue_tx: queue,
             queue_rx: AsyncMutex::new(Some(rx)),
+            fx: ComponentScope::new("xray_proxy_wireguard::driver"),
         }
     }
 
@@ -392,7 +517,7 @@ impl WgDriver {
             },
             WgTransport::Dialed(d) => {
                 if let Err(e) = Arc::clone(d).send(wg).await {
-                    tracing::warn!(error = %e, "wg dialed send failed");
+                    crate::WG_LOG.warn(format!("wg dialed send failed error={e}"));
                 }
             },
         }
@@ -404,6 +529,15 @@ impl WgDriver {
         if let Some(peer) = self.peer_table.read().peers.first() {
             peer.set_endpoint(addr);
         }
+    }
+
+    /// 记录已认证源地址到 peer 的路由缓存，条目数封顶（GH #243）。
+    fn note_addr_route(&self, src: SocketAddr, idx: usize) {
+        let mut route = self.addr_route.lock();
+        if route.len() >= ADDR_ROUTE_MAX_ENTRIES && !route.contains_key(&src) {
+            route.clear();
+        }
+        route.insert(src, idx);
     }
 
     /// 尝试解封装入站包，返回 (peer_idx, outputs)。
@@ -446,7 +580,7 @@ impl WgDriver {
         }
         if let Some((idx, outs)) = matched {
             drop(table);
-            self.addr_route.lock().insert(src, idx);
+            self.note_addr_route(src, idx);
             return Some((idx, outs));
         }
         None
@@ -487,14 +621,21 @@ impl WgDriver {
         0 // fallback
     }
 
-    /// 启动 driver。返回 JoinHandle——调用方可丢弃以停止。
+    /// 启动 driver。返回托管句柄（[`Spawned`]）——调用方可丢弃（detach，
+    /// drop 不 abort）或 [`Spawned::abort`]（与原 JoinHandle 语义一致）。
     ///
     /// 内部由 [`WgDriver::main_loop`] 编排：读 task + N 个 worker task + 定时器循环。
-    pub async fn spawn(self: Arc<Self>) -> Result<tokio::task::JoinHandle<()>> {
+    /// B6（bd t975）：主任务归 driver 自持 [`ComponentScope`] 托管（生命周期记账 +
+    /// driver 释放兜底 abort）；scope 不接 close，`Err` 仅防编程错误。
+    pub async fn spawn(self: Arc<Self>) -> Result<Spawned<()>> {
         let driver = Arc::clone(&self);
-        let handle = tokio::spawn(async move {
+        let main_task = async move {
             driver.main_loop().await;
-        });
+        };
+        let handle = self
+            .fx
+            .spawn(main_task)
+            .map_err(|e| WgError::Driver(format!("wg driver spawn rejected: {e}")))?;
         Ok(handle)
     }
 
@@ -511,7 +652,7 @@ impl WgDriver {
     pub async fn main_loop(self: Arc<Self>) {
         // 双启动保护：readQueue 消费端只能被取一次。
         let Some(rx) = self.queue_rx.lock().await.take() else {
-            tracing::warn!("wg driver main_loop already started");
+            crate::WG_LOG.warn("wg driver main_loop already started");
             return;
         };
         let (shut_tx, shut_rx) = watch::channel(false);
@@ -522,20 +663,25 @@ impl WgDriver {
             }
         }
         let _shut = ShutGuard(shut_tx);
-        tracing::debug!(
-            peer_count = self.peer_count(),
-            workers = effective_workers(self.num_workers),
-            "wg driver main loop started"
-        );
+        crate::WG_LOG.debug(format!(
+            "wg driver main loop started peer_count={} workers={}",
+            self.peer_count(),
+            effective_workers(self.num_workers)
+        ));
 
         match &self.transport {
             WgTransport::Direct(sock) => {
                 let sock = Arc::clone(sock);
                 let tx = self.queue_tx.clone();
                 let mut shut = shut_rx.clone();
-                tokio::spawn(async move {
+                // driver 自持 FxScope（B6 t975）：主循环内部任务同 scope 记账，
+                // scope drop（driver 释放）兜底 abort。
+                if let Err(e) = self.fx.spawn(async move {
                     direct_read_loop(sock, tx, &mut shut).await;
-                });
+                }) {
+                    crate::WG_LOG.error(format!("wg driver direct read spawn rejected: {e}"));
+                    return;
+                }
             },
             WgTransport::Dialed(d) => d.set_shutdown(shut_rx.clone()),
         }
@@ -545,52 +691,68 @@ impl WgDriver {
             let driver = Arc::clone(&self);
             let rx = Arc::clone(&rx);
             let shut = shut_rx.clone();
-            tokio::spawn(async move {
+            // driver 自持 FxScope（B6 t975）：worker 池同 scope 记账。
+            if let Err(e) = self.fx.spawn(async move {
                 driver.worker_loop(rx, shut).await;
-            });
+            }) {
+                crate::WG_LOG.error(format!("wg driver worker spawn rejected: {e}"));
+                return;
+            }
         }
 
         let mut timer = interval(TIMER_INTERVAL);
-        let mut last_keepalive = std::time::Instant::now();
+        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_keepalive = xray_frame::compat::clock().now_instant();
         let keepalive_interval =
             self.peer(0).and_then(|p| p.with_tunnel(|t| t.keepalive_interval()));
+        // tx 出线改事件唤醒（bd jgan9）：smoltcp 一入队就 drain_tx 加密发送，不再
+        // 搭 100ms 协议定时器的车。旧形态下对端 ACK/窗口更新单程要等 ≤100ms 才出线，
+        // 有效 RTT ~200ms ⇒ 每连接被 64KiB 窗压在 0.33 MB/s。定时器保留为兜底
+        // （boringtun 定时器/keepalive 仍按 100ms 语义跑）。
+        let tx_wake = self.netstack.lock().await.tx_wake();
 
         loop {
-            timer.tick().await;
-            let timer_batches: Vec<(Option<SocketAddr>, Vec<Output>)> = {
-                let table = self.peer_table.read();
-                let multi = table.peers.len() > 1;
-                table
-                    .peers
-                    .iter()
-                    .map(|peer| {
-                        let ep = if multi { peer.endpoint() } else { *self.remote.lock() };
-                        let outs = peer.with_tunnel(|t| t.update_timers()).unwrap_or_default();
-                        (ep, outs)
-                    })
-                    .collect()
+            let timed = tokio::select! {
+                _ = timer.tick() => true,
+                _ = tx_wake.notified() => false,
             };
-            for (ep, outs) in timer_batches {
-                if let Some(ep) = ep {
-                    for out in outs {
-                        if let Output::Network(mut wg) = out {
-                            self.send_wg(&mut wg, ep).await;
+            if timed {
+                let timer_batches: Vec<(Option<SocketAddr>, Vec<Output>)> = {
+                    let table = self.peer_table.read();
+                    let multi = table.peers.len() > 1;
+                    table
+                        .peers
+                        .iter()
+                        .map(|peer| {
+                            let ep = if multi { peer.endpoint() } else { *self.remote.lock() };
+                            let outs = peer.with_tunnel(|t| t.update_timers()).unwrap_or_default();
+                            (ep, outs)
+                        })
+                        .collect()
+                };
+                for (ep, outs) in timer_batches {
+                    if let Some(ep) = ep {
+                        for out in outs {
+                            if let Output::Network(mut wg) = out {
+                                self.send_wg(&mut wg, ep).await;
+                            }
                         }
                     }
                 }
-            }
-            if !self.is_multi() {
-                if let Some(interval_secs) = keepalive_interval {
-                    if last_keepalive.elapsed().as_secs() >= u64::from(interval_secs) {
-                        last_keepalive = std::time::Instant::now();
-                        let ka_outputs =
-                            self.peer(0).map(|p| p.with_tunnel(|t| t.encapsulate(&[])));
-                        if let Some(Ok(outs)) = ka_outputs {
-                            let remote = *self.remote.lock();
-                            if let Some(r) = remote {
-                                for out in outs {
-                                    if let Output::Network(mut wg) = out {
-                                        self.send_wg(&mut wg, r).await;
+                if !self.is_multi() {
+                    if let Some(interval_secs) = keepalive_interval {
+                        if last_keepalive.elapsed().as_secs() >= u64::from(interval_secs) {
+                            last_keepalive = xray_frame::compat::clock().now_instant();
+                            let ka_outputs =
+                                self.peer(0).map(|p| p.with_tunnel(|t| t.encapsulate(&[])));
+                            if let Some(Ok(outs)) = ka_outputs {
+                                let remote = *self.remote.lock();
+                                if let Some(r) = remote {
+                                    for out in outs {
+                                        if let Output::Network(mut wg) = out {
+                                            self.send_wg(&mut wg, r).await;
+                                        }
                                     }
                                 }
                             }
@@ -634,7 +796,7 @@ impl WgDriver {
                         }
                     },
                     Err(e) => {
-                        tracing::warn!(error = %e, "wg encapsulate failed");
+                        crate::WG_LOG.warn(format!("wg encapsulate failed error={e}"));
                     },
                 }
             }
@@ -648,7 +810,7 @@ impl WgDriver {
         mut shut: watch::Receiver<bool>,
     ) {
         loop {
-            let (pkt, src) = {
+            let WgDatagram { data: pkt, src, _budget } = {
                 let mut guard = rx.lock().await;
                 tokio::select! {
                     _ = shut.changed() => return,
@@ -662,21 +824,28 @@ impl WgDriver {
             let Some((peer_idx, outputs)) = self.decapsulate_incoming(&pkt, src) else {
                 continue;
             };
-            let mut stack = self.netstack.lock().await;
             let peer_endpoint = self.peer(peer_idx).and_then(|p| p.endpoint());
-            for out in outputs {
-                match out {
-                    Output::Ip(ip) => stack.ingest_rx(ip),
-                    Output::Network(mut wg) => {
-                        let target =
-                            if self.is_multi() { peer_endpoint } else { *self.remote.lock() };
-                        if let Some(t) = target {
-                            self.send_wg(&mut wg, t).await;
-                        }
-                    },
+            let target = if self.is_multi() { peer_endpoint } else { *self.remote.lock() };
+            // 出网包先攒后发：netstack 锁只护 ingest/poll，send_wg 的 socket 写
+            // 在锁外（旧形态持锁跨 UDP 写，一次写慢就堵死全部 decapsulate）。
+            let mut wire: Vec<Vec<u8>> = Vec::new();
+            {
+                let mut stack = self.netstack.lock().await;
+                for out in outputs {
+                    match out {
+                        Output::Ip(ip) => {
+                            stack.ingest_rx(ip);
+                        },
+                        Output::Network(wg) => wire.push(wg),
+                    }
+                }
+                stack.poll(smoltcp::time::Instant::now());
+            }
+            if let Some(t) = target {
+                for mut wg in wire {
+                    self.send_wg(&mut wg, t).await;
                 }
             }
-            stack.poll(smoltcp::time::Instant::now());
         }
     }
 }
@@ -684,7 +853,7 @@ impl WgDriver {
 /// Direct 读循环：`recv_from` → reserved 清零 → readQueue。
 async fn direct_read_loop(
     sock: Arc<UdpSocket>,
-    tx: mpsc::Sender<WgDatagram>,
+    queue: DatagramQueue,
     shut: &mut watch::Receiver<bool>,
 ) {
     let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
@@ -696,7 +865,7 @@ async fn direct_read_loop(
         let (n, src) = match r {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!(error = %e, "wg udp recv error");
+                crate::WG_LOG.error(format!("wg udp recv error error={e}"));
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             },
@@ -707,7 +876,7 @@ async fn direct_read_loop(
         // Warp 下行可能带非零 reserved——清零后再入队（Go bind.go:145-149）
         let mut pkt = buf[..n].to_vec();
         clear_reserved(&mut pkt);
-        if tx.send((pkt, src)).await.is_err() {
+        if queue.send(pkt, src).await.is_err() {
             return;
         }
     }
@@ -717,19 +886,32 @@ async fn direct_read_loop(
 ///
 /// `bind_addr` 形如 `"0.0.0.0:0"`（client 随机端口）或 `"0.0.0.0:51820"`（server 固定端口）。
 pub async fn bind_udp_socket(bind_addr: &str) -> Result<Arc<UdpSocket>> {
-    let sock = UdpSocket::bind(bind_addr).await.map_err(WgError::Io)?;
+    let sock = xray_transport::udp::bind_udp_no_connreset(bind_addr).await.map_err(WgError::Io)?;
     Ok(Arc::new(sock))
 }
 
 #[cfg(test)]
 mod tests {
     use xray_common::net::{network::Network, port::Port};
+    use xray_frame::PluginContext;
+    use xray_xudp::packet::PacketReader;
 
     use super::*;
     use crate::{
         config::{DeviceConfig, PeerConfig},
         peer::shared_peer,
     };
+
+    fn test_ctx() -> Arc<PluginContext> {
+        Arc::new(PluginContext::for_plugin("wireguard"))
+    }
+
+    /// 测试用 readQueue（条目容量 + 字节预算）——返回 (入队句柄, 接收端, 字节账)。
+    fn test_queue(cap: usize) -> (DatagramQueue, mpsc::Receiver<WgDatagram>, Arc<Semaphore>) {
+        let (tx, rx) = mpsc::channel(cap);
+        let budget = Arc::new(Semaphore::new(READ_QUEUE_BYTES_CAP));
+        (DatagramQueue { tx, budget: Arc::clone(&budget) }, rx, budget)
+    }
 
     fn make_keypair(seed: u8) -> (String, String) {
         use boringtun::x25519::{PublicKey, StaticSecret};
@@ -761,7 +943,7 @@ mod tests {
         WgDriver::with_transport(
             peers,
             cidrs,
-            WgTransport::Dialed(Arc::new(DialedUdp::new(dialer, dest))),
+            WgTransport::Dialed(Arc::new(DialedUdp::new(test_ctx(), dialer, dest))),
             ns,
         )
     }
@@ -889,9 +1071,9 @@ mod tests {
             Port::new(51820),
             Network::UDP,
         );
-        let dialed = Arc::new(DialedUdp::new(dialer, dest.clone()));
-        let (tx, mut rx) = mpsc::channel(16);
-        dialed.set_queue_tx(tx);
+        let dialed = Arc::new(DialedUdp::new(test_ctx(), dialer, dest.clone()));
+        let (queue, mut rx, _budget) = test_queue(16);
+        dialed.set_queue_tx(queue);
 
         // 上行：send → 惰性拨号 → XUDP 帧（target=dest）出现在对端
         let wg_pkt = vec![4u8, 0xAA, 0xBB, 0xCC, 0xDD];
@@ -920,11 +1102,232 @@ mod tests {
             pw.write_packet(&down).expect("write frame");
         }
         wire.write_all(&frame).await.expect("wire write");
-        let (payload, _src) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let item = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("queue timeout")
             .expect("queued datagram");
-        assert_eq!(payload, vec![1u8, 0, 0, 0, 5, 5, 5], "reserved 清零（Go bind.go:145-149）");
+        assert_eq!(item.data, vec![1u8, 0, 0, 0, 5, 5, 5], "reserved 清零（Go bind.go:145-149）");
+    }
+
+    /// bd cinni：半死连接（读侧 EOF、写侧永久挂住）不得让发送路径停在锁上。
+    ///
+    /// 旧实现单把异步锁跨拨号与 `write_all`：读侧判死要同一把锁，而第一笔写
+    /// 永不返回 → 后续 send 全部堵死、连接永不重拨（静默黑洞）。本测试要求
+    /// 「第一笔写仍挂住时，第二笔 send 能立刻重拨并送达」。
+    #[tokio::test]
+    async fn dialed_send_not_stalled_by_dead_connection_write() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncRead, AsyncWrite};
+
+        /// 读侧立即 EOF、写侧永久 `Pending`（对端不收包也不关连接）。
+        struct StalledConn;
+
+        impl AsyncRead for StalledConn {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(())) // EOF
+            }
+        }
+
+        impl AsyncWrite for StalledConn {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Connection for StalledConn {
+            fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (live_client, mut live_peer) = tokio::io::duplex(64 * 1024);
+        let live_slot: Arc<AsyncMutex<Option<tokio::io::DuplexStream>>> =
+            Arc::new(AsyncMutex::new(Some(live_client)));
+        let dialer: DialFn = {
+            let dials = Arc::clone(&dials);
+            Arc::new(move |_dest: &Destination| {
+                let n = dials.fetch_add(1, Ordering::SeqCst);
+                let live_slot = Arc::clone(&live_slot);
+                Box::pin(async move {
+                    if n == 0 {
+                        return Ok(Box::new(StalledConn) as Box<dyn Connection>);
+                    }
+                    match live_slot.lock().await.take() {
+                        Some(c) => {
+                            Ok(Box::new(xray_transport::connection::DuplexConnection::new(c))
+                                as Box<dyn Connection>)
+                        },
+                        None => Err("unexpected extra dial".to_string()),
+                    }
+                })
+            })
+        };
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([203, 0, 113, 9]),
+            Port::new(51820),
+            Network::UDP,
+        );
+        let dialed = Arc::new(DialedUdp::new(test_ctx(), dialer, dest.clone()));
+        let (queue, _rx, _budget) = test_queue(16);
+        dialed.set_queue_tx(queue);
+
+        // 第一笔 send 拨到半死连接：写永久挂住（旧实现此时持有整把 writer 锁）
+        let first = tokio::spawn(Arc::clone(&dialed).send(&[1, 2, 3]));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!first.is_finished(), "半死连接上的写入应挂住");
+
+        // 读侧已 EOF → 槽作废（不等在飞写）→ 第二笔 send 立刻重拨成功
+        tokio::time::timeout(Duration::from_secs(2), Arc::clone(&dialed).send(&[4, 5, 6]))
+            .await
+            .expect("第二笔 send 不得被死连接堵住")
+            .expect("重拨成功");
+        assert_eq!(dials.load(Ordering::SeqCst), 2, "死连接被作废后重拨（旧实现永不重拨）");
+        first.abort();
+
+        // 帧落到新连接对端
+        let mut buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), live_peer.read(&mut buf))
+            .await
+            .expect("wire read timeout")
+            .expect("wire read");
+        let pkt = PacketReader::new(std::io::Cursor::new(&buf[..n]))
+            .read_packet()
+            .expect("parse frame")
+            .expect("one packet");
+        assert_eq!(pkt.data(), &[4, 5, 6], "payload 落在重拨后的连接");
+    }
+
+    /// bd cinni 压测（并发面）：N 路并发 send 打在同一条半死连接上——
+    /// ① 无挂死：全部在有界时间内返回错误（旧实现第一笔写永久持锁，后续全堵）；
+    /// ② 拨号单飞：并发首次拨号只产生一条连接；
+    /// ③ 判死后水位不再重复付超时（迟到的等待者立即拿到 retired 错误）。
+    #[tokio::test]
+    async fn dialed_send_concurrent_stalled_writes_bounded_and_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncRead, AsyncWrite};
+
+        /// 连接活着（读侧 pending，不 EOF）、对端不收包 → 写永久 `Pending`。
+        struct HalfDeadConn {
+            /// 对端句柄保活：drop 即 EOF（本重试语义要"活着但没收包"）。
+            _peer: tokio::io::DuplexStream,
+        }
+
+        impl AsyncRead for HalfDeadConn {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending // 无下行数据也不 EOF
+            }
+        }
+
+        impl AsyncWrite for HalfDeadConn {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending // 对端从不读，缓冲永不满/永不接受
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Connection for HalfDeadConn {
+            fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        const CONCURRENCY: usize = 8;
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dialer: DialFn = {
+            let dials = Arc::clone(&dials);
+            Arc::new(move |_dest: &Destination| {
+                dials.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let (_ours, peer) = tokio::io::duplex(8);
+                    Ok(Box::new(HalfDeadConn { _peer: peer }) as Box<dyn Connection>)
+                })
+            })
+        };
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([203, 0, 113, 77]),
+            Port::new(51820),
+            Network::UDP,
+        );
+        let dialed = Arc::new(DialedUdp::new(test_ctx(), dialer, dest));
+        let (queue, _rx, _budget) = test_queue(16);
+        dialed.set_queue_tx(queue);
+
+        // 并发首发：同时进入 send（同一轮调度内 fetch 槽 → 触发单飞拨号）
+        let mut tasks = Vec::with_capacity(CONCURRENCY);
+        for i in 0..CONCURRENCY {
+            let d = Arc::clone(&dialed);
+            tasks.push(tokio::spawn(async move { d.send(&[i as u8, 1, 2]).await }));
+        }
+        let mut errs = 0usize;
+        // 有界等待：单连接一次写超时 + 余量；旧实现此处置永久挂死。
+        let deadline = tokio::time::timeout(DIALED_WRITE_TIMEOUT + Duration::from_secs(5), async {
+            for t in tasks {
+                let r = t.await.expect("task must not panic");
+                assert!(r.is_err(), "半死连接上的 send 必须报错");
+                errs += 1;
+            }
+        });
+        deadline.await.expect("并发 send 不得挂死（bd cinni）");
+        assert_eq!(errs, CONCURRENCY, "每路 send 都有明确错误返回，无静默成功");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "并发首次拨号单飞：只拨一条连接（无重复连接泄漏）"
+        );
     }
 
     /// 双 driver 真握手贯穿 worker 池（num_workers=2 两侧）——证明多 worker
@@ -948,7 +1351,10 @@ mod tests {
         let server_ns = Arc::new(AsyncMutex::new(WgNetStack::new(&[v4_cidr(10, 0, 0, 1)], 1420)));
         let server =
             Arc::new(WgDriver::new(server_peer, server_sock, server_ns).with_num_workers(2));
-        tokio::spawn(Arc::clone(&server).main_loop());
+        xray_common::testing::spawn(
+            "driver-pair-handshake-with-multiple-workers",
+            Arc::clone(&server).main_loop(),
+        );
 
         let client_cfg = DeviceConfig {
             secret_key: sec_c,
@@ -966,7 +1372,10 @@ mod tests {
         let client =
             Arc::new(WgDriver::new(client_peer, client_sock, client_ns).with_num_workers(2));
         client.set_remote(server_addr);
-        tokio::spawn(Arc::clone(&client).main_loop());
+        xray_common::testing::spawn(
+            "driver-pair-handshake-with-multiple-workers",
+            Arc::clone(&client).main_loop(),
+        );
 
         // 触发握手：client netstack UDP socket 发往 10.0.0.1:53 → tx →
         // timer encapsulate 产生 handshake init（tunnel.rs setup_handshake 模式）
@@ -987,7 +1396,7 @@ mod tests {
             });
         }
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = xray_frame::compat::clock().now_instant() + Duration::from_secs(10);
         loop {
             if client.peer(0).is_some_and(|p| p.is_online())
                 && server.peer(0).is_some_and(|p| p.is_online())
@@ -995,7 +1404,7 @@ mod tests {
                 break;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                xray_frame::compat::clock().now_instant() < deadline,
                 "handshake not completed within 10s (client online: {}, server online: {})",
                 client.peer(0).is_some_and(|p| p.is_online()),
                 server.peer(0).is_some_and(|p| p.is_online())
@@ -1043,6 +1452,32 @@ mod tests {
         assert_eq!(idx, 0);
         assert_eq!(driver.peer(0).unwrap().endpoint(), Some(src), "解密验证成功后绑定 endpoint");
         assert_eq!(*driver.remote.lock(), Some(src));
+    }
+
+    /// GH #243：addr_route 缓存必须有上界并淘汰，不得随漫游源地址无限增长。
+    #[test]
+    fn addr_route_cache_is_bounded_and_evicts() {
+        let (sec_s, pub_a) = make_keypair(0x11);
+        let (_, pub_b) = make_keypair(0x33);
+        let device = DeviceConfig { secret_key: sec_s, ..Default::default() };
+        let pa = shared_peer(&device, &PeerConfig { public_key: pub_a, ..Default::default() }, 0)
+            .expect("peer a");
+        let pb = shared_peer(&device, &PeerConfig { public_key: pub_b, ..Default::default() }, 1)
+            .expect("peer b");
+        let driver = make_multi_driver(vec![pa, pb], vec![vec![], vec![]]);
+
+        for i in 0..ADDR_ROUTE_MAX_ENTRIES {
+            let src: SocketAddr =
+                format!("198.51.100.{}:{}", 1 + i / 65535, 1024 + i % 65535).parse().expect("addr");
+            driver.note_addr_route(src, i % 2);
+        }
+        assert_eq!(driver.addr_route.lock().len(), ADDR_ROUTE_MAX_ENTRIES);
+
+        let extra: SocketAddr = "203.0.113.250:40000".parse().expect("addr");
+        driver.note_addr_route(extra, 1);
+        let route = driver.addr_route.lock();
+        assert_eq!(route.len(), 1, "满额后必须清空缓存再写入，不得越界增长");
+        assert_eq!(route.get(&extra), Some(&1));
     }
 
     /// bd 250w 多 peer：伪源包遍历全部 peer 失败后不绑定任何 peer endpoint。
@@ -1107,5 +1542,405 @@ mod tests {
         pkt[0] = 0x40;
         pkt[16..20].copy_from_slice(&dst);
         pkt
+    }
+
+    /// GH #492 回归：旧连接的读 task 收尾（EOF）不得清掉重拨后的新连接。
+    ///
+    /// 修复前 `read_loop` 收尾无条件清槽：A 写失败 → 下一次 send 重拨 B → A 的读侧
+    /// 迟到 EOF 仍清掉 B ⇒ 再下一次 send 多拨一次（连接抖动 + 丢包重试）。
+    #[tokio::test]
+    async fn stale_read_loop_cleanup_preserves_replacement_connection() {
+        use std::{
+            pin::Pin,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            task::{Context, Poll},
+        };
+
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        /// 写永久失败；读侧挂起，直到 `release` 关闭/发消息才返回 EOF。
+        struct DeadWriteConn {
+            release: mpsc::Receiver<()>,
+            polled: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for DeadWriteConn {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = self.as_mut().get_mut();
+                match this.release.poll_recv(cx) {
+                    Poll::Ready(_) => {
+                        this.polled.store(true, Ordering::SeqCst);
+                        Poll::Ready(Ok(())) // EOF
+                    },
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        impl AsyncWrite for DeadWriteConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Err(std::io::Error::other("dead connection")))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Connection for DeadWriteConn {
+            fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        /// 可写连接：把每次写入追加到共享缓冲（证明替换连接仍可用且内容正确）。
+        struct RecordingConn {
+            frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl AsyncRead for RecordingConn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for RecordingConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.frames.lock().push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Connection for RecordingConn {
+            fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let (release_tx, release_rx) = mpsc::channel::<()>(1);
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+        let dialer: DialFn = {
+            let dials = Arc::clone(&dials);
+            let polled = Arc::clone(&polled);
+            let frames = Arc::clone(&frames);
+            let release_slot = Arc::clone(&release_slot);
+            Arc::new(move |_dest: &Destination| {
+                let n = dials.fetch_add(1, Ordering::SeqCst);
+                let polled = Arc::clone(&polled);
+                let frames = Arc::clone(&frames);
+                let release_slot = Arc::clone(&release_slot);
+                Box::pin(async move {
+                    if n == 0 {
+                        let release =
+                            release_slot.lock().take().expect("first dial owns the gated reader");
+                        return Ok(
+                            Box::new(DeadWriteConn { release, polled }) as Box<dyn Connection>
+                        );
+                    }
+                    Ok(Box::new(RecordingConn { frames }) as Box<dyn Connection>)
+                })
+            })
+        };
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([203, 0, 113, 11]),
+            Port::new(51820),
+            Network::UDP,
+        );
+        let dialed = Arc::new(DialedUdp::new(test_ctx(), dialer, dest));
+        let (queue, _rx, _budget) = test_queue(16);
+        dialed.set_queue_tx(queue);
+
+        // ① A 的写失败 → A 出槽
+        assert!(Arc::clone(&dialed).send(&[1]).await.is_err(), "A 的写必须失败");
+        // ② 重拨 B；A 的读 task 仍挂在读侧
+        Arc::clone(&dialed).send(&[2, 2]).await.expect("B installed");
+        assert_eq!(dials.load(Ordering::SeqCst), 2, "A 出槽后重拨一次");
+
+        // ③ 放行 A 的读侧 EOF，等它跑到收尾（drop_conn）
+        drop(release_tx);
+        for _ in 0..1000 {
+            if polled.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(polled.load(Ordering::SeqCst), "A 的读 task 必须观测到 EOF");
+
+        // ④ 下一次 send 必须复用 B（若 A 的收尾误清槽，会再拨一次并拿走同一份写入）
+        Arc::clone(&dialed).send(&[3, 3, 3]).await.expect("B still installed");
+        assert_eq!(dials.load(Ordering::SeqCst), 2, "旧读 task 收尾不得清掉替换连接");
+
+        // ⑤ B 收到两帧，证明 B 仍可用
+        let wire: Vec<u8> = frames.lock().iter().flatten().copied().collect();
+        let mut reader = PacketReader::new(std::io::Cursor::new(&wire[..]));
+        for expect in [&[2u8, 2][..], &[3, 3, 3][..]] {
+            let pkt = reader.read_packet().expect("parse frame").expect("one packet");
+            assert_eq!(pkt.data(), expect);
+        }
+    }
+
+    /// GH #202：一次读内的多条合帧逐条入队；半帧跨读边界保留；坏帧丢弃重同步。
+    ///
+    /// 用按块投喂的假连接控制**读边界**（真实流式读无法确定性切开），断言游标消费
+    /// 与旧逐帧 `drain` 实现的可观测语义一致。
+    #[tokio::test]
+    async fn dialed_read_loop_consumes_coalesced_frames_and_recovers() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        /// 每次 `poll_read` 交出一块（mpsc 一项 = 一次读）；发送端 drop = EOF。
+        struct ChunkedConn {
+            chunks: mpsc::Receiver<Vec<u8>>,
+        }
+
+        impl AsyncRead for ChunkedConn {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.chunks.poll_recv(cx) {
+                    Poll::Ready(Some(chunk)) => {
+                        buf.put_slice(&chunk);
+                        Poll::Ready(Ok(()))
+                    },
+                    Poll::Ready(None) => Poll::Ready(Ok(())), // EOF
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        impl AsyncWrite for ChunkedConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Connection for ChunkedConn {
+            fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([203, 0, 113, 12]),
+            Port::new(51820),
+            Network::UDP,
+        );
+        let dialer: DialFn = Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
+        let dialed = Arc::new(DialedUdp::new(test_ctx(), dialer, dest.clone()));
+        let (queue, mut rx, budget) = test_queue(16);
+        dialed.set_queue_tx(queue);
+
+        let (chunk_tx, chunk_rx) = mpsc::channel(16);
+        let conn = Box::new(ChunkedConn { chunks: chunk_rx }) as Box<dyn Connection>;
+        let (read, write) = tokio::io::split(conn);
+        let cw = Arc::new(ConnWriter { write: AsyncMutex::new(write) });
+        let reader = tokio::spawn({
+            let dialed = Arc::clone(&dialed);
+            async move { dialed.read_loop(read, cw).await }
+        });
+
+        let frame = |payload: &[u8]| {
+            let mut f = Vec::new();
+            PacketWriter::new(&mut f, dest.clone(), [0u8; 8])
+                .write_packet(payload)
+                .expect("write frame");
+            f
+        };
+
+        // ① 一次读三条合帧：逐条入队且顺序不变
+        let mut coalesced = frame(b"a");
+        coalesced.extend_from_slice(&frame(b"bb"));
+        coalesced.extend_from_slice(&frame(b"ccc"));
+        chunk_tx.send(coalesced).await.expect("send chunk");
+        for expect in [&b"a"[..], &b"bb"[..], &b"ccc"[..]] {
+            let item = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("queue timeout")
+                .expect("queued datagram");
+            assert_eq!(item.data.as_slice(), expect);
+            drop(item);
+        }
+
+        // ② 半帧跨读边界：不提前入队，补齐后交付
+        let split = frame(b"spl");
+        let cut = split.len() - 2;
+        chunk_tx.send(split[..cut].to_vec()).await.expect("head chunk");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err(),
+            "半帧不得入队"
+        );
+        chunk_tx.send(split[cut..].to_vec()).await.expect("tail chunk");
+        let item = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queue timeout")
+            .expect("queued datagram");
+        assert_eq!(item.data.as_slice(), b"spl");
+        drop(item);
+
+        // ③ 坏帧（未知 status）丢弃已累积字节重同步，后续有效帧仍交付
+        chunk_tx.send(vec![0x00, 0x04, 0x00, 0x00, 0x7F, 0x00]).await.expect("bad frame");
+        chunk_tx.send(frame(b"aft")).await.expect("valid after bad");
+        let item = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queue timeout")
+            .expect("queued datagram");
+        assert_eq!(item.data.as_slice(), b"aft");
+        drop(item);
+
+        // ④ 每条出队后字节预算归还（无滞留）
+        assert_eq!(budget.available_permits(), READ_QUEUE_BYTES_CAP, "出队即归还字节预算");
+
+        drop(chunk_tx); // EOF → read_loop 退出
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("reader exits on EOF")
+            .expect("no panic");
+    }
+
+    /// GH #242：readQueue 按保留字节封顶——混合大小突发不得超上限，出队/关闭即归还。
+    #[tokio::test]
+    async fn read_queue_byte_budget_bounds_retained_and_releases() {
+        let (queue, mut rx, budget) = test_queue(READ_QUEUE_CAP);
+        let src: SocketAddr = "203.0.113.7:51820".parse().expect("addr");
+
+        // 满包填满字节账：条目容量（1024）远未用完，证明封顶的是字节不是条数
+        let full = READ_QUEUE_BYTES_CAP / UDP_RECV_BUF_SIZE;
+        for _ in 0..full {
+            queue.send(vec![0u8; UDP_RECV_BUF_SIZE], src).await.expect("fits");
+        }
+        let retained = READ_QUEUE_BYTES_CAP - budget.available_permits();
+        assert_eq!(retained, full * UDP_RECV_BUF_SIZE, "入队即全额记账");
+
+        // 字节账满后继续 send 必须背压（不突破上限、不丢包）
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), queue.send(vec![0u8; 100], src))
+                .await
+                .is_err(),
+            "字节预算满时必须背压"
+        );
+
+        // 出队一条 → 许可随条目 Drop 归还
+        let item = rx.recv().await.expect("queued datagram");
+        drop(item);
+        assert_eq!(
+            budget.available_permits(),
+            READ_QUEUE_BYTES_CAP - (full - 1) * UDP_RECV_BUF_SIZE,
+            "出队即归还"
+        );
+        queue.send(vec![0u8; 100], src).await.expect("小包在归还后可入队");
+
+        // 接收端关闭 → send 报错；滞留条目与失败路径许可全部归还（无泄漏）
+        drop(rx);
+        assert!(queue.send(vec![1u8; 10], src).await.is_err(), "关闭的队列 send 必须报错");
+        assert_eq!(budget.available_permits(), READ_QUEUE_BYTES_CAP, "关闭后全部归还");
+    }
+
+    /// GH #242：Direct 传输读循环走同一字节账——入队即扣、出队即还、停机退出。
+    #[tokio::test]
+    async fn direct_read_loop_charges_and_releases_queue_bytes() {
+        let sock = bind_udp_socket("127.0.0.1:0").await.expect("bind");
+        let addr = sock.local_addr().expect("local addr");
+        let (queue, mut rx, budget) = test_queue(READ_QUEUE_CAP);
+        let (shut_tx, mut shut_rx) = watch::channel(false);
+        let loop_queue = queue.clone();
+        let reader = tokio::spawn(async move {
+            direct_read_loop(sock, loop_queue, &mut shut_rx).await;
+        });
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("peer bind");
+        peer.send_to(&[9, 9, 9, 9], addr).await.expect("send datagram");
+        let item = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queue timeout")
+            .expect("queued datagram");
+        assert_eq!(item.data, vec![9, 0, 0, 0], "reserved 清零（Go bind.go:145-149）");
+        assert_eq!(budget.available_permits(), READ_QUEUE_BYTES_CAP - 4, "入队即记账");
+        drop(item);
+        assert_eq!(budget.available_permits(), READ_QUEUE_BYTES_CAP, "出队即归还");
+
+        let _ = shut_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("read loop stops on shutdown")
+            .expect("no panic");
     }
 }

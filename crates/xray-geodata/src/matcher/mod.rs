@@ -97,6 +97,11 @@ pub enum MatcherError {
     /// 未知的匹配器类型
     #[error("未知的匹配器类型")]
     UnknownMatcherType,
+
+    /// MPH 匹配器构建失败（GH #423：非空规则集构建失败必须传播，不得静默
+    /// 退化成永不匹配的空 matcher）。
+    #[error("MPH 匹配器构建失败: {0}")]
+    MphBuild(String),
 }
 
 /// 基础匹配器 trait。
@@ -224,21 +229,6 @@ pub fn composite_matches(matches: &[Vec<u32>]) -> Vec<u32> {
         return matches[0].clone();
     }
     matches.iter().flatten().cloned().collect()
-}
-
-/// 合并多组匹配结果（逆序扁平化）。
-///
-/// 对应 Go 版本 `CompositeMatchesReverse`，将 `Vec<Vec<u32>>` 按
-/// 逆序扁平化。适用于域名和子串匹配的优先级规则（更远匹配优先）。
-#[must_use]
-pub fn composite_matches_reverse(matches: &[Vec<u32>]) -> Vec<u32> {
-    if matches.is_empty() {
-        return Vec::new();
-    }
-    if matches.len() == 1 {
-        return matches[0].clone();
-    }
-    matches.iter().rev().flatten().cloned().collect()
 }
 
 pub mod attributes;

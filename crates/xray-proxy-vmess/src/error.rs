@@ -90,12 +90,10 @@ pub enum VmessError {
     #[error("invalid user: {0}")]
     InvalidUser(String),
 
-    /// legacy VMess（alterId≠0）不支持——本实现 AEAD-only。
-    ///
-    /// Go v26 已整体删除 alterId（proto/JSON 全无此字段），legacy 请求在服务端
-    /// 自然死于 "invalid user"；Rust 保留 alterId 兼容字段但在配置层显式拒绝。
-    #[error("legacy VMess (alterId={0}) is not supported, this build is AEAD-only")]
-    UnsupportedLegacyAlterId(i64),
+    /// 用户 email 重复（Go `proxy/vmess/inbound/inbound.go:171`
+    /// `User <email> already exists.`，大小写不敏感）。
+    #[error("User {0} already exists.")]
+    UserAlreadyExists(String),
 
     /// padding 读取失败。
     #[error("failed to read padding")]
@@ -108,6 +106,11 @@ pub enum VmessError {
     /// 远程地址无效。
     #[error("invalid remote address")]
     InvalidRemoteAddress,
+
+    /// 域名超过 1 字节线长上限（写侧拒绝，对齐 Go `WriteAddressPort` 的
+    /// `isDomainTooLong`；GH #535）。
+    #[error("super long domain is not supported: {0} bytes")]
+    DomainTooLong(usize),
 
     /// 安全类型未知。
     #[error("unknown security type: {0}")]
@@ -156,6 +159,30 @@ pub enum VmessError {
     /// 当前实现尚未支持（IO 边界 stub）。
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+}
+
+impl VmessError {
+    /// 请求头解码失败的 drain 资格，对齐 Go `proxy/vmess/encoding/server.go:132-186`
+    /// `DecodeRequestHeader`：只有 authID 查表失败（Go `default` = invalid user，
+    /// 含时间戳/重放）与 AEAD 头读/解密失败走 `drainConnection`；初始 16B 短读
+    /// 和解密后校验失败（checksum/地址/重放会话/security）直接返回。
+    ///
+    /// 返回需额外 acknowledge 的 AEAD 层已读字节（Go `AcknowledgeReceive(bytesRead)`；
+    /// 仅 `should_drain` 分支计数，读流失败为 0）。`None` = 不 drain。
+    #[must_use]
+    pub fn drain_ack_bytes(&self) -> Option<usize> {
+        match self {
+            Self::UserNotFound
+            | Self::NegativeTime
+            | Self::InvalidTime
+            | Self::Replay
+            | Self::InvalidUser(_) => Some(0),
+            Self::AeadReadFailed { should_drain, bytes_read, .. } => {
+                Some(if *should_drain { *bytes_read } else { 0 })
+            },
+            _ => None,
+        }
+    }
 }
 
 /// VMess crate 的统一 Result 类型别名。
@@ -211,6 +238,43 @@ mod tests {
         assert!(matches!(err, VmessError::Crypto(_)));
     }
 
+    /// GH #554：drain 资格对照 Go `server.go::DecodeRequestHeader` 各失败阶段。
+    #[test]
+    fn drain_ack_bytes_matches_go_failure_stages() {
+        // authID 查表失败（Go `default` invalid user，含时间/重放）→ drain。
+        for err in [
+            VmessError::UserNotFound,
+            VmessError::NegativeTime,
+            VmessError::InvalidTime,
+            VmessError::Replay,
+            VmessError::InvalidUser("x".into()),
+        ] {
+            assert_eq!(err.drain_ack_bytes(), Some(0), "{err:?}");
+        }
+        // AEAD 读/解密失败 → drain；should_drain 决定额外 acknowledge 的字节。
+        assert_eq!(
+            VmessError::AeadReadFailed { msg: "x".into(), should_drain: true, bytes_read: 26 }
+                .drain_ack_bytes(),
+            Some(26)
+        );
+        assert_eq!(
+            VmessError::AeadReadFailed { msg: "x".into(), should_drain: false, bytes_read: 26 }
+                .drain_ack_bytes(),
+            Some(0)
+        );
+        // 初始 16B 短读（Io）与解密后校验失败 → 不 drain。
+        for err in [
+            VmessError::Io(std::io::Error::other("eof")),
+            VmessError::ReadRequestHeaderFailed,
+            VmessError::InvalidAuth,
+            VmessError::DuplicateSession,
+            VmessError::UnknownSecurityType(2),
+            VmessError::ReadPaddingFailed,
+        ] {
+            assert_eq!(err.drain_ack_bytes(), None, "{err:?}");
+        }
+    }
+
     #[test]
     fn from_prost_decode_error_roundtrip() {
         use prost::Message;
@@ -220,12 +284,5 @@ mod tests {
         let result = Account::decode(buf);
         let err: VmessError = result.unwrap_err().into();
         assert!(matches!(err, VmessError::ProstDecode(_)));
-    }
-
-    #[test]
-    fn display_unsupported_legacy_alter_id() {
-        let err = VmessError::UnsupportedLegacyAlterId(64);
-        let msg = err.to_string();
-        assert!(msg.contains("alterId=64") && msg.contains("AEAD-only"), "got: {msg}");
     }
 }

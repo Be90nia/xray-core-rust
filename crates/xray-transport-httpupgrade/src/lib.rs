@@ -1,6 +1,15 @@
 #![deny(warnings)]
 // 治理红线（bd 75rv ②）：任何 rustc warning 即构建失败；豁免一律显式 allow + 理由
-#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr))] // 测试目标统一豁免（print 宏断言便利），生产禁令不受影响
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::print_stdout,
+        clippy::print_stderr
+    )
+)]
+// 测试目标统一豁免（print 宏断言便利 + 测试计时夹具裸时钟不得改语义），生产禁令不受影响
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 // 库代码禁直写控制台（诊断走 tracing）；豁免面见各文件 allow 与 clippy.toml 注释
 //! # xray-transport-httpupgrade
@@ -30,6 +39,13 @@
 //!   实际 TCP/TLS 监听 + `keepAccepting` 循环 + PROXY protocol 解析留 follow-up
 //!   （依赖 `xray-transport::Dialer` impl + `k9t reality-s2` 的 uTLS 决策）。
 
+/// T3.2a 日志统一入口：域规范 target = `xray_frame::transport::httpupgrade`（热路径豁免清单见
+/// reports/framework-audit-2026-10-24/T3.2a-log-transport-cli.md）。
+pub(crate) static LOG: std::sync::LazyLock<xray_frame::logging::LogFacade> =
+    std::sync::LazyLock::new(|| {
+        xray_frame::logging::LogFacade::new("transport::httpupgrade", vec![])
+    });
+
 pub mod client;
 pub mod config;
 pub mod connection;
@@ -50,4 +66,7 @@ pub use hub::{
     UpgradeRequest, apply_trusted_x_forwarded_for, build_upgrade_response, parse_upgrade_request,
     parse_x_forwarded_for,
 };
+#[cfg(not(unix))]
 pub use register::{register_dialer, register_listener};
+#[cfg(unix)]
+pub use register::{register_dialer, register_listener, register_unix_listener};

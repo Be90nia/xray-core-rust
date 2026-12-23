@@ -241,7 +241,7 @@ impl ProxyUserManager for WgUserRegistry {
 /// `do_close`。
 impl ProxyInboundHandler for crate::inbound::WireguardInboundHandler {
     fn tag(&self) -> &str {
-        <Self as xray_features::inbound::InboundHandler>::tag(self)
+        <Self as xray_features::inbound::InboundListener>::tag(self)
     }
 
     fn start(&self) -> PinFuture<std::result::Result<(), ProxymanError>> {
@@ -251,9 +251,10 @@ impl ProxyInboundHandler for crate::inbound::WireguardInboundHandler {
     }
 
     fn close(&self) -> PinFuture<std::result::Result<(), ProxymanError>> {
-        let result = crate::inbound::WireguardInboundHandler::do_close(self)
-            .map_err(|e| ProxymanError::Other(e.to_string()));
-        Box::pin(async move { result })
+        // do_close_future 返回 'static future（PinFuture 不能借 &self）；drain 必须
+        // await 才能声称子任务归零（GH #136）。
+        let fut = crate::inbound::WireguardInboundHandler::do_close_future(self);
+        Box::pin(async move { fut.await.map_err(|e| ProxymanError::Other(e.to_string())) })
     }
 
     fn receiver_settings(&self) -> Option<&ReceiverConfig> {
@@ -314,7 +315,11 @@ mod tests {
         let driver = WgDriver::with_transport(
             vec![peer],
             vec![vec![]],
-            WgTransport::Dialed(Arc::new(crate::driver::DialedUdp::new(dialer, dest))),
+            WgTransport::Dialed(Arc::new(crate::driver::DialedUdp::new(
+                std::sync::Arc::new(xray_frame::PluginContext::for_plugin("wireguard")),
+                dialer,
+                dest,
+            ))),
             ns,
         );
         Arc::new(ParkMutex::new(Some(Arc::new(driver))))

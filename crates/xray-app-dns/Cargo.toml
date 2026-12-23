@@ -9,19 +9,33 @@ rust-version.workspace = true
 xray-common = { path = "../xray-common" }
 xray-features = { path = "../xray-features" }
 xray-geodata = { path = "../xray-geodata" }
+# bd sex3y：DNS 查询事件日志生产者（Go `common/log.Record(&DNSLog{})`，
+# app/dns 各查询完成点调用；API 是进程级出口，无需持有 LogInstance）。
+xray-app-log = { path = "../xray-app-log" }
 async-trait = "0.1"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 uuid.workspace = true
-lru = "0.18"
+# bd b2qdu：fakedns LRU 走 udf std_ext::cache::LruCache（外购 lru 已删）。
+# path 形态同 udf-skeleton（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-std-ext = { path = "../udf-frame/std-ext" }
 hickory-proto.workspace = true
 hickory-resolver.workspace = true
 ipnet = "2"
 xray-tls = { path = "../xray-tls" }
 xray-transport = { path = "../xray-transport" }
 xray-buf = { path = "../xray-buf" }
+# P1-12：TTL/stale 时间源走 udf skeleton::clock 契约。path 形态同 xray-frame
+#（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
+# P1-11：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。path 形态同
+# udf-skeleton（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# W4 面 3（能力收敛方案 §2）：tokio 虚拟钟预算统一走 xray_frame::deadline::Budget
+#（Budget::tokio() 保 advance 语义；依赖方向 = 血肉→骨架，xray-frame 零 app 依赖，无环）。
+xray-frame = { path = "../xray-frame" }
 tokio-rustls.workspace = true
 h2.workspace = true
 http.workspace = true
@@ -29,9 +43,14 @@ bytes.workspace = true
 quinn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Go DNS script（gopher-lua 5.1）对拍：instance-owned 脚本运行时，见 src/script.rs。
+mlua.workspace = true
 
 [dev-dependencies]
 rcgen = "0.13"
+# S4（bd snr4r）：nameserver IP 规则用例要写合成 geoip.dat（GeoIPList 编码）。
+# 已在依赖图内（xray-geodata 生产依赖），不新增编译单元。
+prost.workspace = true
 # tokio::time::pause/advance（G13 缺省 5s 兜底的 pause 测试）需要 test-util；
 # 仅测试构建生效，生产构建不含 dev-dependencies。
 tokio = { workspace = true, features = ["test-util"] }

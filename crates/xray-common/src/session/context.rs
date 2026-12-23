@@ -3,7 +3,7 @@
 //! 对应 Go 版本 `common/session/context.go`。Go 经 `context.WithValue` +
 //! SessionKey 携带会话元数据；Rust 侧统一落在 [`super::Session`] 字段，
 //! `ContextWithX` ↔ `Session::with_x` builder、`XFromContext` ↔ 字段读取。
-//! 本模块存放 12 个 SessionKey 常量（编号对齐 Go）、3 个跨 crate trait
+//! 本模块存放 13 个 SessionKey 常量（编号对齐 Go）、3 个跨 crate trait
 //! 与 5 个复合 helper。
 
 use std::sync::Arc;
@@ -37,6 +37,8 @@ pub const FULL_HANDLER_KEY: SessionKey = SessionKey { id: 10 };
 pub const MITM_ALPN11_KEY: SessionKey = SessionKey { id: 11 };
 /// TLS dialer 用的 MITM 服务器名键。
 pub const MITM_SERVER_NAME_KEY: SessionKey = SessionKey { id: 12 };
+/// 有效流设置键（Go `streamSettingsKey`，context.go:29）。
+pub const STREAM_SETTINGS_SESSION_KEY: SessionKey = SessionKey { id: 13 };
 
 // ========== 跨 crate trait（session context 携带的运行时对象） ==========
 
@@ -144,13 +146,13 @@ impl Session {
 
     /// 构造 mux 入站的子上下文（Go `SubContextFromMuxInbound`，context.go:46-58）。
     ///
-    /// 复制本 session，重置 outbound（Go `[]*Outbound{{}}`，Rust 单字段等价
-    /// `Outbound::new()`），content 保留浅拷贝。Go 在 content 已带属性时
-    /// panic（mux 子上下文不允许继承嗅探属性），Rust 以 assert 等价对齐。
+    /// 复制本 session，重置出站栈（Go `[]*Outbound{{}}`），content 保留浅拷贝。
+    /// Go 在 content 已带属性时 panic（mux 子上下文不允许继承嗅探属性），
+    /// Rust 以 assert 等价对齐。
     pub fn sub_context_from_mux_inbound(&self) -> Session {
         assert!(self.content.attributes.is_empty(), "content.Attributes != nil");
         let mut sub = self.clone();
-        sub.outbound = Outbound::new();
+        sub.outbounds = vec![Outbound::new()];
         sub
     }
 }
@@ -187,7 +189,7 @@ mod tests {
 
     #[test]
     fn test_session_key_constants_match_go() {
-        // Go context.go:16-29 的编号 1-12，逐一对齐。
+        // Go context.go:16-29 的编号 1-13，逐一对齐。
         assert_eq!(INBOUND_SESSION_KEY, SessionKey::new(1));
         assert_eq!(OUTBOUND_SESSION_KEY, SessionKey::new(2));
         assert_eq!(CONTENT_SESSION_KEY, SessionKey::new(3));
@@ -200,6 +202,7 @@ mod tests {
         assert_eq!(FULL_HANDLER_KEY, SessionKey::new(10));
         assert_eq!(MITM_ALPN11_KEY, SessionKey::new(11));
         assert_eq!(MITM_SERVER_NAME_KEY, SessionKey::new(12));
+        assert_eq!(STREAM_SETTINGS_SESSION_KEY, SessionKey::new(13));
     }
 
     #[test]
@@ -309,8 +312,9 @@ mod tests {
 
         let sub = parent.sub_context_from_mux_inbound();
 
-        // outbound 重置（Go []*Outbound{{}}）。
-        assert!(sub.outbound.target.is_none());
+        // outbound 栈重置（Go []*Outbound{{}}）。
+        assert_eq!(sub.outbounds().len(), 1);
+        assert!(sub.outbound().target.is_none());
         // content 浅拷贝保留。
         assert_eq!(sub.content.protocol.as_deref(), Some("http/1.1"));
         // 其余携带值继承（id 不变）。

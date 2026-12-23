@@ -10,7 +10,7 @@ use xray_features::{Feature, FeatureError, Result};
 use crate::{
     command::DefaultLogService,
     config::LogConfig,
-    instance::{HandlerCreatorRegistry, LogInstance, register_default_creators},
+    instance::{self, HandlerCreatorRegistry, LogInstance, register_default_creators},
 };
 
 /// Log app Feature 实现。
@@ -25,8 +25,13 @@ pub struct LogFeature {
 
 impl LogFeature {
     /// 从配置创建 LogFeature。
+    ///
+    /// 内建 handler creators 在构造期一次注册并视为不可变配置：后续 start/close
+    /// 循环只重建激活代，不重复注册（重复注册会让 start-close-start 失败）。
     pub fn new(config: LogConfig) -> Result<Self> {
         let registry = Arc::new(HandlerCreatorRegistry::new());
+        register_default_creators(&registry)
+            .map_err(|e| FeatureError::StartFailed { name: "log", message: e.to_string() })?;
         let instance = Arc::new(
             LogInstance::new(config)
                 .map_err(|e| FeatureError::StartFailed { name: "log", message: e.to_string() })?,
@@ -56,14 +61,18 @@ impl Feature for LogFeature {
     }
 
     fn start(&self) -> Result<()> {
-        register_default_creators(&self.registry)
-            .map_err(|e| FeatureError::StartFailed { name: "log", message: e.to_string() })?;
         self.instance
             .start(&self.registry)
-            .map_err(|e| FeatureError::StartFailed { name: "log", message: e.to_string() })
+            .map_err(|e| FeatureError::StartFailed { name: "log", message: e.to_string() })?;
+        // bd sex3y：DNS 查询侧的日志生产者出口在此装配——DNS crate 只需调
+        // `xray_app_log::record_dns(...)`，不必持有 LogInstance。
+        instance::install_dns_producer(&self.instance);
+        Ok(())
     }
 
     fn close(&self) -> Result<()> {
+        // 只回收本实例仍持有的进程级出口；新一代 close 不会被旧代误清。
+        instance::uninstall_dns_producer(&self.instance);
         self.instance.close();
         Ok(())
     }
@@ -97,6 +106,86 @@ mod tests {
         assert!(feature.close().is_ok());
         assert!(!feature.instance.is_active());
     }
+
+    #[test]
+    fn log_feature_restart_after_close_succeeds_and_default_creators_survive() {
+        let feature = LogFeature::new(LogConfig::default()).unwrap();
+        // 内建 creator 在构造期已装好；冲突的重复注册仍须可见失败。
+        assert!(matches!(
+            feature
+                .registry
+                .register(LogType::Console, Arc::new(crate::instance::NoneHandlerCreator)),
+            Err(crate::error::LogError::DuplicateHandlerCreator(LogType::Console))
+        ));
+
+        feature.start().unwrap();
+        assert!(feature.instance.is_active());
+        feature.close().unwrap();
+        assert!(!feature.instance.is_active());
+
+        feature
+            .start()
+            .expect("start-close-start must succeed (built-in creators registered once)");
+        assert!(feature.instance.is_active());
+        let opts = HandlerCreatorOptions::default();
+        assert!(feature.registry.create(LogType::Console, &opts).unwrap().is_some());
+        feature.close().unwrap();
+    }
+
+    /// GH #374：构造后、start 前显式 replace 内建 creator，start 使用替换者。
+    #[test]
+    fn log_feature_uses_replaced_creator_on_start() {
+        use parking_lot::Mutex;
+
+        use crate::{
+            config::SeverityLevel,
+            error::LogError,
+            instance::{GeneralMessage, HandlerCreator, LogEntry, LogHandler},
+        };
+
+        struct Recording {
+            lines: Arc<Mutex<Vec<String>>>,
+        }
+        impl LogHandler for Recording {
+            fn write_line(&self, _level: log::Level, _target: &str, line: &str) {
+                self.lines.lock().push(line.to_string());
+            }
+        }
+        struct RecordingCreator {
+            handler: Arc<Recording>,
+        }
+        impl HandlerCreator for RecordingCreator {
+            fn create(
+                &self,
+                _log_type: LogType,
+                _options: &HandlerCreatorOptions,
+            ) -> std::result::Result<Option<Arc<dyn LogHandler>>, LogError> {
+                Ok(Some(self.handler.clone()))
+            }
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let feature = LogFeature::new(LogConfig {
+            error_log_type: LogType::Console,
+            error_log_level: SeverityLevel::Warning,
+            ..LogConfig::default()
+        })
+        .unwrap();
+        feature.registry().replace(
+            LogType::Console,
+            Arc::new(RecordingCreator {
+                handler: Arc::new(Recording { lines: Arc::clone(&lines) }),
+            }),
+        );
+        feature.start().unwrap();
+        feature.instance().handle(&LogEntry::General(GeneralMessage {
+            severity: SeverityLevel::Warning,
+            content: "custom".into(),
+        }));
+        assert_eq!(*lines.lock(), vec!["[Warning] custom".to_string()]);
+        feature.close().unwrap();
+    }
+
     #[test]
     fn log_feature_log_service_returns_service() {
         let cfg = LogConfig::default();

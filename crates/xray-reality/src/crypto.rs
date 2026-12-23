@@ -966,4 +966,57 @@ mod tests {
         let ok = verify_mldsa65_signature(&pk, b"x", &sig).expect("verify should not error");
         assert!(!ok);
     }
+
+    /// Go 交叉向量（bd b62b5）：go1.27 stdlib `crypto/mldsa`（reality fork 同款
+    /// `SignDeterministic` + `Verify`，FIPS 204 v1.0）按 xtls/reality
+    /// handshake_server_tls13.go 的确切消息构造生成的向量：
+    /// `seed=07*32, auth=42*32, pub32=ab*32, ch=11*256, sh=22*90`；
+    /// `digest = HMAC-SHA512(auth, pub32‖ch‖sh)`，`sig = SignDeterministic(digest)`。
+    /// 生成器 `tools/mldsa65_vec`（本票临时工具，向量固化于 fixture）。
+    ///
+    /// 断言三件事：①Rust 公钥派生与 Go 逐字节一致；②Rust 消息构造与 Go
+    /// digest 一致；③Rust `sign_mldsa65_signature`（ml-dsa 0.1 `Signer`，
+    /// deterministic 变体）与 Go `SignDeterministic` **逐字节一致**，且
+    /// Rust verify 接受 Go 签名。双向互验由生成器的 Go 侧自验 + 本仓
+    /// verify 完成。
+    #[test]
+    fn mldsa65_go_cross_vector() {
+        let vector = include_str!("../tests/fixtures/mldsa65_go_vector.txt");
+        let mut lines = vector.lines();
+        let mut parse_hex = |label: &str| -> Vec<u8> {
+            let hex = lines.next().unwrap_or_else(|| panic!("{label} missing"));
+            let hex = hex
+                .strip_prefix(&format!("{label}="))
+                .unwrap_or_else(|| panic!("{label} line malformed: {hex}"));
+            (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex byte"))
+                .collect()
+        };
+        let go_pub = parse_hex("pub");
+        let go_digest = parse_hex("digest");
+        let go_sig = parse_hex("sig");
+        assert_eq!(go_pub.len(), MLDSA65_PUBKEY_LEN);
+        assert_eq!(go_digest.len(), 64);
+        assert_eq!(go_sig.len(), MLDSA65_SIG_LEN);
+
+        let seed = [0x07u8; 32];
+        // ① 公钥派生逐字节一致
+        let rust_pub = derive_mldsa65_pubkey(&seed).unwrap();
+        assert_eq!(rust_pub, go_pub, "pubkey derivation must match Go stdlib mldsa");
+
+        // ② REALITY 签名消息构造与 Go digest 一致
+        let rust_digest =
+            hmac_reality_message(&[0x42u8; 32], &[0xabu8; 32], &[0x11u8; 256], &[0x22u8; 90])
+                .unwrap();
+        assert_eq!(&rust_digest, &go_digest[..], "HMAC message construction must match Go");
+
+        // ③ 签名逐字节一致（两侧均 deterministic）+ Rust verify 接受 Go 签名
+        let rust_sig = sign_mldsa65_signature(&seed, &go_digest).unwrap();
+        assert_eq!(
+            rust_sig, go_sig,
+            "deterministic ML-DSA-65 signature must be byte-identical to Go SignDeterministic"
+        );
+        let ok = verify_mldsa65_signature(&go_pub, &go_digest, &go_sig).unwrap();
+        assert!(ok, "Go-produced signature must verify on the Rust side");
+    }
 }

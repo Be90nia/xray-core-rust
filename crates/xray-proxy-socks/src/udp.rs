@@ -11,13 +11,14 @@
 //! - **relay（UDP）**：connect 到 BND.ADDR/PORT（`0.0.0.0`/`::` 回落 server 地址， RFC 1928 §7；BND
 //!   为域名时本地解析一次），之后 send/recv 免带地址； connect 语义同时过滤非 relay 来源的数据报。
 //! - [`relay`]：与 freedom `relay_policy` 同形态的双向泵入口 （XUDP 帧流 ↔ SOCKS5 UDP
-//!   数据报），供波 3 接线 xray-core 的 socks outbound UDP 分支选用；本轮仅库层，不接线。
+//!   数据报），xray-core 的 socks outbound UDP 分支已接线（`SocksUdpDispatch`， 响应泵经
+//!   `ctx.spawn` 托管）。
 
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -27,12 +28,16 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 use xray_buf::{
+    buffer::Buffer,
     io::{Reader, Writer},
     multi::MultiBuffer,
 };
 use xray_common::net::{address::Address, destination::Destination, port::Port};
+use xray_frame::{LogFacade, PluginContext};
 use xray_transport::link::Link;
-use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
+use xray_xudp::packet::{
+    MAX_FRAME_OVERHEAD, PacketError, ParsedFrame, classify_frame, write_packet_into_buffer,
+};
 
 use crate::{
     client::{ClientConfig, SOCKS_HANDSHAKE_TIMEOUT, negotiate, read_reply_addr},
@@ -66,6 +71,9 @@ pub struct SocksUdpClient {
     relay_addr: SocketAddr,
     /// FRAG != 0 丢帧计数（Go 同样不支持分片）。
     frag_dropped: AtomicU64,
+    /// relay recv scratch（bd 8q7ux）：跨数据报复用，不再每次 `recv_frame` 分配
+    /// 64 KiB。`recv_frame(&mut self)` 的独占借用即接收串行化（无锁跨 await）。
+    recv_buf: Vec<u8>,
 }
 
 impl SocksUdpClient {
@@ -104,9 +112,15 @@ impl SocksUdpClient {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        let relay = UdpSocket::bind(bind_addr).await?;
+        let relay = xray_transport::udp::bind_udp_no_connreset(bind_addr).await?;
         relay.connect(relay_addr).await?;
-        Ok(Self { ctrl, relay, relay_addr, frag_dropped: AtomicU64::new(0) })
+        Ok(Self {
+            ctrl,
+            relay,
+            relay_addr,
+            frag_dropped: AtomicU64::new(0),
+            recv_buf: vec![0u8; RECV_BUF_SIZE],
+        })
     }
 
     /// relay 地址（BND.ADDR/PORT 解析结果，含 0.0.0.0 回落后的最终值）。
@@ -124,18 +138,19 @@ impl SocksUdpClient {
     /// 一个 XUDP 目标 + 载荷 → SOCKS5 UDP 帧（RSV=0 FRAG=0 ATYP/ADDR/PORT）→ relay send。
     /// 帧内域名原样透传（ATYP=Domain），不在本地解析。
     pub async fn send_frame(&self, dest: &Destination, payload: &[u8]) -> Result<()> {
-        let frame = encode_udp_packet(&dest_to_socks(dest), payload);
+        let frame = encode_udp_packet(&dest_to_socks(dest), payload)?;
         self.relay.send(&frame).await?;
         Ok(())
     }
 
     /// relay recv → 剥 SOCKS5 头 → (来源, payload)。
     /// `FRAG != 0` / 畸形帧丢弃并计数，循环取下一个合法帧。
-    pub async fn recv_frame(&self) -> Result<(Destination, Vec<u8>)> {
-        let mut buf = vec![0u8; RECV_BUF_SIZE];
+    pub async fn recv_frame(&mut self) -> Result<(Destination, Vec<u8>)> {
         loop {
-            let n = self.relay.recv(&mut buf).await?;
-            if let Some((source, payload)) = parse_relay_frame(&buf[..n], &self.frag_dropped) {
+            let n = self.relay.recv(&mut self.recv_buf).await?;
+            if let Some((source, payload)) =
+                parse_relay_frame(&self.recv_buf[..n], &self.frag_dropped)
+            {
                 return Ok((socks_to_destination(source), payload.to_vec()));
             }
         }
@@ -204,6 +219,13 @@ async fn resolve_first(server_addr: &str) -> Result<IpAddr> {
     })
 }
 
+/// relay 丢弃路径诊断门面（nn8os 2b 打回处置：tracing 宏 → LogFacade——
+/// 本项目工具链上 `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/
+/// 文件顶三形态实测无效；仓内 91 处先例豁免的是 macro_rules 的 println），
+/// 迁移为唯一关红路径。域 = "socks"，target `xray_frame::socks` + mask_secrets。
+/// 只在丢弃分支发射（非转发热路径，坑约束⑫不触）。
+static RELAY_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("socks", vec![]));
+
 /// 解析一帧 relay 数据报。
 ///
 /// `FRAG != 0` → 丢弃 + 计数（Go 同样不支持分片）；畸形帧 → 丢弃；
@@ -211,18 +233,21 @@ async fn resolve_first(server_addr: &str) -> Result<IpAddr> {
 /// 不让帧静默消失（分片属预期协议行为，畸形帧值得排查）。
 fn parse_relay_frame<'a>(buf: &'a [u8], frag_dropped: &AtomicU64) -> Option<(SocksAddr, &'a [u8])> {
     if buf.len() < 5 {
-        tracing::debug!(len = buf.len(), "socks udp: dropped undersized datagram");
+        RELAY_LOG.debug(format!("socks udp: dropped undersized datagram len={}", buf.len()));
         return None;
     }
     if buf[2] != 0 {
         let dropped = frag_dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::debug!(fragment = buf[2], dropped, "socks udp: dropped fragmented datagram");
+        RELAY_LOG.debug(format!(
+            "socks udp: dropped fragmented datagram fragment={} dropped={}",
+            buf[2], dropped
+        ));
         return None;
     }
     match decode_udp_packet(buf) {
         Ok((addr, payload)) => Some((addr, payload)),
         Err(e) => {
-            tracing::debug!(error = %e, "socks udp: dropped malformed datagram");
+            RELAY_LOG.debug(format!("socks udp: dropped malformed datagram error={e}"));
             None
         },
     }
@@ -246,20 +271,25 @@ fn socks_to_destination(addr: SocksAddr) -> Destination {
 /// - **ctrl 断开** → 中止响应泵、关闭 relay 与会话；请求方向结束（link EOF）→ shutdown
 ///   ctrl（服务端收割会话）。
 ///
-/// 供波 3 `xray-core` socks outbound UDP 分支接线（本轮仅库层，不接线）。
+/// 异步托管走 `ctx.spawn`（坑约束 5 唯一口；nn8os 2b 迁移，原裸 spawn 存量债
+/// 已清）。由 xray-core socks outbound UDP 分支接线（`SocksUdpDispatch`）。
 pub async fn relay(
+    ctx: &PluginContext,
     client: SocksUdpClient,
     default_dest: &Destination,
     link: Link,
 ) -> io::Result<()> {
     let Link { mut reader, writer } = link;
-    let SocksUdpClient { mut ctrl, relay, relay_addr: _, frag_dropped } = client;
+    let SocksUdpClient { mut ctrl, relay, relay_addr: _, frag_dropped, recv_buf: _ } = client;
     let relay = Arc::new(relay);
     let global_id: [u8; GLOBAL_ID_LEN] = rand::random();
 
-    // 响应泵：relay recv → XUDP 帧 → link.writer（FRAG 计数器随任务走）
-    let resp_task =
-        tokio::spawn(pump_response(Arc::clone(&relay), global_id, frag_dropped, writer));
+    // 拒发（闸关停机 / 容量触顶）typed 上抛：响应泵缺位 = 会话不可用，禁 panic。
+    let resp_task = ctx
+        .spawn_conn(pump_response(Arc::clone(&relay), global_id, frag_dropped, writer))
+        .map_err(|err| {
+            io::Error::other(format!("socks udp response pump spawn rejected: {err}"))
+        })?;
 
     // 请求泵与 ctrl 监视并发：任一方向结束即终结会话
     let req = pump_request(&relay, default_dest.clone(), &mut reader);
@@ -306,26 +336,30 @@ async fn pump_request(
             if accum.is_empty() {
                 break;
             }
-            let (result, consumed) = {
-                let mut cursor = std::io::Cursor::new(&accum[..]);
-                let mut pr = PacketReader::new(&mut cursor);
-                (pr.read_packet(), cursor.position() as usize)
-            };
-            match result {
-                Ok(Some(pkt)) => {
-                    accum.drain(..consumed);
-                    let (data, target) = pkt.into_parts();
-                    let dest = target.unwrap_or_else(|| default_dest.clone());
-                    let frame = encode_udp_packet(&dest_to_socks(&dest), &data);
-                    relay.send(&frame).await?;
-                },
-                // 协议层终止帧（流内非数据帧）
-                Ok(None) => return Ok(()),
+            // 借用式就地解析（bd lppdz）：载荷借用 accum，不落中间 Vec（旧的
+            // Cursor + PacketReader 路径每帧 2 次分配 + 2 次拷贝）；清理已消费
+            // 字节放在最后一次使用载荷之后。
+            let pkt = match classify_frame(&accum[..]) {
+                ParsedFrame::Frame(pkt) => pkt,
                 // 半帧：读边界切开，继续追加字节而非终止
-                Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(PacketError::MetadataTooShort(_)) => return Ok(()),
-                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-            }
+                ParsedFrame::NeedMore => break,
+                // 协议层终止帧（流内非数据帧）
+                ParsedFrame::Ended => return Ok(()),
+                ParsedFrame::Invalid(PacketError::MetadataTooShort(_), _) => return Ok(()),
+                ParsedFrame::Invalid(e, _) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                },
+            };
+            let consumed = pkt.consumed;
+            let data = pkt.data;
+            let dest = pkt.target.unwrap_or_else(|| default_dest.clone());
+            // GH #513：不可编码的目的地（域名 > 255）终止本链路（fail-visible），
+            // 不发半帧——半帧会让 relay/对端按错位端口解析。
+            let frame = encode_udp_packet(&dest_to_socks(&dest), data)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            relay.send(&frame).await?;
+            // 载荷最后一次使用完毕 → 清理已消费字节
+            accum.drain(..consumed);
         }
         match reader.read_multi_buffer().await {
             Ok(mb) if !mb.is_empty() => {
@@ -354,6 +388,12 @@ async fn pump_response(
     mut writer: Box<dyn Writer>,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; RECV_BUF_SIZE];
+    // 响应帧缓冲（bd 1fm1l W5）：池化 Buffer 按本次载荷取层借出、随 MultiBuffer
+    // 移交后 Drop 归池——稳态每数据报 0 次堆分配（旧形态「Vec scratch + 逐包
+    // `PacketWriter::new`（scratch 构造分配）+ `mem::take` 清容量后下包 re-grow」
+    // 每包 3-4 次）。New/Keep 状态由本 pump 跨包持有；容量不足由
+    // `write_packet_into_buffer` 显式报错（不静默截断）。
+    let mut new_sent = false;
     loop {
         let n = match relay.recv(&mut buf).await {
             Ok(n) => n,
@@ -362,15 +402,22 @@ async fn pump_response(
         let Some((source, payload)) = parse_relay_frame(&buf[..n], &frag_dropped) else {
             continue;
         };
-        let mut frame = Vec::with_capacity(n + 64);
-        let mut pw = PacketWriter::new(&mut frame, socks_to_destination(source), global_id);
-        if pw.write_packet(payload).is_err() {
+        // 装帧：直序进池化帧缓冲（免 PacketWriter / meta scratch 中转），
+        // MultiBuffer 移交零拷贝（池化块随下游 Drop 归池，不再走 Frozen）
+        let mut frame = Buffer::new_pooled(MAX_FRAME_OVERHEAD + 2 + payload.len());
+        if write_packet_into_buffer(
+            &mut frame,
+            &mut new_sent,
+            &socks_to_destination(source),
+            global_id,
+            payload,
+        )
+        .is_err()
+        {
             return Ok(());
         }
-        drop(pw);
 
-        let mut mb = MultiBuffer::new();
-        mb.merge_bytes(&frame);
+        let mb = MultiBuffer::from_buffer(frame);
         if writer.write_multi_buffer(mb).await.is_err() {
             return Ok(()); // writer 关闭
         }
@@ -414,7 +461,7 @@ mod tests {
     ) {
         let (mut ctrl, _) = listener.accept().await.expect("accept");
         let relay = match socks5_server_handshake(&mut ctrl, &config).await {
-            Ok(SocksRequest::UdpAssociate(_, relay)) => relay,
+            Ok(SocksRequest::UdpAssociate { socket: relay, .. }) => relay,
             Ok(other) => panic!("expected UdpAssociate, got {other:?}"),
             Err(e) => panic!("server handshake failed: {e}"),
         };
@@ -426,11 +473,11 @@ mod tests {
         let _ = tx.send((dest.clone(), payload.clone()));
         if inject_frag {
             // FRAG != 0 的帧：客户端应丢弃并计数，不影响后续真实帧
-            let mut frag = encode_udp_packet(&dest, b"fragmented");
+            let mut frag = encode_udp_packet(&dest, b"fragmented").unwrap();
             frag[2] = 1;
             let _ = relay.send_to(&frag, peer).await;
         }
-        let resp = encode_udp_packet(&dest, &payload);
+        let resp = encode_udp_packet(&dest, &payload).unwrap();
         let _ = relay.send_to(&resp, peer).await;
         // 保活 relay socket 至回包送达对端
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -444,11 +491,15 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
         let config = ServerConfig { udp_enabled: true, ..Default::default() };
-        let server = tokio::spawn(run_udp_echo_server(listener, config, false, tx));
+        let server = xray_common::testing::spawn(
+            "socks-outbound-udp-associate-roundtrip-echo",
+            run_udp_echo_server(listener, config, false, tx),
+        );
 
-        let client = SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
-            .await
-            .expect("associate");
+        let mut client =
+            SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
+                .await
+                .expect("associate");
 
         let dest = udp_dest(Ipv4Addr::new(8, 8, 8, 8), 53);
         client.send_frame(&dest, b"hello-udp").await.expect("send_frame");
@@ -474,11 +525,15 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
         let (tx, _rx) = oneshot::channel();
         let config = ServerConfig { udp_enabled: true, ..Default::default() };
-        let server = tokio::spawn(run_udp_echo_server(listener, config, true, tx));
+        let server = xray_common::testing::spawn(
+            "fragmented-frames-dropped-and-counted-echo",
+            run_udp_echo_server(listener, config, true, tx),
+        );
 
-        let client = SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
-            .await
-            .expect("associate");
+        let mut client =
+            SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
+                .await
+                .expect("associate");
         let dest = udp_dest(Ipv4Addr::new(1, 1, 1, 1), 443);
         client.send_frame(&dest, b"real-frame").await.expect("send_frame");
 
@@ -492,6 +547,54 @@ mod tests {
         server.abort();
     }
 
+    /// bd 8q7ux 回归：recv scratch 是 `SocksUdpClient` 字段，跨数据报复用——
+    /// 连续两次 recv 不得重新分配（旧形态每次 `recv_frame` 分配 64 KiB）。
+    #[tokio::test]
+    async fn recv_scratch_is_reused_across_datagrams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let server_addr = listener.local_addr().unwrap();
+        let config = ServerConfig { udp_enabled: true, ..Default::default() };
+        let server = xray_common::testing::spawn(
+            "recv-scratch-is-reused-across-datagrams-echo",
+            async move {
+                let (mut ctrl, _) = listener.accept().await.expect("accept");
+                let relay = match socks5_server_handshake(&mut ctrl, &config).await {
+                    Ok(SocksRequest::UdpAssociate { socket: relay, .. }) => relay,
+                    Ok(other) => panic!("expected UdpAssociate, got {other:?}"),
+                    Err(e) => panic!("server handshake failed: {e}"),
+                };
+                // 两轮回显：验证客户端第二次 recv 仍复用同一 scratch。
+                for _ in 0..2 {
+                    let mut buf = vec![0u8; 65535];
+                    let (n, peer) = relay.recv_from(&mut buf).await.expect("relay recv_from");
+                    let (dest, payload) = decode_udp_packet(&buf[..n]).expect("decode");
+                    let _ = relay.send_to(&encode_udp_packet(&dest, payload).unwrap(), peer).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            },
+        );
+
+        let mut client =
+            SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
+                .await
+                .expect("associate");
+        let dest = udp_dest(Ipv4Addr::new(1, 1, 1, 1), 443);
+        let ptr = client.recv_buf.as_ptr();
+        let cap = client.recv_buf.capacity();
+        for _ in 0..2 {
+            client.send_frame(&dest, b"reuse").await.expect("send_frame");
+            let (_, payload) = tokio::time::timeout(ECHO_TIMEOUT, client.recv_frame())
+                .await
+                .expect("recv timeout")
+                .expect("recv_frame");
+            assert_eq!(payload, b"reuse");
+        }
+        assert_eq!(client.recv_buf.as_ptr(), ptr, "scratch 不得跨数据报重新分配");
+        assert_eq!(client.recv_buf.capacity(), cap, "scratch 容量不随载荷大小增长");
+
+        server.abort();
+    }
+
     /// BND.ADDR = 0.0.0.0 时按 RFC 1928 §7 回落到代理服务器地址（裸 mock server）。
     #[tokio::test]
     async fn associate_falls_back_to_server_addr_when_bnd_unspecified() {
@@ -499,19 +602,22 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
         let mock_relay = UdpSocket::bind("127.0.0.1:0").await.expect("bind relay");
         let relay_port = mock_relay.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.expect("accept");
-            let mut m = [0u8; 3]; // method 请求 [05 01 00] 共 3 字节
-            s.read_exact(&mut m).await.expect("method req");
-            s.write_all(&[0x05, 0x00]).await.expect("method reply");
-            let mut req = [0u8; 10];
-            s.read_exact(&mut req).await.expect("associate req");
-            assert_eq!(req[1], CMD_UDP_ASSOCIATE, "客户端应发 UDP ASSOCIATE");
-            // BND.ADDR = 0.0.0.0, BND.PORT = mock relay 端口
-            let mut reply = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0];
-            reply.extend_from_slice(&relay_port.to_be_bytes());
-            s.write_all(&reply).await.expect("associate reply");
-        });
+        let server = xray_common::testing::spawn(
+            "associate-falls-back-to-server-addr-when-bnd-unspeci-accept",
+            async move {
+                let (mut s, _) = listener.accept().await.expect("accept");
+                let mut m = [0u8; 3]; // method 请求 [05 01 00] 共 3 字节
+                s.read_exact(&mut m).await.expect("method req");
+                s.write_all(&[0x05, 0x00]).await.expect("method reply");
+                let mut req = [0u8; 10];
+                s.read_exact(&mut req).await.expect("associate req");
+                assert_eq!(req[1], CMD_UDP_ASSOCIATE, "客户端应发 UDP ASSOCIATE");
+                // BND.ADDR = 0.0.0.0, BND.PORT = mock relay 端口
+                let mut reply = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+                reply.extend_from_slice(&relay_port.to_be_bytes());
+                s.write_all(&reply).await.expect("associate reply");
+            },
+        );
 
         let client = SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
             .await
@@ -545,27 +651,29 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
         let config = ServerConfig { udp_enabled: true, ..Default::default() };
         let (tx, rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (mut ctrl, _) = listener.accept().await.expect("accept");
-            let relay = Arc::new(match socks5_server_handshake(&mut ctrl, &config).await {
-                Ok(SocksRequest::UdpAssociate(_, relay)) => relay,
-                Ok(other) => panic!("expected UdpAssociate, got {other:?}"),
-                Err(e) => panic!("handshake: {e}"),
+        let server =
+            xray_common::testing::spawn("ctrl-disconnect-closes-session-accept", async move {
+                let (mut ctrl, _) = listener.accept().await.expect("accept");
+                let relay = Arc::new(match socks5_server_handshake(&mut ctrl, &config).await {
+                    Ok(SocksRequest::UdpAssociate { socket: relay, .. }) => relay,
+                    Ok(other) => panic!("expected UdpAssociate, got {other:?}"),
+                    Err(e) => panic!("handshake: {e}"),
+                });
+                // ctrl EOF 监视（独立任务持续读，EOF 时通知）
+                let eof =
+                    xray_common::testing::spawn("ctrl-disconnect-closes-session", async move {
+                        let mut sink = [0u8; 64];
+                        while matches!(ctrl.read(&mut sink).await, Ok(n) if n > 0) {}
+                        let _ = tx.send(());
+                    });
+                // relay 上回显一帧，证明会话已建立
+                let mut buf = vec![0u8; 2048];
+                let (n, peer) = relay.recv_from(&mut buf).await.expect("relay recv");
+                let (dest, payload) = decode_udp_packet(&buf[..n]).expect("decode");
+                let resp = encode_udp_packet(&dest, payload).unwrap();
+                let _ = relay.send_to(&resp, peer).await;
+                eof.await.ok();
             });
-            // ctrl EOF 监视（独立任务持续读，EOF 时通知）
-            let eof = tokio::spawn(async move {
-                let mut sink = [0u8; 64];
-                while matches!(ctrl.read(&mut sink).await, Ok(n) if n > 0) {}
-                let _ = tx.send(());
-            });
-            // relay 上回显一帧，证明会话已建立
-            let mut buf = vec![0u8; 2048];
-            let (n, peer) = relay.recv_from(&mut buf).await.expect("relay recv");
-            let (dest, payload) = decode_udp_packet(&buf[..n]).expect("decode");
-            let resp = encode_udp_packet(&dest, payload);
-            let _ = relay.send_to(&resp, peer).await;
-            eof.await.ok();
-        });
 
         let mut client =
             SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
@@ -593,11 +701,14 @@ mod tests {
     async fn associate_rejected_when_udp_disabled() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let server_addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.expect("accept");
-            // udp_enabled=false → handshake 自动回 CMD not supported 并 Err
-            let _ = socks5_server_handshake(&mut s, &ServerConfig::default()).await;
-        });
+        let server = xray_common::testing::spawn(
+            "associate-rejected-when-udp-disabled-accept",
+            async move {
+                let (mut s, _) = listener.accept().await.expect("accept");
+                // udp_enabled=false → handshake 自动回 CMD not supported 并 Err
+                let _ = socks5_server_handshake(&mut s, &ServerConfig::default()).await;
+            },
+        );
         let r = SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string())).await;
         assert!(r.is_err(), "udp disabled 时 associate 必须失败");
         server.abort();
@@ -631,13 +742,14 @@ mod tests {
         // 测试进程内 UDP echo target（Go freedom 把数据报送回这里）
         let echo = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo");
         let echo_port = echo.local_addr().unwrap().port();
-        let echo_task = tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let (n, peer) = echo.recv_from(&mut buf).await.expect("echo recv");
-            let _ = echo.send_to(&buf[..n], peer).await;
-        });
+        let echo_task =
+            xray_common::testing::spawn("interop-go-socks-inbound-udp-echo-echo", async move {
+                let mut buf = [0u8; 2048];
+                let (n, peer) = echo.recv_from(&mut buf).await.expect("echo recv");
+                let _ = echo.send_to(&buf[..n], peer).await;
+            });
 
-        let client = SocksUdpClient::associate(&ClientConfig::new_noauth(go_addr))
+        let mut client = SocksUdpClient::associate(&ClientConfig::new_noauth(go_addr))
             .await
             .expect("associate with Go socks server");
         #[allow(clippy::print_stdout)] // interop 取证输出（--nocapture 人眼核对）

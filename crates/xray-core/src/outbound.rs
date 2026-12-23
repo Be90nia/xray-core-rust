@@ -30,7 +30,10 @@
 //! 当前不处理 streamSettings（TLS/WS/Reality）—— vless/trojan 走裸 TCP `dial_system`。
 //! transport 层补全后，`try_build_handler` 将在此注入 TLS-wrapped 拨号闭包。
 
-use std::{str::FromStr, sync::Arc};
+use std::{
+    str::FromStr,
+    sync::{Arc, Weak},
+};
 
 use xray_app_dispatcher::{
     DispatchHandler, OutboundHandlerManager,
@@ -41,7 +44,6 @@ use xray_common::{
     uuid::UUID,
 };
 use xray_conf::{BuiltConfig, BuiltOutbound};
-use xray_features::Result;
 // mux outbound：client 数据路径
 use xray_mux::client::{
     DialingWorkerFactory, IncrementalWorkerPicker, MAX_DISPATCH_RETRY, UnderlyingSlot,
@@ -50,12 +52,11 @@ use xray_mux::session::ClientStrategy;
 use xray_proto::xray::core::OutboundHandlerConfig as OutboundHandlerConfigProto;
 use xray_proxy_freedom::{Config as FreedomConfig, DomainStrategy, Fragment, Noise};
 // 补全协议注册
-use xray_proxy_hysteria::HysteriaConfig;
 use xray_proxy_loopback::{LoopbackError, LoopbackFuture, LoopbackSink};
 use xray_proxy_trojan::{MemoryAccount, TrojanOutboundConfig};
 use xray_proxy_vless::VlessOutboundConfig;
 use xray_proxy_wireguard::DeviceConfig;
-use xray_transport::{dialer::StreamSettings, link::Link};
+use xray_transport::{dialer::StreamSettings, link::Link, system_dialer::DialerProxyChain};
 
 /// Dispatcher → LoopbackSink 桥接。
 ///
@@ -77,62 +78,225 @@ impl DispatcherLoopbackSink {
 impl LoopbackSink for DispatcherLoopbackSink {
     fn dispatch_loopback(
         &self,
-        inbound_tag: String,
         destination: xray_common::net::destination::Destination,
         sniffing: SniffingRequest,
         link: xray_transport::link::Link,
+        access: xray_app_dispatcher::AccessContext,
     ) -> LoopbackFuture<std::result::Result<(), LoopbackError>> {
-        // Go loopback.go:32-36：content.SniffingRequest = l.sniffingRequest 注入重分发；
-        // loopback.go:37-44：新 Inbound{Tag: l.inboundTag} 进 ctx——Rust 经
-        // access.inbound_tag 供 inboundTag 路由规则匹配（from/email 留空）。
-        let access = Some(xray_app_dispatcher::AccessContext { inbound_tag, ..Default::default() });
-        match self.inner.dispatch_link(&destination, link, &sniffing, access, None) {
+        // Go loopback.go:26-44（inbound 浅拷贝只换 Tag + content.SkipDNSResolve=
+        // true + SniffingRequest 注入）已由 LoopbackHandler::process 整形完毕，
+        // 这里原样下传 dispatch_link——不再自造 `{inbound_tag, ..Default}` 丢源
+        // 上下文（GH #435：source-IP/user 路由、per-user policy、access log
+        // 身份、raw/splice 资格全靠它）。
+        match self.inner.dispatch_link(&destination, link, &sniffing, Some(access), None) {
             Ok(()) => Box::pin(async { Ok(()) }),
             Err(e) => Box::pin(async move { Err(LoopbackError::DispatchFailed(e.to_string())) }),
         }
     }
 }
 
-/// 包装 `&SimpleOhm` 为 `Arc<dyn OutboundHandlerManager>`。
+/// 出站表句柄：把「谁持有 `SimpleOhm`」这件事收敛成一个能力trait。
 ///
-/// `SimpleOhm` 实现了 `OutboundHandlerManager`，但 `register_outbounds` 接受 `&SimpleOhm` 借用，
-/// 不能直接创建 `Arc`。此 wrapper 持有裸指针（生命周期由调用方保证），
-/// 实现 `OutboundHandlerManager` trait 以供代理链查找 handler。
-///
-/// # Safety
-///
-/// `inner` 指针必须在 `OhmRef` 存活期间有效。`register_outbounds` 中 `ohm` 的生命周期
-/// 覆盖 Phase 2 设置 + 后续 dispatch 使用（因为 `SimpleOhm` 内部用 `RwLock`，指针始终有效）。
-struct OhmRef {
-    inner: *const SimpleOhm,
+/// - 生产（`xray-core::functions`）传 `&Arc<SimpleOhm>` ⇒ [`live`](Self::live) 给出
+///   强引用，实例出站表的 dialerProxy 槽（`SimpleOhm::install_dialer_proxy_hook`）持 `Weak`
+///   跟随实例生命周期（实例 drop ⇒ hook 侧自然失效，不再有悬垂指针）。
+/// - 测试/借用面传 `&SimpleOhm`（无所有权）⇒ [`live`](Self::live) 返回 `None`，
+///   调用方改为持有**安装期快照**（[`SimpleOhm::snapshot`]，handler 全是 `Arc` 共享），
+///   于是也不需要裸指针。
+pub trait OutboundTable {
+    /// 可弱化的强引用（生产路径有，借用路径无）。
+    fn live(&self) -> Option<Arc<SimpleOhm>>;
+
+    /// 借用面本体。
+    fn as_ohm(&self) -> &SimpleOhm;
 }
 
-// Safety: SimpleOhm 是 Send + Sync，裸指针在 register_outbounds 生命周期内有效。
-unsafe impl Send for OhmRef {}
-unsafe impl Sync for OhmRef {}
+impl OutboundTable for SimpleOhm {
+    fn live(&self) -> Option<Arc<SimpleOhm>> {
+        None
+    }
+
+    fn as_ohm(&self) -> &SimpleOhm {
+        self
+    }
+}
+
+impl OutboundTable for Arc<SimpleOhm> {
+    fn live(&self) -> Option<Arc<SimpleOhm>> {
+        Some(Arc::clone(self))
+    }
+
+    fn as_ohm(&self) -> &SimpleOhm {
+        self
+    }
+}
+
+/// 包装 `SimpleOhm` 为 `Arc<dyn OutboundHandlerManager>`（弱引用形态）。
+///
+/// 历史：本件曾是 `*const SimpleOhm` 的裸指针包装 + 手写 `unsafe impl Send/Sync`，
+/// 安全前提只在 `register_outbounds` 的单函数作用域成立；而钩子曾挂在**进程级**
+/// 全局槽，`start_full` 返回 `Arc` 后实例可能先 drop 再被拨号 ⇒ 悬垂
+/// 指针 / UAF（bd j7xic）。
+///
+/// 现在只持 [`Weak`]：实例已销毁时 lookup 失败并留痕（fail-visible，不 UB）。
+struct OhmRef {
+    inner: Weak<SimpleOhm>,
+}
+
+impl OhmRef {
+    /// 从强引用派生（不延长生命周期）。
+    fn new(ohm: &Arc<SimpleOhm>) -> Self {
+        Self { inner: Arc::downgrade(ohm) }
+    }
+
+    /// 本实例已安装的 dialerProxy 钩子（嵌套转发任务继承用，GH #533）。
+    ///
+    /// 实例已销毁 ⇒ `None`（嵌套拨号 fail-visible 报「no outbound manager」）。
+    /// 借用 `&SimpleOhm` 的安装期快照不复制钩子槽（防快照↔钩子成环）⇒ 该路径
+    /// 嵌套转发同样 fail-visible；生产装配走 `Arc<SimpleOhm>`（弱引用），不受影响。
+    fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        self.inner.upgrade()?.dialer_proxy_hook()
+    }
+
+    /// 升强引用；实例已销毁 ⇒ `None` + 一次 warn（hook 是进程级，晚到拨号会撞到）。
+    fn upgrade(&self, what: &str) -> Option<Arc<SimpleOhm>> {
+        let ohm = self.inner.upgrade();
+        if ohm.is_none() {
+            tracing::warn!(
+                call = what,
+                "dialerProxy hook: outbound table already dropped (instance closed); \
+                 failing the lookup instead of dereferencing"
+            );
+        }
+        ohm
+    }
+}
 
 impl std::fmt::Debug for OhmRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OhmRef").finish_non_exhaustive()
+        f.debug_struct("OhmRef").field("alive", &self.inner.strong_count()).finish_non_exhaustive()
     }
 }
 
 impl xray_app_dispatcher::OutboundHandlerManager for OhmRef {
     fn get_handler(&self, tag: &str) -> Option<Arc<dyn DispatchHandler>> {
-        // Safety: inner 指针在 OhmRef 存活期间有效
-        unsafe { &*self.inner }.get_handler(tag)
+        self.upgrade("get_handler")?.get_handler(tag)
     }
 
     fn get_default_handler(&self) -> Option<Arc<dyn DispatchHandler>> {
-        // Safety: inner 指针在 OhmRef 存活期间有效
-        unsafe { &*self.inner }.get_default_handler()
+        self.upgrade("get_default_handler")?.get_default_handler()
     }
 }
+
+/// 取一个可以装进进程级 hook 的 `OhmRef`：优先用强引用（Weak 跟随实例），
+/// 无所有权时退化为安装期快照（由调用方持有存活句柄）。
+///
+/// 返回 `(manager, keepalive)`——`keepalive` 必须与 hook 一起存活（快照路径下它
+/// 是唯一持有者；生产路径为 `None`，靠调用方自己的 `Arc`）。
+fn ohm_ref_for_hook<T: OutboundTable>(table: &T) -> (Arc<OhmRef>, Option<Arc<SimpleOhm>>) {
+    match table.live() {
+        Some(live) => (Arc::new(OhmRef::new(&live)), None),
+        None => {
+            let snapshot = Arc::new(table.as_ohm().snapshot());
+            (Arc::new(OhmRef::new(&snapshot)), Some(snapshot))
+        },
+    }
+}
+
+/// GH #533：装配期校验 `sockopt.dialerProxy` 依赖图。
+///
+/// `dial_system` 经本实例钩子把拨号重定向到另一出站 handler，而该 handler 的
+/// 拨号又会读它自己的 `dialerProxy` ⇒ 自指/环会无终止地层层转发（每层一条
+/// duplex + 一个任务），最终耗尽栈/任务/内存/socket。每个出站至多一条出边，
+/// 故环 = 单链回边：逐起点走链，首个重访点即环起点。
+fn validate_dialer_proxy_chain(
+    outbounds: &[BuiltOutbound],
+    ohm: &SimpleOhm,
+) -> std::result::Result<(), BuildError> {
+    // tag → dialerProxy tag（同布局重复 tag 已在 register_outbounds 入口拒启，表内唯一）。
+    let mut edges: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for ob in outbounds {
+        let target = ob
+            .stream_settings_json
+            .as_ref()
+            .and_then(|v| v.get("sockopt"))
+            .and_then(|v| v.get("dialerProxy"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !target.is_empty() {
+            edges.insert(ob.tag.as_str(), target);
+        }
+    }
+
+    // 引用必须落在已注册出站上（旧行为是拨号期才报「no outbound handler」）。
+    for (tag, target) in &edges {
+        if ohm.get_handler(target).is_none() {
+            return Err(BuildError::Parse(format!(
+                "outbound `{tag}`: sockopt.dialerProxy `{target}` is not a registered outbound"
+            )));
+        }
+    }
+
+    for &start in edges.keys() {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut cur = start;
+        loop {
+            if let Some(pos) = seen.iter().position(|&t| t == cur) {
+                let mut path = seen[pos..].to_vec();
+                path.push(cur);
+                return Err(BuildError::Parse(format!(
+                    "dialerProxy cycle detected: {}",
+                    path.join(" -> ")
+                )));
+            }
+            seen.push(cur);
+            match edges.get(cur) {
+                Some(&next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// freedom 默认 final rule 的入站选择表：inbound tag → 协议名 → [`DefaultRuleType`]。
+///
+/// 对应 Go `getDefaultFinalRule(inbound.Name)`（freedom.go:154-174）；无匹配协议
+/// 的入站不入表（= 无默认规则）。生产注册与 `framework-assembly` 装配共用本表
+/// （两条路径各自的副本会漂移——v787x：框架路径曾漏注入）。
+///
+/// [`DefaultRuleType`]: xray_proxy_freedom::DefaultRuleType
+#[must_use]
+pub fn inbound_default_rules(
+    built: &BuiltConfig,
+) -> std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType> {
+    built
+        .inbounds
+        .iter()
+        .filter_map(|ib| {
+            xray_proxy_freedom::get_default_rule_type(&ib.entry.kind)
+                .map(|rule| (ib.tag.clone(), rule))
+        })
+        .collect()
+}
+
 /// 从 BuiltConfig 注册 outbound handlers 到 SimpleOhm。
 ///
 /// 遍历 `built.outbounds`，按协议名创建 DialBridge 注册到 `ohm`。
-/// 第一个 outbound 或 tag 为 `"direct"` 的设为 default（与 Go `SetDefaultHandler` 语义一致）。
-/// 不支持的协议或配置解析失败均 warn 跳过（不返回错误，不阻止其他 outbound 注册）。
+/// 第一个注册成功的 outbound 设为 default（Go `proxyman/outbound:109-111` 语义）。
+///
+/// # 失败语义（bd o91s4）
+///
+/// 任一条目构造失败（未支持协议 / 配置非法）**整配置拒启**（返回 `Err`）。Go
+/// 在 `infra/conf` 解码期即硬错（未知协议名、settings 类型错、非法 uuid 等
+/// 132 条 C 系列差异，bd 0bzcd），warn+skip 的旧行为会让默认出站前移——用户
+/// 以为在走代理，实际明文直连（E1 实证：vless id 非法 → WARN skip → 兜底出站
+/// 成为默认 → sink ACCEPT）。
+///
+/// 同布局重复非空 tag 同样**整配置拒启**（bd 2k2yd，Go
+/// `app/proxyman/outbound/outbound.go:113-117` `existing tag found: <tag>`）：
+/// 注册前先校验（零构建、不污染已注册表），落表处仍以
+/// [`SimpleOhm::add_if_absent`] 为权威判定（与入站登记 / gRPC AddOutbound 同口径）。
 ///
 /// ## 代理链（Proxy Chain）
 ///
@@ -145,52 +309,94 @@ impl xray_app_dispatcher::OutboundHandlerManager for OhmRef {
 /// `dns` 提供域名解析服务（对应 Go 全局 `internet.dnsClient`，由 `app/dns`
 /// 初始化后 `internet.InitDNSCache` 注入）。配置了 `targetStrategy`（非 AsIs）
 /// 的出站在拨号前经 `wrap_dial_with_target_strategy` 解析改写目标。
-pub fn register_outbounds(
+///
+/// `system_dns_client` 是本实例 system dialer 的 DNS 客户端（GH #712）：
+/// 注入每个 outbound handler 的 dispatch 作用域，协议层 `dial_system` /
+/// `lookup_for_ip` 据此解析到本实例解析器（不经进程级全局槽）。
+pub fn register_outbounds<T: OutboundTable>(
     built: &BuiltConfig,
-    ohm: &SimpleOhm,
+    ohm: &T,
     loopback_sink: Option<Arc<dyn LoopbackSink>>,
     dns: Option<Arc<xray_app_dns::DnsService>>,
     // sm80③/czwu：出站 DialBridge 的 session policy（connIdle/uplinkOnly/downlinkOnly）。
     // 非 freedom 出站查 level 0；freedom 按 settings.userLevel 查档位
     // （Go freedom.go:222-225 h.policy()）。None = SessionDefault。
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
-) -> Result<()> {
+    // §3.5.6 ①类托管：宿主 arm scope 登记表（None = 测试装配，scope 走 Drop 兜底）。
+    // dialerProxy 钩子的 spawn ctx 经此登记进 Instance，停机逆序显式关停。
+    arm_scopes: Option<&Arc<xray_frame::ArmScopeRegistry>>,
+    // GH #712：实例级 system dialer DNS 客户端（dispatch 作用域注入）。
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+) -> std::result::Result<(), BuildError> {
+    register_outbounds_with_iface(
+        built,
+        ohm,
+        loopback_sink,
+        dns,
+        policy_manager,
+        arm_scopes,
+        system_dns_client,
+        None,
+    )
+}
+
+/// [`register_outbounds`] + 所属 Instance 的出站网卡策略（GH #713）。
+#[allow(clippy::too_many_arguments)]
+pub fn register_outbounds_with_iface<T: OutboundTable>(
+    built: &BuiltConfig,
+    ohm: &T,
+    loopback_sink: Option<Arc<dyn LoopbackSink>>,
+    dns: Option<Arc<xray_app_dns::DnsService>>,
+    policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
+    arm_scopes: Option<&Arc<xray_frame::ArmScopeRegistry>>,
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> std::result::Result<(), BuildError> {
+    let table = ohm;
+    let ohm: &SimpleOhm = table.as_ohm();
+    // Go outbound.go:113-117：同布局重复非空 tag ⇒ `existing tag found: <tag>`
+    // 启动即拒。先行校验 ⇒ 零构建、零落表（拒启不污染已注册表 / 默认出站）。
+    // 空 tag 追加 untagged 表无唯一性（Go 同款），跳过。
+    let mut seen_tags: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for ob in &built.outbounds {
+        if ob.tag.is_empty() {
+            continue;
+        }
+        if ohm.get_handler(&ob.tag).is_some() || !seen_tags.insert(ob.tag.as_str()) {
+            return Err(BuildError::Parse(format!("existing tag found: {}", ob.tag))
+                .with_tag(&ob.tag, &ob.entry.kind));
+        }
+    }
     // Phase 1: 注册所有 handler，收集需要代理链的 DialBridge 引用
     let mut chain_bridges: Vec<(Arc<DialBridge>, String)> = Vec::new(); // (bridge, chain_tag)
     let mut mux_bridges: Vec<(Arc<MuxBridge>, Option<String>)> = Vec::new();
-    // freedom 默认 final rule 的入站选择（Go getDefaultFinalRule(inbound.Name) :154-169）：
-    // inbound tag → 协议名 → DefaultRuleType。无匹配协议的入站不入表（= 无默认规则）。
-    let inbound_default_rules: std::collections::HashMap<
-        String,
-        xray_proxy_freedom::DefaultRuleType,
-    > = built
-        .inbounds
-        .iter()
-        .filter_map(|ib| {
-            xray_proxy_freedom::get_default_rule_type(&ib.entry.kind)
-                .map(|rule| (ib.tag.clone(), rule))
-        })
-        .collect();
+    // freedom 默认 final rule 的入站选择（Go getDefaultFinalRule(inbound.Name) :154-169）。
+    let inbound_default_rules = inbound_default_rules(built);
     #[allow(unused_variables)] // 存量清零批次
     for (i, ob) in built.outbounds.iter().enumerate() {
-        match try_build_handler(
+        match try_build_handler_scoped(
             ob,
             loopback_sink.clone(),
             &mut mux_bridges,
             dns.as_ref(),
             &inbound_default_rules,
             policy_manager,
+            system_dns_client.as_ref(),
+            outbound_iface_policy.as_ref(),
         ) {
             Ok((handler, bridge_ref, proxy_chain_tag)) => {
+                // 权威落表：add_if_absent（查重 + 插入同一临界区，同 gRPC
+                // AddOutbound 口径）；前置校验后仍失败 = 并发写表，同样整配置拒启。
+                ohm.add_if_absent(&ob.tag, Arc::clone(&handler))
+                    .map_err(|e| BuildError::Parse(e).with_tag(&ob.tag, &ob.entry.kind))?;
                 // Go proxyman/outbound/outbound.go:109-111：首个注册成功者即默认
                 // 出站（if defaultHandler == nil），后注册者绝不覆盖、无 tag 特判。
                 // 旧实现 `i == 0 || ob.tag == "direct"` 使 [proxy, direct] 配置的
                 // default 被 direct 覆盖，无路由流量全部直连（32 节点 YouTube
                 // 实测全挂、旧 204 测试假阳性的根因）。
                 if ohm.get_default_handler().is_none() {
-                    ohm.set_default(handler.clone());
+                    ohm.set_default(handler);
                 }
-                ohm.add(&ob.tag, handler);
                 if let (Some(bridge), Some(chain_tag)) = (bridge_ref, proxy_chain_tag) {
                     chain_bridges.push((bridge, chain_tag));
                 }
@@ -201,30 +407,22 @@ pub fn register_outbounds(
                     "outbound registered"
                 );
             },
-            Err(BuildError::Unsupported(protocol)) => {
-                tracing::warn!(
-                    tag = %ob.tag,
-                    protocol = %protocol,
-                    "outbound protocol not yet supported, skipping"
-                );
-            },
-            Err(BuildError::Parse(e)) => {
-                tracing::warn!(
-                    tag = %ob.tag,
-                    protocol = %ob.entry.kind,
-                    error = %e,
-                    "failed to parse outbound config, skipping"
-                );
-            },
+            // bd o91s4：任一条目失败即整配置拒启（Go 解码期硬错）。warn+skip
+            // 会让默认出站前移 → 用户以为在代理实际明文直连。
+            Err(e) => return Err(e.with_tag(&ob.tag, &ob.entry.kind)),
         }
     }
 
+    // GH #533：安装钩子前校验 dialerProxy 依赖图（自指/环/悬空 tag 拒启）。
+    validate_dialer_proxy_chain(&built.outbounds, ohm)?;
+
     // Phase 2: 设置代理链——为有 proxy_chain_tag 的 DialBridge 注入 outbound_manager
     if !chain_bridges.is_empty() {
-        let ohm_arc: Arc<dyn xray_app_dispatcher::OutboundHandlerManager> =
-            Arc::new(OhmRef { inner: ohm });
+        let (ohm_arc, _keepalive) = ohm_ref_for_hook(table);
         for (bridge, chain_tag) in chain_bridges {
-            bridge.set_proxy_chain(chain_tag, ohm_arc.clone());
+            let manager =
+                Arc::clone(&ohm_arc) as Arc<dyn xray_app_dispatcher::OutboundHandlerManager>;
+            bridge.set_proxy_chain(chain_tag, manager);
             tracing::debug!(
                 tag = %bridge.tag(),
                 chain_tag = %bridge.tag(),
@@ -233,20 +431,36 @@ pub fn register_outbounds(
         }
     }
 
-    // DialerProxy（bd enk）：注册全局 transport 层代理拨号钩子。
+    // DialerProxy（bd enk）：注册本实例 transport 层代理拨号钩子。
     // 对应 Go dialer.go:270-279 `obm := outbound.ManagerFromContext(ctx)`——
     // sockopt.dialerProxy 非空时 dial_system 经此重定向到 tag 对应 handler
     // （redirect：pipe + h.Dispatch，dialer.go:111-136）。
-    // ponytail: 进程级单钩子（最后注册生效）；多 Instance 并存场景待需要时再改 per-instance。
-    let dialer_proxy_ohm: Arc<dyn xray_app_dispatcher::OutboundHandlerManager> =
-        Arc::new(OhmRef { inner: ohm });
-    xray_transport::system_dialer::set_dialer_proxy_hook(Arc::new(
-        move |tag: &str, dest: &Destination| {
-            #[allow(unused_imports)] // 存量清零批次
-            use xray_app_dispatcher::OutboundHandlerManager;
+    // bd q1p5z：钩子落本实例出站表（dispatcher 按 dispatch task 作用域消费），
+    // 不再写进程级单槽——多 Instance 并存各走各的出站表。
+    // bd j7xic：hook 持 **Weak**（生产路径）或安装期快照（借用路径），不再有裸指针逃逸。
+    let (dialer_proxy_ohm, hook_keepalive) = ohm_ref_for_hook(table);
+    // §3.5.6 ①类托管：钩子 ctx 的 arm scope 登记进宿主注册表，Instance::close
+    // 逆序关停（停机期拨号 fail-visible：spawn Err → 返回 Err 拒连接）。
+    let dialer_proxy_ctx = Arc::new(xray_frame::PluginContext::for_plugin("dialerproxy"));
+    if let Some(reg) = arm_scopes {
+        // 登记凭据（GH #363）：dialerProxy 的钩子 arm **进程级长活** ⇒ 凭据随
+        // scope 存活 ⇒ 登记表条目只在宿主 close 关停该 arm 时才摘除（宿主 close
+        // 仍须经本表 cancel 它 ⇒ 钩子臂的停机编排不丢）。
+        let _dialerproxy_registration =
+            reg.register("dialerproxy", Arc::clone(dialer_proxy_ctx.arm_scope()));
+    }
+    let dialer_proxy_hook: xray_transport::system_dialer::DialerProxyHook =
+        Arc::new(move |tag: &str, dest: &Destination, chain: &DialerProxyChain| {
+            // 借用路径：安装期快照的唯一持有者就是本闭包（闭包全局存活 ⇒ 快照跟着活）；
+            // 生产路径为 `None`（Weak 跟随调用方自己的 `Arc<SimpleOhm>`）。本句只捕获。
+            let _snapshot_alive = &hook_keepalive;
             let tag = tag.to_string();
             let dest = dest.clone();
             let ohm = Arc::clone(&dialer_proxy_ohm);
+            let dialer_proxy_ctx = Arc::clone(&dialer_proxy_ctx);
+            // GH #555：继承链由拨号层显式传入（已含本次 tag，环/深度已校验），
+            // 不再从 task-local 推导——链状态跨 dispatch 边界是数据不是环境。
+            let inherited: Vec<String> = chain.path().to_vec();
             Box::pin(async move {
                 let Some(handler) = ohm.get_handler(&tag) else {
                     #[allow(clippy::io_other_error)] // 存量清零批次
@@ -266,32 +480,74 @@ pub fn register_outbounds(
                     xray_buf::io::new_writer(server_w),
                 );
                 let fut = handler.dispatch(&dest, link);
-                tokio::spawn(async move {
-                    let _ = fut.await;
-                });
+                // 本链与实例钩子随 dispatch 任务继承（task-local 不跨 spawn）：
+                // 多跳链的下一跳仍在同一拨号链上，运行期环在里层显式报错。
+                let nested_hook = ohm.dialer_proxy_hook();
+                // 实例 DNS 作用域同样跨 spawn 边界继承（Some/None 权威）。
+                let dns_scope =
+                    xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
+                // GH #713：实例出站网卡作用域同样跨 spawn 边界继承。
+                let iface_scope =
+                    xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone).ok();
+                let dispatch = xray_transport::system_dialer::DIALER_PROXY.scope(
+                    nested_hook,
+                    xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(
+                        inherited,
+                        async move {
+                            let inner = async move {
+                                match dns_scope {
+                                    Some(client) => {
+                                        xray_transport::system_dialer::SYSTEM_DNS_CLIENT
+                                            .scope(client, fut)
+                                            .await;
+                                    },
+                                    None => {
+                                        let _ = fut.await;
+                                    },
+                                }
+                            };
+                            match iface_scope {
+                                Some(policy) => {
+                                    xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                                        .scope(policy, inner)
+                                        .await;
+                                },
+                                None => inner.await,
+                            }
+                        },
+                    ),
+                );
+                // §3.5.6 ①类：投递任务归 dialerProxy arm scope（装配期登记进
+                // Instance），停机随 scope 取消；闸关即拒（禁静默掉链路）。
+                if dialer_proxy_ctx.spawn(dispatch).is_err() {
+                    return Err(std::io::Error::other("dialerProxy: shutting down"));
+                }
                 Ok(Box::new(xray_transport::connection::DuplexConnection::new(client))
                     as Box<dyn xray_transport::connection::Connection>)
             })
-        },
-    ));
+        });
+    ohm.install_dialer_proxy_hook(Some(dialer_proxy_hook));
 
     for (bridge, via_tag) in mux_bridges {
         use xray_app_dispatcher::OutboundHandlerManager;
-        let underlying = match via_tag.as_deref().map(|t| ohm.get_handler(t)) {
-            Some(Some(h)) => Some(h),
-            Some(None) => {
-                tracing::warn!(tag = %bridge.tag(), via = ?via_tag, "mux via tag not found, fallback default");
-                ohm.get_default_handler()
-            },
-            None => ohm.get_default_handler(),
+        // bd 16uis：`via` 指向未注册的 tag 不得回落 default——default 若为
+        // freedom 则用户以为在走代理、实际明文直连（o91s4 同型事故）。
+        let underlying = match via_tag.as_deref() {
+            Some(t) => ohm.get_handler(t).ok_or_else(|| {
+                BuildError::Parse(format!(
+                    "outbound `{}` (mux): settings.via `{t}` is not a registered outbound",
+                    bridge.tag()
+                ))
+            })?,
+            None => ohm.get_default_handler().ok_or_else(|| {
+                BuildError::Parse(format!(
+                    "outbound `{}` (mux): no underlying outbound to carry mux sessions",
+                    bridge.tag()
+                ))
+            })?,
         };
-        match underlying {
-            Some(h) => {
-                bridge.set_underlying(h);
-                tracing::debug!(tag = %bridge.tag(), "mux underlying configured");
-            },
-            None => tracing::warn!(tag = %bridge.tag(), "mux outbound has no underlying handler"),
-        }
+        bridge.set_underlying(underlying);
+        tracing::debug!(tag = %bridge.tag(), "mux underlying configured");
     }
 
     Ok(())
@@ -342,7 +598,7 @@ fn parse_send_through(
 /// `dialer.go:228-235`（DialSystem 读 `ob.Gateway` 传 src）。代理链 dispatch
 /// 不经 dial_fn（DialBridge::dispatch_via_chain），天然等价 Go
 /// `SetOutboundGateway` 的 `!ProxySettings.HasTag()` 门控。
-fn wrap_dial_with_send_through(
+pub(crate) fn wrap_dial_with_send_through(
     dial: xray_app_dispatcher::default::DialFn,
     spec: xray_transport::system_dialer::SendThroughSpec,
 ) -> xray_app_dispatcher::default::DialFn {
@@ -367,15 +623,23 @@ fn wrap_dial_with_send_through(
 /// `target_strategy` 有效（非 AsIs）时先经 [`wrap_dial_with_target_strategy`]
 /// 包装 dial_fn（bd bqm）。
 #[allow(clippy::type_complexity)] // 返回类型即三组件装配形态
-fn wrap_bridge(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "装配期一次性参数搬运：tag/dial/proxy_chain/target_strategy/dns/send_through/level/policy 各自来自不同配置面，聚成 struct 只是把参数搬到字段，不减少耦合"
+)]
+pub(crate) fn wrap_bridge(
     tag: String,
     dial_fn: xray_app_dispatcher::default::DialFn,
     proxy_chain_tag: &Option<String>,
     target_strategy: Option<DomainStrategy>,
     dns: Option<&Arc<xray_app_dns::DnsService>>,
     send_through: Option<&xray_transport::system_dialer::SendThroughSpec>,
-    // sm80③/czwu：session policy（Go freedom.go:393）。非 freedom 出站固定
-    // level 0（出站无 per-outbound userLevel，仅 freedom settings 有）。
+    // 出站腿的 user level：Go vless/vmess outbound 用 `request.User.Level` 查档
+    // （vless/outbound.go:291、vmess/outbound.go:136），其余协议无该面 → 0。
+    level: u32,
+    // sm80③/czwu：session policy（Go freedom.go:393）。freedom 走
+    // settings.userLevel（`build_freedom_outbound` 自算），此处是 vless/vmess
+    // 之外的固定档位（0）。
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
 ) -> std::result::Result<
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
@@ -392,7 +656,8 @@ fn wrap_bridge(
     };
     let bridge = Arc::new(DialBridge::new(tag, dial_fn));
     if let Some(pm) = policy_manager {
-        bridge.with_policy(xray_features::policy::PolicyManager::policy_for_level(pm, 0).timeout);
+        bridge
+            .with_policy(xray_features::policy::PolicyManager::policy_for_level(pm, level).timeout);
     }
     let handler = Arc::clone(&bridge) as Arc<dyn DispatchHandler>;
     let bridge_ref = if proxy_chain_tag.is_some() { Some(bridge) } else { None };
@@ -409,14 +674,46 @@ fn wrap_bridge(
 pub fn build_single_outbound(
     ob: &BuiltOutbound,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
+    build_single_outbound_with_dns(ob, None, None, None)
+}
+
+/// [`build_single_outbound`] 的实例 DNS 客户端 + loopback sink 版本（GH #712 / #534）。
+///
+/// 动态 AddOutbound 路径装配层已知所属 Instance 时传入：DNS 客户端使 handler（含
+/// mux 底层）解析到本实例；loopback sink 使动态 loopback 出站能真正回注重分发。
+/// 无 sink 的 loopback 在此显式拒绝——不得注册「黑洞式」可用出站（GH #534）。
+pub(crate) fn build_single_outbound_with_dns(
+    ob: &BuiltOutbound,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+    loopback_sink: Option<&Arc<dyn LoopbackSink>>,
+    outbound_iface_policy: Option<&xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
+    build_single_outbound_scoped(ob, system_dns_client, loopback_sink, outbound_iface_policy)
+}
+
+fn build_single_outbound_scoped(
+    ob: &BuiltOutbound,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+    loopback_sink: Option<&Arc<dyn LoopbackSink>>,
+    outbound_iface_policy: Option<&xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
+    if ob.entry.kind == "loopback" && loopback_sink.is_none() {
+        return Err(BuildError::Unsupported(
+            "loopback outbound requires the instance dispatcher loopback sink; \
+             this construction path has none"
+                .to_string(),
+        ));
+    }
     let mut mux_bridges = Vec::new();
-    let (handler, _, _) = try_build_handler(
+    let (handler, _, _) = try_build_handler_scoped(
         ob,
-        None,
+        loopback_sink.cloned(),
         &mut mux_bridges,
         None,
         &std::collections::HashMap::new(),
         None, // sm80③：API 单构建路径无 policy manager，SessionDefault 兜底
+        system_dns_client,
+        outbound_iface_policy,
     )?;
     Ok(handler)
 }
@@ -424,43 +721,15 @@ pub fn build_single_outbound(
 #[allow(private_interfaces)] // 存量清零批次
 /// proto `OutboundHandlerConfig`（gRPC AddOutbound）→ `BuiltOutbound`。
 ///
-/// TypedMessage 约定（与 CLI `api_exec::build_typed_message` 一致）：
-/// - `proxy_settings.type`：`xray.proxy.{protocol}.Config`，value = 协议 settings JSON
-/// - `sender_settings.type`：`xray.app.proxyman.outbound`，value = sender JSON （`streamSettings`
-///   字段提升为 `BuiltOutbound.stream_settings_json`）
+/// 解码协议与类型校验由共享解码器（`proto_config::built_outbound_from_proto`）
+/// 统一承担（GH #396 / bd inv04）：标准 `xray.*` TypedMessage 按 protobuf wire
+/// 严格解码（`SenderConfig` / 选中 proxy Config 类型名必须精确匹配）；仅
+/// `xray.rust.json.` 显式前缀走 Rust CLI 旧 JSON 便利方言。
 pub fn built_outbound_from_proto(
     cfg: &OutboundHandlerConfigProto,
 ) -> std::result::Result<BuiltOutbound, BuildError> {
-    let type_url = cfg.proxy_settings.as_ref().map(|m| m.r#type.as_str()).unwrap_or_default();
-    // 协议名：`xray.proxy.freedom.Config` → `freedom`。
-    let protocol = type_url
-        .strip_prefix("xray.proxy.")
-        .and_then(|s| s.strip_suffix(".Config"))
-        .ok_or_else(|| BuildError::Unsupported(type_url.to_string()))?;
-    let proxy_json: serde_json::Value = serde_json::from_slice(
-        &cfg.proxy_settings.as_ref().map(|m| m.value.clone()).unwrap_or_default(),
-    )
-    .map_err(|e| BuildError::Parse(e.to_string()))?;
-    let mut stream_settings_json = None;
-    if let Some(sender) = &cfg.sender_settings {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&sender.value) {
-            stream_settings_json = v.get("streamSettings").cloned();
-        }
-    }
-    Ok(BuiltOutbound {
-        entry: xray_conf::BuiltEntry {
-            kind: protocol.to_string(),
-            data: serde_json::to_vec(&proxy_json).map_err(|e| BuildError::Parse(e.to_string()))?,
-        },
-        tag: cfg.tag.clone(),
-        send_through: None,
-        stream_settings_json,
-        proxy_settings_json: None,
-        mux_json: None,
-        // proto sender_settings 的 targetStrategy（i32 枚举）→ 字符串的逆向
-        // 映射未实现（gRPC AddOutbound 携带该字段的场景待补，bd bqm 差异项）
-        target_strategy: None,
-    })
+    crate::proto_config::built_outbound_from_proto(cfg)
+        .map_err(|e| BuildError::Parse(e.to_string()))
 }
 
 /// commander HandlerService 的生产 outbound 运行时（bd ze3/bg7）。
@@ -470,68 +739,199 @@ pub fn built_outbound_from_proto(
 /// `app/proxyman/command/handlers.go` 的 `addOutbound`（CreateObject + ohm.AddHandler）。
 pub struct ApiOutboundRuntime {
     ohm: Arc<SimpleOhm>,
+    /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 所属实例的出站网卡策略（GH #713）。
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+    /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
+    loopback_sink: Option<Arc<dyn LoopbackSink>>,
 }
 
 impl ApiOutboundRuntime {
     #[must_use]
     pub fn new(ohm: Arc<SimpleOhm>) -> Self {
-        Self { ohm }
+        Self { ohm, system_dns_client: None, outbound_iface_policy: None, loopback_sink: None }
+    }
+
+    /// 绑定所属实例的出站网卡策略（GH #713）。
+    #[must_use]
+    pub fn with_outbound_iface_policy(
+        mut self,
+        policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+    ) -> Self {
+        self.outbound_iface_policy = policy;
+        self
+    }
+
+    /// 绑定所属实例的 system dialer DNS 客户端（GH #712）。
+    #[must_use]
+    pub fn with_system_dns_client(
+        mut self,
+        client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    ) -> Self {
+        self.system_dns_client = client;
+        self
+    }
+
+    /// 绑定所属实例 dispatcher 的 loopback 回注 sink（GH #534）。
+    ///
+    /// 未绑定 ⇒ 动态 AddOutbound 的 loopback 在构建期显式 `Unsupported` 拒绝，
+    /// 不注册一个无法回注的黑洞 handler。
+    #[must_use]
+    pub fn with_loopback_sink(mut self, sink: Arc<dyn LoopbackSink>) -> Self {
+        self.loopback_sink = Some(sink);
+        self
     }
 }
 
 impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
     fn add_outbound(&self, cfg: &OutboundHandlerConfigProto) -> std::result::Result<(), String> {
-        let ob = built_outbound_from_proto(cfg).map_err(|e| format!("{e:?}"))?;
+        let ob = built_outbound_from_proto(cfg).map_err(|e| e.to_string())?;
+        // Go `app/proxyman/command/handlers.go` AddHandler：tag 已存在即
+        // "existing tag found"（快路径，先于构建）。
         if self.ohm.get_handler(&cfg.tag).is_some() {
             return Err(format!("existing tag found: {}", cfg.tag));
         }
-        let handler = build_single_outbound(&ob).map_err(|e| format!("{e:?}"))?;
-        self.ohm.add(&cfg.tag, handler);
-        Ok(())
+        let handler = build_single_outbound_scoped(
+            &ob,
+            self.system_dns_client.as_ref(),
+            self.loopback_sink.as_ref(),
+            self.outbound_iface_policy.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        // bd 9c8k6 ③：**权威**判定在 `add_if_absent` 内（查重 + 插入同一临界区）。
+        // 旧实现此处直接 `ohm.add`（upsert 覆盖）：并发同 tag 两个请求都能通过上面的
+        // 快路径查重，后者静默覆盖前者的 handler ⇒ 输家拿到"成功"但 handler 被换掉。
+        self.ohm.add_if_absent(&cfg.tag, handler)
     }
 
     fn remove_outbound(&self, tag: &str) -> std::result::Result<(), String> {
-        if self.ohm.remove(tag) { Ok(()) } else { Err(format!("tag not found: {tag}")) }
+        // Go `outbound.Manager.RemoveHandler`（proxyman/outbound/outbound.go:130-145）：
+        // 空 tag 才报错（`common.ErrNoClue`），非空 tag 直接 `delete` ⇒ 不存在也返
+        // nil（幂等，GH #385）。
+        if tag.is_empty() {
+            return Err("not enough information for making a decision".to_string());
+        }
+        self.ohm.remove(tag);
+        Ok(())
     }
 
     fn list_outbound_tags(&self) -> Vec<String> {
-        self.ohm.list_tags()
+        // Go `ListHandlers` 口径：untagged + tagged 全列（GH #381）。
+        self.ohm.list_handler_tags()
     }
 }
 
-/// 从 `proxy_settings_json` 提取代理链 tag。
-///
-/// 对应 Go `senderSettings.ProxySettings.Tag`。
-/// JSON 格式：`{"tag": "proxy-out", "transportLayerProxy": true/false}`
-fn parse_proxy_chain_tag(proxy_settings_json: Option<&serde_json::Value>) -> Option<String> {
-    let json = proxy_settings_json?;
-    json.get("tag").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from)
-}
-
-/// 从 `BuiltOutbound.mux_json` 解析 per-tag UDP443（QUIC over XUDP）策略。
+/// 从 `BuiltOutbound.mux_json` 解析该出站自身的 UDP/443（QUIC over XUDP）策略。
 ///
 /// 对应 Go `NewHandler` 中 `senderSettings.MultiplexSettings` → `Handler.udp443`
 /// 的构建链（`app/proxyman/outbound/handler.go:122-168`）：仅 mux enabled 的
-/// 出站生成条目，供 `DefaultDispatcher::dispatch_link` 在 UDP/443 分发前检查。
-pub(crate) fn parse_udp443_policies(
-    outbounds: &[BuiltOutbound],
-) -> std::collections::HashMap<String, xray_app_dispatcher::default::Udp443Policy> {
-    let mut map = std::collections::HashMap::new();
-    for ob in outbounds {
-        let Some(mux_json) = ob.mux_json.as_ref() else { continue };
-        let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) else {
+/// 出站有 Some。策略归属 handler 本体（GH #386：初始装配与动态 Add 同一构造
+/// 路径；dispatch 按取到的 handler 裁决，无跨注册表错配）。
+pub(crate) fn outbound_udp443_policy(
+    ob: &BuiltOutbound,
+) -> Option<xray_app_dispatcher::default::Udp443Policy> {
+    let mux_json = ob.mux_json.as_ref()?;
+    let cfg = match serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) {
+        Ok(cfg) => cfg,
+        Err(_) => {
             tracing::warn!(tag = %ob.tag, "invalid mux config, ignoring udp443 policy");
-            continue;
-        };
-        if let Some(policy) = xray_app_dispatcher::default::Udp443Policy::from_mux(
-            cfg.enabled,
-            &cfg.xudp_proxy_udp_443,
-        ) {
-            map.insert(ob.tag.clone(), policy);
+            return None;
+        },
+    };
+    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
+}
+/// 本实例 system DNS 作用域的 outbound handler 包装（GH #712）。
+///
+/// 协议层拨号经兼容入口 `dial_system` / `lookup_for_ip` 读取环境态；本包装在
+/// 本实例 handler 的 dispatch future 上 `scope` 本实例 DNS 客户端（作用域内
+/// Some/None 权威），多实例交错拨号各命中自己的解析器。外层已 scope 时沿用
+/// 外层值（双包幂等，不覆盖实例作用域）。
+struct SystemDnsScopeHandler {
+    inner: Arc<dyn DispatchHandler>,
+    dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+}
+
+impl SystemDnsScopeHandler {
+    fn effective_iface_policy(
+        &self,
+    ) -> Option<xray_transport::system_dialer::OutboundInterfacePolicy> {
+        match xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone) {
+            Ok(scoped) => scoped,
+            Err(_) => self.outbound_iface_policy.clone(),
         }
     }
-    map
+
+    fn scope_dial(&self, fut: PinFuture<()>) -> PinFuture<()> {
+        let client = self.effective_client();
+        let policy = self.effective_iface_policy();
+        Box::pin(xray_transport::system_dialer::TUN_OUTBOUND_IFACE.scope(policy, async move {
+            xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(client, fut).await
+        }))
+    }
+
+    fn effective_client(&self) -> Option<Arc<dyn xray_features::dns::DnsClient>> {
+        match xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone) {
+            Ok(scoped) => scoped,
+            Err(_) => self.dns_client.clone(),
+        }
+    }
 }
+
+impl std::fmt::Debug for SystemDnsScopeHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemDnsScopeHandler")
+            .field("inner", &self.inner)
+            .field("has_dns_client", &self.dns_client.is_some())
+            .field("has_outbound_iface_policy", &self.outbound_iface_policy.is_some())
+            .finish()
+    }
+}
+
+impl DispatchHandler for SystemDnsScopeHandler {
+    fn tag(&self) -> &str {
+        self.inner.tag()
+    }
+
+    fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
+        let inner = Arc::clone(&self.inner);
+        let dest = dest.clone();
+        self.scope_dial(Box::pin(async move { inner.dispatch(&dest, link).await }))
+    }
+
+    fn dispatch_with_access(
+        &self,
+        dest: &Destination,
+        link: Link,
+        access: xray_app_dispatcher::AccessContext,
+    ) -> PinFuture<()> {
+        let inner = Arc::clone(&self.inner);
+        let dest = dest.clone();
+        self.scope_dial(Box::pin(
+            async move { inner.dispatch_with_access(&dest, link, access).await },
+        ))
+    }
+}
+
+/// 给 outbound handler 包上本实例 system DNS + 出站网卡作用域（GH #712/#713）。
+pub(crate) fn scope_handler_dial(
+    handler: Arc<dyn DispatchHandler>,
+    dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> Arc<dyn DispatchHandler> {
+    Arc::new(SystemDnsScopeHandler { inner: handler, dns_client, outbound_iface_policy })
+}
+
+/// 给 outbound handler 包上本实例 system DNS 作用域（GH #712；无网卡策略）。
+#[cfg(test)]
+pub(crate) fn scope_handler_system_dns(
+    handler: Arc<dyn DispatchHandler>,
+    dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+) -> Arc<dyn DispatchHandler> {
+    scope_handler_dial(handler, dns_client, None)
+}
+
 /// 出站级 mux.enabled 包装（w1l8，Go `senderSettings.MultiplexSettings`，
 /// `app/proxyman/outbound/handler.go:123-145`）：任意协议出站带
 /// `"mux": {"enabled": true}` 时 dispatch 包一层 [`MuxBridge`]——concurrency
@@ -539,6 +939,7 @@ pub(crate) fn parse_udp443_policies(
 /// worker carrier 经该出站协议拨向 v1.mux.cool:9527，多连接复用同一 carrier。
 /// protocol=="mux" 出站本身已是 MuxBridge，不叠包。UDP443 策略仍由 dispatcher
 /// 按 tag 检查、UDP GlobalID 走 [`MuxBridge::dispatch_with_access`]，均不受影响。
+#[cfg(test)]
 #[allow(clippy::type_complexity)] // 返回三组件装配形态
 fn try_build_handler(
     ob: &BuiltOutbound,
@@ -547,6 +948,34 @@ fn try_build_handler(
     dns: Option<&Arc<xray_app_dns::DnsService>>,
     inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+) -> std::result::Result<
+    (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
+    BuildError,
+> {
+    try_build_handler_scoped(
+        ob,
+        loopback_sink,
+        mux_bridges,
+        dns,
+        inbound_default_rules,
+        policy_manager,
+        system_dns_client,
+        None,
+    )
+}
+
+#[allow(clippy::type_complexity)] // 返回三组件装配形态
+#[allow(clippy::too_many_arguments)]
+fn try_build_handler_scoped(
+    ob: &BuiltOutbound,
+    loopback_sink: Option<Arc<dyn LoopbackSink>>,
+    mux_bridges: &mut Vec<(Arc<MuxBridge>, Option<String>)>,
+    dns: Option<&Arc<xray_app_dns::DnsService>>,
+    inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
+    policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<&xray_transport::system_dialer::OutboundInterfacePolicy>,
 ) -> std::result::Result<
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
     BuildError,
@@ -556,12 +985,19 @@ fn try_build_handler(
         loopback_sink,
         mux_bridges,
         dns,
+        system_dns_client,
         inbound_default_rules,
         policy_manager,
     )?;
+    // GH #712：协议 handler 先入实例 DNS 作用域再交给 MuxBridge 当底层——
+    // mux worker 在独立 spawned 任务里拨 carrier 时仍持本实例解析器。
+    let handler: Arc<dyn DispatchHandler> =
+        scope_handler_dial(handler, system_dns_client.cloned(), outbound_iface_policy.cloned());
     if ob.entry.kind != "mux" {
         if let Some(concurrency) = outbound_mux_concurrency(ob) {
+            let policy = outbound_udp443_policy(ob);
             let (mut mux_bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
+            mux_bridge = mux_bridge.with_udp443_policy(policy);
             if outbound_mux_udp443_skip(ob) {
                 mux_bridge = mux_bridge.with_udp443_skip();
             }
@@ -582,10 +1018,15 @@ fn try_build_handler(
     Ok((handler, bridge_ref, proxy_chain_tag))
 }
 
-/// 出站级 mux 并发数（Go `NewHandler` :124-130 门控）：mux_json 缺失/解析失败/
-/// enabled=false/concurrency<0 → `None`（不包装）；concurrency==0 → 8。
-/// ponytail: Go 的 MaxConnection=128 与 xudp 独立 ClientManager 未拆——单
-/// MuxBridge 管理器 + XUDP GlobalID 路径已覆盖语义，>128 worker 场景再补。
+/// 出站级 mux 并发数（Go `NewHandler` :124-133 门控）：mux_json 缺失/解析失败/
+/// enabled=false/concurrency<0 → `None`（不包装）；concurrency==0 → 8，其余按配置值。
+///
+/// **刻意偏离 Go**：Go 把 `0 <= n <= 128` 一律改写成 128，本仓保留旧缺省。
+/// 依据 bd 1sl22（CLOSED wontfix-policy，用户裁决 2026-11-10）：Rust-vs-Rust
+/// 24 并发会话实测 358→190 MB/s（-47%，超 A/B 门 9 倍）。恢复该归一化前必须先
+/// 提升单 carrier 吞吐（bd 01rbo），不得以「对齐上游」为由引入回退。
+/// ponytail: MaxConnection 恒 Go 硬编码 1024（见 `mux_client_strategy`），不读
+/// 配置——需要按配置调池深时再拆。
 fn outbound_mux_concurrency(ob: &BuiltOutbound) -> Option<u32> {
     let cfg = serde_json::from_value::<xray_conf::MuxConfig>(ob.mux_json.clone()?).ok()?;
     if !cfg.enabled || cfg.concurrency < 0 {
@@ -628,14 +1069,7 @@ fn outbound_xudp_mode(ob: &BuiltOutbound) -> XudpMode {
 /// Dispatch :226-228 `case "skip": goto out`）：仅 `xudpProxyUDP443: "skip"`
 /// 时 UDP/443 绕过 mux 直发底层出站。Reject 由 dispatcher 按 tag 处理。
 fn outbound_mux_udp443_skip(ob: &BuiltOutbound) -> bool {
-    let Some(v) = ob.mux_json.as_ref() else {
-        return false;
-    };
-    let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(v.clone()) else {
-        return false;
-    };
-    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
-        == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
+    outbound_udp443_policy(ob) == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
 }
 
 /// 按协议构建单个 outbound 的 DispatchHandler（DialBridge）。
@@ -644,11 +1078,13 @@ fn outbound_mux_udp443_skip(ob: &BuiltOutbound) -> bool {
 /// - `handler`: 注册到 Ohm 的 DispatchHandler
 /// - `dial_bridge_ref`: 如果是 DialBridge 类型，保留 Arc 引用以便 Phase 2 设置代理链
 #[allow(clippy::type_complexity)] // 返回三组件装配形态
-fn build_protocol_handler(
+pub(crate) fn build_protocol_handler(
     ob: &BuiltOutbound,
     loopback_sink: Option<Arc<dyn LoopbackSink>>,
     mux_bridges: &mut Vec<(Arc<MuxBridge>, Option<String>)>,
     dns: Option<&Arc<xray_app_dns::DnsService>>,
+    // GH #277：无 dns app 时 DNS 出站 Hijack 走默认 localdns 客户端。
+    dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
     // 入站 tag → 默认 final rule 类型（freedom 默认规则按入站协议名推导，
     // Go getDefaultFinalRule；API 单构建路径传空表 = 无默认规则）
     inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
@@ -659,488 +1095,53 @@ fn build_protocol_handler(
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
     BuildError,
 > {
-    let proxy_chain_tag = parse_proxy_chain_tag(ob.proxy_settings_json.as_ref());
+    // bd jwg8y：`outbound.proxySettings`（应用层代理链）在 Go 26.10.17 已移除
+    // （infra/conf/xray.go:322-324 `PrintRemovedFeatureError` → 拒启）。
+    // `transportLayer: true` 形态在 xray-conf 装配期已折算成
+    // `sockopt.dialerProxy` 并清空本键，能走到这里 = 用户仍在使用已删功能。
+    // Rust 继续消费即"复活已删功能"：同份配置一跑一拒，且链式语义与
+    // dialerProxy 并存会出现两套代理链账本。
+    if ob.proxy_settings_json.is_some() {
+        return Err(BuildError::Parse(
+            "outbound \"proxySettings\" has been removed; use \"streamSettings.sockopt.dialerProxy\""
+                .to_string(),
+        ));
+    }
+    // 应用层代理链 tag 恒 None：`proxySettings` 已被上面的门拒启（bd jwg8y），
+    // 唯一幸存的链形态是 `sockopt.dialerProxy`（transport 层，走实例 DialerProxy 钩子）。
+    let proxy_chain_tag: Option<String> = None;
     // targetStrategy（bd bqm）：字符串 → 枚举；AsIs（无策略）不包装
     // （Go handler.go:184 `HasStrategy()` 门控）
     let target_strategy =
         ob.target_strategy.as_deref().and_then(parse_target_strategy).filter(|s| s.has_strategy());
     // sendThrough（bd 7zc）：outbound 顶层字段 → 源地址规格（Go xray.go:287-301）
     let send_through = parse_send_through(&ob.send_through)?;
-    // sockopt 数值/类型启动期硬错（Go 解码期语义）。
-    xray_transport::dialer::StreamSettings::validate_sockopt_json(ob.stream_settings_json.as_ref())
-        .map_err(|e| BuildError::Parse(e.to_string()))?;
-    match ob.entry.kind.as_str() {
-        "freedom" => {
-            let config = parse_freedom_config(&ob.entry.data)
-                .map_err(|e| BuildError::Parse(e.to_string()))?;
-            let noises = config.noises.clone();
-            let destination_override = config.destination_override.clone();
-            let domain_strategy = config.domain_strategy;
-            // czwu③：freedom settings.userLevel → 出站腿 policy 档位
-            // （Go freedom.go:222-225 policyManager.ForLevel(config.UserLevel)）
-            let bridge_policy = policy_manager.map(|pm| {
-                xray_features::policy::PolicyManager::policy_for_level(pm, config.user_level)
-                    .timeout
-            });
-            // #6742（Go freedom.go:193-198 Init 早退 + :263-265 defaultRule=nil）：
-            // dialerProxy（sockopt.dialerProxy，含 transportLayer 注入）或 proxy_chain
-            // （proxySettings.tag）时 freedom 非最终出站——finalRules 不构建（配了则
-            // warn），入站默认规则不注入（TCP/UDP 的 defaultRule 恒 None）。
-            let stream_dialer_proxy = ob
-                .stream_settings_json
-                .as_ref()
-                .and_then(|v| v.get("sockopt"))
-                .and_then(|v| v.get("dialerProxy"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let uses_dialer_proxy = proxy_chain_tag.is_some() || !stream_dialer_proxy.is_empty();
-            // finalRules 预构建（Go Handler.Init :199-207；构建失败的项跳过）
-            let final_rules: Vec<xray_proxy_freedom::FinalRule> = if uses_dialer_proxy {
-                if !config.final_rules.is_empty() {
-                    tracing::warn!(
-                        tag = %ob.tag,
-                        "The \"finalRules\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
-                    );
-                }
-                Vec::new()
-            } else {
-                // Go freedom.go:208-214 Init：规则构建失败硬错拒启（此前 .ok() 静默丢弃）。
-                let mut rules = Vec::with_capacity(config.final_rules.len());
-                for rc in &config.final_rules {
-                    rules.push(xray_proxy_freedom::FinalRule::build(rc).map_err(|e| {
-                        BuildError::Parse(format!("freedom: failed to build final rule: {e}"))
-                    })?);
-                }
-                rules
-            };
-            // sockopt.dialerProxy 下沉拨号层（Go freedom.go:58 + dialer.go:270-279 redirect）
-            let dial_fn =
-                xray_proxy_freedom::make_freedom_dial_fn_with_sockopt(config, stream_dialer_proxy);
-            let dial_fn = match target_strategy {
-                Some(s) => wrap_dial_with_target_strategy(dial_fn, s, dns.cloned()),
-                None => dial_fn,
-            };
-            // sendThrough：TCP 分支经 dial_fn 包装（每次拨号设 DIAL_SRC scope）
-            let dial_fn = match &send_through {
-                Some(spec) => wrap_dial_with_send_through(dial_fn, spec.clone()),
-                None => dial_fn,
-            };
-            // TCP 走 DialBridge（fragment/override/proxyProtocol 经 DialFn 消费），UDP 走
-            // FreedomDispatchBridge（noises + override + finalRules + 入站默认规则）
-            let tcp_bridge = Arc::new(DialBridge::new(ob.tag.clone(), dial_fn));
-            if let Some(p) = bridge_policy {
-                tcp_bridge.with_policy(p.clone());
-            }
-            // txno-splice：freedom 是 Go `ob.CanSpliceCopy = 1`（freedom.go:260）
-            // 的唯一置 1 点——DialBridge 桥接判定处据此放行 splice 快路径准入。
-            tcp_bridge.set_splice_outbound(true);
-            let mut bridge =
-                xray_proxy_freedom::FreedomDispatchBridge::from_bridge(Arc::clone(&tcp_bridge))
-                    .with_noises(noises)
-                    .with_destination_override(destination_override)
-                    .with_final_rules(final_rules)
-                    .with_domain_strategy(domain_strategy);
-            if !uses_dialer_proxy {
-                bridge = bridge.with_inbound_default_rules(inbound_default_rules.clone());
-            }
-            if let Some(spec) = &send_through {
-                bridge = bridge.with_send_through(spec.clone());
-            }
-            let handler = Arc::new(bridge) as Arc<dyn DispatchHandler>;
-            let bridge_ref = if proxy_chain_tag.is_some() { Some(tcp_bridge) } else { None };
-            Ok((handler, bridge_ref, proxy_chain_tag))
-        },
-        "vless" => {
-            let config = parse_vless_config(&ob.entry.data)?;
-            let config =
-                config.with_stream_settings(parse_stream_settings(&ob.stream_settings_json));
-            let dial_fn = xray_proxy_vless::make_vless_dial_fn(Arc::new(config));
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "trojan" => {
-            let config = parse_trojan_config(&ob.entry.data)?;
-            let config =
-                config.with_stream_settings(parse_stream_settings(&ob.stream_settings_json));
-            let dial_fn = xray_proxy_trojan::make_trojan_dial_fn(Arc::new(config));
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "blackhole" => {
-            let response = parse_blackhole_response(&ob.entry.data)?;
-            let handler = Arc::new(xray_proxy_blackhole::BlackholeHandler::with_response(
-                ob.tag.clone(),
-                response,
-            )) as Arc<dyn DispatchHandler>;
-            Ok((handler, None, None))
-        },
-        "socks" => {
-            let (server_addr, auth) = parse_socks_outbound_config(&ob.entry.data)?;
-            let udp_cfg = match auth {
-                Some((u, p)) => {
-                    xray_proxy_socks::ClientConfig::new_with_auth(server_addr.clone(), u, p)
-                },
-                None => xray_proxy_socks::ClientConfig::new_noauth(server_addr.clone()),
-            };
-            let client = Arc::new(xray_proxy_socks::SocksClient::new(udp_cfg.clone()));
-            let dial_fn = xray_proxy_socks::make_socks_dial_fn(client);
-            // TCP 走 DialBridge（targetStrategy/sendThrough 经 dial_fn 包装）；
-            // UDP 票 ft58 S2：SocksUdpClient ASSOCIATE 会话 + udp::relay 泵，
-            // 此前 UDP 目的地被 DialBridge 当 TCP 载荷静默降级。
-            let dial_fn = match target_strategy {
-                Some(st) => wrap_dial_with_target_strategy(dial_fn, st, dns.cloned()),
-                None => dial_fn,
-            };
-            let dial_fn = match send_through {
-                Some(spec) => wrap_dial_with_send_through(dial_fn, spec.clone()),
-                None => dial_fn,
-            };
-            let tcp_bridge = Arc::new(DialBridge::new(ob.tag.clone(), dial_fn));
-            if let Some(pm) = policy_manager {
-                tcp_bridge.with_policy(
-                    xray_features::policy::PolicyManager::policy_for_level(pm, 0).timeout,
-                );
-            }
-            let dispatch =
-                SocksUdpDispatch { tag: ob.tag.clone(), tcp: Arc::clone(&tcp_bridge), udp_cfg };
-            let handler = Arc::new(dispatch) as Arc<dyn DispatchHandler>;
-            let bridge_ref = if proxy_chain_tag.is_some() { Some(tcp_bridge) } else { None };
-            Ok((handler, bridge_ref, proxy_chain_tag))
-        },
-        "mux" => {
-            let (concurrency, via_tag) = parse_mux_config(&ob.entry.data)?;
-            let (bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
-            let bridge = Arc::new(bridge);
-            mux_bridges.push((Arc::clone(&bridge), via_tag));
-            let handler = bridge as Arc<dyn DispatchHandler>;
-            Ok((handler, None, None))
-        },
-        "vmess" => {
-            let config = xray_proxy_vmess::parse_vmess_config(&ob.entry.data)?;
-            let config =
-                config.with_stream_settings(parse_stream_settings(&ob.stream_settings_json));
-            let dial_fn = xray_proxy_vmess::make_vmess_dial_fn(Arc::new(config));
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "shadowsocks" => {
-            let config = xray_proxy_ss::parse_ss_config(&ob.entry.data)?;
-            let config =
-                config.with_stream_settings(parse_stream_settings(&ob.stream_settings_json));
-            let dial_fn = xray_proxy_ss::make_ss_dial_fn(Arc::new(config));
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "hysteria" => {
-            let (server_addr, auth, server_name) = parse_hysteria_config(&ob.entry.data)?;
-            let stream_settings =
-                xray_transport::dialer::StreamSettings::from_json(ob.stream_settings_json.as_ref());
-            // tlsSettings.serverName 覆盖 settings 推导（Go tls.Config ServerName 优先级）。
-            let server_name = stream_settings
-                .security_json
-                .as_ref()
-                .and_then(|v| v.get("serverName"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| server_name, str::to_string);
-            let config = HysteriaConfig::new(&server_addr, &auth).with_server_name(&server_name);
-            let tls_config = build_hysteria_tls_config(
-                &stream_settings.security,
-                stream_settings.security_json.as_ref(),
-            )
-            .map_err(|e| format!("hysteria streamSettings: {e}"))?;
-            let obfs = xray_transport_hysteria::salamander_socket::parse_udp_obfs(
-                stream_settings.finalmask_json.as_ref(),
-            )
-            .map_err(|e| format!("hysteria finalmask: {e}"))?;
-            // streamSettings.finalmask.quicParams → HysteriaConfig（brutal/CC/windows/keepAlive）
-            let quic_params = xray_transport_hysteria::quic_params::parse_quic_params(
-                stream_settings.finalmask_json.as_ref(),
-            )
-            .map_err(|e| format!("hysteria quicParams: {e}"))?
-            .unwrap_or_else(xray_transport_hysteria::quic_params::default_hysteria_quic_params);
-            let config = config.with_quic_params(quic_params);
-            let transport =
-                xray_transport_hysteria::hysteria_transport::QuinnHysteriaTransport::new(
-                    tls_config,
-                    "0.0.0.0:0".parse().map_err(|e| format!("bind addr: {e}"))?,
-                )
-                .map_err(|e| format!("hysteria transport: {e}"))?
-                // QUIC 端点缓冲：streamSettings.sockopt（缺省 = 8MB 下限语义）。
-                .with_sockopt(stream_settings.socket_options())
-                .with_obfs(obfs);
-            let dial_fn = xray_proxy_hysteria::make_hysteria_dial_fn(config, Arc::new(transport));
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "anytls" => {
-            let config = parse_anytls_config(&ob.entry.data)?;
-            // streamSettings.sockopt → dial_system（mark/dialerProxy/happyEyeballs/
-            // domainStrategy，bd n65u）；network/security 段由 anytls 协议自持
-            // TLS，不消费。
-            let sockopt =
-                xray_transport::dialer::StreamSettings::from_json(ob.stream_settings_json.as_ref())
-                    .socket_options();
-            let client =
-                Arc::new(xray_proxy_anytls::AnytlsClient::new(config.with_sockopt(sockopt)));
-            let dial_fn = xray_proxy_anytls::make_anytls_dial_fn(client);
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "tuic" => {
-            let s = parse_tuic_config(&ob.entry.data)?;
-            // streamSettings.tlsSettings.pinnedPeerCertSha256 → 证书钉扎验证器
-            // （tuic 自持 QUIC TLS，不经 transport 层 xray-tls 客户端装配，需在
-            // 此接线；interop #36：自签服务端以 pin 验证替代 webpki 链验证）。
-            let pinned_verifier = if s.insecure {
-                None
-            } else {
-                let tls_json =
-                    ob.stream_settings_json.as_ref().and_then(|ss| ss.get("tlsSettings"));
-                // 非 string（数组等手误）置 true，让 build_server_cert_verifier →
-                // parse_pinned_hashes 报类型错拒启，而非静默丢 pin（bd zl5t）。
-                let has_pins = tls_json
-                    .and_then(|j| j.get("pinnedPeerCertSha256"))
-                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()));
-                if has_pins {
-                    xray_tls::client_config::build_server_cert_verifier(tls_json)
-                        .map_err(|e| format!("tuic pinned verifier: {e}"))?
-                } else {
-                    None
-                }
-            };
-            let rustls_config = build_tuic_rustls_config(
-                &s.alpn,
-                s.reduce_rtt,
-                s.insecure,
-                s.certificate.as_deref(),
-                pinned_verifier,
-            )?;
-            let options = xray_proxy_tuic::TuicConnectOptions {
-                congestion_control: s.congestion_control,
-                heartbeat: s.heartbeat,
-                udp_relay_mode: s.udp_relay_mode,
-                brutal_up_bps: s.brutal_up_bps,
-                // QUIC 端点缓冲：streamSettings.sockopt（缺省 = 8MB 下限语义）。
-                sockopt: xray_transport::dialer::StreamSettings::from_json(
-                    ob.stream_settings_json.as_ref(),
-                )
-                .socket_options(),
-            };
-            let dial_fn = xray_proxy_tuic::make_tuic_dial_fn_lazy(
-                s.server_addr.clone(),
-                s.server_name.clone(),
-                s.uuid,
-                s.password.clone(),
-                Arc::clone(&rustls_config),
-                options.clone(),
-            );
-            // TCP 走 DialBridge（targetStrategy/sendThrough 经 dial_fn 包装）；
-            // UDP 票 z9gp：XUDP 帧 ↔ TuicUdpAssoc（quic uni-stream / native datagram
-            // 按 udp_relay_mode），对齐 freedom/hysteria 出站 UDP 形态。
-            let dial_fn = match target_strategy {
-                Some(st) => wrap_dial_with_target_strategy(dial_fn, st, dns.cloned()),
-                None => dial_fn,
-            };
-            let dial_fn = match send_through {
-                Some(spec) => wrap_dial_with_send_through(dial_fn, spec.clone()),
-                None => dial_fn,
-            };
-            let tcp_bridge = Arc::new(DialBridge::new(ob.tag.clone(), dial_fn));
-            if let Some(pm) = policy_manager {
-                tcp_bridge.with_policy(
-                    xray_features::policy::PolicyManager::policy_for_level(pm, 0).timeout,
-                );
-            }
-            let udp_params = Arc::new(TuicUdpParams {
-                server_addr: s.server_addr,
-                server_name: s.server_name,
-                uuid: s.uuid,
-                password: s.password,
-                rustls_config,
-                options,
-            });
-            let dispatch = TuicUdpDispatch {
-                tag: ob.tag.clone(),
-                tcp: Arc::clone(&tcp_bridge),
-                params: udp_params,
-            };
-            let handler = Arc::new(dispatch) as Arc<dyn DispatchHandler>;
-            let bridge_ref = if proxy_chain_tag.is_some() { Some(tcp_bridge) } else { None };
-            Ok((handler, bridge_ref, proxy_chain_tag))
-        },
-        "wireguard" => {
-            let config = parse_wireguard_config(&ob.entry.data)?;
-            // Go handler.go:242 把 Handler 自身作为 internet.Dialer 传给
-            // proxy.Process；handler.go:274-302——ProxySettings.Tag 非空时 WG
-            // 自身 UDP 经 chained outbound（如 socks）拨号（pipe + Dispatch）。
-            // Rust 经 DIALER_PROXY_HOOK 同构管道：sockopt.dialer_proxy=tag →
-            // dial_system 重定向到 tag 对应 handler（register_outbounds 注册）。
-            let system_dialer: Option<xray_app_dispatcher::default::DialFn> =
-                proxy_chain_tag.as_ref().map(|chain_tag| {
-                    let tag = chain_tag.clone();
-                    Arc::new(move |dest: &Destination| {
-                        let dest = dest.clone();
-                        let tag = tag.clone();
-                        Box::pin(async move {
-                            let sockopt = xray_transport::sockopt::SocketOptions {
-                                dialer_proxy: tag,
-                                ..Default::default()
-                            };
-                            xray_transport::system_dialer::dial_system(&dest, &sockopt)
-                                .await
-                                .map_err(|e| format!("wireguard chain dial: {e}"))
-                        })
-                            as std::pin::Pin<
-                                Box<
-                                    dyn Future<
-                                            Output = std::result::Result<
-                                                Box<dyn xray_transport::connection::Connection>,
-                                                String,
-                                            >,
-                                        > + Send,
-                                >,
-                            >
-                    }) as xray_app_dispatcher::default::DialFn
-                });
-            let dial_fn =
-                xray_proxy_wireguard::make_wireguard_dial_fn(config, dns.cloned(), system_dialer);
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "dns" => {
-            let cfg = build_dns_outbound_config(&ob.entry.data)?;
-            // G14（Go dns.go:85）：h.timeout = ForLevel(config.UserLevel)
-            // .Timeouts.ConnectionIdle——超时 policy 驱动，无 manager 显式回退 + warn。
-            let dns_idle = dns_idle_timeout_for(policy_manager, cfg.user_level);
-            let handler = xray_proxy_dns::Handler::init(&cfg, dns_idle);
-            let bridge = DnsDispatchBridge::new(ob.tag.clone(), handler, dns.cloned());
-            Ok((Arc::new(bridge) as Arc<dyn DispatchHandler>, None, None))
-        },
-        "loopback" => {
-            // Go loopback.go:56-62：sniffing 经 BuildSniffingRequest 注入重分发；
-            // sink 由生产装配注入（functions.rs），per-handler sniffing 透传到
-            // DispatcherLoopbackSink → dispatch_link。
-            let (inbound_tag, sniffing) = parse_loopback_config(&ob.entry.data)?;
-            let handler =
-                xray_proxy_loopback::LoopbackHandler::with_inbound_tag(ob.tag.clone(), inbound_tag)
-                    .with_sniffing_request(sniffing);
-            let handler = match loopback_sink {
-                Some(sink) => handler.with_sink(sink),
-                None => handler,
-            };
-            Ok((Arc::new(handler) as Arc<dyn DispatchHandler>, None, None))
-        },
-        "http" => {
-            let config = xray_proxy_http::parse_http_config(&ob.entry.data)?;
-            let config =
-                config.with_stream_settings(parse_stream_settings(&ob.stream_settings_json));
-            let dial_fn = xray_proxy_http::make_http_dial_fn(Arc::new(config));
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "naive" => {
-            let config = parse_naive_config(&ob.entry.data)?;
-            let dial_fn = xray_transport_naive::make_naive_dial_fn(config);
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        "dokodemo" => {
-            let config = parse_dokodemo_config(&ob.entry.data)?;
-            let dial_fn = xray_proxy_dokodemo::make_dokodemo_dial_fn(config);
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-        "tun" => {
-            let dial_fn = xray_proxy_tun::make_tun_dial_fn();
-            wrap_bridge(
-                ob.tag.clone(),
-                dial_fn,
-                &proxy_chain_tag,
-                target_strategy,
-                dns,
-                send_through.as_ref(),
-                policy_manager,
-            )
-        },
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
-        "tun" => Err(BuildError::Unsupported(
-            "TUN outbound is only supported on Linux/Android/FreeBSD".to_string(),
-        )),
-        _ => Err(BuildError::Unsupported(ob.entry.kind.clone())),
+    // sockopt 数值/类型启动期硬错（Go 解码期语义；参数须是 `streamSettings.sockopt`
+    // 子对象，传整个 streamSettings 会让本门恒空转，bd fop51 顺带修）。
+    xray_transport::dialer::StreamSettings::validate_sockopt_json(
+        ob.stream_settings_json.as_ref().and_then(|v| v.get("sockopt")),
+    )
+    .map_err(|e| BuildError::Parse(e.to_string()))?;
+
+    // T4.2 phase 4 / W1-1a：构造走 xray-frame PluginRegistry（唯一路径，旧 match
+    // 已删）。注册表值转发 phase 1 同一构造函数；未命中 = 未支持协议，显式
+    // Unsupported（不静默构造）。
+    if let Some(builder) = crate::arm_registry::lookup_outbound_builder(ob.entry.kind.as_str()) {
+        return builder(crate::arm_builders::OutboundCtx {
+            ob,
+            loopback_sink,
+            mux_bridges,
+            dns,
+            dns_client,
+            inbound_default_rules,
+            policy_manager,
+            proxy_chain_tag,
+            target_strategy,
+            send_through: send_through.as_ref(),
+            plugin_ctx: crate::arm_builders::arm_plugin_ctx(ob.entry.kind.as_str()),
+        });
     }
+    Err(BuildError::Unsupported(ob.entry.kind.clone()))
 }
 
 /// Mux outbound handler（mbc/nww）。
@@ -1150,13 +1151,15 @@ fn build_protocol_handler(
 /// 拨向 v1.mux.cool:9527）。底层 handler 经 [`UnderlyingSlot`] 延迟注入。
 pub struct MuxBridge {
     tag: String,
-    /// worker 选择器（直接持 Arc：`pick_internal` async 路径才能按需
-    /// bootstrap 首个 worker——`ClientManager::dispatch` 的 sync
-    /// `pick_available` 无法创建，见 xray-mux handler.rs:138 注脚）。
+    /// worker 选择器（直接持 Arc：`pick_internal` 才能按需 bootstrap 首个
+    /// worker——`ClientManager::dispatch` 的 `pick_available` 只选已建 worker，
+    /// 无法创建，见 xray-mux handler.rs:138 注脚）。
     picker: Arc<IncrementalWorkerPicker>,
     slot: UnderlyingSlot,
     /// UDP/443 skip 旁路（Go handler.go:226-228 `case "skip": goto out`）。
     udp443_skip: bool,
+    /// 本出站自持的 UDP/443 策略（GH #386；Go `Handler.udp443`）。
+    udp443_policy: Option<xray_app_dispatcher::default::Udp443Policy>,
     /// xudpConcurrency < 0：UDP 全量直发底层出站（Go `ClientManager{Enabled:false}`）。
     udp_direct: bool,
     /// xudpConcurrency > 0：UDP 独立 worker 管理器（Go `h.xudp` 独立
@@ -1165,18 +1168,20 @@ pub struct MuxBridge {
     xudp_picker: Option<Arc<IncrementalWorkerPicker>>,
 }
 
+/// mux `ClientStrategy`（Go `handler.go:140`/`:161` 两处字面量，值恒同）。
+///
+/// `max_connection` 恒 **1024**（Go 硬编码，不读配置）：累计连接达限后
+/// `is_closing → is_full` → picker 另建 carrier（滚动退役，存量会话排干后
+/// monitor 回收旧 worker）；恒 0 会让单 carrier 累计会话无上限（bd 4uuo）。
+fn mux_client_strategy(concurrency: u32) -> ClientStrategy {
+    ClientStrategy { max_concurrency: concurrency, max_connection: 1024 }
+}
+
 impl MuxBridge {
     /// 构造 Mux outbound handler。`concurrency` 为最大并发会话数（0 = 不限制）。
     #[must_use]
     pub fn new(tag: impl Into<String>, concurrency: u32) -> (Self, UnderlyingSlot) {
-        let strategy = ClientStrategy {
-            max_concurrency: concurrency,
-            // Go proxyman/outbound/handler.go:140,161 硬编码 MaxConnection=128：
-            // 累计连接达限后 is_closing → is_full → picker 另建 carrier（滚动
-            // 退役，存量会话排干后 monitor 回收旧 worker）。恒 0 会让单 carrier
-            // 累计会话无上限（bd 4uuo）。
-            max_connection: 128,
-        };
+        let strategy = mux_client_strategy(concurrency);
         // 空槽构造：register Phase 2 拿到底层 handler 后 set_underlying。
 
         let slot: UnderlyingSlot = Arc::new(parking_lot::RwLock::new(None));
@@ -1188,6 +1193,7 @@ impl MuxBridge {
                 picker,
                 slot: Arc::clone(&slot),
                 udp443_skip: false,
+                udp443_policy: None,
                 udp_direct: false,
                 xudp_picker: None,
             },
@@ -1214,10 +1220,20 @@ impl MuxBridge {
         self
     }
 
+    /// 绑定本出站的 UDP/443 策略（GH #386；Go `NewHandler` 的 `h.udp443`）。
+    #[must_use]
+    pub fn with_udp443_policy(
+        mut self,
+        policy: Option<xray_app_dispatcher::default::Udp443Policy>,
+    ) -> Self {
+        self.udp443_policy = policy;
+        self
+    }
+
     /// 挂独立 UDP worker 管理器（xudpConcurrency > 0）：与 TCP 载体共用底层
     /// slot 拨号，但并发账本独立（Go `h.xudp` 独立 ClientManager/Picker）。
     pub(crate) fn attach_xudp_manager(&mut self, concurrency: u32) {
-        let strategy = ClientStrategy { max_concurrency: concurrency, max_connection: 128 };
+        let strategy = mux_client_strategy(concurrency);
         let factory = Arc::new(DialingWorkerFactory::with_slot(Arc::clone(&self.slot), strategy));
         self.xudp_picker = Some(Arc::new(IncrementalWorkerPicker::new(factory)));
     }
@@ -1225,12 +1241,10 @@ impl MuxBridge {
     /// 按 picker 语义把 link 调度到 worker（对齐 Go `ClientManager.Dispatch`
     /// 的 16 次重试环，client.go:30-53）。
     ///
-    /// carrier 死亡（`is_closed → is_full`）与新会话到达存在竞窗：
-    /// `ClientWorker::dispatch` 一旦消费 link，false 返回路径无法归还，故
-    /// 重试以 `is_full` 预检为界——预检通过才消费 link。picker 的
-    /// `find_available` 跳过 closed worker、无可用时经 factory 新建 carrier
-    /// （死亡后的补位重建）；预检与 allocate 之间的极小竞窗仍可能拒绝，
-    /// 此时按 Go 重试耗尽语义显式 error（应用流终止可观测），绝不静默。
+    /// 准入由 worker 原子判定（`dispatch_with_source`）：只有预提交拒绝
+    /// （容量/滚动退役/carrier 预检关闭）归还未触碰的 Link，循环可换 worker
+    /// 重试至有界预算耗尽；会话预留后的终端失败不再重放。picker 的
+    /// `find_available` 跳过 closed/full worker、无可用时经 factory 新建 carrier。
     async fn dispatch_via_picker(
         picker: &Arc<IncrementalWorkerPicker>,
         dest: &Destination,
@@ -1238,24 +1252,37 @@ impl MuxBridge {
         input: Option<&xray_xudp::GlobalIdInput>,
         tag: &str,
     ) {
-        for _ in 0..MAX_DISPATCH_RETRY {
+        let mut pending = xray_mux::client::Link { reader: link.reader, writer: link.writer };
+        for attempt in 0..MAX_DISPATCH_RETRY {
             let Some(worker) = picker.pick_internal().await else {
                 tracing::error!(tag = %tag, "mux dispatch: no worker available, dropping link");
-                drop(link);
+                drop(pending);
                 return;
             };
-            if worker.is_full() {
-                continue;
+            match worker.dispatch_with_source(dest, pending, input, None).await {
+                xray_mux::client::DispatchOutcome::Accepted { .. } => return,
+                xray_mux::client::DispatchOutcome::Rejected { reason, link } => {
+                    if matches!(reason, xray_mux::client::DispatchRejectReason::Closed) {
+                        worker.close();
+                    }
+                    tracing::debug!(
+                        tag = %tag,
+                        attempt,
+                        reason = ?reason,
+                        "mux dispatch rejected before commit, retrying"
+                    );
+                    pending = link;
+                },
+                xray_mux::client::DispatchOutcome::Failed { reason, session_id } => {
+                    tracing::error!(
+                        tag = %tag,
+                        reason = ?reason,
+                        session_id,
+                        "mux dispatch failed after session admission, dropping link"
+                    );
+                    return;
+                },
             }
-            let inner = xray_mux::client::Link { reader: link.reader, writer: link.writer };
-            if worker.dispatch_with_source(dest, inner, input, None).await {
-                return;
-            }
-            tracing::error!(
-                tag = %tag,
-                "mux dispatch rejected after accept-check (carrier died mid-dispatch), dropping link"
-            );
-            return;
         }
         tracing::error!(
             tag = %tag,
@@ -1278,6 +1305,10 @@ impl DispatchHandler for MuxBridge {
         &self.tag
     }
 
+    fn udp443_policy(&self) -> Option<xray_app_dispatcher::default::Udp443Policy> {
+        self.udp443_policy
+    }
+
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
         let dest = dest.clone();
         let tag = self.tag.clone();
@@ -1289,10 +1320,11 @@ impl DispatchHandler for MuxBridge {
 
     /// bd 4jyhm：带源调度（Go client.go:271 `xudp.GetGlobalID(ctx)`）——
     /// UDP 目标 + cone 启用（`xray.cone.disabled` 未设）时按入站源
-    /// （`access.from`，协议层 UDP relay 填充）计算 XUDP GlobalID 随 New 帧
-    /// 下发，服务端按 GlobalID 复用 cone 会话。TCP/无源走普通 dispatch。
-    /// Go 另按 inbound.Name 白名单（dokodemo/socks/shadowsocks/tun）过滤；
-    /// Rust 侧 UDP relay 链路必带 from，等价语义由「from 非空 + UDP dest」表达。
+    /// （`access.from`）计算 XUDP GlobalID 随 New 帧下发，服务端按 GlobalID
+    /// 复用 cone 会话。TCP/无源/非白名单入站走普通 dispatch。
+    /// 入站白名单逐字对齐 Go（`xudp.go:69-70`，单一事实源
+    /// `xray_xudp::CONE_INBOUND_WHITELIST`；bd kol4a 起 relay 面接线 `from` +
+    /// `inbound_name`，白名单由本方法显式判定而非「from 非空」近似）。
     fn dispatch_with_access(
         &self,
         dest: &Destination,
@@ -1313,6 +1345,15 @@ impl DispatchHandler for MuxBridge {
         if dest.network() != xray_common::net::network::Network::UDP || access.from.is_empty() {
             return self.dispatch(dest, link);
         }
+        // bd kol4a：入站协议白名单对齐 Go `xudp.GetGlobalID`
+        // （common/xudp/xudp.go:69-70——仅 dokodemo-door/socks/shadowsocks/tun
+        // 四族派生 GlobalID；vless/vmess/trojan 等 UDP relay 在 Go 侧返回零值）。
+        // 此前 4jyhm 以「from 非空 + UDP dest」近似；relay 接线后 from 的填写面
+        // 不再与白名单重合，白名单必须显式判定（否则 vless relay 填 from 即静默
+        // 扩大 cone 面）。
+        if !xray_xudp::CONE_INBOUND_WHITELIST.contains(&access.inbound_name.as_str()) {
+            return self.dispatch(dest, link);
+        }
         let dest = dest.clone();
         let tag = self.tag.clone();
         // xudpConcurrency > 0：UDP 走独立管理器（Go `h.xudp`）；否则并入 TCP 载体。
@@ -1324,6 +1365,7 @@ impl DispatchHandler for MuxBridge {
             source: format!("udp:{}", access.from),
             source_network: xray_common::net::network::Network::UDP,
             cone: !xray_common::platform::env::cone_disabled(),
+            inbound: access.inbound_name,
         };
         Box::pin(async move {
             Self::dispatch_via_picker(&picker, &dest, link, Some(&input), &tag).await;
@@ -1332,7 +1374,7 @@ impl DispatchHandler for MuxBridge {
 }
 
 /// JSON 格式：`{"concurrency": 8, "via": "proxy-out"}`（concurrency 缺省 8）。
-fn parse_mux_config(data: &[u8]) -> std::result::Result<(u32, Option<String>), String> {
+pub(crate) fn parse_mux_config(data: &[u8]) -> std::result::Result<(u32, Option<String>), String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     let concurrency = v.get("concurrency").and_then(|x| x.as_u64()).unwrap_or(8) as u32;
     let via = v.get("via").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(String::from);
@@ -1341,11 +1383,13 @@ fn parse_mux_config(data: &[u8]) -> std::result::Result<(u32, Option<String>), S
 /// 解析 vless outbound settings JSON → VlessOutboundConfig。
 ///
 /// JSON 格式：`{ "vnext": [{ "address": "...", "port": 443, "users": [{ "id": "uuid" }] }] }`
-fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, String> {
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+pub(crate) fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     // Go infra/conf/vless.go:263-271 扁平形式：顶层 address 非空 → 以顶层
     // id/flow/encryption/level/email 构造 vnext[0]（覆盖显式 vnext 数组）。
-    let v = if v.get("address").and_then(|a| a.as_str()).is_some() {
+    let simplified = v.get("address").and_then(|a| a.as_str()).is_some();
+    let v = if simplified {
         let mut obj = v.as_object().cloned().unwrap_or_default();
         obj.insert(
             "vnext".into(),
@@ -1397,7 +1441,11 @@ fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, S
         .ok_or_else(|| "missing vnext[0].users[0].id".to_string())?;
     let uuid = UUID::from_str(user_id)?;
     // 可选 user 字段：flow / encryption / level / email（对应 Go infra/conf outbound user）。
-    let flow = user.get("flow").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw_flow = user.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+    // Go infra/conf/vless.go:329-334：白名单仅 "" / XRV / XRV+"-udp443"，其余拒启；
+    // -udp443 上 wire 前截成 XRV（outbound.go:250）并把 allowUDP443 记进配置
+    // （归一化在 `with_flow` 内走同一份 `normalize_outbound_flow`）。
+    xray_proxy_vless::normalize_outbound_flow(raw_flow).map_err(|e| e.to_string())?;
     let encryption = user.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
     // Go infra/conf/vless.go:355-360：非空且非 none 的 encryption 解析失败 =
     // 启动硬错（拼错 mlkem 串静默降级明文是机密性回退）。空串/none 走明文
@@ -1406,9 +1454,7 @@ fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, S
     if enc_params.is_none() && !encryption.is_empty() && encryption != "none" {
         return Err(format!(r#"VLESS users: unsupported "encryption": {encryption}"#));
     }
-    #[allow(unused_variables)] // 存量清零批次
     let level = user.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    #[allow(unused_variables)] // 存量清零批次
     let email = user.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308：`reverse.tag` 挂在 user 上；
     // 出站侧 `handler.reverse` 由它派生，见 outbound.go:104-125）。tag 指向 portal，
@@ -1419,6 +1465,14 @@ fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, S
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
         .map(String::from);
+    // Go infra/conf/vless.go:318-322：`reverse` 只在 simplified（扁平）形态可用，
+    // vnext 形态显式拒启（本仓此前两形态都接受 ⇒ Go 拒的配置跑成 Bridge，k873k G-13）。
+    if reverse_tag.is_some() && !simplified {
+        return Err(
+            r#"VLESS users: please use simplified outbound's config style to use "reverse""#
+                .to_string(),
+        );
+    }
     // testseed/testpre（Go infra/conf/vless.go:296-321）：simplified 顶层形式读
     // settings 顶层字段；标准 vnext 形式读 user json。Rust 统一为 user 字段
     // 优先、顶层回退（两分支各自语义等价覆盖）。
@@ -1436,11 +1490,13 @@ fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, S
         Address::Domain(address.to_string()),
         Port::new(u16::try_from(port).map_err(|_| "port out of range")?),
     )
-    .with_flow(flow)
+    .with_flow(raw_flow)
     .with_encryption(encryption.clone())
     .with_encryption_params(enc_params)
     .with_testseed(testseed)
-    .with_testpre(testpre);
+    .with_testpre(testpre)
+    .with_level(level)
+    .with_email(email);
     let Some(tag) = reverse_tag else {
         return Ok(config);
     };
@@ -1456,7 +1512,9 @@ fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, S
 /// 解析 trojan outbound settings JSON → TrojanOutboundConfig。
 ///
 /// JSON 格式：`{ "servers": [{ "address": "...", "port": 443, "password": "..." }] }`
-fn parse_trojan_config(data: &[u8]) -> std::result::Result<TrojanOutboundConfig, String> {
+pub(crate) fn parse_trojan_config(
+    data: &[u8],
+) -> std::result::Result<TrojanOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     // Go infra/conf/trojan.go:45-56 扁平形式：顶层 address 非空 → 以顶层
     // password/level/email/flow 构造 servers[0]（覆盖显式 servers 数组）。
@@ -1489,11 +1547,12 @@ fn parse_trojan_config(data: &[u8]) -> std::result::Result<TrojanOutboundConfig,
              Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead"
         ));
     }
-    // Trojan Flow 已移除（Go infra/conf/trojan.go:73-75，遍历全部 servers）。
-    // Rust 保留现行为：warn + 忽略该字段继续解析。
+    // Trojan Flow 已移除（Go infra/conf/trojan.go:73-75 遍历全部 servers 硬错，
+    // `PrintRemovedFeatureError` 无迁移目标）。bd jwg8y：warn+忽略 = 已删功能
+    // 在 Rust 侧只"半复活"，此处与 Go 对齐拒启。
     for server in servers {
         if let Some(w) = trojan_flow_removed_warning(server) {
-            xray_common::log::warning(w);
+            return Err(w);
         }
     }
     let first = servers.first().ok_or_else(|| "servers array is empty".to_string())?;
@@ -1525,31 +1584,29 @@ fn parse_trojan_config(data: &[u8]) -> std::result::Result<TrojanOutboundConfig,
 ///
 /// 对齐 Go `transport/internet/hysteria/dialer.go:327-330 Dial`：TLS 配置完全来自
 /// streamSettings（`tls.ConfigFromStreamSettings`），`security != "tls"` 时配置为
-/// nil → 硬错。`insecure: true` 显式跳过校验（用户信任决策）；缺省走 webpki-roots
-/// 真实验证（此前恒 NoVerifier 不校验，自签/中间人不可察觉）。
-fn build_hysteria_tls_config(
+/// nil → 硬错；`tlsSettings` 走与其他传输同一入口
+/// [`xray_tls::client_config::build_client_config`]（缺省 webpki-roots 真实验证，
+/// pcs / vcn / 自定义根按 Go 字段名生效）。
+///
+/// bd qp0ya：Rust 私有键 `insecure` 已删——它会关掉证书校验，绕过 Go 在
+/// `PostProcessConfigureFile` 对 `allowInsecure` 的硬错语义。该键现在按未知键
+/// 忽略（校验恒开）。
+pub(crate) fn build_hysteria_tls_config(
     security: &str,
     tls_json: Option<&serde_json::Value>,
+    server_name: &str,
 ) -> std::result::Result<rustls::ClientConfig, String> {
     if !security.eq_ignore_ascii_case("tls") {
         return Err(format!(
             "security must be \"tls\" (Go: tls config is nil), got \"{security}\""
         ));
     }
-    let insecure =
-        tls_json.and_then(|v| v.get("insecure")).and_then(|v| v.as_bool()).unwrap_or(false);
-    xray_common::ensure_default_crypto_provider();
-    if insecure {
-        Ok(rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier))
-            .with_no_client_auth())
-    } else {
-        let root_store = rustls::RootCertStore {
-            #[allow(clippy::iter_cloned_collect)] // 存量清零批次
-            roots: webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect(),
-        };
-        Ok(rustls::ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth())
+    let built = xray_tls::client_config::build_client_config("tls", tls_json, server_name)
+        .map_err(|e| format!("tlsSettings: {e}"))?;
+    match built {
+        Some(cfg) => Ok((*cfg).clone()),
+        // security 已是 "tls"，build_client_config 恒返回 Some（防御式拒绝而非 panic）。
+        None => Err("tlsSettings: no tls config built".to_string()),
     }
 }
 
@@ -1560,65 +1617,127 @@ fn build_hysteria_tls_config(
 ///
 /// JSON 解析失败 / domainStrategy 未知值 / finalRules 单条非法 → 硬错
 /// （对齐 Go `FreedomConfig.Build` 解码期拒启），空 settings 走缺省。
-fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig> {
-    #[allow(unused_imports)] // 存量清零批次
-    use xray_proxy_freedom::{DomainStrategy, Fragment, Noise};
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+pub(crate) fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig> {
     if data.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(FreedomConfig::default());
     }
     let v: serde_json::Value = serde_json::from_slice(data)
         .map_err(|e| std::io::Error::other(format!("freedom settings JSON: {e}")))?;
-    // 单数 noise 字段已移除（Go infra/conf/freedom.go:145-147）。
-    // Rust 保留现行为：warn + 忽略该字段（仅解析 noises 复数形式）。
+    // 单数 `noise` 已移除（Go infra/conf/freedom.go:145-147 `PrintRemovedFeatureError`
+    // → 解码期拒启）。bd jwg8y：warn+忽略 = 已删功能在 Rust 侧"半复活"（配置一侧
+    // 跑一侧拒，且用户以为噪声生效）。此处拒启。
     if let Some(w) = freedom_noise_removed_warning(&v) {
-        xray_common::log::warning(w);
+        return Err(std::io::Error::other(w));
+    }
+    // Go infra/conf/freedom.go:59-62：`ipsBlocked` 已删除并迁移到 `finalRules`，
+    // 配置期只 LogWarning（行为 = 忽略该键，与 Go 一致）；本仓此前完全静默
+    // （k873k G-15：按老文档写 ipsBlocked 毫无提示）。warn 不带取值（可能很长且
+    // 已废弃），只点名键与迁移目标。
+    if v.get("ipsBlocked").is_some_and(|x| !x.is_null()) {
+        tracing::warn!(
+            "freedom: `ipsBlocked` has been removed and migrated to `finalRules`; \
+             please update your config according to the release note"
+        );
     }
     // targetStrategy 非空则优先（Go freedom.go:62-64），否则回退 domainStrategy。
-    let strategy_raw = v
-        .get("targetStrategy")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| v.get("domainStrategy").and_then(|s| s.as_str()));
+    // Go 字段均为 string：非 string/非 null → 解码期硬错（旧实现静默退 AsIs）。
+    let target_strategy = freedom_json_str(&v, "targetStrategy")?;
+    let strategy_raw = if target_strategy.is_empty() {
+        let domain_strategy = freedom_json_str(&v, "domainStrategy")?;
+        (!domain_strategy.is_empty()).then_some(domain_strategy)
+    } else {
+        Some(target_strategy)
+    };
     let domain_strategy = match strategy_raw {
         Some(s) => parse_freedom_domain_strategy(s)?,
         None => DomainStrategy::AsIs,
     };
-    #[allow(unused_variables)] // 存量清零批次
-    let fragment = v.get("fragment").and_then(parse_freedom_fragment);
-    #[allow(unused_variables)] // 存量清零批次
-    let noises: Vec<Noise> = v
-        .get("noises")
-        .and_then(|n| n.as_array())
-        .map(|arr| arr.iter().filter_map(parse_freedom_noise).collect())
-        .unwrap_or_default();
-    // destinationOverride / proxyProtocol / finalRules（Go FreedomConfig json 键，
-    // freedom.go:19-29；解析在 freedom crate `from_json`，Go 语义对齐）
-    let destination_override =
-        v.get("destinationOverride").and_then(xray_proxy_freedom::DestinationOverride::from_json);
+    // fragment / noises：Go `infra/conf/freedom.go:92-142` + `:217-262` 语义
+    // （原为「解析后丢默认值」——配了不生效的静默失效；两条都是抗审查特性，
+    // 静默失效比拒启危险）。解析收敛在 freedom crate 的 `Fragment::from_json`
+    // / `Noise::from_json`，与 framework 插件段解析同一份代码。
+    // Go JSON：null = 缺省；类型不符 = 解码期硬错（旧实现静默当空）。
+    let fragment = match v.get("fragment") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(f) => Some(
+            Fragment::from_json(f)
+                .map_err(|e| std::io::Error::other(format!("freedom fragment: {e}")))?,
+        ),
+    };
+    let noises: Vec<Noise> = match v.get("noises") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|n| {
+                Noise::from_json(n)
+                    .map_err(|e| std::io::Error::other(format!("freedom noises: {e}")))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(std::io::Error::other(format!(
+                "freedom noises: expected array, got {other}"
+            )));
+        },
+    };
+    // redirect（Go 键，字符串 `"host:port"`，freedom.go:23,166-180）优先；本仓旧扩展
+    // `destinationOverride`（对象形态）降级为兼容键，仅在 redirect 缺省时生效。
+    let destination_override = xray_proxy_freedom::DestinationOverride::from_settings(&v)
+        .map_err(std::io::Error::other)?;
     // userLevel（Go infra/conf/freedom.go UserLevel json 键；czwu③ 出站 policy 档位）
-    let user_level = v.get("userLevel").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let proxy_protocol = v.get("proxyProtocol").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+    let user_level = freedom_json_u32(&v, "userLevel")?;
+    // Go :182-184：`if c.ProxyProtocol > 0 && c.ProxyProtocol <= 2` 才生效，其余留 0。
+    let raw_proxy_protocol = freedom_json_u32(&v, "proxyProtocol")?;
+    let proxy_protocol = if (1..=2).contains(&raw_proxy_protocol) { raw_proxy_protocol } else { 0 };
     // finalRules：单条非法整出站拒启（Go freedom.go:186-191 `r.Build() 失败
     // 即 return nil, err`），不再逐条 warn+丢弃。
-    let final_rules: Vec<xray_proxy_freedom::FinalRuleConfig> =
-        match v.get("finalRules").and_then(|r| r.as_array()) {
-            Some(arr) => arr
-                .iter()
-                .map(|rv| {
-                    xray_proxy_freedom::FinalRuleConfig::from_json(rv)
-                        .map_err(|e| std::io::Error::other(format!("freedom finalRule: {e}")))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-            None => Vec::new(),
-        };
+    let final_rules: Vec<xray_proxy_freedom::FinalRuleConfig> = match v.get("finalRules") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|rv| {
+                xray_proxy_freedom::FinalRuleConfig::from_json(rv)
+                    .map_err(|e| std::io::Error::other(format!("freedom finalRule: {e}")))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(std::io::Error::other(format!(
+                "freedom finalRules: expected array, got {other}"
+            )));
+        },
+    };
     Ok(FreedomConfig {
         domain_strategy: domain_strategy as i32,
         destination_override,
         proxy_protocol,
         user_level,
         final_rules,
-        ..Default::default()
+        fragment,
+        noises,
     })
+}
+
+/// Go JSON string 字段解码语义：缺省/null → 空串，string → 值，其余类型硬错。
+fn freedom_json_str<'a>(v: &'a serde_json::Value, key: &str) -> std::io::Result<&'a str> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(""),
+        Some(serde_json::Value::String(s)) => Ok(s.as_str()),
+        Some(other) => Err(std::io::Error::other(format!(
+            "freedom settings: `{key}` must be a string, got {other}"
+        ))),
+    }
+}
+
+/// Go JSON uint32 字段解码语义：缺省/null → 0，范围内非负整数 → 值，其余硬错。
+fn freedom_json_u32(v: &serde_json::Value, key: &str) -> std::io::Result<u32> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "freedom settings: `{key}` must be a non-negative 32-bit integer, got {n}"
+            ))
+        }),
+    }
 }
 
 /// freedom 单数 `noise` 字段已移除（Go infra/conf/freedom.go:145-147，
@@ -1731,12 +1850,18 @@ async fn lookup_for_ip(
 /// IP 改写目标（handler.go:202 `ips[dice.Roll(len(ips))]`）；解析失败时
 /// Force* 断链报错（handler.go:192-197）、Use* 回退域名直连（handler.go:190-191）。
 ///
-/// ## 与 Go 的差异（`DialFn` 签名无 session 上下文）
+/// ## `skip_dns_resolve` 门控（Go handler.go:182）
 ///
-/// - `content.SkipDNSResolve` 门控未实现（Go handler.go:184）
-/// - UDP `GetDynamicStrategy(origTargetAddr)` 动态策略未实现（Go handler.go:186-188）； UDP
-///   域名目标按原策略解析
-fn wrap_dial_with_target_strategy(
+/// DNS 上游查询自身（`AccessContext.skip_dns_resolve`）不得再解析目标域名，否则
+/// 「NS 地址是域名 → 解析 → 再 dispatch → 再解析」成递归。该标记随 dispatch
+/// future 经 `xray_app_dispatcher::default::current_skip_dns_resolve` 抵达此处
+/// （`DialFn` 签名不带 session 上下文）。
+///
+/// ## 与 Go 的差异
+///
+/// UDP `GetDynamicStrategy(origTargetAddr)` 动态策略未实现（Go handler.go:186-188）；
+/// UDP 域名目标按原策略解析
+pub(crate) fn wrap_dial_with_target_strategy(
     inner: xray_app_dispatcher::default::DialFn,
     strategy: DomainStrategy,
     dns: Option<Arc<xray_app_dns::DnsService>>,
@@ -1748,6 +1873,12 @@ fn wrap_dial_with_target_strategy(
         let dns = dns.clone();
         let dest = dest.clone();
         Box::pin(async move {
+            // Go handler.go:182：DNS 上游查询自身不解析（否则递归）。放在最前的原因
+            // 与 Go 同序——`HasStrategy && IsDomain && !SkipDNSResolve` 里 skip 是最廉
+            // 的短路项，且 Force* 策略下也不得因「解析失败」断链。
+            if xray_app_dispatcher::default::current_skip_dns_resolve() {
+                return inner(&dest).await;
+            }
             // Go handler.go:184：仅域名目标走解析（`Family().IsDomain()` 门控）
             let Address::Domain(domain) = dest.address() else {
                 return inner(&dest).await;
@@ -1783,74 +1914,40 @@ fn wrap_dial_with_target_strategy(
     })
 }
 
-/// 解析 fragment 子对象。
-fn parse_freedom_fragment(v: &serde_json::Value) -> Option<Fragment> {
-    let g = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    Some(Fragment {
-        packets_from: g("packets"),
-        packets_to: g("packets"),
-        length_min: g("lengthMin"),
-        length_max: g("lengthMax"),
-        interval_min: g("intervalMin"),
-        interval_max: g("intervalMax"),
-        max_split_min: g("maxSplitMin"),
-        max_split_max: g("maxSplitMax"),
-    })
-}
-
-/// 解析单个 noise 子对象。
-fn parse_freedom_noise(v: &serde_json::Value) -> Option<Noise> {
-    let g = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    Some(Noise {
-        length_min: g("lengthMin"),
-        length_max: g("lengthMax"),
-        delay_min: g("delayMin"),
-        delay_max: g("delayMax"),
-        packet: match v.get("packet").and_then(|x| x.as_str()) {
-            Some("rand") | None => Vec::new(),
-            Some(s) => s.as_bytes().to_vec(),
-        },
-        apply_to: String::new(),
-    })
-}
-
 /// 解析 blackhole outbound settings JSON → ResponseConfig。
 ///
 /// JSON 格式（Go `infra/conf/blackhole.go`）：
 /// - `{}` 或无 `response` → None
-/// - `{ "response": { "type": "none" } }` → None
+/// - `{ "response": { "type": "none" } }` → None（`type` 大小写不敏感，Go `:24` ToLower）
 /// - `{ "response": { "type": "http" } }` → Http403
 /// - `{ "response": { "type": "custom", "customResponseData": "<base64>" } }` → Custom （Go
 ///   :38-42：base64 标准解码，失败即 Build 硬错）
-fn parse_blackhole_response(
+/// - 未知 `type` → `Err`（Go `:36-37` `unknown blackhole response`，拒启）
+///
+/// 实现单份住在 [`xray_proxy_blackhole::response::response_config_from_json`]
+/// （与入站面、插件面同一份），本函数只做 JSON 解包。
+///
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+///
+/// # Errors
+/// 坏 JSON / 未知 `response.type` → `Err`（旧实现静默返回 `None`：用户以为配了
+/// HTTP 403 回包，实际 `response.type` 变成 none，bd 16uis / k873k G-4）。
+pub(crate) fn parse_blackhole_response(
     data: &[u8],
 ) -> std::result::Result<xray_proxy_blackhole::ResponseConfig, String> {
-    use base64::Engine as _;
-    use xray_proxy_blackhole::ResponseConfig;
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) else {
-        return Ok(ResponseConfig::None);
-    };
-    let Some(resp) = v.get("response") else {
-        return Ok(ResponseConfig::None);
-    };
-    match resp.get("type").and_then(|t| t.as_str()) {
-        Some("http") => Ok(ResponseConfig::Http403),
-        Some("custom") => {
-            let raw = resp.get("customResponseData").and_then(|d| d.as_str()).unwrap_or("");
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(raw)
-                .map_err(|e| format!("failed to decode custom response data: {e}"))?;
-            Ok(ResponseConfig::Custom(bytes))
-        },
-        _ => Ok(ResponseConfig::None),
+    if data.is_empty() {
+        return Ok(xray_proxy_blackhole::ResponseConfig::None);
     }
+    let v: serde_json::Value = serde_json::from_slice(data)
+        .map_err(|e| format!("blackhole outbound settings JSON: {e}"))?;
+    xray_proxy_blackhole::response::response_config_from_json(v.get("response"))
 }
 
 /// 解析 socks outbound settings JSON → (server_addr, optional (user, pass)).
 ///
 /// JSON 格式（Go `proxy/socks/config.go`）：
 /// `{ "servers": [{ "address": "...", "port": 1080, "users": [{ "user": "u", "pass": "p" }] }] }`
-fn parse_socks_outbound_config(
+pub(crate) fn parse_socks_outbound_config(
     data: &[u8],
 ) -> std::result::Result<(String, Option<(String, String)>), String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
@@ -1869,6 +1966,18 @@ fn parse_socks_outbound_config(
         .ok_or_else(|| "missing servers[0].port".to_string())?;
     let server_addr =
         format!("{address}:{}", u16::try_from(port).map_err(|_| "port out of range")?);
+    // Go `infra/conf/socks.go:79-80`：`level`/`email` 落 `ServerEndpoint.User`
+    // （出站 policy 档位 + stats 归属）。本仓 socks 出站不消费（client.rs 的
+    // `SOCKS_HANDSHAKE_TIMEOUT` 仍是 shortcut：policyManager 未接线）⇒ 接受配置
+    // 但 warn 点名（k873k G-10：此前完全静默）。
+    if first.get("level").and_then(|v| v.as_u64()).unwrap_or(0) != 0
+        || first.get("email").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
+    {
+        tracing::warn!(
+            "socks outbound: `level`/`email` accepted but not consumed yet \
+             (Go maps them to ServerEndpoint.User; outbound policy/stats not wired)"
+        );
+    }
     // users[0] 可选
     let auth =
         first.get("users").and_then(|v| v.as_array()).and_then(|arr| arr.first()).and_then(|u| {
@@ -1882,7 +1991,7 @@ fn parse_socks_outbound_config(
 /// 从 outbound 的 stream_settings_json 构造 StreamSettings。
 ///
 /// None 或非 object 返回 None（走 raw TCP）。
-fn parse_stream_settings(json: &Option<serde_json::Value>) -> Option<StreamSettings> {
+pub(crate) fn parse_stream_settings(json: &Option<serde_json::Value>) -> Option<StreamSettings> {
     let s = StreamSettings::from_json(json.as_ref());
     // TCP + 无 security 且无任何 transport 级配置，才等于没 streamSettings
     // （返回 None 保持既有 raw TCP 路径）。
@@ -1947,35 +2056,88 @@ impl DispatchHandler for StubDispatchBridge {
 
 // ========== DnsDispatchBridge：DNS 查询拦截 + 规则匹配 + 转发 ==========
 
+/// DNS 上游写半连接（实例 dialer 返回流的写半边）。
+type DnsUpstreamWriter = tokio::io::WriteHalf<Box<dyn xray_proxy_dns::DnsUpstreamStream>>;
+/// DNS 上游读半连接（移交 response loop）。
+type DnsUpstreamReader = tokio::io::ReadHalf<Box<dyn xray_proxy_dns::DnsUpstreamStream>>;
+/// lazy 上游写槽（首拨安装，坏写端随会话收尾）。
+type DnsUpstreamSlot = Arc<tokio::sync::Mutex<Option<DnsUpstreamWriter>>>;
+
+/// DNS 出站实际解析器：配置了 dns app 用 `DnsService`（hosts/缓存/nameserver/
+/// FakeDNS 全语义），否则用 essential 的 `DefaultDnsFeature`（Go localdns）。
+///
+/// GH #277：此前 Hijack 分支仅接受 `Option<Arc<DnsService>>`，无 dns app 时
+/// 直接丢弃查询；Go 侧 `proxy/dns.Handler.Init` 经 RequireFeatures 拿
+/// essential `localdns.New()` 兜底。
+#[derive(Clone)]
+pub(crate) enum DnsResolver {
+    Service(Arc<xray_app_dns::server::DnsService>),
+    Client(Arc<dyn xray_features::dns::DnsClient>),
+}
+
+/// GH #277：选 DNS 出站解析器——配置的 DnsService 优先；否则实例默认 client；
+/// 两者皆无时回退 essential `DefaultDnsFeature`（Go localdns）。
+pub(crate) fn select_dns_resolver(
+    dns: Option<&Arc<xray_app_dns::server::DnsService>>,
+    dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+) -> Result<DnsResolver, BuildError> {
+    if let Some(svc) = dns {
+        Ok(DnsResolver::Service(Arc::clone(svc)))
+    } else if let Some(client) = dns_client {
+        Ok(DnsResolver::Client(Arc::clone(client)))
+    } else {
+        Ok(DnsResolver::Client(Arc::new(xray_features::dns::DefaultDnsFeature)))
+    }
+}
+
+/// Hijack 查询的统一错误分类（app/features 两层 DnsError 对齐到同一响应映射）。
+enum DnsLookupFailure {
+    EmptyResponse,
+    RCode(u16),
+    Other(String),
+}
+
 #[allow(clippy::doc_lazy_continuation)] // 存量清零批次
 /// DNS outbound handler：拦截 dispatcher 转发的 DNS 查询 → 规则匹配 → 转发/丢弃/返回/劫持。
 ///
 /// 对应 Go `proxy/dns/dns.go::Handler.Process`：
 /// - ownLink 防环（dns.go:242-247）：本 DNS 服务自身的上游查询原样转发
 /// - 规则匹配 → Drop / Return（rCode 空响应）/ Hijack（DnsService.lookup_ip， fake_enable=true
-///   可触发 FakeDNS）/ Direct（原样字节转发到 rewrite 后的 dest）
+///   可触发 FakeDNS；无 dns app 时经 DefaultDnsFeature localdns）/ Direct（原样字节转发到 rewrite
+///   后的 dest）
 /// - UDP 单请求-响应；TCP 双路 IO loop（request 帧 → 决策，response 帧 → 回写）
 /// DNS 不走标准 DialBridge（无 dial 语义），而是直接实现 DispatchHandler。
-struct DnsDispatchBridge {
+pub(crate) struct DnsDispatchBridge {
     tag: String,
     /// 规则匹配 Handler（qType + domain → action + rCode）。
     handler: xray_proxy_dns::Handler,
-    /// xray-app-dns 服务：Hijack 动作 lookup_ip + ownLink 判定。
-    dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
+    /// Hijack 解析器 + ownLink 判定（Service 变体）。
+    dns: DnsResolver,
+    /// §3.5.6 ①类托管：Hijack 应答 spawn 的 ctx（arm scope，停机关闸拒新）。
+    plugin_ctx: Arc<xray_frame::PluginContext>,
+    /// 上游拨号（GH #279）：DNS 出站条目的 sockopt/sendThrough 经实例
+    /// SystemDialer 拨号，与普通 direct 出站同一条 controller 链。
+    dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
 }
 
 impl DnsDispatchBridge {
-    fn new(
+    pub(crate) fn new(
         tag: impl Into<String>,
         handler: xray_proxy_dns::Handler,
-        dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
+        dns: DnsResolver,
+        plugin_ctx: Arc<xray_frame::PluginContext>,
+        dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
     ) -> Self {
-        Self { tag: tag.into(), handler, dns_service }
+        Self { tag: tag.into(), handler, dns, plugin_ctx, dialer }
     }
 
     /// Go `isOwnLink`（dns.go:118-120）：DnsService 实现 ownLinkVerifier。
+    /// 默认 localdns 无自身出站客户端表，恒 false。
     fn is_own_link(&self, inbound_tag: &str) -> bool {
-        self.dns_service.as_ref().is_some_and(|s| s.is_own_link(inbound_tag))
+        match &self.dns {
+            DnsResolver::Service(s) => s.is_own_link(inbound_tag),
+            DnsResolver::Client(_) => false,
+        }
     }
 }
 
@@ -2009,21 +2171,154 @@ impl DnsFrameDecoder {
     }
 }
 
+/// 生产 DNS 上游拨号器（GH #279）。
+///
+/// 把 DNS 出站条目的 `streamSettings.sockopt` 与 `sendThrough` 送进实例
+/// SystemDialer（[`xray_transport::system_dialer::dial_system`]），与普通
+/// direct 出站共享 controller 链（mark / interface / dialerProxy 等）。
+pub(crate) struct SystemDnsDialer {
+    sockopt: xray_transport::sockopt::SocketOptions,
+    send_through: Option<xray_transport::system_dialer::SendThroughSpec>,
+}
+
+impl SystemDnsDialer {
+    pub(crate) fn new(
+        sockopt: xray_transport::sockopt::SocketOptions,
+        send_through: Option<xray_transport::system_dialer::SendThroughSpec>,
+    ) -> Self {
+        Self { sockopt, send_through }
+    }
+
+    /// UDP 目标解析：域名在**拨号层**解析（DNS crate 不提前解析，#284），返回
+    /// **全部**候选地址并保留 resolver 顺序（#284：首个地址不可达时后续地址兜底）。
+    async fn udp_socket_addrs(
+        dest: &Destination,
+        deadline: &xray_frame::deadline::BudgetDeadline,
+    ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let port = dest.port().value();
+        if let Some(ip) = dest.address().ip() {
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
+        let host = dest
+            .address()
+            .as_domain()
+            .ok_or_else(|| std::io::Error::other("dns upstream: unsupported destination address"))?
+            .to_string();
+        let addrs: Vec<std::net::SocketAddr> = deadline
+            .timeout(tokio::net::lookup_host((host.as_str(), port)))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream resolve timeout")
+            })?
+            .map_err(std::io::Error::other)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::other(format!("dns upstream: no address for {host}")));
+        }
+        Ok(addrs)
+    }
+
+    /// 为单个候选地址建已 connect 的 UDP socket（族随候选；sendThrough 源族
+    /// 不匹配时本候选失败，由调用方改试其他候选）。
+    async fn connect_udp(
+        src: Option<std::net::IpAddr>,
+        addr: std::net::SocketAddr,
+        deadline: &xray_frame::deadline::BudgetDeadline,
+    ) -> std::io::Result<tokio::net::UdpSocket> {
+        let bind = match src {
+            Some(ip) => std::net::SocketAddr::new(ip, 0),
+            None if addr.is_ipv4() => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            None => std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        // 与 freedom UDP 同一拨号口（controllers + Windows ICMP-unreachable 关闭）。
+        let sock = deadline
+            .timeout(xray_transport::system_dialer::dial_udp_packet_conn(bind, addr))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream udp dial timeout")
+            })??;
+        deadline.timeout(sock.connect(addr)).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream udp connect timeout")
+        })??;
+        Ok(sock)
+    }
+}
+
+impl xray_proxy_dns::DnsUpstreamDialer for SystemDnsDialer {
+    fn dial_tcp<'a>(
+        &'a self,
+        dest: &'a Destination,
+        deadline: &'a xray_frame::deadline::BudgetDeadline,
+    ) -> xray_proxy_dns::DnsDialFuture<'a, Box<dyn xray_proxy_dns::DnsUpstreamStream>> {
+        Box::pin(async move {
+            let src = self.send_through.as_ref().and_then(|s| s.resolve());
+            let dial = async {
+                let conn = xray_transport::system_dialer::dial_system(dest, &self.sockopt).await?;
+                Ok(Box::new(conn) as Box<dyn xray_proxy_dns::DnsUpstreamStream>)
+            };
+            let dial = async move {
+                match src {
+                    // sendThrough → Go `ob.Gateway`（dial_system 读 DIAL_SRC）。
+                    Some(ip) => xray_transport::system_dialer::DIAL_SRC.scope(Some(ip), dial).await,
+                    None => dial.await,
+                }
+            };
+            match deadline.timeout(dial).await {
+                Ok(r) => r,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "dns upstream dial timeout",
+                )),
+            }
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        dest: &'a Destination,
+        deadline: &'a xray_frame::deadline::BudgetDeadline,
+    ) -> xray_proxy_dns::DnsDialFuture<'a, Vec<tokio::net::UdpSocket>> {
+        Box::pin(async move {
+            let addrs = Self::udp_socket_addrs(dest, deadline).await?;
+            let src = self.send_through.as_ref().and_then(|s| s.resolve());
+            let mut socks = Vec::with_capacity(addrs.len());
+            let mut failures = Vec::new();
+            for addr in addrs {
+                match Self::connect_udp(src, addr, deadline).await {
+                    Ok(sock) => socks.push(sock),
+                    // 单族不可用（如本机无 IPv6 协议栈）不拖死整条查询。
+                    Err(e) => failures.push(format!("{addr}: {e}")),
+                }
+            }
+            if socks.is_empty() {
+                return Err(std::io::Error::other(format!(
+                    "dns upstream udp: all candidate address(es) failed: {}",
+                    failures.join("; ")
+                )));
+            }
+            Ok(socks)
+        })
+    }
+}
+
 /// 按上游网络类型原样转发（Go outboundConn + connWriter）。
 async fn forward_raw(
     query: &[u8],
     upstream: &Destination,
     timeout: std::time::Duration,
+    dialer: &dyn xray_proxy_dns::DnsUpstreamDialer,
 ) -> Option<Vec<u8>> {
     let r = if upstream.is_tcp() {
-        xray_proxy_dns::forward_tcp_raw(query, upstream, timeout).await
+        xray_proxy_dns::forward_tcp_raw(query, upstream, timeout, dialer).await
     } else {
-        xray_proxy_dns::forward_udp_raw(query, upstream, timeout).await
+        xray_proxy_dns::forward_udp_raw(query, upstream, timeout, dialer).await
     };
     match r {
         Ok(resp) => Some(resp),
         Err(e) => {
-            tracing::debug!(upstream = %upstream, error = %e, "dns raw forward failed");
+            // bd c43mw：DNS 上游隧道失败 = 全部查询失效，默认 warn 门必须可见
+            // （对齐 Go DNS 客户端 LogErrorInner 口径）。
+            tracing::warn!(upstream = %upstream, error = %e, "dns raw forward failed");
             None
         },
     }
@@ -2033,32 +2328,74 @@ async fn forward_raw(
 /// 可命中 FakeDNS client）构造响应。对应 Go `handleIPQuery`（dns.go:313-391）。
 ///
 /// 返回 `None` = 静默不回包（Go：err 非 RCodeError/EmptyResponse 时不响应）。
-async fn handle_ip_query(
-    query: &[u8],
-    svc: &Arc<xray_app_dns::server::DnsService>,
-) -> Option<Vec<u8>> {
+async fn handle_ip_query(query: &[u8], resolver: &DnsResolver) -> Option<Vec<u8>> {
     use xray_app_dns::config::IpOption;
 
     let (header, question) = xray_proxy_dns::parse_dns_query(query).ok()?;
+    // FakeDNS 仅配置了 dns app（DnsService）时启用；localdns 无 FakeDNS 语义。
+    let fake_enable = matches!(resolver, DnsResolver::Service(_));
     let option = if question.q_type == xray_proxy_dns::QTYPE_A {
-        IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: true }
+        IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable }
     } else {
-        IpOption { ipv4_enable: false, ipv6_enable: true, fake_enable: true }
+        IpOption { ipv4_enable: false, ipv6_enable: true, fake_enable }
     };
-    match svc.lookup_ip(&question.name, option).await {
+    let lookup: Result<(Vec<std::net::IpAddr>, u32), DnsLookupFailure> = match resolver {
+        DnsResolver::Service(svc) => svc.lookup_ip(&question.name, option).await.map_err(|e| {
+            use xray_app_dns::error::DnsError as A;
+            match e {
+                A::EmptyResponse => DnsLookupFailure::EmptyResponse,
+                A::RCodeError(0) => DnsLookupFailure::EmptyResponse,
+                A::RCodeError(rc) => DnsLookupFailure::RCode(rc),
+                other => DnsLookupFailure::Other(other.to_string()),
+            }
+        }),
+        DnsResolver::Client(client) => {
+            let option = xray_features::dns::IpOption {
+                ipv4_enable: option.ipv4_enable,
+                ipv6_enable: option.ipv6_enable,
+                fake_enable: option.fake_enable,
+            };
+            client.lookup_ip(&question.name, option).await.map_err(|e| {
+                use xray_features::dns::DnsError as F;
+                match e {
+                    F::EmptyResponse => DnsLookupFailure::EmptyResponse,
+                    F::Rcode(0) => DnsLookupFailure::EmptyResponse,
+                    F::Rcode(rc) => DnsLookupFailure::RCode(rc),
+                    other => DnsLookupFailure::Other(other.to_string()),
+                }
+            })
+        },
+    };
+    match lookup {
         Ok((ips, ttl)) if !ips.is_empty() => {
             Some(xray_proxy_dns::build_ip_response(&header, &question, &ips, ttl))
         },
         // Go: ErrEmptyResponse → rCode 0 空响应（dns.go:334 构造空 answer）。
-        Err(xray_app_dns::error::DnsError::EmptyResponse) => {
+        Err(DnsLookupFailure::EmptyResponse) => {
             Some(xray_proxy_dns::build_dns_response(&header, &question, 0))
         },
         // Go: RCodeFromError 提取 RCodeError → 响应带该 rCode。
-        Err(xray_app_dns::error::DnsError::RCodeError(rc)) => {
+        Err(DnsLookupFailure::RCode(rc)) => {
             Some(xray_proxy_dns::build_dns_response(&header, &question, rc as u8))
         },
-        // Go dns.go:334-337：其余错误静默（rCode 0 + ips 空 + 非 EmptyResponse）。
-        Ok((_, _)) | Err(_) => None,
+        // Go dns.go:334-337：rCode 0 + ips 空 + 非 EmptyResponse → 留痕后不回包。
+        // Go 用 `errors.LogInfoInner(ctx, err, "ip query")`（Info 级）；此处取
+        // warning：现场默认 loglevel 下 Info 不可见（bd lvjw1 的症状即"零日志"）。
+        Ok((_, _)) => {
+            xray_common::log::warning(format!(
+                "ip query: empty answer for {} (qType {})",
+                question.name, question.q_type
+            ));
+            None
+        },
+        Err(DnsLookupFailure::Other(msg)) => {
+            // 错误分类不丢：DnsError 的 Display 逐字带出（RecordNotFound/超时/上游异常）。
+            xray_common::log::warning(format!(
+                "ip query: {} (qType {}): {msg}",
+                question.name, question.q_type
+            ));
+            None
+        },
     }
 }
 
@@ -2068,13 +2405,30 @@ impl DispatchHandler for DnsDispatchBridge {
     }
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
-        let (tag, handler, dns_service) =
-            (self.tag.clone(), self.handler.clone(), self.dns_service.clone());
+        let (tag, handler, resolver, plugin_ctx) =
+            (self.tag.clone(), self.handler.clone(), self.dns.clone(), self.plugin_ctx.clone());
+        let dialer = Arc::clone(&self.dialer);
         let upstream = handler.rewrite_dest(dest);
         let timeout = handler.timeout;
         let own_link = self.is_own_link("");
+        // 客户端侧帧格式按**入站 link 的网络**（Go proxy/dns/dns.go:163
+        // `srcNetwork := ob.Target.Network`，TCP 走 TCP 帧、其余走 UDP 帧），
+        // 与上游侧（rewrite 后 dest）独立。
+        let client_is_udp = !dest.is_tcp();
         Box::pin(async move {
-            dispatch_dns_link(tag, handler, dns_service, upstream, timeout, own_link, link).await;
+            dispatch_dns_link(
+                tag,
+                handler,
+                resolver,
+                plugin_ctx,
+                dialer,
+                upstream,
+                timeout,
+                own_link,
+                client_is_udp,
+                link,
+            )
+            .await;
         })
     }
 
@@ -2086,24 +2440,153 @@ impl DispatchHandler for DnsDispatchBridge {
         access: xray_app_dispatcher::default::AccessContext,
     ) -> PinFuture<()> {
         let own_link = self.is_own_link(&access.inbound_tag);
-        let (tag, handler, dns_service) =
-            (self.tag.clone(), self.handler.clone(), self.dns_service.clone());
+        let (tag, handler, resolver, plugin_ctx) =
+            (self.tag.clone(), self.handler.clone(), self.dns.clone(), self.plugin_ctx.clone());
+        let dialer = Arc::clone(&self.dialer);
         let upstream = handler.rewrite_dest(dest);
         let timeout = handler.timeout;
+        let client_is_udp = !dest.is_tcp();
         Box::pin(async move {
-            dispatch_dns_link(tag, handler, dns_service, upstream, timeout, own_link, link).await;
+            dispatch_dns_link(
+                tag,
+                handler,
+                resolver,
+                plugin_ctx,
+                dialer,
+                upstream,
+                timeout,
+                own_link,
+                client_is_udp,
+                link,
+            )
+            .await;
         })
     }
 }
 
-/// DNS link 分发主体（Go `Handler.Process` 的 request/response 双 loop）。
+/// TCP 客户端回写队列容量（uwq9n）：有界即防「客户端不读」时的无界增长。
+const DNS_CLIENT_QUEUE: usize = 16;
+
+/// 客户端写者任务收到的两种消息（uwq9n）。
+enum ClientWrite {
+    /// 一个待写帧（FIFO 落序 = 生产序）。
+    Frame(xray_buf::multi::MultiBuffer),
+    /// 会话收尾：排空在队帧后 `shutdown()` 并结束。
+    Shutdown,
+}
+
+/// UDP 单会话并发在途查询上限（显式准入限；单条慢查询不阻塞后续数据报，
+/// 同时不让任务堆积无界）。
+const DNS_UDP_MAX_IN_FLIGHT: usize = 64;
+/// UDP 响应回写队列容量（查询任务 → 会话写者）。
+const DNS_UDP_RESPONSE_QUEUE: usize = 64;
+
+/// UDP 会话在途查询句柄集：会话结束（Drop）即中止全部未完成任务。
+struct UdpInFlight {
+    handles: Vec<skeleton_infra::fx::Spawned<()>>,
+}
+
+impl UdpInFlight {
+    fn new() -> Self {
+        Self { handles: Vec::new() }
+    }
+
+    fn push(&mut self, handle: skeleton_infra::fx::Spawned<()>) {
+        self.handles.push(handle);
+    }
+
+    /// 收割已完成句柄；仍在途的保留到会话收尾统一 abort。
+    fn reap(&mut self) {
+        self.handles.retain(|h| !h.is_finished());
+    }
+}
+
+impl Drop for UdpInFlight {
+    fn drop(&mut self) {
+        for h in &self.handles {
+            h.abort();
+        }
+    }
+}
+
+/// 单条 UDP DNS 查询的异步工作（Direct/ownLink 上游往返 或 Hijack 内部查询）。
+enum UdpQueryWork {
+    Forward { query: Vec<u8> },
+    Hijack { query: Vec<u8>, resolver: DnsResolver },
+}
+
+/// 一条待执行 UDP 查询任务的输入（每查询独立任务，互不阻塞读循环）。
+struct UdpQueryJob {
+    work: UdpQueryWork,
+    target: Option<Destination>,
+    global_id: [u8; 8],
+    upstream: Destination,
+    timeout: std::time::Duration,
+    dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
+    tag: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// 把一条 DNS 响应装成 XUDP 帧（来源 = 请求帧目标，缺省回退 upstream）。
+fn encode_udp_dns_response(
+    tag: &str,
+    resp: &[u8],
+    target: Option<Destination>,
+    upstream: &Destination,
+    global_id: [u8; 8],
+) -> Option<Vec<u8>> {
+    let source = target.unwrap_or_else(|| upstream.clone());
+    let mut frame = Vec::with_capacity(resp.len() + 64);
+    let mut writer = xray_xudp::packet::PacketWriter::new(&mut frame, source, global_id);
+    if let Err(e) = writer.write_packet(resp) {
+        tracing::warn!(tag = %tag, "dns udp encode response: {e}");
+        return None;
+    }
+    drop(writer);
+    if frame.is_empty() {
+        // Go xudp.go:100 同款跳过（空包/超 XUDP data 上限）；留痕，
+        // 否则客户端只见超时。
+        tracing::warn!(
+            tag = %tag,
+            "dns udp: {} B response exceeds XUDP data cap, dropped",
+            resp.len()
+        );
+        return None;
+    }
+    Some(frame)
+}
+
+/// 后台处理一条 UDP DNS 查询（Direct/ownLink raw 转发或 Hijack），
+/// 完成即把 XUDP 响应帧送入写者队列（不阻塞请求读取循环）。
+async fn run_udp_query_job(job: UdpQueryJob, tx: tokio::sync::mpsc::Sender<Vec<u8>>) {
+    let UdpQueryJob { work, target, global_id, upstream, timeout, dialer, tag, _permit } = job;
+    let response = match work {
+        UdpQueryWork::Forward { query } => {
+            forward_raw(&query, &upstream, timeout, dialer.as_ref()).await
+        },
+        UdpQueryWork::Hijack { query, resolver } => handle_ip_query(&query, &resolver).await,
+    };
+    let Some(resp) = response else { return };
+    let Some(frame) = encode_udp_dns_response(&tag, &resp, target, &upstream, global_id) else {
+        return;
+    };
+    if tx.send(frame).await.is_err() {
+        tracing::debug!(tag = %tag, "dns udp response dropped: session writer closed");
+    }
+}
+
+/// UDP DNS link（Go `Handler.Process` 的 request/response 双 loop）：XUDP 帧 ↔ 数据报。
 ///
-/// UDP（单请求-响应，对应 dokodemo UDP 分发的 per-session link）与
-/// TCP（长度前缀帧流，双路并发）分别处理。
-async fn dispatch_dns_link(
+/// 每条查询经 `plugin_ctx.spawn` 托管并发执行（显式准入限
+/// [`DNS_UDP_MAX_IN_FLIGHT`]）；响应经单写者任务回写，完成顺序可乱序，
+/// 每帧带请求帧目标与 GlobalID 供客户端关联（#274）。
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_dns_udp_link(
     tag: String,
     handler: xray_proxy_dns::Handler,
-    dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
+    resolver: DnsResolver,
+    plugin_ctx: Arc<xray_frame::PluginContext>,
+    dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
     upstream: Destination,
     timeout: std::time::Duration,
     own_link: bool,
@@ -2113,64 +2596,228 @@ async fn dispatch_dns_link(
         io::{Reader, Writer},
         multi::MultiBuffer,
     };
+    use xray_xudp::packet::{FrameMetadata, ParsedFrame, classify_frame};
 
-    if upstream.is_udp() {
-        // ---- UDP：单包请求-响应（Go UDPReader/UDPWriter + outboundConn） ----
-        let query = match link.reader.read_multi_buffer().await {
-            Ok(mb) if !mb.is_empty() => {
-                let mut q = Vec::new();
-                for b in mb.iter() {
-                    q.extend_from_slice(b.bytes());
+    // 单写者任务：查询任务按完成序把 XUDP 响应帧落到 link.writer。
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(DNS_UDP_RESPONSE_QUEUE);
+    let mut writer_task = {
+        let tag = tag.clone();
+        let mut writer = link.writer;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（kwevg · §3.5.6）：DNS outbound UDP 客户端帧泵（resp_rx → link.writer），寿命随 dispatch_dns_link 会话（会话收尾 abort），数据面泵不迁托管口"
+        )]
+        tokio::spawn(async move {
+            while let Some(frame) = resp_rx.recv().await {
+                let mb = MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(frame));
+                if let Err(e) = writer.write_multi_buffer(mb).await {
+                    tracing::warn!(tag = %tag, "dns udp write: {e}");
+                    break;
                 }
-                q
-            },
-            _ => return,
-        };
-        let response = if own_link {
-            // Go dns.go:242-247：自身流量原样转发，不做规则处理（防环）。
-            forward_raw(&query, &upstream, timeout).await
-        } else {
-            match handler.process(&query).await {
-                Ok(xray_proxy_dns::ProcessOutcome::Drop) => None,
-                Ok(xray_proxy_dns::ProcessOutcome::Respond { response }) => Some(response),
-                Ok(xray_proxy_dns::ProcessOutcome::Forward { query }) => {
-                    forward_raw(&query, &upstream, timeout).await
-                },
-                Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => match &dns_service {
-                    Some(svc) => handle_ip_query(&query, svc).await,
-                    None => None,
-                },
-                Err(e) => {
-                    tracing::debug!(tag = %tag, "dns udp process: {e}");
-                    None
-                },
             }
+        })
+    };
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(DNS_UDP_MAX_IN_FLIGHT));
+    let mut in_flight = UdpInFlight::new();
+    let mut accum: Vec<u8> = Vec::new();
+    // 响应帧 GlobalID 沿用请求 New 帧（Go `xudp.GetGlobalID(ctx)` 同值语义）。
+    let mut global_id = [0u8; 8];
+    'udp_session: loop {
+        in_flight.reap();
+        let chunk = tokio::select! {
+            _ = &mut writer_task => {
+                tracing::warn!(tag = %tag, "dns udp writer exited, closing session");
+                break 'udp_session;
+            }
+            read = tokio::time::timeout(timeout, link.reader.read_multi_buffer()) => match read {
+                Ok(Ok(mb)) if !mb.is_empty() => mb,
+                // EOF：会话关闭。帧边界上才是干净结束；accum 残留 = 承载在帧中途截断（#127）
+                Ok(Ok(_)) => {
+                    if !accum.is_empty() {
+                        tracing::warn!(tag = %tag, "dns udp: truncated XUDP frame at EOF, closing");
+                    }
+                    break 'udp_session;
+                },
+                Ok(Err(e)) => {
+                    match &e {
+                        xray_buf::io::Error::Eof if !accum.is_empty() => {
+                            tracing::warn!(
+                                tag = %tag,
+                                "dns udp: truncated XUDP frame at EOF, closing"
+                            );
+                        },
+                        _ => tracing::warn!(tag = %tag, "dns udp read: {e}"),
+                    }
+                    break 'udp_session;
+                },
+                Err(_) => break 'udp_session, // 空闲超时
+            },
         };
-        if let Some(resp) = response {
-            let buf = xray_buf::buffer::Buffer::from_vec(resp);
-            let mb = MultiBuffer::from_buffer(buf);
-            if let Err(e) = link.writer.write_multi_buffer(mb).await {
-                tracing::debug!(tag = %tag, "dns udp write: {e}");
+        for b in chunk.iter() {
+            accum.extend_from_slice(b.bytes());
+        }
+
+        loop {
+            let (query, target, frame_gid) = match classify_frame(&accum[..]) {
+                ParsedFrame::Frame(pkt) => {
+                    let consumed = pkt.consumed;
+                    if global_id == [0u8; 8] {
+                        if let Ok((meta, _)) = FrameMetadata::from_bytes(&accum[..consumed]) {
+                            if let Some(gid) = meta.global_id() {
+                                global_id = *gid;
+                            }
+                        }
+                    }
+                    let query = pkt.data.to_vec();
+                    let target = pkt.target;
+                    accum.drain(..consumed);
+                    (query, target, global_id)
+                },
+                // 流结束帧（XUDP End）：与 link EOF 同路径收尾（会话关闭）
+                ParsedFrame::Ended => break 'udp_session,
+                // 半帧：等更多字节
+                ParsedFrame::NeedMore => break,
+                ParsedFrame::Invalid(e, _) => {
+                    // 帧流已失步（link 上被写入裸报文等），无可恢复点
+                    tracing::warn!(tag = %tag, "dns udp: invalid XUDP frame, closing: {e}");
+                    break 'udp_session;
+                },
+            };
+
+            let work = if own_link {
+                // Go dns.go:242-247：自身流量原样转发，不做规则处理（防环）。
+                UdpQueryWork::Forward { query }
+            } else {
+                match handler.process(&query).await {
+                    Ok(xray_proxy_dns::ProcessOutcome::Drop) => continue,
+                    Ok(xray_proxy_dns::ProcessOutcome::Respond { response }) => {
+                        let Some(frame) =
+                            encode_udp_dns_response(&tag, &response, target, &upstream, frame_gid)
+                        else {
+                            continue;
+                        };
+                        if resp_tx.send(frame).await.is_err() {
+                            break 'udp_session;
+                        }
+                        continue;
+                    },
+                    Ok(xray_proxy_dns::ProcessOutcome::Forward { query }) => {
+                        UdpQueryWork::Forward { query }
+                    },
+                    Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => {
+                        UdpQueryWork::Hijack { query, resolver: resolver.clone() }
+                    },
+                    Err(e) => {
+                        tracing::warn!(tag = %tag, "dns udp process: {e}");
+                        continue;
+                    },
+                }
+            };
+
+            let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::warn!(
+                        tag = %tag,
+                        limit = DNS_UDP_MAX_IN_FLIGHT,
+                        "dns udp: in-flight query limit reached, dropping query"
+                    );
+                    continue;
+                },
+            };
+            let job = UdpQueryJob {
+                work,
+                target,
+                global_id: frame_gid,
+                upstream: upstream.clone(),
+                timeout,
+                dialer: Arc::clone(&dialer),
+                tag: tag.clone(),
+                _permit: permit,
+            };
+            match plugin_ctx.spawn(run_udp_query_job(job, resp_tx.clone())) {
+                Ok(handle) => in_flight.push(handle),
+                Err(e) => tracing::warn!(tag = %tag, "dns udp query spawn rejected: {e}"),
             }
         }
-        link.writer.shutdown();
-        return;
+    }
+    // 会话收尾：中止仍未完成的任务（会话关闭即取消）并收掉写者任务。
+    drop(in_flight);
+    writer_task.abort();
+}
+
+/// DNS link 分发主体（Go `Handler.Process` 的 request/response 双 loop）。
+///
+/// 客户端侧帧格式由 `client_is_udp` 决定（Go `dns.go:163` `srcNetwork`）：
+/// UDP → XUDP 帧流（逐帧一数据报，会话可连发多帧——对应 dokodemo UDP 的
+/// per-session/per-peer link）；TCP → 长度前缀帧流（双路并发）。
+/// 上游侧帧格式**另按** rewrite 后 dest 网络（Go `dns.go:203` `dest.Network`，
+/// 见 [`forward_raw`] / [`write_or_inline_upstream`]）——两侧判据独立，
+/// 绑在同一分支上是 D2（TCP 客户端 + UDP 上游零应答）。
+#[allow(clippy::too_many_arguments)] // Go `Handler.Process` 的 ctx 面直译（客户端/上游帧判据各自独立进参，打包聚合体反失可读性）
+async fn dispatch_dns_link(
+    tag: String,
+    handler: xray_proxy_dns::Handler,
+    resolver: DnsResolver,
+    plugin_ctx: Arc<xray_frame::PluginContext>,
+    dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
+    upstream: Destination,
+    timeout: std::time::Duration,
+    own_link: bool,
+    client_is_udp: bool,
+    mut link: Link,
+) {
+    use xray_buf::io::{Reader, Writer};
+
+    if client_is_udp {
+        return dispatch_dns_udp_link(
+            tag, handler, resolver, plugin_ctx, dialer, upstream, timeout, own_link, link,
+        )
+        .await;
     }
 
     // ---- TCP：长度前缀帧流，双路 IO loop（Go task.Run(request, response)） ----
     // 空闲窗 = 注入的 policy ConnectionIdle（G14；Go dns.go:226 同值语义，
     // 每轮读超时重置 = inactivity 计时）。
 
-    let writer = Arc::new(tokio::sync::Mutex::new(link.writer));
+    // 客户端写者 = 单 owner 任务 + 帧队列（uwq9n）。修前两侧 loop 抢一把
+    // `Mutex<Box<dyn Writer>>` 且**持锁跨写 await**：客户端连上却不读响应时写
+    // 卡在不可取消的 future 里，另一侧 loop 卡在同一把锁上，于是两侧的读超时都
+    // 不再被 poll → 会话永不结束（Go 的 `writer` 无互斥，`signal.CancelAfterInactivity`
+    // 走 `task.Run` 的 ctx 直接放弃阻塞 goroutine）。改成 writer 单 owner：
+    // 生产者只入队、写者独占写，任一 loop 都不需要共享锁。
+    let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<ClientWrite>(DNS_CLIENT_QUEUE);
+    let mut writer_task = {
+        let tag = tag.clone();
+        let mut writer = link.writer;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：DNS outbound 客户端帧泵（client_rx → link.writer），寿命随 dispatch_dns_link 会话，句柄无需持有；数据面泵：寿命 = dispatch_dns_link 会话（链路关闭即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+        )]
+        tokio::spawn(async move {
+            while let Some(msg) = client_rx.recv().await {
+                match msg {
+                    ClientWrite::Frame(mb) => {
+                        if let Err(e) = writer.write_multi_buffer(mb).await {
+                            tracing::debug!(tag = %tag, "dns client write: {e}");
+                            break;
+                        }
+                    },
+                    ClientWrite::Shutdown => break,
+                }
+            }
+            writer.shutdown();
+        })
+    };
     // lazy 上游写半连接（Go outboundConn：Write 首拨）。读半连接经 channel
     // 移交 response loop（Go connReady channel 的等价物）。
-    let write_slot: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-    let (read_tx, mut read_rx) = tokio::sync::mpsc::channel::<tokio::net::tcp::OwnedReadHalf>(1);
+    let write_slot: DnsUpstreamSlot = Arc::new(tokio::sync::Mutex::new(None));
+    let (read_tx, mut read_rx) = tokio::sync::mpsc::channel::<DnsUpstreamReader>(1);
 
     // response loop：读上游 TCP 帧 → 回写客户端（Go response()，dns.go:286-304）。
     let response_loop = {
-        let writer = Arc::clone(&writer);
+        let client_tx = client_tx.clone();
         let tag = tag.clone();
         use tokio::io::AsyncReadExt as _;
         async move {
@@ -2179,8 +2826,12 @@ async fn dispatch_dns_link(
             let mut decoder = DnsFrameDecoder::new();
             let mut frames = Vec::new();
             let mut buf = vec![0u8; 4096];
+            // 一个未成帧的字节流共享同一 deadline（Go dns.go:226/298 的同一个
+            // ActivityTimer：只在完整 ReadMessage 后 timer.Update）——逐次 read
+            // 重建超时 = 半帧滴灌无限续期（GH #276）。
+            let mut deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
             loop {
-                let n = match tokio::time::timeout(timeout, rh.read(&mut buf)).await {
+                let n = match deadline.timeout(rh.read(&mut buf)).await {
                     Ok(Ok(0)) | Err(_) => return, // EOF / idle 超时
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => {
@@ -2190,16 +2841,19 @@ async fn dispatch_dns_link(
                 };
                 frames.clear();
                 decoder.feed(&buf[..n], &mut frames);
+                if !frames.is_empty() {
+                    deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
+                }
                 for frame in frames.drain(..) {
-                    let resp = match xray_proxy_dns::encode_tcp_dns_message(&frame) {
-                        Ok(f) => f,
-                        Err(_) => continue,
+                    let Ok(resp) = xray_proxy_dns::encode_tcp_dns_message(&frame) else {
+                        continue;
                     };
                     let mb = xray_buf::multi::MultiBuffer::from_buffer(
                         xray_buf::buffer::Buffer::from_vec(resp),
                     );
-                    if let Err(e) = writer.lock().await.write_multi_buffer(mb).await {
-                        tracing::debug!(tag = %tag, "dns client write: {e}");
+                    // 入队背压留在本 loop（写者卡住时它停在入队处，会话由
+                    // request loop 的读超时收尾）；队列关闭 = 会话已收尾。
+                    if client_tx.send(ClientWrite::Frame(mb)).await.is_err() {
                         return;
                     }
                 }
@@ -2207,13 +2861,21 @@ async fn dispatch_dns_link(
         }
     };
 
+    // Hijack 应答回写失败的中止旗（GH #280）：应答任务在 request loop 之外，
+    // 置旗让下面的 select 臂终结整会话。初始 false；发送端随 request_loop
+    // future 存活（select 轮询期间不 drop）——`changed()` 的 Err（发送端全灭）
+    // 在 select 期间不可达。
+    let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
+
     // request loop：读客户端帧 → 决策（Go request()，dns.go:229-284）。
-    let writer_for_req = Arc::clone(&writer);
+    let client_tx_for_req = client_tx.clone();
     let request_loop = async move {
         let mut decoder = DnsFrameDecoder::new();
         let mut frames = Vec::new();
+        // 同上（Go dns.go:226/240）：半帧不续期，只有解出完整帧才重置 deadline。
+        let mut deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
         loop {
-            let mb = match tokio::time::timeout(timeout, link.reader.read_multi_buffer()).await {
+            let mb = match deadline.timeout(link.reader.read_multi_buffer()).await {
                 Ok(Ok(mb)) if !mb.is_empty() => mb,
                 Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return, // EOF / idle 超时 / 断开
             };
@@ -2223,19 +2885,29 @@ async fn dispatch_dns_link(
             }
             frames.clear();
             decoder.feed(&chunk, &mut frames);
+            if !frames.is_empty() {
+                deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
+            }
             for query in frames.drain(..) {
                 if own_link {
                     // Go dns.go:242-247：自身流量原样转发（防环）。
-                    write_or_inline_upstream(
+                    if write_or_inline_upstream(
                         &write_slot,
                         &read_tx,
-                        &writer_for_req,
+                        &client_tx_for_req,
                         &tag,
                         &upstream,
                         &query,
                         timeout,
+                        dialer.as_ref(),
                     )
-                    .await;
+                    .await
+                    {
+                        // GH #285：上游写失败 → Go request 臂 `WriteMessage`
+                        // 出错即 return err → task.Run 终结会话；坏 writer 随
+                        // 会话销毁，不再被后续查询复用。
+                        return;
+                    }
                     continue;
                 }
                 match handler.process(&query).await {
@@ -2243,31 +2915,51 @@ async fn dispatch_dns_link(
                         tracing::debug!(tag = %tag, "dns tcp query dropped by rule");
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Respond { response }) => {
-                        write_client_frame(&writer_for_req, &tag, &response).await;
+                        if write_client_frame(&client_tx_for_req, &tag, &response, timeout).await {
+                            // GH #280：客户端不读至空闲窗 ⇒ 确定性收尾，客户端
+                            // 重连重试；丢单帧续会话才是缺陷形态。
+                            return;
+                        }
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Forward { query }) => {
-                        write_or_inline_upstream(
+                        if write_or_inline_upstream(
                             &write_slot,
                             &read_tx,
-                            &writer_for_req,
+                            &client_tx_for_req,
                             &tag,
                             &upstream,
                             &query,
                             timeout,
+                            dialer.as_ref(),
                         )
-                        .await;
+                        .await
+                        {
+                            // GH #285：同 own_link 臂——上游写失败即收尾会话。
+                            return;
+                        }
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => {
                         // Go: go h.handleIPQuery(...)——异步不阻塞请求循环。
-                        if let Some(svc) = dns_service.clone() {
-                            let w = Arc::clone(&writer_for_req);
-                            let t = tag.clone();
-                            tokio::spawn(async move {
-                                if let Some(resp) = handle_ip_query(&query, &svc).await {
-                                    write_client_frame(&w, &t, &resp).await;
+                        let resolver = resolver.clone();
+                        let w = client_tx_for_req.clone();
+                        let t = tag.clone();
+                        let abort = abort_tx.clone();
+                        // §3.5.6 ①类：应答任务归 DNS outbound 托管 ctx（arm
+                        // scope，停机关闸拒新）。拒发分流（预期停机 DEBUG /
+                        // 容量限频 WARN / NoRuntime ERROR）与计数归
+                        // ArmScope::spawn（xray-frame R3 共享件）；拒发 =
+                        // 本次查询应答丢失（持有件留痕，禁静默——此处不
+                        // 复述「scope closed」，容量拒绝不是停机）。
+                        let _ = plugin_ctx.spawn(async move {
+                            if let Some(resp) = handle_ip_query(&query, &resolver).await {
+                                if write_client_frame(&w, &t, &resp, timeout).await {
+                                    // GH #280：Hijack 应答在 request loop 之外，
+                                    // 无法直接 return——置旗收尾整会话（背压
+                                    // 超窗同理，同 `write_client_frame`）。
+                                    let _ = abort.send(true);
                                 }
-                            });
-                        }
+                            }
+                        });
                     },
                     Err(e) => {
                         tracing::debug!(tag = %tag, "dns tcp process: {e}");
@@ -2277,79 +2969,171 @@ async fn dispatch_dns_link(
         }
     };
 
-    // Go task.Run：任一 loop 结束即整体结束。
+    // Go task.Run：任一 loop 结束即整体结束（abort 旗 = Hijack 应答回写失败/
+    // 背压超窗，GH #280）。
     tokio::select! {
         _ = request_loop => {},
         _ = response_loop => {},
+        _ = abort_rx.changed() => {},
     }
-    writer.lock().await.shutdown();
+    // 收尾（Go `terminate`）：Shutdown 排在已入队帧之后 → 正常路径排空后
+    // `shutdown()`；客户端不读时写者卡在不可取消的写里，最多再等一个空闲窗
+    // 就放弃（Go 同样放弃阻塞的 response goroutine，不等它）。
+    let _ = client_tx.try_send(ClientWrite::Shutdown);
+    if tokio::time::timeout(timeout, &mut writer_task).await.is_err() {
+        writer_task.abort();
+    }
 }
 
-/// 写客户端（TCP 帧）。
+/// 入队一个客户端回写帧（TCP 帧编码）。
+///
+/// 不持锁（uwq9n：写者归单 owner 任务，这里只入队）；队满即**背压**
+/// （`send().await` ≈ Go `writer.WriteMessage` 的阻塞写，GH #280——丢一帧 =
+/// 该请求永久等不到应答）。阻塞上限 = 会话空闲窗 `timeout`：Go 的
+/// `CancelAfterInactivity` 在阻塞写期间不再被 `Update`，到点 `terminate`，
+/// 与这里的超窗收尾同语义（也保住 uwq9n「客户端不读不许挂死」）。
+/// 返回 `true` = 会话必须收尾：响应编码失败（已无法投递）、队列已关（写者
+/// 任务已退，之后每帧都送不出去）或背压超空闲窗。`false` = 已入队。
 async fn write_client_frame(
-    writer: &Arc<tokio::sync::Mutex<Box<dyn xray_buf::io::Writer>>>,
+    tx: &tokio::sync::mpsc::Sender<ClientWrite>,
     tag: &str,
     msg: &[u8],
-) {
+    timeout: std::time::Duration,
+) -> bool {
     let Ok(framed) = xray_proxy_dns::encode_tcp_dns_message(msg) else {
-        return;
+        tracing::warn!(tag = %tag, "dns client response encode failed, closing session");
+        return true;
     };
     let mb = xray_buf::multi::MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(framed));
-    if let Err(e) = writer.lock().await.write_multi_buffer(mb).await {
-        tracing::debug!(tag = %tag, "dns client write: {e}");
+    match tokio::time::timeout(timeout, tx.send(ClientWrite::Frame(mb))).await {
+        Ok(Ok(())) => false,
+        Ok(Err(_)) => {
+            // 队列已关 = 写者任务已退（客户端写失败或已 shutdown）⇒ 后续响应
+            // 一个都送不出去，同一「不丢帧」政策下必须收尾会话。
+            tracing::warn!(tag = %tag, "dns client writer gone, closing session");
+            true
+        },
+        Err(_) => {
+            tracing::warn!(
+                tag = %tag,
+                "dns client write stalled past idle window, closing session"
+            );
+            true
+        },
     }
 }
 
 /// Direct/ownLink 写上游：TCP 上游经 lazy 连接（response loop 回流）；
 /// UDP 上游内联往返直接回写客户端。
+/// 返回 `true` = 会话必须立即收尾：TCP 上游写失败（GH #285——坏 writer 留在
+/// slot 里，吞错续用 = 后续查询全走死写端；Go request 臂 `WriteMessage` 出错
+/// 即 return err 终结会话）、客户端回写背压超窗（GH #280，同
+/// `write_client_frame`），或查询帧编码失败（无法转发）。
+#[allow(clippy::too_many_arguments)] // 既有 7 参 + #279 注入 dialer
 async fn write_or_inline_upstream(
-    write_slot: &Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
-    read_tx: &tokio::sync::mpsc::Sender<tokio::net::tcp::OwnedReadHalf>,
-    writer: &Arc<tokio::sync::Mutex<Box<dyn xray_buf::io::Writer>>>,
+    write_slot: &DnsUpstreamSlot,
+    read_tx: &tokio::sync::mpsc::Sender<DnsUpstreamReader>,
+    client_tx: &tokio::sync::mpsc::Sender<ClientWrite>,
     tag: &str,
     upstream: &Destination,
     query: &[u8],
     timeout: std::time::Duration,
-) {
-    use tokio::io::AsyncWriteExt;
-
+    dialer: &dyn xray_proxy_dns::DnsUpstreamDialer,
+) -> bool {
+    // GH #275：本查询唯一绝对截止点——拨号/写帧/取锁共享，不按段重置。
+    let deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
     if !upstream.is_tcp() {
         // UDP 上游：内联往返（等价 Go UDPWriter/connReader 单包语义）。
-        if let Some(resp) = forward_raw(query, upstream, timeout).await {
-            write_client_frame(writer, tag, &resp).await;
+        if let Some(resp) = forward_raw(query, upstream, timeout, dialer).await {
+            return write_client_frame(client_tx, tag, &resp, timeout).await;
         }
-        return;
+        return false;
     }
 
     let Ok(framed) = xray_proxy_dns::encode_tcp_dns_message(query) else {
-        return;
+        tracing::warn!(tag = %tag, upstream = %upstream, "dns upstream query encode failed");
+        return true;
     };
-    let mut guard = write_slot.lock().await;
-    if guard.is_none() {
-        // lazy dial（Go outboundConn.Write → dial）。
-        let addr = match xray_proxy_dns::resolve_dest_socket_addr(upstream).await {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::debug!(upstream = %upstream, error = %e, "dns upstream resolve failed");
-                return;
-            },
-        };
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
-            Ok(Ok(conn)) => {
-                let (rh, wh) = conn.into_split();
-                *guard = Some(wh);
-                let _ = read_tx.try_send(rh); // 唤醒 response loop
-            },
-            _ => {
-                tracing::debug!(upstream = %upstream, "dns upstream dial failed/timeout");
-                return;
-            },
+
+    // ① 快路径：已有连接 ⇒ 持锁短写（写者半部的独占访问就是这层锁的语义）。
+    // 锁等待由其他查询的短写（均受各自 deadline 约束）封顶；写本体共享本查询 deadline。
+    {
+        let mut guard = write_slot.lock().await;
+        // 无连接 ⇒ 落到锁外拨号（bd pzxvn：resolve + connect 曾整段在临界区内，
+        // 一个慢/挂的上游会把同链路后续查询全排在锁上）。
+        if let Some(wh) = guard.as_mut() {
+            if write_dns_frame(wh, &framed, upstream, tag, &deadline).await.is_err() {
+                // GH #285：写失败即收尾——报错留痕在 write_dns_frame 内
+                // （带 upstream + tag）。
+                return true;
+            }
+        }
+        if guard.is_some() {
+            return false;
         }
     }
-    if let Some(wh) = guard.as_mut() {
-        if let Err(e) = wh.write_all(&framed).await {
-            tracing::debug!(upstream = %upstream, error = %e, "dns upstream write failed");
+
+    // ② 慢路径：**锁外**拨号（GH #279：经实例 SystemDialer，域名不提前解析；
+    // 拨号与本查询写帧共享同一个 deadline）。
+    let conn = match dialer.dial_tcp(upstream, &deadline).await {
+        Ok(conn) => conn,
+        Err(e) => {
+            // bd c43mw：DNS 出站上游拨号失败/超时必须默认可见。
+            tracing::warn!(upstream = %upstream, error = %e, "dns upstream dial failed/timeout");
+            return false;
+        },
+    };
+    let (rh, wh) = tokio::io::split(conn);
+
+    // ③ 安装期二次检查：并发拨号者可能已先装上连接 ⇒ 本次连接作废（两半随 drop 关闭），
+    //    不覆盖先到者（先到者的 read 半边已在 response loop 里）。
+    {
+        let mut guard = write_slot.lock().await;
+        if guard.is_some() {
+            return false;
         }
+        *guard = Some(wh);
+    }
+    let _ = read_tx.try_send(rh); // 唤醒 response loop
+
+    // ④ 装好后立刻写本帧（再取一次锁，仍只包一次短写）。
+    let mut guard = write_slot.lock().await;
+    if let Some(wh) = guard.as_mut() {
+        if write_dns_frame(wh, &framed, upstream, tag, &deadline).await.is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 往上游写一帧。持锁调用——临界区只有这一次短写（共享本查询 deadline）。
+/// 失败上抛（GH #285）：写失败 = 本查询丢失且 writer 已坏，调用方必须终结
+/// 会话；禁吞错后把坏 writer 留在 slot 里继续接查询。日志带 upstream 与
+/// session tag（验收要求）。
+async fn write_dns_frame<W>(
+    wh: &mut W,
+    framed: &[u8],
+    upstream: &Destination,
+    tag: &str,
+    deadline: &xray_frame::deadline::BudgetDeadline,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let write = async {
+        wh.write_all(framed).await.map_err(|e| {
+            tracing::warn!(upstream = %upstream, tag = %tag, error = %e, "dns upstream write failed");
+            e
+        })
+    };
+    match deadline.timeout(write).await {
+        Ok(r) => r,
+        Err(_) => {
+            let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream write timeout");
+            tracing::warn!(upstream = %upstream, tag = %tag, error = %e, "dns upstream write failed");
+            Err(e)
+        },
     }
 }
 
@@ -2703,9 +3487,14 @@ fn build_legacy_dns_policy(
 /// `nonIPQuery`/`blockTypes`（迁移路径，与 rules 混用报错）。
 /// Rust 方言（保留）：`rule[]`（单数）、`rewriteServer` 对象（逐项覆盖）。
 /// 未知键 warn 留痕，不静默。
-fn build_dns_outbound_config(data: &[u8]) -> std::result::Result<xray_proxy_dns::Config, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(data).map_err(|e| format!("dns outbound settings JSON: {e}"))?;
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+pub(crate) fn build_dns_outbound_config(
+    data: &[u8],
+) -> std::result::Result<xray_proxy_dns::Config, String> {
+    // Go 兼容：v2rayN TUN 模板等省略 settings 字段 → 缺省 Config（Go 零值语义）。
+    let empty = data.is_empty();
+    let v: serde_json::Value = serde_json::from_slice(if empty { b"{}" } else { data })
+        .map_err(|e| format!("dns outbound settings JSON: {e}"))?;
     warn_unknown_dns_outbound_keys(&v);
     let mut config = xray_proxy_dns::Config::default();
 
@@ -2750,9 +3539,21 @@ fn build_dns_outbound_config(data: &[u8]) -> std::result::Result<xray_proxy_dns:
     }
 
     // 新/旧规则载体按序追加（Go rules 优先，Rust rule 兼容在后）。
+    //
+    // 类型不符 = 配置写错：Go 侧 `Rules []*DNSOutboundRuleConfig` 的 json 反序列化
+    // 硬错，静默跳过则整段规则退化成「无条规则 → Direct 全匹配」（GH #282）。
     for key in ["rules", "rule"] {
-        let Some(serde_json::Value::Array(arr)) = v.get(key) else { continue };
-        for r in arr {
+        let Some(raw) = v.get(key) else { continue };
+        let arr = match raw {
+            // Go：`null` slice → nil，等价缺省。
+            serde_json::Value::Null => continue,
+            serde_json::Value::Array(arr) => arr,
+            other => return Err(format!("dns outbound: {key} must be an array, got {other}")),
+        };
+        for (i, r) in arr.iter().enumerate() {
+            if !r.is_object() {
+                return Err(format!("dns outbound: {key}[{i}] must be an object, got {r}"));
+            }
             config.rule.push(parse_dns_outbound_rule(r, &datadir, &loader)?);
         }
     }
@@ -2846,7 +3647,8 @@ pub(crate) fn dns_idle_timeout_for(
 ///
 /// JSON 格式：`{ "server": "...", "server_port": 443, "sni": "...", "insecure": false, "password":
 /// "..." }`
-fn parse_anytls_config(
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+pub(crate) fn parse_anytls_config(
     data: &[u8],
 ) -> std::result::Result<xray_proxy_anytls::ClientConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
@@ -2888,7 +3690,7 @@ fn parse_anytls_config(
 ///
 /// JSON 格式（uriclient.py 生成）：
 /// `{ "server": "...", "port": 443, "sni": "...", "username": "...", "password": "..." }`
-fn parse_naive_config(
+pub(crate) fn parse_naive_config(
     data: &[u8],
 ) -> std::result::Result<xray_transport_naive::NaiveConfig, String> {
     let v: serde_json::Value =
@@ -2953,40 +3755,23 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 
 /// 解析 hysteria outbound settings JSON → (server_addr, auth, server_name)。
 ///
-/// JSON 格式：`{"version":2,"servers":[{"address":"...","port":443,
-/// "auth"|"password":"...","serverName"|"sni":"..."}]}`。
+/// 两种 JSON 格式都接受：
+/// - Go `infra/conf/hysteria.go:13-19`：扁平 `{"version":2,"address":"...","port":443}` （auth 在
+///   `streamSettings.hysteriaSettings.auth`，由调用方注入）；
+/// - 单端点数组 `{"servers":[{"address":...,"port":...,"auth"|"password":...}]}`。
 ///
-/// `version` 字段对齐 Go `infra/conf/hysteria.go:13-31`：缺省 = 2，v1 硬报错。
-fn parse_hysteria_config(data: &[u8]) -> std::result::Result<(String, String, String), String> {
+/// `version` 字段对齐 Go `infra/conf/hysteria.go:20-22`：缺省 = 2，v1 硬报错。
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+///
+/// 服务器选择收口 [`xray_proxy_hysteria::servers::select_server`]（与插件面
+/// 同一份实现，禁第二份语义分叉）；本函数仅为 JSON 字节入口的薄壳，签名
+/// 不变（调用点 `arm_builders/outbound.rs` 与 tests_config_parity 零影响）。
+pub(crate) fn parse_hysteria_config(
+    data: &[u8],
+) -> std::result::Result<(String, String, String), String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    // 强制 version == 2（Go 端 hysteria.go:20-22 行为镜像）
-    if let Some(ver) = v.get("version").and_then(|x| x.as_i64()) {
-        if ver != 2 {
-            return Err(format!("hysteria version {ver} not supported (only version 2)"));
-        }
-    }
-    let servers = v
-        .get("servers")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing servers array".to_string())?;
-    let first = servers.first().ok_or_else(|| "servers array is empty".to_string())?;
-    let address = first
-        .get("address")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].address".to_string())?;
-    let port = first
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing servers[0].port".to_string())?;
-    let auth =
-        first.get("auth").or_else(|| first.get("password")).and_then(|v| v.as_str()).unwrap_or("");
-    let server_name = first
-        .get("serverName")
-        .or_else(|| first.get("server_name"))
-        .or_else(|| first.get("sni"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(address);
-    Ok((format!("{address}:{port}"), auth.to_string(), server_name.to_string()))
+    let sel = xray_proxy_hysteria::servers::select_server(&v)?;
+    Ok((sel.server_addr, sel.auth, sel.server_name))
 }
 
 // ============ TUIC UDP dispatch bridge（票 z9gp）============
@@ -2996,23 +3781,27 @@ static TUIC_ASSOC_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU1
 
 /// TUIC UDP relay 懒连接参数（TCP dial_fn 与 UDP 分支各自持连接；TUIC server
 /// 同端口多连接合法。ponytail: 与 TCP 共享连接池需重构 dial_fn 闭包捕获，
-/// UDP 场景占比低，暂独立）。
-struct TuicUdpParams {
-    server_addr: String,
-    server_name: String,
-    uuid: uuid::Uuid,
-    password: String,
-    rustls_config: Arc<rustls::ClientConfig>,
-    options: xray_proxy_tuic::TuicConnectOptions,
+/// UDP 场景占比低，暂独立——但 **UDP 各流之间**必须共用一条，见 `client`）。
+pub(crate) struct TuicUdpParams {
+    pub(crate) server_addr: String,
+    pub(crate) server_name: String,
+    pub(crate) uuid: uuid::Uuid,
+    pub(crate) password: String,
+    pub(crate) rustls_config: Arc<rustls::ClientConfig>,
+    pub(crate) options: xray_proxy_tuic::TuicConnectOptions,
+    /// 全部 UDP 流共用的一条 QUIC 连接（懒建；与 TCP 侧
+    /// `make_tuic_dial_fn_lazy` 的 `OnceCell` 同粒度：每出站一连接，
+    /// 各流只在其上开 assoc_id，不再每流新建 endpoint + 握手 + 心跳）。
+    pub(crate) client: Arc<tokio::sync::OnceCell<Arc<xray_proxy_tuic::TuicClient>>>,
 }
 
 /// TUIC 出站 dispatch bridge：TCP 走 DialBridge，UDP 从 link 读 XUDP 帧 →
 /// [`xray_proxy_tuic::TuicUdpAssoc`] → 响应装 XUDP 帧写回（对应 Go tuic
 /// outbound 的 UDP relay；此此前 UDP 分派被 DialBridge 当 TCP 载荷静默发出）。
-struct TuicUdpDispatch {
-    tag: String,
-    tcp: Arc<DialBridge>,
-    params: Arc<TuicUdpParams>,
+pub(crate) struct TuicUdpDispatch {
+    pub(crate) tag: String,
+    pub(crate) tcp: Arc<DialBridge>,
+    pub(crate) params: Arc<TuicUdpParams>,
 }
 
 impl std::fmt::Debug for TuicUdpDispatch {
@@ -3050,22 +3839,28 @@ async fn pump_tuic_udp(
     link: Link,
     params: Arc<TuicUdpParams>,
 ) -> std::result::Result<(), String> {
-    #[allow(unused_imports)] // 存量清零批次
-    use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
-
-    let client = xray_proxy_tuic::TuicClient::connect_with(
-        params.server_addr.as_str(),
-        &params.server_name,
-        params.uuid,
-        &params.password,
-        Arc::clone(&params.rustls_config),
-        params.options.clone(),
-        xray_proxy_tuic::QuinnConnectionPool::new(),
-    )
-    .await
-    .map_err(|e| format!("tuic udp connect: {e}"))?;
-    let client = Arc::new(client);
-    client.start_heartbeat(params.options.heartbeat);
+    // 连接在出站装配期建一次（对齐 TCP 侧 `make_tuic_dial_fn_lazy`）：UDP 各流
+    // 只在这条 QUIC 连接上开自己的 assoc_id（TUIC v5 SPEC：assoc 是 UDP 关联，
+    // 不是连接；Go sing-quic `udpPacketConn` 同样按 sessionID 复用单连接）。
+    let client = params
+        .client
+        .get_or_try_init(|| async {
+            let client = xray_proxy_tuic::TuicClient::connect_with(
+                params.server_addr.as_str(),
+                &params.server_name,
+                params.uuid,
+                &params.password,
+                Arc::clone(&params.rustls_config),
+                params.options.clone(),
+                xray_proxy_tuic::QuinnConnectionPool::new(),
+            )
+            .await
+            .map_err(|e| format!("tuic udp connect: {e}"))?;
+            let client = Arc::new(client);
+            let _ = client.start_heartbeat(params.options.heartbeat);
+            Ok::<Arc<xray_proxy_tuic::TuicClient>, String>(client)
+        })
+        .await?;
     let assoc = client.dial_udp(TUIC_ASSOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let mode = params.options.udp_relay_mode;
 
@@ -3075,25 +3870,19 @@ async fn pump_tuic_udp(
     let global_id: [u8; 8] = rand::random();
     let mut accum: Vec<u8> = Vec::new();
     loop {
-        // 尽量消费 accum 里的完整 XUDP 帧
-        let mut made_progress = true;
-        while made_progress {
-            made_progress = match tuic_frame_relay(
-                &assoc,
-                mode,
-                &mut accum,
-                &default_addr,
-                &global_id,
-                &mut writer,
-            )
-            .await
+        // 尽量消费 accum 里的完整 XUDP 帧；流结束帧（End）与 link EOF 同路径收尾
+        loop {
+            match tuic_frame_relay(&assoc, mode, &mut accum, &default_addr, &global_id, &mut writer)
+                .await
             {
-                Ok(made) => made,
+                Ok(TuicRelayStep::Frame) => {},
+                Ok(TuicRelayStep::NeedMore) => break,
+                Ok(TuicRelayStep::Ended) => return Ok(()),
                 Err(e) => {
                     tracing::debug!("tuic udp frame relay: {e}");
                     return Ok(());
                 },
-            };
+            }
         }
         match reader.read_multi_buffer().await {
             Ok(mb) => {
@@ -3112,11 +3901,21 @@ async fn pump_tuic_udp(
     }
 }
 
+/// tuic_frame_relay 的结论。
+#[derive(Debug, PartialEq, Eq)]
+enum TuicRelayStep {
+    /// 消费并转发了一帧，`accum` 里可能还有完整帧
+    Frame,
+    /// `accum` 为空或帧不完整：等更多字节
+    NeedMore,
+    /// 读到流结束帧（XUDP End）：与 link EOF 同路径收尾
+    Ended,
+}
+
 /// 从 accum 前端解析一个 XUDP 帧 → TuicUdpAssoc 发送 → 响应装 XUDP 帧写回。
 ///
-/// 返回 `true` 表示消费了一帧；accum 为空或帧不完整返回 `false`；
-/// 致命错误返回 `Err`。响应帧来源 = 请求目标（TUIC spec：server 回包
-/// addr 与请求目标一致）。
+/// 返回 `TuicRelayStep`（成帧 / 需更多 / 结束）；协议错误返回 `Err`。响应帧来源 = 请求目标（TUIC
+/// spec：server 回包 addr 与请求目标一致）。
 #[allow(clippy::too_many_arguments)] // TUIC 帧中继上下文 6 参直译，打包聚合体属内部 API 变更
 async fn tuic_frame_relay(
     assoc: &xray_proxy_tuic::TuicUdpAssoc,
@@ -3125,21 +3924,15 @@ async fn tuic_frame_relay(
     default_addr: &xray_proxy_tuic::Address,
     global_id: &[u8; 8],
     writer: &mut Box<dyn xray_buf::io::Writer>,
-) -> std::io::Result<bool> {
-    use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
+) -> std::io::Result<TuicRelayStep> {
+    use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(TuicRelayStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        (pr.read_packet(), cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, udp_target) = pkt.into_parts();
+    match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => {
+            let (data, udp_target, consumed) = (pkt.data, pkt.target, pkt.consumed);
             let addr = match udp_target.as_ref() {
                 Some(d) => xray_proxy_tuic::dispatcher::dest_to_tuic_address(d)
                     .map_err(std::io::Error::other)?,
@@ -3147,13 +3940,23 @@ async fn tuic_frame_relay(
             };
             let resp = match mode {
                 xray_proxy_tuic::UdpRelayMode::Native => {
-                    assoc.send_recv_native(addr.clone(), &data, None).await
+                    assoc
+                        .send_native(addr.clone(), data)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("tuic udp send: {e}")))?;
+                    assoc.recv_native(None).await
                 },
                 xray_proxy_tuic::UdpRelayMode::Quic => {
-                    assoc.send_recv(addr.clone(), &data, None).await
+                    assoc
+                        .send(addr.clone(), data)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("tuic udp send: {e}")))?;
+                    assoc.recv(None).await
                 },
             }
-            .map_err(|e| std::io::Error::other(format!("tuic udp send_recv: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("tuic udp recv: {e}")))?;
+            // 载荷借用 accum：最后一次使用之后再清理已消费字节
+            accum.drain(..consumed);
             // 响应帧来源 = 请求目标（dest 若被域名帧改写则用帧内目标）
             let source = match udp_target {
                 Some(d) => d,
@@ -3181,12 +3984,15 @@ async fn tuic_frame_relay(
                 frame,
             ));
             writer.write_multi_buffer(mb).await.map_err(std::io::Error::other)?;
-            Ok(true)
+            Ok(TuicRelayStep::Frame)
         },
-        Ok(None) => Ok(false),
-        Err(PacketError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(PacketError::MetadataTooShort(_)) => Ok(false),
-        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        ParsedFrame::Ended => Ok(TuicRelayStep::Ended),
+        // 半帧：等更多字节
+        ParsedFrame::NeedMore => Ok(TuicRelayStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        },
     }
 }
 
@@ -3203,11 +4009,13 @@ fn dest_default_udp() -> Destination {
 /// ASSOCIATE 会话（对应 Go `proxy/socks/client.go:112/142-160`；泵 = socks crate
 /// `udp::relay`，XUDP 帧流 ↔ SOCKS5 UDP 数据报）。此前 UDP 目的地被 DialBridge
 /// 当 TCP 载荷静默降级（ft58 S2 病根）。
-struct SocksUdpDispatch {
-    tag: String,
-    tcp: Arc<DialBridge>,
+pub(crate) struct SocksUdpDispatch {
+    pub(crate) tag: String,
+    pub(crate) tcp: Arc<DialBridge>,
     /// UDP ASSOCIATE 用配置（server 地址 + 可选认证；与 TCP dial 同源）。
-    udp_cfg: xray_proxy_socks::ClientConfig,
+    pub(crate) udp_cfg: xray_proxy_socks::ClientConfig,
+    /// L2 能力句柄（nn8os 2b：UDP 会话响应泵经 `ctx.spawn` 托管——坑约束 5）。
+    pub(crate) ctx: Arc<xray_frame::PluginContext>,
 }
 
 impl std::fmt::Debug for SocksUdpDispatch {
@@ -3224,11 +4032,14 @@ impl DispatchHandler for SocksUdpDispatch {
         if dest.network() == xray_common::net::network::Network::UDP {
             let cfg = self.udp_cfg.clone();
             let tag = self.tag.clone();
+            let ctx = Arc::clone(&self.ctx);
             let dest = dest.clone();
             Box::pin(async move {
                 match xray_proxy_socks::SocksUdpClient::associate(&cfg).await {
                     Ok(client) => {
-                        if let Err(e) = xray_proxy_socks::udp::relay(client, &dest, link).await {
+                        if let Err(e) =
+                            xray_proxy_socks::udp::relay(&ctx, client, &dest, link).await
+                        {
                             tracing::warn!(tag = %tag, "socks udp relay ended: {e}");
                         }
                     },
@@ -3251,30 +4062,30 @@ impl DispatchHandler for SocksUdpDispatch {
 /// tuic outbound 解析结果（官方 tuic-client relay 配置子集，bd 7p0）。
 ///
 /// 字段与默认值对齐 Itsusinn/tuic（官方 TUIC 实现后继）client config.rs。
-struct TuicOutboundSettings {
+pub(crate) struct TuicOutboundSettings {
     /// `host:port` 或 `ip:port` 原样保留；域名在 dial 时由 ToSocketAddrs 解析。
-    server_addr: String,
-    server_name: String,
-    uuid: uuid::Uuid,
-    password: String,
+    pub(crate) server_addr: String,
+    pub(crate) server_name: String,
+    pub(crate) uuid: uuid::Uuid,
+    pub(crate) password: String,
     /// 拥塞控制（官方默认 bbr）。
-    congestion_control: xray_proxy_tuic::CongestionControl,
+    pub(crate) congestion_control: xray_proxy_tuic::CongestionControl,
     /// Brutal 上行带宽（bps）；仅 hysteria_brutal 消费，0 = 未配置（解析层拒绝）。
-    brutal_up_bps: u64,
+    pub(crate) brutal_up_bps: u64,
     /// ALPN 列表；空 → 默认 ["h3","tuic"]。
-    alpn: Vec<Vec<u8>>,
+    pub(crate) alpn: Vec<Vec<u8>>,
     /// 0-RTT（官方名 zero_rtt_handshake）。注意：quinn 0-RTT 须显式
     /// `Connection::into_0rtt`，会话恢复不会自动启用 0-RTT；本仓 reduce_rtt
     /// 实际仅启用 TLS 会话恢复（session resumption），与官方 Rust 客户端行为一致。
-    reduce_rtt: bool,
+    pub(crate) reduce_rtt: bool,
     /// UDP relay 模式（官方默认 native）。
-    udp_relay_mode: xray_proxy_tuic::UdpRelayMode,
+    pub(crate) udp_relay_mode: xray_proxy_tuic::UdpRelayMode,
     /// 心跳周期（官方默认 3s）。
-    heartbeat: std::time::Duration,
+    pub(crate) heartbeat: std::time::Duration,
     /// 跳过证书验证（显式 opt-in）。
-    insecure: bool,
+    pub(crate) insecure: bool,
     /// 信任的服务端证书 PEM（自签 CA 场景）。
-    certificate: Option<String>,
+    pub(crate) certificate: Option<String>,
 }
 
 /// 解析 tuic outbound settings JSON。
@@ -3283,7 +4094,7 @@ struct TuicOutboundSettings {
 /// "server_name":"...","congestion_control":"bbr","alpn":["h3"],
 /// "reduce_rtt":false,"udp_relay_mode":"native","heartbeat":3,
 /// "insecure":false,"certificate":"<PEM>"}]}`。
-fn parse_tuic_config(data: &[u8]) -> std::result::Result<TuicOutboundSettings, String> {
+pub(crate) fn parse_tuic_config(data: &[u8]) -> std::result::Result<TuicOutboundSettings, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     let servers = v
         .get("servers")
@@ -3380,7 +4191,7 @@ fn parse_tuic_config(data: &[u8]) -> std::result::Result<TuicOutboundSettings, S
 /// 对齐 Go `tls.Config{InsecureSkipVerify}` 语义——仅 `insecure=true` 显式跳过。
 /// `pinned_verifier`（来自 streamSettings.tlsSettings.pinnedPeerCertSha256）
 /// 优先于 `certificate` CA：pin 命中即信任，替代整链验证。
-fn build_tuic_rustls_config(
+pub(crate) fn build_tuic_rustls_config(
     alpn: &[Vec<u8>],
     reduce_rtt: bool,
     insecure: bool,
@@ -3567,7 +4378,29 @@ pub(crate) fn parse_wireguard_config(data: &[u8]) -> std::result::Result<DeviceC
         .and_then(|x| x.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>())
         .unwrap_or_default();
-    Ok(DeviceConfig { secret_key, peers, endpoint, mtu, reserved, dns, ..Default::default() })
+    // Go wireguard.go:126 `config.NoKernelTun = c.NoKernelTun`。Rust 唯一实现是
+    // 用户态 netstack（无 kernel TUN 设备路径）⇒ 本仓**恒**以 userspace 运行，
+    // 该开关在本仓无消费面。缺省 false（Go 缺省 = 用内核 TUN）与显式 false 都
+    // 与用户意图不符，故一律 WARN（每次装配一条，非热路径），不静默照跑
+    // （bd p9gyj）。
+    let no_kernel_tun =
+        wg_get(&v, "noKernelTun", "no_kernel_tun").and_then(|x| x.as_bool()).unwrap_or(false);
+    if !no_kernel_tun {
+        tracing::warn!(
+            "wireguard settings: kernel TUN is not implemented in this build; always using the \
+             userspace netstack (add \"noKernelTun\":true to the settings to silence this warning)"
+        );
+    }
+    Ok(DeviceConfig {
+        secret_key,
+        peers,
+        endpoint,
+        mtu,
+        reserved,
+        dns,
+        no_kernel_tun,
+        ..Default::default()
+    })
 }
 
 /// 解析 loopback outbound settings JSON → (inbound_tag, 嗅探请求)。
@@ -3576,7 +4409,10 @@ pub(crate) fn parse_wireguard_config(data: &[u8]) -> std::result::Result<DeviceC
 /// `LoopbackConfig`（infra/conf/loopback.go:9-12）；sniffing 复用 inbound 的
 /// [`crate::wiring::sniffing_request_from_json`] 转换（Go
 /// `proxyman.BuildSniffingRequest`，由 `Loopback.init` loopback.go:56-62 注入）。
-fn parse_loopback_config(data: &[u8]) -> std::result::Result<(String, SniffingRequest), String> {
+/// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
+pub(crate) fn parse_loopback_config(
+    data: &[u8],
+) -> std::result::Result<(String, SniffingRequest), String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     let inbound_tag = v
         .get("inboundTag")
@@ -3591,7 +4427,7 @@ fn parse_loopback_config(data: &[u8]) -> std::result::Result<(String, SniffingRe
 ///
 /// JSON 格式：`{ "address": "1.2.3.4", "port": 443 }`。
 /// address 支持域名和 IP；port 必须 0-65535。
-fn parse_dokodemo_config(
+pub(crate) fn parse_dokodemo_config(
     data: &[u8],
 ) -> std::result::Result<xray_proxy_dokodemo::DokodemoOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
@@ -3614,9 +4450,11 @@ fn parse_dokodemo_config(
     ))
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    #[error("outbound protocol `{0}` is not supported")]
     Unsupported(String),
+    #[error("{0}")]
     Parse(String),
 }
 
@@ -3626,12 +4464,264 @@ impl From<String> for BuildError {
     }
 }
 
+impl BuildError {
+    /// 附上出站条目上下文（tag + 协议名），供装配期拒启的错误消息定位到条目
+    /// （bd o91s4：fail-fast 报错必须指得出是哪一条配置错了）。
+    fn with_tag(self, tag: &str, protocol: &str) -> Self {
+        match self {
+            Self::Unsupported(_) => self,
+            Self::Parse(m) => Self::Parse(format!("outbound `{tag}` ({protocol}): {m}")),
+        }
+    }
+}
+
+/// DialerProxy 兼容槽测试共享锁（bd 4esho）：钩子槽是**进程级兼容槽**——生产
+/// 实例的钩子走 `SimpleOhm::install_dialer_proxy_hook` + dispatch task-local（bd q1p5z），
+/// 只有显式装槽的用例（`Instance::close` 摘槽 / 直拨 `dial_system` 的
+/// scope 外路径）还会写它 ⇒ libtest 并行用例须串行写入，否则「写槽 → 拨号读槽」
+/// 窗口内被兄弟用例接管。读槽的用例全程持锁；只写槽的站点经
+/// `with_dialer_proxy_hook_lock` 转调。
+/// 锁不可重入：已持锁的用例体内直接调生产函数（`register_outbounds` / `Instance::close`）。
+/// 持锁跨 await 只出现在仅被 `block_on` 的测试体 / helper 里（future 不跨线程 spawn），
+/// 各持锁点为此挂 `#[allow(clippy::await_holding_lock)]`。
+#[cfg(test)]
+pub(crate) static DIALER_PROXY_HOOK_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// 持 `DIALER_PROXY_HOOK_TEST_LOCK` 执行一段会写 DialerProxy 钩子槽的同步测试代码。
+#[cfg(test)]
+pub(crate) fn with_dialer_proxy_hook_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+    f()
+}
+
+/// 异步版：锁持有到 `fut` 完成（`start_full` 内注册写槽，失败回滚的 close 清槽）。
+#[cfg(test)]
+#[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到 fut 完成（bd 4esho，见锁文档）
+pub(crate) async fn with_dialer_proxy_hook_lock_async<F: Future>(fut: F) -> F::Output {
+    let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+    fut.await
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "测试基建批量豁免（bd 1z3pl ARCH-10；先例 = xray-app-dns 各测试模块 inner allow、xray-app-dispatcher lib.rs cfg_attr(test)）：本模块 31 处 tokio::spawn 全为同质测试基建（本地 echo/recorder/socks/dns 服务器与回环桥任务，句柄或被超时窗收敛或随测试体结束），4 处 std Instant 全为测试超时窗墙钟读数（非生产取时）——逐点登记将是 35 条同文复制（避属性海）；生产路径逐点登记见本文件 dialerProxy/帧泵/IP 查询三处，禁令不松"
+    )]
+    use std::pin::Pin;
+
     use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
     use xray_conf::{BuiltConfig, BuiltEntry, BuiltOutbound};
 
     use super::*;
+
+    /// 测试用直连 dialer（GH #279 的注入缝）。
+    ///
+    /// 生产路径由 [`SystemDnsDialer`] 经实例 SystemDialer 拨号；DNS 帧/规则
+    /// 语义测试只需 loopback 原生 socket，但仍消费同一条 deadline（#275）。
+    pub(super) fn local_dialer() -> Arc<dyn xray_proxy_dns::DnsUpstreamDialer> {
+        struct LocalDialer;
+
+        async fn sock_addr(
+            dest: &Destination,
+            deadline: &xray_frame::deadline::BudgetDeadline,
+        ) -> std::io::Result<std::net::SocketAddr> {
+            let port = dest.port().value();
+            if let Some(ip) = dest.address().ip() {
+                return Ok(std::net::SocketAddr::new(ip, port));
+            }
+            let host = dest
+                .address()
+                .as_domain()
+                .ok_or_else(|| std::io::Error::other("test dialer: unsupported address"))?
+                .to_string();
+            let addrs =
+                deadline.timeout(tokio::net::lookup_host((host, port))).await.map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "test resolve timeout")
+                })??;
+            addrs.into_iter().next().ok_or_else(|| std::io::Error::other("test dialer: no addr"))
+        }
+
+        impl xray_proxy_dns::DnsUpstreamDialer for LocalDialer {
+            fn dial_tcp<'a>(
+                &'a self,
+                dest: &'a Destination,
+                deadline: &'a xray_frame::deadline::BudgetDeadline,
+            ) -> xray_proxy_dns::DnsDialFuture<'a, Box<dyn xray_proxy_dns::DnsUpstreamStream>>
+            {
+                Box::pin(async move {
+                    let addr = sock_addr(dest, deadline).await?;
+                    let conn = deadline
+                        .timeout(tokio::net::TcpStream::connect(addr))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "test tcp dial timeout",
+                            )
+                        })??;
+                    Ok(Box::new(conn) as Box<dyn xray_proxy_dns::DnsUpstreamStream>)
+                })
+            }
+
+            fn dial_udp<'a>(
+                &'a self,
+                dest: &'a Destination,
+                deadline: &'a xray_frame::deadline::BudgetDeadline,
+            ) -> xray_proxy_dns::DnsDialFuture<'a, Vec<tokio::net::UdpSocket>> {
+                Box::pin(async move {
+                    let addr = sock_addr(dest, deadline).await?;
+                    let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                    let sock = deadline.timeout(tokio::net::UdpSocket::bind(bind)).await.map_err(
+                        |_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "test udp bind timeout",
+                            )
+                        },
+                    )??;
+                    deadline.timeout(sock.connect(addr)).await.map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "test udp connect timeout",
+                        )
+                    })??;
+                    Ok(vec![sock])
+                })
+            }
+        }
+
+        Arc::new(LocalDialer)
+    }
+
+    /// bd ucjcl（DC-2）+ GH #396：`senderSettings` 的 Go protobuf schema 字段
+    /// （via/viaCidr、streamSettings、multiplexSettings、targetStrategy）全部保留。
+    #[test]
+    fn built_outbound_from_proto_maps_all_sender_settings() {
+        use prost::Message as _;
+        use xray_proto::xray::{
+            app::proxyman::{MultiplexingConfig, SenderConfig},
+            common::{
+                net::{IpOrDomain, ip_or_domain::Address},
+                serial::TypedMessage,
+            },
+            proxy::freedom,
+            transport::internet::{
+                DomainStrategy, SocketConfig, StreamConfig, TransportConfig, tls, websocket,
+            },
+        };
+
+        let stream = StreamConfig {
+            protocol_name: "websocket".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "websocket".into(),
+                settings: Some(TypedMessage {
+                    r#type: "xray.transport.internet.websocket.Config".into(),
+                    value: websocket::Config {
+                        host: "example.com".into(),
+                        path: "/ws".into(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                }),
+            }],
+            security_type: "xray.transport.internet.tls.Config".into(),
+            security_settings: vec![TypedMessage {
+                r#type: "xray.transport.internet.tls.Config".into(),
+                value: tls::Config {
+                    server_name: "example.com".into(),
+                    next_protocol: vec!["h2".into()],
+                    enable_session_resumption: true,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }],
+            socket_settings: Some(SocketConfig { mark: 42, ..Default::default() }),
+            ..Default::default()
+        };
+        let cfg = OutboundHandlerConfigProto {
+            tag: "dyn-out".into(),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.freedom.Config".into(),
+                value: freedom::Config {
+                    domain_strategy: DomainStrategy::AsIs as i32,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }),
+            sender_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.SenderConfig".into(),
+                value: SenderConfig {
+                    via: Some(IpOrDomain { address: Some(Address::Ip(vec![192, 0, 2, 123])) }),
+                    via_cidr: String::new(),
+                    stream_settings: Some(stream),
+                    multiplex_settings: Some(MultiplexingConfig {
+                        enabled: true,
+                        concurrency: 4,
+                        xudp_concurrency: 8,
+                        xudp_proxy_udp443: "reject".into(),
+                    }),
+                    target_strategy: DomainStrategy::UseIp as i32,
+                }
+                .encode_to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+        let ob = built_outbound_from_proto(&cfg).expect("proto config maps");
+        assert_eq!(ob.tag, "dyn-out");
+        assert_eq!(ob.entry.kind, "freedom");
+        assert_eq!(ob.send_through.as_deref(), Some("192.0.2.123"), "via 必须透传为 sendThrough");
+        let stream = ob.stream_settings_json.as_ref().expect("streamSettings 必须保留");
+        assert_eq!(stream["network"], "websocket");
+        assert_eq!(stream["wsSettings"]["host"], "example.com");
+        assert_eq!(stream["wsSettings"]["path"], "/ws");
+        assert_eq!(stream["security"], "tls");
+        assert_eq!(stream["tlsSettings"]["serverName"], "example.com");
+        assert_eq!(stream["tlsSettings"]["alpn"], serde_json::json!(["h2"]));
+        assert_eq!(stream["sockopt"]["mark"], 42);
+        let mux = ob.mux_json.as_ref().expect("multiplexSettings 必须透传");
+        assert_eq!(mux["enabled"], true);
+        assert_eq!(mux["concurrency"], 4);
+        assert_eq!(mux["xudpConcurrency"], 8);
+        assert_eq!(mux["xudpProxyUDP443"], "reject");
+        assert_eq!(ob.target_strategy.as_deref(), Some("UseIP"), "targetStrategy 必须透传");
+    }
+
+    /// Go `SenderConfig.via` + `via_cidr` 还原为 sendThrough CIDR；只给 via_cidr 拒。
+    #[test]
+    fn built_outbound_from_proto_send_through_and_via() {
+        use prost::Message as _;
+        use xray_proto::xray::{
+            app::proxyman::SenderConfig,
+            common::{
+                net::{IpOrDomain, ip_or_domain::Address},
+                serial::TypedMessage,
+            },
+            proxy::freedom,
+        };
+
+        let make = |via: Option<IpOrDomain>, cidr: &str| OutboundHandlerConfigProto {
+            tag: "o".into(),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.freedom.Config".into(),
+                value: freedom::Config::default().encode_to_vec(),
+            }),
+            sender_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.SenderConfig".into(),
+                value: SenderConfig { via, via_cidr: cidr.to_string(), ..Default::default() }
+                    .encode_to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+        let ip = IpOrDomain { address: Some(Address::Ip(vec![10, 0, 0, 5])) };
+        let ob = built_outbound_from_proto(&make(Some(ip.clone()), "24")).expect("viaCidr");
+        assert_eq!(ob.send_through.as_deref(), Some("10.0.0.5/24"));
+        let err = built_outbound_from_proto(&make(None, "24"))
+            .expect_err("viaCidr without via must fail");
+        assert!(err.to_string().contains("via"), "unexpected error: {err}");
+    }
 
     /// G14：dns_idle_timeout_for 按 level 查 policy 档位；无 manager 显式回退
     /// SessionDefault 300s（warn 一次，不静默）。
@@ -3697,6 +4787,64 @@ mod tests {
         BuiltOutbound { mux_json: Some(mux_json), ..make_outbound("freedom", tag, "{}") }
     }
 
+    fn dialer_proxy_outbound(tag: &str, target: &str) -> BuiltOutbound {
+        BuiltOutbound {
+            stream_settings_json: Some(serde_json::json!({"sockopt": {"dialerProxy": target}})),
+            ..make_outbound("freedom", tag, "{}")
+        }
+    }
+
+    /// bd j7xic 最小复现（修复后形态，钩子 manager 的生存期语义）：
+    ///
+    /// 复现路径 = 生产形态（`Arc<SimpleOhm>` 交给 `register_outbounds` ⇒ 实例表
+    /// 的 dialerProxy 槽拿到 manager）→ **先 drop 出站表**（实例关闭）→ 再经
+    /// manager 查 handler。修前 `OhmRef` 是 `*const SimpleOhm` + `unsafe impl
+    /// Send/Sync`，这一步是**悬垂指针解引用**（UB，往往不崩、读到已释放内存，
+    /// 所以只能靠结构改掉，不能靠断言覆盖）；修后是 `Weak::upgrade() == None`
+    /// ⇒ 返回 `None` 并留一条 warn（fail-visible）。
+    #[test]
+    fn hook_manager_after_table_drop_is_none_not_ub() {
+        use xray_app_dispatcher::OutboundHandlerManager;
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
+        let table = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &table, None, None, None, None, None)
+        })
+        .unwrap();
+        assert!(table.get_handler("direct").is_some(), "前置：表里确有 handler");
+
+        // 生产形态：hook 侧拿到的是 Weak 门面。
+        let (manager, keepalive) = ohm_ref_for_hook(&table);
+        assert!(keepalive.is_none(), "Arc 路径不得退化成快照");
+        assert!(manager.get_handler("direct").is_some(), "表存活时可查");
+
+        drop(table); // 实例销毁
+        assert!(
+            manager.get_handler("direct").is_none(),
+            "表已销毁 ⇒ 必须 fail-visible 返回 None（修前这里解引用悬垂指针 = UAF）"
+        );
+        assert!(manager.get_default_handler().is_none());
+    }
+
+    /// 借用路径（无 `Arc` 所有权）也不许裸指针：退化为**安装期快照**，
+    /// 快照由 hook 闭包持有 ⇒ 表本体 drop 后仍能查（handler 是 `Arc` 共享）。
+    #[test]
+    fn borrowed_table_uses_install_time_snapshot() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
+        let table = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &table, None, None, None, None, None)
+        })
+        .unwrap();
+
+        let (manager, keepalive) = ohm_ref_for_hook(&table);
+        assert!(keepalive.is_some(), "借用路径必须持有安装期快照");
+        assert!(manager.get_handler("direct").is_some());
+    }
+
     /// 对齐 Go proxyman/outbound/outbound.go:109-111：default = 首个注册成功的
     /// outbound，后注册者绝不覆盖（Go 无任何 tag 特判）。旧实现
     /// `i==0 || ob.tag=="direct"` 使 [proxy, direct] 配置的 default 被 direct
@@ -3707,38 +4855,95 @@ mod tests {
         cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&cfg, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         let d = ohm.get_default_handler().expect("default handler set");
         assert_eq!(d.tag(), "proxy", "首个 outbound 应保持为默认出站");
     }
 
+    /// bd 2k2yd：Go `app/proxyman/outbound/outbound.go:113-117` —— 同 tag 两出站
+    /// 启动即拒 `existing tag found: <tag>`。拒绝必须零污染：不落表、不设默认、
+    /// 不覆盖表中已有 handler（fail-visible 先于任何构建/注册）。
     #[test]
-    fn parse_udp443_policies_from_mux_json() {
+    fn register_outbounds_duplicate_tag_rejects_with_existing_tag_found() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
+        cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
+        let ohm = SimpleOhm::new();
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .expect_err("同 tag 两出站必须整配置拒启");
+        assert!(
+            err.to_string().contains("existing tag found: proxy"),
+            "错误必须点名 existing tag found: {err}"
+        );
+        assert!(ohm.list_tags().is_empty(), "拒启不得留下部分注册：{:?}", ohm.list_tags());
+        assert!(ohm.get_default_handler().is_none(), "拒启不得设置默认出站");
+
+        // 已有表项：配置条目撞已有 tag ⇒ Err，原 handler 不被覆盖、默认不设置。
+        let existing = build_single_outbound(&make_outbound("freedom", "orig", "{}")).unwrap();
+        let table = SimpleOhm::new();
+        table.add_if_absent("proxy", Arc::clone(&existing)).expect("seed handler");
+        let mut single = BuiltConfig::default();
+        single.outbounds.push(make_outbound("freedom", "proxy", "{}"));
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&single, &table, None, None, None, None, None)
+        })
+        .expect_err("撞已注册 tag 必须拒启");
+        assert!(err.to_string().contains("existing tag found: proxy"), "{err}");
+        let after = table.get_handler("proxy").expect("seed handler kept");
+        assert!(Arc::ptr_eq(&existing, &after), "已注册 handler 不得被覆盖");
+        // add_if_absent 成功登记即填空 default（GH #379/#385）；拒启不得覆盖它。
+        let default = table.get_default_handler().expect("seed handler 为默认出站");
+        assert!(Arc::ptr_eq(&existing, &default), "拒启不得覆盖已有默认出站");
+    }
+
+    #[test]
+    fn outbound_udp443_policy_from_mux_json() {
         use serde_json::json;
         use xray_app_dispatcher::default::Udp443Policy;
 
-        let outbounds = vec![
-            // mux enabled 无字段 → 空串规范化为 Reject（Go MuxConfig.Build）
-            mux_outbound("m1", json!({"enabled": true})),
-            // 显式 skip
-            mux_outbound("m2", json!({"enabled": true, "xudpProxyUDP443": "skip"})),
-            // allow
-            mux_outbound("m3", json!({"enabled": true, "xudpProxyUDP443": "allow"})),
-            // mux disabled → 无策略（Go NewHandler enabled 门控）
-            mux_outbound("m4", json!({"enabled": false, "xudpProxyUDP443": "reject"})),
-            // 无 mux 配置
-            make_outbound("freedom", "m5", "{}"),
-            // 非法值 → 无策略（降级告警）
-            mux_outbound("m6", json!({"enabled": true, "xudpProxyUDP443": "bogus"})),
-        ];
-
-        let map = parse_udp443_policies(&outbounds);
-        assert_eq!(map.get("m1"), Some(&Udp443Policy::Reject));
-        assert_eq!(map.get("m2"), Some(&Udp443Policy::Skip));
-        assert_eq!(map.get("m3"), Some(&Udp443Policy::Allow));
-        assert!(!map.contains_key("m4"));
-        assert!(!map.contains_key("m5"));
-        assert!(!map.contains_key("m6"));
+        // mux enabled 无字段 → 空串规范化为 Reject（Go MuxConfig.Build）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound("m1", json!({"enabled": true}))),
+            Some(Udp443Policy::Reject)
+        );
+        // 显式 skip / allow
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m2",
+                json!({"enabled": true, "xudpProxyUDP443": "skip"})
+            )),
+            Some(Udp443Policy::Skip)
+        );
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m3",
+                json!({"enabled": true, "xudpProxyUDP443": "allow"})
+            )),
+            Some(Udp443Policy::Allow)
+        );
+        // mux disabled → 无策略（Go NewHandler enabled 门控）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m4",
+                json!({"enabled": false, "xudpProxyUDP443": "reject"})
+            )),
+            None
+        );
+        // 无 mux 配置
+        assert_eq!(outbound_udp443_policy(&make_outbound("freedom", "m5", "{}")), None);
+        // 非法值 → 无策略（降级告警）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m6",
+                json!({"enabled": true, "xudpProxyUDP443": "bogus"})
+            )),
+            None
+        );
     }
 
     #[test]
@@ -3764,7 +4969,10 @@ mod tests {
         built.outbounds.push(make_outbound("freedom", "direct", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_default_handler().is_some(), "freedom should be default");
         assert!(ohm.get_handler("direct").is_some(), "freedom should be tagged");
@@ -3777,12 +4985,385 @@ mod tests {
         built.outbounds.push(make_outbound("freedom", "direct", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         // 第一个设为 default，"direct" 也设为 default（覆盖）
         assert!(ohm.get_default_handler().is_some());
         assert!(ohm.get_handler("proxy").is_some());
         assert!(ohm.get_handler("direct").is_some());
+    }
+
+    /// GH #533：`dialerProxy` 自指必须在装配期拒启（否则拨号层层转发直到资源耗尽）。
+    #[test]
+    fn dialer_proxy_self_edge_is_rejected() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "a"));
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None, None)
+        })
+        .expect_err("self-referential dialerProxy must be rejected at assembly");
+        let msg = err.to_string();
+        assert!(msg.contains("cycle"), "error must name the cycle: {msg}");
+        assert!(msg.contains("a -> a"), "error must show the full path: {msg}");
+    }
+
+    /// GH #533：A→B→A 与更长环都必须拒启并报出完整环路径。
+    #[test]
+    fn dialer_proxy_cycles_are_rejected_with_full_path() {
+        let two: (Vec<BuiltOutbound>, &[&str]) = (
+            vec![dialer_proxy_outbound("a", "b"), dialer_proxy_outbound("b", "a")],
+            &["a -> b -> a", "b -> a -> b"],
+        );
+        let long: (Vec<BuiltOutbound>, &[&str]) = (
+            vec![
+                dialer_proxy_outbound("a", "b"),
+                dialer_proxy_outbound("b", "c"),
+                dialer_proxy_outbound("c", "a"),
+            ],
+            &["a -> b -> c -> a", "b -> c -> a -> b", "c -> a -> b -> c"],
+        );
+        for (chain, rotations) in [two, long] {
+            let mut cfg = BuiltConfig::default();
+            cfg.outbounds.extend(chain);
+            let err = with_dialer_proxy_hook_lock(|| {
+                register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None, None)
+            })
+            .expect_err("cyclic dialerProxy must be rejected at assembly");
+            let msg = err.to_string();
+            assert!(msg.contains("cycle"), "error must name the cycle: {msg}");
+            // 链遍历起点取决于 HashMap 顺序 ⇒ 环可旋转；整条环必须逐字出现。
+            assert!(
+                rotations.iter().any(|p| msg.ends_with(p)),
+                "must report the full cycle path {rotations:?}: {msg}"
+            );
+        }
+    }
+
+    /// GH #533：无环 A→B→C 正常装配；悬空 tag 在安装钩子前拒启并点名。
+    #[test]
+    fn dialer_proxy_acyclic_chain_assembles_and_dangling_tag_is_rejected() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
+        cfg.outbounds.push(dialer_proxy_outbound("b", "c"));
+        cfg.outbounds.push(make_outbound("freedom", "c", "{}"));
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .expect("acyclic dialerProxy chain must assemble");
+        for tag in ["a", "b", "c"] {
+            assert!(ohm.get_handler(tag).is_some(), "`{tag}` must be registered");
+        }
+
+        let mut dangling = BuiltConfig::default();
+        dangling.outbounds.push(dialer_proxy_outbound("a", "ghost"));
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&dangling, &SimpleOhm::new(), None, None, None, None, None)
+        })
+        .expect_err("dangling dialerProxy tag must be rejected before hook install");
+        assert!(err.to_string().contains("ghost"), "error must name the tag: {err}");
+    }
+
+    /// GH #533 运行期纵深防御：同一拨号链上重复 tag 立即显式失败。
+    #[tokio::test]
+    async fn dialer_proxy_runtime_guard_rejects_repeated_tag() {
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, DIALER_PROXY_CHAIN, dial_system},
+        };
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
+        cfg.outbounds.push(make_outbound("freedom", "b", "{}"));
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "b".into(), ..SocketOptions::default() };
+        let err = match DIALER_PROXY_CHAIN
+            .scope(
+                vec!["a".to_string(), "b".to_string()],
+                DIALER_PROXY.scope(Some(hook), dial_system(&dest, &sockopt)),
+            )
+            .await
+        {
+            Ok(_) => panic!("repeated tag on one chain must fail with an explicit cycle error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cycle"), "{err}");
+    }
+
+    /// GH #533：不同拨号链的 visited 集合互不共享（任务局部作用域）。
+    #[tokio::test]
+    async fn dialer_proxy_runtime_guard_scopes_are_independent() {
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, DIALER_PROXY_CHAIN, dial_system},
+        };
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+        // 另一条链已在别处走过 "other"——本链没走过 "leaf"，不得误判成环。
+        let conn = DIALER_PROXY_CHAIN
+            .scope(
+                vec!["other".to_string()],
+                DIALER_PROXY.scope(Some(hook), dial_system(&dest, &sockopt)),
+            )
+            .await
+            .expect("unrelated chain state must not trip the guard");
+        drop(conn);
+    }
+
+    /// 动态注册的出站可绕过装配期图校验：运行期自环必须被显式掐断，
+    /// 且失败的任务关闭 duplex 服务端（调用方读到 EOF，不悬着）。
+    #[tokio::test]
+    async fn dialer_proxy_dynamic_self_cycle_is_cut_and_closes_link() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use tokio::io::AsyncReadExt;
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        /// 绕过静态图的动态 handler：dispatch 时再用同一个 tag 拨号（自环）。
+        #[derive(Debug)]
+        struct SelfDialsProxy {
+            outcome: Arc<AtomicUsize>,
+        }
+
+        impl DispatchHandler for SelfDialsProxy {
+            fn tag(&self) -> &str {
+                "leaf"
+            }
+
+            fn dispatch(&self, dest: &Destination, _link: Link) -> PinFuture<()> {
+                let dest = dest.clone();
+                let outcome = Arc::clone(&self.outcome);
+                Box::pin(async move {
+                    let sockopt =
+                        SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+                    let code = match dial_system(&dest, &sockopt).await {
+                        Err(e) if e.to_string().contains("cycle") => 1,
+                        Err(_) => 2,
+                        Ok(_) => 3,
+                    };
+                    outcome.store(code, std::sync::atomic::Ordering::SeqCst);
+                })
+            }
+        }
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("dyn", "leaf"));
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        // 生产形态（Arc 出站表）：钩子持 Weak ⇒ 运行期动态注册对它可见。
+        // 借用 &SimpleOhm 会退化为安装期快照，动态替换不可见。
+        let ohm = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
+        // 装配期无环；动态注册把 leaf 换成自环 handler。
+        let outcome = Arc::new(AtomicUsize::new(0));
+        ohm.add("leaf", Arc::new(SelfDialsProxy { outcome: Arc::clone(&outcome) }));
+
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+        let mut conn = DIALER_PROXY
+            .scope(Some(hook), dial_system(&dest, &sockopt))
+            .await
+            .expect("first hop returns the client half of the duplex");
+
+        let waited = tokio::time::timeout(Duration::from_secs(2), async {
+            while outcome.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "dispatch task must finish; outcome={}",
+            outcome.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            outcome.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "nested dial must report an explicit cycle error"
+        );
+
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("read must not hang")
+            .expect("read");
+        assert_eq!(n, 0, "failed dispatch must close the server half (EOF)");
+    }
+
+    /// GH #533：无环多跳链（a→b→leaf）必须逐跳转发并在终点 handler 恰好命中一次
+    /// ——嵌套 dispatch 任务必须继承实例钩子（task-local 不跨 spawn）。
+    #[tokio::test]
+    async fn dialer_proxy_acyclic_chain_reaches_terminal_handler_once() {
+        use std::time::Duration;
+
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        #[derive(Debug)]
+        struct CountingLeaf {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DispatchHandler for CountingLeaf {
+            fn tag(&self) -> &str {
+                "leaf"
+            }
+
+            fn dispatch(&self, _dest: &Destination, _link: Link) -> PinFuture<()> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
+        cfg.outbounds.push(dialer_proxy_outbound("b", "leaf"));
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        let ohm = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        ohm.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls) }));
+
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "a".into(), ..SocketOptions::default() };
+        let _conn = DIALER_PROXY
+            .scope(Some(hook), dial_system(&dest, &sockopt))
+            .await
+            .expect("first hop returns the client half of the duplex");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("acyclic chain must reach the terminal handler");
+        // 留一个窗口让任何重复转发也计上数（终态必须是恰好一次）。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "terminal handler must be reached exactly once"
+        );
+    }
+
+    /// GH #198/#555：两实例各持自己的出站表与 dialerProxy 钩子——同一目标各走
+    /// 自己的 manager；释放 A 的表后 A 的钩子显式失败（不直连绕行），B 仍命中
+    /// 自己的表。
+    #[tokio::test]
+    async fn two_outbound_tables_resolve_dialer_proxy_through_own_manager() {
+        use std::time::Duration;
+
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        #[derive(Debug)]
+        struct CountingLeaf {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DispatchHandler for CountingLeaf {
+            fn tag(&self) -> &str {
+                "leaf"
+            }
+
+            fn dispatch(&self, _dest: &Destination, _link: Link) -> PinFuture<()> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        let a = Arc::new(SimpleOhm::new());
+        let b = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &a, None, None, None, None, None)?;
+            register_outbounds(&cfg, &b, None, None, None, None, None)
+        })
+        .unwrap();
+        let calls_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        a.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls_a) }));
+        b.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls_b) }));
+        let hook_a = a.dialer_proxy_hook().expect("A hook");
+        let hook_b = b.dialer_proxy_hook().expect("B hook");
+
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+        let wait_for = |n: usize, counter: Arc<std::sync::atomic::AtomicUsize>| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while counter.load(std::sync::atomic::Ordering::SeqCst) < n {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("leaf handler must be reached");
+        };
+
+        let (ra, rb) = tokio::join!(
+            DIALER_PROXY.scope(Some(hook_a.clone()), dial_system(&dest, &sockopt)),
+            DIALER_PROXY.scope(Some(hook_b.clone()), dial_system(&dest, &sockopt)),
+        );
+        assert!(ra.is_ok(), "A dialerProxy hop must resolve through A table: {:?}", ra.err());
+        assert!(rb.is_ok(), "B dialerProxy hop must resolve through B table: {:?}", rb.err());
+        wait_for(1, Arc::clone(&calls_a)).await;
+        wait_for(1, Arc::clone(&calls_b)).await;
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1, "A 命中 A 的表");
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1, "B 命中 B 的表");
+
+        // 关闭/释放 A 的出站表：A 的钩子必须显式失败（绝不直连），B 仍可用。
+        drop(a);
+        let err = match DIALER_PROXY.scope(Some(hook_a), dial_system(&dest, &sockopt)).await {
+            Ok(_) => panic!("closed instance hook must fail visibly, never fall back to direct"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("no outbound handler"), "unexpected error: {err}");
+        assert_eq!(
+            calls_a.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "释放 A 后不得再命中 A 的表"
+        );
+
+        let conn_b = DIALER_PROXY
+            .scope(Some(hook_b), dial_system(&dest, &sockopt))
+            .await
+            .expect("B table must stay usable after A is released");
+        drop(conn_b);
+        wait_for(2, Arc::clone(&calls_b)).await;
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 2, "B 仍命中 B 的表");
     }
 
     /// bd 7zc：sendThrough → 拨号源 IP bind（Go xray.go:287 → handler.go:303 →
@@ -3834,6 +5415,7 @@ mod tests {
             &mut Vec::new(),
             None,
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .expect("build freedom handler");
@@ -3913,7 +5495,10 @@ mod tests {
         built.outbounds.push(make_outbound("vless", "vless-out", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("vless-out").is_some(), "vless should be registered");
     }
@@ -3964,7 +5549,10 @@ mod tests {
         built.outbounds.push(make_outbound("trojan", "trojan-out", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("trojan-out").is_some(), "trojan should be registered");
     }
@@ -3976,7 +5564,10 @@ mod tests {
         built.outbounds.push(make_outbound("dokodemo", "dokodemo-out", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("dokodemo-out").is_some(), "dokodemo should be registered");
     }
@@ -3988,31 +5579,36 @@ mod tests {
         built.outbounds.push(make_outbound("tun", "tun-out", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("tun-out").is_some(), "tun should be registered");
     }
 
-    /// bd b8i 对称面：不支持平台（Windows/macOS 等）tun outbound 构建 →
-    /// `BuildError::Unsupported` → register_outbounds warn+跳过（不硬错，
-    /// handler 不注册；kind 本身仍全平台注册，见 register.rs 测试）。
+    /// bd b8i 对称面 + bd o91s4：不支持平台（Windows/macOS 等）tun outbound 构建
+    /// → `BuildError::Unsupported` → 整配置**拒启**（不再 warn+跳过；跳过会让默认
+    /// 出站前移，用户以为在走隧道实际直连）。
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     #[test]
-    fn tun_outbound_skipped_on_unsupported_platform() {
+    fn tun_outbound_rejected_on_unsupported_platform() {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("tun", "tun-out", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
-
-        assert!(
-            ohm.get_handler("tun-out").is_none(),
-            "tun outbound must be skipped (warn) on unsupported platforms"
-        );
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .expect_err("tun on unsupported platform must reject the config");
+        let msg = err.to_string();
+        assert!(msg.contains("only supported on"), "error must state the platform gate: {msg}");
     }
 
+    /// bd o91s4：配置解析失败必须拒启（Go 解码期硬错），不得 warn+skip——
+    /// E1 实证：vless id 非法 → 旧行为 WARN skip → 兜底出站成为默认 → 明文直连。
     #[test]
-    fn register_vless_invalid_uuid_skipped() {
+    fn register_vless_invalid_uuid_rejected() {
         let settings = r#"{
             "vnext": [{
                 "address": "example.com",
@@ -4024,16 +5620,23 @@ mod tests {
         built.outbounds.push(make_outbound("vless", "bad-vless", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
-
-        assert!(ohm.get_handler("bad-vless").is_none(), "invalid uuid should skip");
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .expect_err("invalid vless uuid must reject the config");
+        let msg = err.to_string();
+        assert!(msg.contains("bad-vless"), "error must name the tag: {msg}");
+        assert!(msg.contains("vless"), "error must name the protocol: {msg}");
     }
 
     #[test]
     fn register_empty_outbounds_noop() {
         let built = BuiltConfig::default();
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_default_handler().is_none());
     }
 
@@ -4137,10 +5740,13 @@ mod tests {
     }
 
     /// 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308 → outbound.go:104-125）：
-    /// user `reverse.tag` 注入出站注册表（domain 缺省 `v1.rvs.cool`），无则 None。
+    /// **仅 simplified（扁平）形式**允许 `reverse.tag`（注入出站注册表，domain 缺省
+    /// `v1.rvs.cool`）；**vnext 形式 + user reverse ⇒ 配置期硬错**（bd k873k 对齐
+    /// Go `infra/conf/vless.go:318-320`「please use simplified outbound's config
+    /// style to use "reverse"」—— 此前正负两用例在同一 commit 里自相矛盾，已改判）。
     #[test]
     fn parse_vless_config_reverse_tag_wires_registry() {
-        // 标准 vnext 形式：reverse 挂在 user 上。
+        // vnext 形式挂 user reverse ⇒ 必须拒启（Go 同判）。
         let vnext = r#"{
             "vnext": [{
                 "address": "s.example.com",
@@ -4149,13 +5755,14 @@ mod tests {
                             "reverse": { "tag": "portal-tag" } }]
             }]
         }"#;
-        let config = parse_vless_config(vnext.as_bytes()).unwrap();
-        let registry = config.reverse.as_ref().expect("reverse tag must wire a portal registry");
-        assert_eq!(registry.len(), 1);
-        assert!(registry.contains("portal-tag"));
-        assert!(registry.contains_domain(xray_proxy_vless::RVS_DOMAIN));
+        let err = parse_vless_config(vnext.as_bytes())
+            .expect_err("vnext 形式的 reverse 必须拒启（Go vless.go:318-320）");
+        assert!(
+            err.to_string().contains("simplified outbound"),
+            "文案须指向 simplified 形式: {err}"
+        );
 
-        // 扁平形式：顶层 reverse 同样生效（Go simplified settings）。
+        // 扁平形式（Go simplified settings）：reverse 同样注入出站注册表。
         let flat = r#"{
             "address": "flat.example.com",
             "port": 443,
@@ -4163,7 +5770,10 @@ mod tests {
             "reverse": { "tag": "portal-flat" }
         }"#;
         let config = parse_vless_config(flat.as_bytes()).unwrap();
-        assert!(config.reverse.as_ref().is_some_and(|r| r.contains("portal-flat")));
+        let registry = config.reverse.as_ref().expect("reverse tag must wire a portal registry");
+        assert_eq!(registry.len(), 1);
+        assert!(registry.contains("portal-flat"));
+        assert!(registry.contains_domain(xray_proxy_vless::RVS_DOMAIN));
 
         // 未配置 reverse（或空 tag）→ 普通出站：反向域名拨号由 dispatcher 报错。
         let bare = r#"{
@@ -4313,6 +5923,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_wireguard_config_no_kernel_tun_parsed() {
+        // bd p9gyj：Go wireguard.go:126 `config.NoKernelTun = c.NoKernelTun`；本仓恒 userspace
+        // ⇒ 值只作记录 + 缺省/显式 false 走 WARN（不静默照跑）。
+        let mk = |extra: &str| {
+            format!(
+                r#"{{"secretKey": "{}", "peers": [{{"publicKey": "{}", "endpoint": "e:1"}}]{extra}}}"#,
+                "aa".repeat(32),
+                "bb".repeat(32),
+            )
+        };
+        assert!(
+            parse_wireguard_config(mk(r#", "noKernelTun": true"#).as_bytes())
+                .unwrap()
+                .no_kernel_tun
+        );
+        assert!(!parse_wireguard_config(mk("").as_bytes()).unwrap().no_kernel_tun);
+        // snake_case 别名（本仓双读惯例）
+        assert!(
+            parse_wireguard_config(mk(r#", "no_kernel_tun": true"#).as_bytes())
+                .unwrap()
+                .no_kernel_tun
+        );
+    }
+
+    #[test]
     fn parse_wireguard_config_rejects_bad_reserved_and_warns_deprecated_strategy() {
         let base = |extra: &str| {
             format!(
@@ -4406,15 +6041,20 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(r#"{"noises":[]}"#).unwrap();
         assert!(freedom_noise_removed_warning(&v).is_none());
         assert!(freedom_noise_removed_warning(&serde_json::json!({})).is_none());
+        // bd jwg8y：单数 noise 在装配期**拒启**（不再 warn+忽略）
+        let err = parse_freedom_config(br#"{"noise":{"lengthMin":100}}"#)
+            .expect_err("removed `noise` key must reject the outbound");
+        assert!(err.to_string().contains("noise = { ... }"), "unexpected error: {err}");
     }
 
-    /// 装配接线：freedom settings JSON 的 destinationOverride / proxyProtocol /
-    /// finalRules 经 parse_freedom_config 进入强类型 Config（Go 标准键）。
+    /// 装配接线：freedom settings JSON 的 redirect / proxyProtocol /
+    /// finalRules 经 parse_freedom_config 进入强类型 Config（Go 键，
+    /// `infra/conf/freedom.go:23,166-180`）。
     #[test]
     fn parse_freedom_config_wires_override_proxy_protocol_and_final_rules() {
         let json = r#"{
             "domainStrategy": "UseIP",
-            "destinationOverride": {"server": {"address": "9.9.9.9", "port": 1080}},
+            "redirect": "9.9.9.9:1080",
             "proxyProtocol": 2,
             "finalRules": [
                 {"action": "block", "network": "tcp,udp", "port": "53", "ip": ["10.0.0.0/8"]}
@@ -4424,12 +6064,37 @@ mod tests {
         let ov = cfg.destination_override.expect("override parsed");
         let server = ov.server.expect("server set");
         assert_eq!(server.port, 1080);
+        assert!(server.address.is_some(), "redirect 带 host → 改写地址");
         assert_eq!(cfg.proxy_protocol, 2);
         assert_eq!(cfg.final_rules.len(), 1);
         let rule = xray_proxy_freedom::FinalRule::build(&cfg.final_rules[0]).unwrap();
         assert_eq!(rule.action, xray_proxy_freedom::RuleAction::Block);
         assert!(rule.apply(2, 53, Some("10.1.2.3".parse().unwrap())));
         assert!(!rule.apply(2, 53, Some("8.8.8.8".parse().unwrap())));
+    }
+
+    /// 双键并存：Go 键 `redirect` 优先，本仓扩展 `destinationOverride` 兜底；
+    /// 非法 `redirect` 整出站拒启（Go `Build` 语义）。
+    #[test]
+    fn parse_freedom_config_redirect_priority_and_errors() {
+        let both = br#"{
+            "redirect": ":8443",
+            "destinationOverride": {"server": {"address": "9.9.9.9", "port": 1080}}
+        }"#;
+        let cfg = parse_freedom_config(both).expect("valid freedom settings");
+        let server = cfg.destination_override.expect("override").server.expect("server");
+        assert_eq!(server.port, 8443, "redirect 优先");
+        assert!(server.address.is_none(), "空 host → 仅端口改写");
+
+        let ext_only =
+            br#"{"destinationOverride": {"server": {"address": "9.9.9.9", "port": 1080}}}"#;
+        let cfg = parse_freedom_config(ext_only).expect("extension key still accepted");
+        assert_eq!(cfg.destination_override.expect("override").server.expect("server").port, 1080);
+
+        for bad in [&b"{\"redirect\": \"1.2.3.4\"}"[..], &b"{\"redirect\": \"::1:443\"}"[..]] {
+            let err = parse_freedom_config(bad).expect_err("invalid redirect must reject outbound");
+            assert!(err.to_string().contains("invalid redirect"), "got: {err}");
+        }
     }
 
     /// vrll①：domainStrategy ToLower + forceip 族全谱（Go freedom.go:65-88）。
@@ -4469,18 +6134,142 @@ mod tests {
         assert_eq!(cfg2.domain_strategy, 1);
     }
 
+    /// GH #434 config parity：Go `FreedomConfig.Build` 的 null / 类型不符语义。
+    #[test]
+    fn parse_freedom_config_null_and_type_parity() {
+        // Go：null 指针/切片 = 缺省（旧实现 `fragment: null` 被当非法对象拒启）。
+        let cfg = parse_freedom_config(
+            br#"{"fragment": null, "noises": null, "finalRules": null, "userLevel": null, "proxyProtocol": null}"#,
+        )
+        .expect("null fields mean absent");
+        assert!(cfg.fragment.is_none());
+        assert!(cfg.noises.is_empty());
+        assert!(cfg.final_rules.is_empty());
+        assert_eq!((cfg.user_level, cfg.proxy_protocol), (0, 0));
+
+        // Go :182-184：proxyProtocol 只在 1..=2 生效，其余留 0。
+        assert_eq!(parse_freedom_config(br#"{"proxyProtocol": 3}"#).unwrap().proxy_protocol, 0);
+        assert_eq!(parse_freedom_config(br#"{"proxyProtocol": 2}"#).unwrap().proxy_protocol, 2);
+
+        // Go json.Unmarshal 类型不符/越界 = 解码期硬错（旧实现静默退缺省）。
+        for bad in [
+            r#"{"domainStrategy": 123}"#,
+            r#"{"targetStrategy": 1}"#,
+            r#"{"noises": {"type": "str"}}"#,
+            r#"{"noises": ["raw"]}"#,
+            r#"{"finalRules": {"action": "block"}}"#,
+            r#"{"userLevel": "1"}"#,
+            r#"{"proxyProtocol": -1}"#,
+        ] {
+            assert!(parse_freedom_config(bad.as_bytes()).is_err(), "must reject: {bad}");
+        }
+    }
+
+    /// Go `infra/conf/hysteria.go`：客户端 settings 是扁平 `{version,address,port}`，
+    /// 不是单端点数组（v2rayN 生成的正是扁平形态；auth 在 streamSettings）。
+    #[test]
+    fn parse_hysteria_config_accepts_go_flat_shape() {
+        let flat = br#"{"address":"example.com","port":39622,"version":2}"#;
+        let (addr, auth, sni) = parse_hysteria_config(flat).unwrap();
+        assert_eq!(addr, "example.com:39622");
+        assert_eq!(auth, "", "扁平原生不带 auth，由 streamSettings 注入");
+        assert_eq!(sni, "example.com");
+        // 单端点数组形态仍受支持（既有 dist 配置生成器用这个）。
+        let arr = br#"{"servers":[{"address":"a.com","port":443,"auth":"pw","sni":"b.com"}]}"#;
+        let (addr, auth, sni) = parse_hysteria_config(arr).unwrap();
+        assert_eq!((addr.as_str(), auth.as_str(), sni.as_str()), ("a.com:443", "pw", "b.com"));
+        // version != 2 仍硬错。
+        assert!(parse_hysteria_config(br#"{"address":"a.com","port":443,"version":1}"#).is_err());
+    }
+
     /// x2ci：hysteria 出站 TLS 配置按 streamSettings（Go dialer.go:327-330）。
     #[test]
-    fn build_hysteria_tls_config_validates_security_and_insecure() {
+    fn build_hysteria_tls_config_validates_security() {
         // security 非 tls → 硬错（Go "tls config is nil"），缺失/未知值同拒。
-        assert!(build_hysteria_tls_config("", None).is_err());
-        assert!(build_hysteria_tls_config("reality", None).is_err());
-        assert!(build_hysteria_tls_config("xtls", None).is_err());
-        // security=tls：缺省走 webpki 真实验证；insecure=true 显式跳过。
-        let tls_json: serde_json::Value = serde_json::from_str(r#"{"insecure": true}"#).unwrap();
-        assert!(build_hysteria_tls_config("tls", Some(&tls_json)).is_ok());
-        assert!(build_hysteria_tls_config("tls", None).is_ok());
-        assert!(build_hysteria_tls_config("TLS", None).is_ok(), "大小写归一对齐 Go ToLower");
+        assert!(build_hysteria_tls_config("", None, "a.com").is_err());
+        assert!(build_hysteria_tls_config("reality", None, "a.com").is_err());
+        assert!(build_hysteria_tls_config("xtls", None, "a.com").is_err());
+        assert!(build_hysteria_tls_config("tls", None, "a.com").is_ok());
+        assert!(
+            build_hysteria_tls_config("TLS", None, "a.com").is_ok(),
+            "大小写归一对齐 Go ToLower"
+        );
+    }
+
+    /// bd qp0ya 判别器：`tlsSettings` 上的 Rust 私有键 `insecure` 不再关闭证书验证。
+    ///
+    /// 修前该键 → `NoVerifier`（自签证书握手成功）；修后按未知键忽略，握手必须以
+    /// 证书校验失败告终（Go 对应字段 `allowInsecure` 已在 conf 层硬错移除）。
+    #[tokio::test]
+    async fn hysteria_private_insecure_key_no_longer_disables_cert_verification() {
+        use rustls::pki_types::ServerName;
+
+        // 自签证书服务端（inbound 既有 helper，SAN = localhost）。
+        let (acceptor, _pw) =
+            crate::inbound::parse_anytls_tls_acceptor(b"{}", None).expect("self-signed acceptor");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+
+        let tls_json = serde_json::json!({ "insecure": true, "serverName": "localhost" });
+        let cfg = build_hysteria_tls_config("tls", Some(&tls_json), "localhost")
+            .expect("security=tls 构造成功");
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let sni = ServerName::try_from("localhost").expect("sni");
+        let err = match connector.connect(sni, tcp).await {
+            Ok(_) => panic!("私有键 insecure 不得关闭证书验证：自签证书握手竟然成功"),
+            Err(e) => e,
+        };
+        let msg = err.to_string().to_lowercase();
+        assert!(msg.contains("certificate"), "必须是证书校验失败，实得: {err}");
+        server.await.expect("server task");
+    }
+
+    /// bd qp0ya 配套：删私有键不等于封死自签节点——Go 语义的
+    /// `disableSystemRoot` + `certificates[]`（Go `loadSelfCertPool`）仍放行，
+    /// 与 interop 脚本 Go 侧 `pinnedPeerCertSha256` 走同一 streamSettings 入口。
+    #[tokio::test]
+    async fn hysteria_self_signed_trusted_via_custom_root_certificate() {
+        use rustls::pki_types::{PrivateKeyDer, ServerName};
+
+        xray_common::ensure_default_crypto_provider();
+        let key_pair = rcgen::KeyPair::generate().expect("keypair");
+        let params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
+        let cert = params.self_signed(&key_pair).expect("self signed");
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::try_from(key_pair.serialize_der()).expect("key der"),
+            )
+            .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+
+        let tls_json = serde_json::json!({
+            "serverName": "localhost",
+            "disableSystemRoot": true,
+            "certificates": [{ "certificate": cert.pem() }],
+        });
+        let cfg = build_hysteria_tls_config("tls", Some(&tls_json), "localhost")
+            .expect("security=tls 构造成功");
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let sni = ServerName::try_from("localhost").expect("sni");
+        let _stream = connector.connect(sni, tcp).await.expect("自定义信任根必须放行自签证书");
+        server.await.expect("server task");
     }
 
     /// vrll①③：settings JSON 坏 / 未知 strategy / finalRules 单条非法 →
@@ -4519,8 +6308,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_trojan_config_with_flow_still_parses() {
-        // warn + skip 不阻断：flow 字段被忽略，其余字段正常解析。
+    fn parse_trojan_config_with_flow_rejected() {
+        // bd jwg8y：Flow for Trojan 已移除（Go trojan.go:73-75）→ 拒启，不再忽略字段。
         let data = r#"{
             "servers": [{
                 "address": "trojan.example.com",
@@ -4529,9 +6318,8 @@ mod tests {
                 "flow": "xtls-rprx-vision"
             }]
         }"#;
-        let config = parse_trojan_config(data.as_bytes()).unwrap();
-        assert_eq!(config.server_port.value(), 443);
-        assert_eq!(config.account.password, "secret");
+        let err = parse_trojan_config(data.as_bytes()).expect_err("trojan flow must reject");
+        assert!(err.contains("Flow for Trojan"), "unexpected error: {err}");
     }
 
     /// Go infra/conf/trojan.go:57-58：servers 必须恰一个成员，多端点用 routing balancer。
@@ -4622,7 +6410,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("blackhole", "bh", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("bh").is_some(), "blackhole should register");
     }
 
@@ -4634,7 +6425,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("blackhole", "bh-http", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("bh-http").is_some());
     }
 
@@ -4644,7 +6438,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-out", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("socks-out").is_some(), "socks outbound should register");
     }
 
@@ -4655,7 +6452,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-auth", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("socks-auth").is_some());
     }
 
@@ -4665,7 +6465,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("mux", "mux-out", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("mux-out").is_some(), "mux outbound should register");
     }
 
@@ -4674,7 +6477,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("mux", "mux-default", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("mux-default").is_some());
     }
 
@@ -4692,31 +6498,48 @@ mod tests {
         assert_eq!(super::parse_mux_config(b"{}").unwrap(), (8, None));
     }
 
-    /// 出站级 mux 并发门控（Go NewHandler :124-130）：enabled=false /
-    /// concurrency<0 / 无 mux_json 不包装；0 → 8；正值透传。
+    /// 出站级 mux 并发门控（Go NewHandler :124-133）：enabled=false /
+    /// concurrency<0 / 无 mux_json 不包装；concurrency==0 → 8、其余按配置值。
+    ///
+    /// 本测试同时钉住 **bd 1sl22 用户裁决的刻意偏差**（GH #389 not planned）：
+    /// Go 把 `0..=128` 一律改写为 128，本仓保留旧缺省；恢复归一化须先过 A/B 门。
     #[test]
-    fn outbound_mux_concurrency_gates_like_go_new_handler() {
+    fn mux_concurrency_keeps_ruled_deviation_bd_1sl22() {
         use serde_json::json;
         let ob = |mux: Option<serde_json::Value>| BuiltOutbound {
             mux_json: mux,
             ..make_outbound("freedom", "m", "{}")
         };
+        let conc = |c: i64| {
+            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": c}))))
+        };
         // enabled=false → None（Go h.mux = nil）
         assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": false})))), None);
         // 无 mux_json → None
         assert_eq!(super::outbound_mux_concurrency(&ob(None)), None);
+        // GH #389 边界表：-1 / 0 / 1 / 128 / 129。
         // concurrency<0 → None（Go ClientManager{Enabled: false} 直通）
-        assert_eq!(
-            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": -1})))),
-            None
-        );
-        // 0 → 8（Go "same as before" 默认）
+        assert_eq!(conc(-1), None);
+        // 缺省 0 → 8（Go 为 128：本仓刻意偏差，bd 1sl22）
         assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true})))), Some(8));
-        // 正值透传
-        assert_eq!(
-            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": 16})))),
-            Some(16)
-        );
+        // 低值透传（Go 钳成 128）
+        assert_eq!(conc(1), Some(1));
+        assert_eq!(conc(4), Some(4));
+        // 128 / >128 与 Go 相同
+        assert_eq!(conc(128), Some(128));
+        assert_eq!(conc(129), Some(129));
+    }
+
+    /// `max_connection` 恒 Go 硬编码 1024（handler.go:140 mux / :161 xudp，GH #391）：
+    /// 累计 1024 条会话才滚动退役 carrier，128 会提前 8 倍轮换。边界表 1024/1025
+    /// 均按同一硬编码策略；mux 与独立 XUDP 管理器共用 `mux_client_strategy`。
+    #[test]
+    fn mux_client_strategy_hardcodes_go_max_connection() {
+        for n in [1, 4, 128, 129, 1024, 1025] {
+            let s = super::mux_client_strategy(n);
+            assert_eq!(s.max_concurrency, n, "max_concurrency 必须跟随入参");
+            assert_eq!(s.max_connection, 1024, "Go 硬编码 1024，不得退回 128");
+        }
     }
 
     /// xudpConcurrency 三态解析（Go NewHandler :143-164）。
@@ -4842,12 +6665,11 @@ mod tests {
     }
 
     /// 包装行为：mux enabled 的 freedom 出站构建出 MuxBridge（tag 不变、
-    /// underlying 已回填），bridge_ref 仍返回给 Phase 2 代理链。
+    /// underlying 已回填）。`proxySettings` 已移除（bd jwg8y）→ chain tag 恒 None。
     #[tokio::test]
     async fn mux_enabled_freedom_outbound_wraps_in_mux_bridge() {
         let ob = BuiltOutbound {
             mux_json: Some(serde_json::json!({"enabled": true, "concurrency": 8})),
-            proxy_settings_json: Some(serde_json::json!({"tag": "chain-out"})),
             ..make_outbound("freedom", "muxed", "{}")
         };
         let (handler, bridge_ref, chain_tag) = super::try_build_handler(
@@ -4857,11 +6679,14 @@ mod tests {
             None,
             &std::collections::HashMap::new(),
             None,
+            None,
         )
         .expect("build muxed freedom handler");
         assert_eq!(handler.tag(), "muxed", "wrapper keeps outbound tag");
-        assert_eq!(chain_tag.as_deref(), Some("chain-out"));
-        assert!(bridge_ref.is_some(), "Phase 2 proxy chain ref preserved");
+        assert_eq!(chain_tag, None, "proxySettings removed → no application-layer chain");
+        // 应用层代理链移除后 arm builder 不再回填 DialBridge 引用（Phase 2 链回填
+        // 已无消费方）；MuxBridge 包装本身照旧。
+        assert!(bridge_ref.is_none(), "no chain tag → no Phase 2 dial bridge ref");
         // 包装类型可由 Debug 名识别（MuxBridge 手写 Debug 以结构名开头）
         assert!(
             format!("{handler:?}").starts_with("MuxBridge"),
@@ -4881,6 +6706,7 @@ mod tests {
             &mut Vec::new(),
             None,
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .expect("build plain freedom handler");
@@ -4987,42 +6813,24 @@ mod tests {
         task.abort();
     }
 
+    /// bd o91s4：settings 缺必需字段（socks 无 servers）→ 拒启（Go 解码/构建期硬错）。
     #[test]
-    fn register_socks_missing_servers_skipped() {
+    fn register_socks_missing_servers_rejected() {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "bad-socks", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
-        assert!(ohm.get_handler("bad-socks").is_none());
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .expect_err("socks without servers must reject the config");
+        assert!(err.to_string().contains("bad-socks"), "error must name the tag: {err}");
     }
 
+    /// bd jwg8y：`proxySettings` 在 Go 26.10.17 已移除（infra/conf/xray.go:322-324
+    /// `PrintRemovedFeatureError`）→ Rust 同样拒启，不再建应用层代理链。
+    /// 幸存的链形态是 `streamSettings.sockopt.dialerProxy`（transport 层）。
     #[test]
-    fn parse_proxy_chain_tag_extracts_tag() {
-        let json: serde_json::Value =
-            serde_json::json!({ "tag": "proxy-out", "transportLayerProxy": true });
-        assert_eq!(parse_proxy_chain_tag(Some(&json)), Some("proxy-out".to_string()));
-    }
-
-    #[test]
-    fn parse_proxy_chain_tag_empty_string_returns_none() {
-        let json: serde_json::Value =
-            serde_json::json!({ "tag": "", "transportLayerProxy": false });
-        assert_eq!(parse_proxy_chain_tag(Some(&json)), None);
-    }
-
-    #[test]
-    fn parse_proxy_chain_tag_missing_tag_returns_none() {
-        let json: serde_json::Value = serde_json::json!({ "transportLayerProxy": true });
-        assert_eq!(parse_proxy_chain_tag(Some(&json)), None);
-    }
-
-    #[test]
-    fn parse_proxy_chain_tag_none_input_returns_none() {
-        assert_eq!(parse_proxy_chain_tag(None), None);
-    }
-
-    #[test]
-    fn register_outbound_with_proxy_chain_tag() {
+    fn register_outbound_with_proxy_settings_rejected() {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("freedom", "proxy-out", "{}"));
         let mut ob = make_outbound("freedom", "chain-out", "{}");
@@ -5030,10 +6838,13 @@ mod tests {
         built.outbounds.push(ob);
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None).unwrap();
-
-        assert!(ohm.get_handler("proxy-out").is_some(), "proxy-out should be registered");
-        assert!(ohm.get_handler("chain-out").is_some(), "chain-out should be registered");
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .expect_err("proxySettings must reject the config (removed in Go 26.10.17)");
+        let msg = err.to_string();
+        assert!(msg.contains("proxySettings"), "error must name the key: {msg}");
+        assert!(msg.contains("dialerProxy"), "error must point at the replacement: {msg}");
     }
 
     // ===== TUIC outbound 配置解析 + TLS 验证（bd 7p0） =====
@@ -5401,6 +7212,168 @@ mod tests {
         assert!(recorded.lock().is_empty(), "inner dial must not run");
     }
 
+    // ========== P1-4：skip_dns_resolve 门控（DNS 回环防护）==========
+
+    /// 递归上限：门控缺失时链会一直展开，截断以便断言「有界」而不是挂死。
+    const LOOP_RECURSION_CAP: usize = 8;
+
+    /// DNS nameserver 桩：查询一律经 dispatcher 再出站。
+    ///
+    /// 等价 Go `nameserver_{tcp,doh,quic}.go` 把查询交给 dispatcher 的形态，
+    /// 且必带 `skip_dns_resolve=true`。
+    struct LoopNameServer {
+        dispatcher: Arc<std::sync::OnceLock<Arc<xray_app_dispatcher::default::DefaultDispatcher>>>,
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl xray_app_dns::nameserver::Server for LoopNameServer {
+        fn name(&self) -> &str {
+            "loop-ns"
+        }
+
+        fn is_disable_cache(&self) -> bool {
+            true
+        }
+
+        fn query_ip<'a>(
+            &'a self,
+            domain: &'a str,
+            _option: xray_app_dns::config::IpOption,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (Vec<std::net::IpAddr>, u32),
+                            xray_app_dns::error::DnsError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let n = self.queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= LOOP_RECURSION_CAP {
+                    // 门控失效时到此截断（生产是单飞去重 + 超时后逐层重发，同样无界）。
+                    return Err(xray_app_dns::error::DnsError::EmptyResponse);
+                }
+                let dispatcher = self.dispatcher.get().expect("dispatcher installed before query");
+                let access = xray_app_dispatcher::default::AccessContext {
+                    skip_dns_resolve: true,
+                    ..xray_app_dispatcher::default::AccessContext::default()
+                };
+                dispatcher
+                    .dispatch_with_access(
+                        &domain_dest(domain),
+                        &xray_app_dispatcher::default::SniffingRequest::default(),
+                        None,
+                        None,
+                        Some(access),
+                    )
+                    .map_err(|_| xray_app_dns::error::DnsError::EmptyResponse)?;
+                Ok((vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)], 60))
+            })
+        }
+    }
+
+    /// 等被 spawn 的 dispatch future 走到 dial（有界轮询：不拿固定 sleep 当断言）。
+    // nn8os 2b 残余豁免：测试超时上限读数（墙钟差），非生产时钟取用。
+    #[allow(clippy::disallowed_methods, reason = "测试超时上限读数，非生产时钟取用")]
+    async fn wait_for_dial(recorded: &Arc<Mutex<Vec<Destination>>>, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recorded.lock().len() < want {
+            assert!(std::time::Instant::now() < deadline, "dial did not run within 10s");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    /// 门控阻断「目标域名 → DNS server → 该 server 地址也是域名 → 再解析」递归。
+    ///
+    /// 反向自检锚点：删掉 `wrap_dial_with_target_strategy` 里的
+    /// `current_skip_dns_resolve()` 早退 ⇒ 第二段的 `queries` 会涨到
+    /// `LOOP_RECURSION_CAP`，两条断言必红。
+    #[tokio::test]
+    async fn target_strategy_gate_breaks_dns_dispatch_recursion() {
+        use std::sync::{
+            Arc as SharedArc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use xray_app_dispatcher::default::{
+            AccessContext, DefaultDispatcher, DialBridge, SimpleOhm, SniffingRequest,
+        };
+
+        let slot: SharedArc<std::sync::OnceLock<SharedArc<DefaultDispatcher>>> =
+            SharedArc::new(std::sync::OnceLock::new());
+        let queries = SharedArc::new(AtomicUsize::new(0));
+
+        // 生产 DnsService：配置照常 build，仅把 nameserver 换成「经 dispatcher」的桩。
+        let raw: xray_app_dns::DnsAppConfig =
+            serde_json::from_str(r#"{"servers":["8.8.8.8"],"disableCache":true}"#)
+                .expect("dns config json");
+        let mut svc_cfg = raw.build().expect("dns config build");
+        svc_cfg.clients = vec![SharedArc::new(
+            xray_app_dns::nameserver::Client::new(
+                xray_app_dns::nameserver::NameServerConfig::default(),
+                xray_app_dns::config::IpOption {
+                    ipv4_enable: true,
+                    ipv6_enable: true,
+                    fake_enable: false,
+                },
+                Box::new(LoopNameServer {
+                    dispatcher: SharedArc::clone(&slot),
+                    queries: SharedArc::clone(&queries),
+                }),
+            )
+            .expect("loop nameserver client"),
+        )];
+        svc_cfg.domain_matcher = None;
+        svc_cfg.matcher_infos.clear();
+        let dns = SharedArc::new(xray_app_dns::DnsService::new(svc_cfg));
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let dial = wrap_dial_with_target_strategy(
+            recording_dial(Arc::clone(&recorded)),
+            xray_proxy_freedom::DomainStrategy::UseIP,
+            Some(SharedArc::clone(&dns)),
+        );
+        let ohm = SimpleOhm::new();
+        ohm.set_default(SharedArc::new(DialBridge::new("freedom", dial)));
+        let mut dispatcher = DefaultDispatcher::new();
+        dispatcher.ohm = Some(SharedArc::new(ohm));
+        let dispatcher = SharedArc::new(dispatcher);
+        slot.set(SharedArc::clone(&dispatcher)).expect("install dispatcher");
+
+        let dest = domain_dest("ns.test");
+
+        // ① 对照组：普通出站（skip=false）必须解析 ⇒ dial 收到 IP。
+        let inbound = dispatcher
+            .dispatch_with_access(&dest, &SniffingRequest::default(), None, None, None)
+            .expect("control dispatch");
+        drop(inbound);
+        wait_for_dial(&recorded, 1).await;
+        assert_eq!(queries.load(Ordering::SeqCst), 1, "对照组：普通出站必须解析域名");
+        assert_eq!(
+            recorded.lock()[0].address(),
+            &Address::from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            "对照组：域名被改写成解析后的 IP"
+        );
+
+        // ② 门控组：DNS 上游查询自身的 dispatch 不再解析 ⇒ 递归有界。
+        recorded.lock().clear();
+        let access = AccessContext { skip_dns_resolve: true, ..AccessContext::default() };
+        let inbound = dispatcher
+            .dispatch_with_access(&dest, &SniffingRequest::default(), None, None, Some(access))
+            .expect("gated dispatch");
+        drop(inbound);
+        wait_for_dial(&recorded, 1).await;
+        assert_eq!(
+            recorded.lock()[0].address(),
+            &Address::Domain("ns.test".into()),
+            "skip 时 dial 必须收到原域名（未解析）"
+        );
+        assert_eq!(queries.load(Ordering::SeqCst), 1, "skip 时不得再查 DNS（递归被门控阻断）");
+    }
+
     /// e2e：JSON `targetStrategy: "UseIP"` → BuiltConfig → register_outbounds →
     /// dispatch 域名 dest → hosts 解析 → freedom 拨号 → echo 回显。
     /// 对照组（无 targetStrategy）：OS 无法解析 `.invalid` 域名 → 无回显。
@@ -5436,7 +7409,10 @@ mod tests {
         let built = cfg.build().unwrap();
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, Some(hosts_dns_service()), None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, Some(hosts_dns_service()), None, None, None)
+        })
+        .unwrap();
         let handler = ohm.get_handler("out").expect("outbound registered");
 
         // inbound 侧 link：pipe 双向
@@ -5477,7 +7453,10 @@ mod tests {
         .build()
         .unwrap();
         let ohm2 = SimpleOhm::new();
-        register_outbounds(&plain, &ohm2, None, Some(hosts_dns_service()), None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&plain, &ohm2, None, Some(hosts_dns_service()), None, None, None)
+        })
+        .unwrap();
         let h2 = ohm2.get_handler("plain").unwrap();
         let (up_r2, mut up_w2) =
             xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
@@ -5543,8 +7522,6 @@ mod tests {
     /// 手工 socks5 服务器：no-auth 握手 + 记录 CONNECT 目标 + 双向桥接。
     /// 记录是「经代理而非直连」的判别器。返回 (端口, 记录)。
     async fn spawn_socks5_recorder() -> (u16, Arc<Mutex<Vec<(std::net::IpAddr, u16)>>>) {
-        #[allow(unused_imports)] // 存量清零批次
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let recorded: Arc<Mutex<Vec<(std::net::IpAddr, u16)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5603,14 +7580,16 @@ mod tests {
             let Ok((mut ctrl, _)) = listener.accept().await else { return };
             let config = xray_proxy_socks::ServerConfig { udp_enabled: true, ..Default::default() };
             match xray_proxy_socks::socks5_server_handshake(&mut ctrl, &config).await {
-                Ok(xray_proxy_socks::server::SocksRequest::UdpAssociate(_, relay)) => {
+                Ok(xray_proxy_socks::server::SocksRequest::UdpAssociate {
+                    socket: relay, ..
+                }) => {
                     cmd_out.lock().push(xray_proxy_socks::CMD_UDP_ASSOCIATE);
                     // relay socket 未 connect：必须 recv_from/send_to——connected 语义的
                     // send 在 Windows 上失败即终止会话（run_udp_echo_server 同款形态）。
                     let mut buf = vec![0u8; 65535];
                     if let Ok((n, peer)) = relay.recv_from(&mut buf).await {
                         if let Ok((dst, payload)) = xray_proxy_socks::decode_udp_packet(&buf[..n]) {
-                            let frame = xray_proxy_socks::encode_udp_packet(&dst, payload);
+                            let frame = xray_proxy_socks::encode_udp_packet(&dst, payload).unwrap();
                             let _ = relay.send_to(&frame, peer).await;
                         }
                     }
@@ -5732,7 +7711,7 @@ mod tests {
     /// 两阶段：① `sockopt.dialerProxy` 直配 ② `proxySettings.transportLayer`
     /// 配置注入（Go xray.go:316-327）。断言：socks5 服务器记录到
     /// CONNECT = trojan 服务器地址（echo 端口），且 payload 经全链路回显。
-    /// 两阶段必须串行（全局钩子，最后注册生效）。
+    /// 钩子随本实例表作用域绑定（bd q1p5z），两轮/并行用例互不干扰。
     #[tokio::test]
     async fn dialer_proxy_routes_transport_dial_via_socks_outbound() {
         use xray_buf::multi::MultiBuffer;
@@ -5765,7 +7744,12 @@ mod tests {
             let built = cfg.build().unwrap();
 
             let ohm = SimpleOhm::new();
-            register_outbounds(&built, &ohm, None, None, None).unwrap();
+            // 质量门 (i) 仍把 `register_outbounds` 归为槽写入站点（历史模型）；实例钩子
+            // 已改挂本表（bd q1p5z），拨号阶段不再依赖这把进程级锁。
+            with_dialer_proxy_hook_lock(|| {
+                register_outbounds(&built, &ohm, None, None, None, None, None)
+            })
+            .unwrap();
             let handler = ohm.get_handler("trojan-out").expect("trojan-out registered");
 
             let (up_r, mut up_w) =
@@ -5782,7 +7766,10 @@ mod tests {
                 Port::new(80),
                 Network::TCP,
             );
-            let fut = handler.dispatch(&dest, link);
+            // bd q1p5z：本实例钩子经 task-local 作用域绑定（生产 dispatcher 的
+            // 每连接 dispatch scope 同形）——不再依赖进程级单槽，无需测试同锁。
+            let fut = xray_transport::system_dialer::DIALER_PROXY
+                .scope(ohm.dialer_proxy_hook(), handler.dispatch(&dest, link));
             tokio::spawn(async move {
                 let _ = fut.await;
             });
@@ -5823,12 +7810,22 @@ mod tests {
     }
 
     /// e2e（mcq5/#6742）：freedom 配 finalRules block-all + 链式出站
-    /// （① proxySettings.tag 直配 ② transportLayer 注入 sockopt.dialerProxy）→
-    /// finalRules 不生效（freedom 非最终出站，Go freedom.go:193-198 Init 早退 +
-    /// :263-265 defaultRule=nil），流量经链路正常到达目标。
+    /// （`proxySettings.transportLayer: true` → 装配期折算成
+    /// `sockopt.dialerProxy`，Go xray.go:316-327）→ finalRules 不生效
+    /// （freedom 非最终出站，Go freedom.go:193-198 Init 早退 + :263-265
+    /// defaultRule=nil），流量经链路正常到达目标。
+    ///
+    /// 裸 `proxySettings.tag`（应用层链）形态已移除（bd jwg8y，Go 26.10.17 拒启）——
+    /// 只剩 transportLayer 一条链路径。
     #[tokio::test]
     async fn freedom_final_rules_ignored_when_chained_via_dialer_proxy() {
         use xray_buf::multi::MultiBuffer;
+
+        // 回显等待是事件驱动的（窗口里出现 payload 即结束），下面这个上界只当 hang 守卫：
+        // 本路径全在 127.0.0.1 回环（IP 字面量，无 DNS、无 dial 回退），一跳往返
+        // 远小于 1 s，无任何「5 s」语义；原 5 s 紧界在全仓并行负载下被调度抖动
+        // 打穿（bd 6wqg2/ytx6i）。30 s 取本 crate e2e 的最宽口径（`functions.rs` 上界）。
+        const ECHO_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
         for use_transport_layer in [false, true] {
             let echo_port = spawn_echo().await;
@@ -5841,7 +7838,10 @@ mod tests {
                     String::new(),
                 )
             } else {
-                (r#", "proxySettings": {"tag": "socks-out"}"#.to_string(), String::new())
+                (
+                    String::new(),
+                    r#", "streamSettings": {"sockopt": {"dialerProxy": "socks-out"}}"#.to_string(),
+                )
             };
             let json = format!(
                 r#"{{"outbounds": [
@@ -5855,7 +7855,12 @@ mod tests {
             let built = cfg.build().unwrap();
 
             let ohm = SimpleOhm::new();
-            register_outbounds(&built, &ohm, None, None, None).unwrap();
+            // 质量门 (i) 仍把 `register_outbounds` 归为槽写入站点（历史模型）；实例钩子
+            // 已改挂本表（bd q1p5z），拨号阶段不再依赖这把进程级锁。
+            with_dialer_proxy_hook_lock(|| {
+                register_outbounds(&built, &ohm, None, None, None, None, None)
+            })
+            .unwrap();
             let handler = ohm.get_handler("freedom-out").expect("freedom-out registered");
 
             let (up_r, mut up_w) =
@@ -5871,7 +7876,9 @@ mod tests {
                 Port::new(echo_port),
                 Network::TCP,
             );
-            let fut = handler.dispatch(&dest, link);
+            // bd q1p5z：本实例钩子经 task-local 作用域绑定（同生产 dispatch scope）。
+            let fut = xray_transport::system_dialer::DIALER_PROXY
+                .scope(ohm.dialer_proxy_hook(), handler.dispatch(&dest, link));
             tokio::spawn(async move {
                 let _ = fut.await;
             });
@@ -5881,24 +7888,27 @@ mod tests {
             mb.merge_bytes(payload);
             up_w.write_multi_buffer(mb).await.unwrap();
 
-            let mut acc: Vec<u8> = Vec::new();
-            let echoed = loop {
-                if acc.windows(payload.len()).any(|w| w == payload) {
-                    break true;
+            let wait_started = std::time::Instant::now();
+            let echo = tokio::time::timeout(ECHO_WAIT, async {
+                let mut acc: Vec<u8> = Vec::new();
+                while !acc.windows(payload.len()).any(|w| w == payload) {
+                    // 回读错误（如链路提前关闭 = EOF）单独成臂，别与超时混报（bd ytx6i）
+                    let chunk = dn_r.read_multi_buffer().await.unwrap_or_else(|e| {
+                        panic!(
+                            "transportLayer={use_transport_layer}: read failed before echo \
+                             completed ({e}), accumulated {} bytes",
+                            acc.len()
+                        )
+                    });
+                    acc.extend_from_slice(&chunk.to_vec());
                 }
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    dn_r.read_multi_buffer(),
-                )
-                .await
-                {
-                    Ok(Ok(chunk)) => acc.extend_from_slice(&chunk.to_vec()),
-                    _ => break false,
-                }
-            };
+            })
+            .await;
             assert!(
-                echoed,
-                "transportLayer={use_transport_layer}: payload should echo via chain despite block-all finalRules"
+                echo.is_ok(),
+                "transportLayer={use_transport_layer}: echo timeout after {:?} (bound {ECHO_WAIT:?}), \
+                 payload never came back through the chain despite block-all finalRules",
+                wait_started.elapsed()
             );
 
             // 「经链路而非直连」判别：socks5 服务器必须见到 CONNECT → echo 端口
@@ -5950,12 +7960,22 @@ mod tests {
     fn make_fakedns_service(client_tag: &str) -> Arc<xray_app_dns::server::DnsService> {
         use xray_app_dns::{
             fakedns::Holder,
-            nameserver::{Client, NameServerConfig, Server, fakedns::FakeDnsServer},
+            nameserver::{Server, fakedns::FakeDnsServer},
         };
 
-        let ns = NameServerConfig { tag: client_tag.to_string(), ..Default::default() };
         let fake: Box<dyn Server> = Box::new(FakeDnsServer::new(Holder::new_default().unwrap()));
-        let client = Client::new(ns, xray_app_dns::config::IpOption::all(), fake).unwrap();
+        make_dns_service(client_tag, fake)
+    }
+
+    /// DnsService 单一上游 `server`（其余固定：UseIp / 串行查询 / 无静态 hosts）。
+    fn make_dns_service(
+        client_tag: &str,
+        server: Box<dyn xray_app_dns::nameserver::Server>,
+    ) -> Arc<xray_app_dns::server::DnsService> {
+        use xray_app_dns::nameserver::{Client, NameServerConfig};
+
+        let ns = NameServerConfig { tag: client_tag.to_string(), ..Default::default() };
+        let client = Client::new(ns, xray_app_dns::config::IpOption::all(), server).unwrap();
         Arc::new(xray_app_dns::server::DnsService::new(xray_app_dns::server::DnsServiceConfig {
             client_ip: Vec::new(),
             query_strategy: xray_app_dns::config::QueryStrategy::UseIp,
@@ -5971,7 +7991,130 @@ mod tests {
             use_system_hosts: false,
             domain_matcher: None,
             matcher_infos: Vec::new(),
+            script: None,
         }))
+    }
+
+    fn test_dns_resolver() -> DnsResolver {
+        DnsResolver::Client(Arc::new(xray_features::dns::DefaultDnsFeature))
+    }
+
+    /// 恒失败的上游 nameserver（bd lvjw1：非 EmptyResponse/RCodeError 失败）。
+    struct FailingNameServer;
+
+    impl xray_app_dns::nameserver::Server for FailingNameServer {
+        fn name(&self) -> &str {
+            "failing-upstream"
+        }
+
+        fn is_disable_cache(&self) -> bool {
+            false
+        }
+
+        fn query_ip<'a>(
+            &'a self,
+            _domain: &'a str,
+            _option: xray_app_dns::config::IpOption,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = std::result::Result<
+                            (Vec<std::net::IpAddr>, u32),
+                            xray_app_dns::error::DnsError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(xray_app_dns::error::DnsError::RecordNotFound) })
+        }
+    }
+
+    /// 捕获 general 通道落样（bd lvjw1 留痕断言）。
+    struct GeneralCaptureSink {
+        lines: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    impl xray_common::log::ChannelSink for GeneralCaptureSink {
+        fn channel(&self) -> xray_common::log::Channel {
+            xray_common::log::Channel::General
+        }
+
+        fn level(&self) -> xray_common::log::LevelFilter {
+            xray_common::log::LevelFilter::Trace
+        }
+
+        fn write(&self, _level: xray_common::log::Level, _target: &str, message: &str) {
+            self.lines.lock().push(message.to_string());
+        }
+
+        fn dropped_lines(&self) -> u64 {
+            0
+        }
+    }
+
+    /// bd lvjw1：hijack 的上游查询失败必须留痕（Go dns.go:334-337 `LogInfoInner`）。
+    ///
+    /// 修前 `Ok((_, _)) | Err(_) => None` 全程零日志，现场只见 DNS 无响应直到超时。
+    ///
+    /// 全局 General 槽是一次性单例（无注销面）：整包联跑时若已被生产 sink（app-log，
+    /// 任一 `Instance::start` 装表）占用，本用例在**全新进程**里用 `current_exe` 重跑
+    /// 自己（专用 env，子进程只选本测试）——子进程 General 槽空闲，留样断言始终真实
+    /// 执行，不再出现「槽被占 ⇒ 直接 return = 零断言通过」（bd 00ndh）。留样按本用例
+    /// 域名过滤，并行用例经同一 General sink 落的其它行不混入。
+    #[tokio::test]
+    async fn hijack_ip_query_failure_is_logged() {
+        const CHILD_ENV: &str = "XRAY_CORE_HIJACK_LOG_CHILD";
+        const TEST_NAME: &str = "outbound::tests::hijack_ip_query_failure_is_logged";
+
+        let assert_logged = |lines: &Arc<parking_lot::Mutex<Vec<String>>>| {
+            let seen: Vec<String> = lines
+                .lock()
+                .iter()
+                .filter(|line| line.contains("ip query:") && line.contains("failing.example.com"))
+                .cloned()
+                .collect();
+            assert_eq!(seen.len(), 1, "失败必须留痕恰一条: {seen:?}");
+            assert!(seen[0].contains("failing.example.com"), "告警要带域名: {}", seen[0]);
+            assert!(seen[0].contains("record not found"), "错误分类不丢: {}", seen[0]);
+        };
+
+        let lines = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let own_sink = xray_common::log::register_channel(Arc::new(GeneralCaptureSink {
+            lines: Arc::clone(&lines),
+        }))
+        .is_ok();
+
+        if own_sink {
+            let svc = make_dns_service("failing-upstream", Box::new(FailingNameServer));
+            let resolver = DnsResolver::Service(svc);
+            let query = dns_make_query(0x1234, "failing.example.com", 1);
+            assert!(
+                handle_ip_query(&query, &resolver).await.is_none(),
+                "失败路径仍不回包（Go 语义不变）"
+            );
+            assert_logged(&lines);
+            return;
+        }
+
+        assert!(std::env::var_os(CHILD_ENV).is_none(), "子进程内 General 槽仍被占用，无法验证留样");
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", TEST_NAME, "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated child test process");
+        assert!(
+            output.status.success(),
+            "隔离子进程失败（留样断言必须真实通过）：\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "子进程未执行本用例（filter 失配 = 假绿）:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     /// dispatch bridge 并返回 (up_writer, dn_reader)。
@@ -6004,6 +8147,62 @@ mod tests {
             Box::new(up_w) as Box<dyn xray_buf::io::Writer>,
             Box::new(dn_r) as Box<dyn xray_buf::io::Reader>,
         )
+    }
+
+    /// 往 UDP link 写一帧 XUDP New 帧包住 DNS 报文。
+    ///
+    /// link 契约 = `UdpDispatchSession::send_packet`（`xray-app-dispatcher/src/
+    /// udp_session.rs`）：流上流动的是**帧**，裸报文只出现在帧 payload 里。
+    /// 修前本 helper 直接把裸报文写进 link，测试复制了产品侧的错误契约
+    /// （D12：单测全绿 + 生产零应答）。
+    async fn write_udp_query(
+        w: &mut Box<dyn xray_buf::io::Writer>,
+        dest: &Destination,
+        payload: &[u8],
+    ) {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_xudp::packet::PacketWriter;
+
+        let mut frames = Vec::new();
+        let mut pw = PacketWriter::new(&mut frames, dest.clone(), [0u8; 8]);
+        pw.write_packet(payload).expect("encode XUDP query frame");
+        drop(pw);
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frames);
+        w.write_multi_buffer(mb).await.expect("write XUDP query frame");
+    }
+
+    /// 从 UDP link 读回一帧响应并按帧解出 `(来源, DNS 报文)`。
+    ///
+    /// 契约 = `UdpDispatchSession::recv_packet`：响应流是帧流，裸报文 = 坏帧。
+    async fn read_udp_response(r: &mut Box<dyn xray_buf::io::Reader>) -> (Destination, Vec<u8>) {
+        use xray_buf::io::Reader as _;
+        use xray_xudp::packet::{PacketError, PacketReader};
+
+        let mut accum: Vec<u8> = Vec::new();
+        loop {
+            let (parsed, consumed) = {
+                let mut cursor = std::io::Cursor::new(&accum[..]);
+                let mut pr = PacketReader::new(&mut cursor);
+                (pr.read_packet(), cursor.position() as usize)
+            };
+            match parsed {
+                Ok(Some(pkt)) => {
+                    accum.drain(..consumed);
+                    let (data, target) = pkt.into_parts();
+                    return (target.expect("response frame must carry source target"), data);
+                },
+                Ok(None) => {},
+                Err(PacketError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {},
+                Err(e) => panic!("response link carries a non-XUDP frame: {e}"),
+            }
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
+                .await
+                .expect("timeout waiting response frame")
+                .expect("read response frame");
+            assert!(!n.is_empty(), "response link closed before a full frame");
+            accum.extend_from_slice(&n.to_vec());
+        }
     }
 
     // ===== alwc：dns outbound settings Go 方言（解析层单测）=====
@@ -6172,6 +8371,24 @@ mod tests {
         assert!(err.contains("rewritePort must be an integer"), "got: {err}");
     }
 
+    /// GH #282：`rules`/`rule` 键在场但类型不符必须拒启并点名（旧实现 `let
+    /// Some(Value::Array(..)) else { continue }` 静默跳过 ⇒ 无条规则 = Direct 全匹配）。
+    #[test]
+    fn dns_rules_type_mismatch_is_rejected() {
+        let err = build_dns_outbound_config(br#"{"rules": "x"}"#).unwrap_err();
+        assert!(err.contains("rules must be an array"), "got: {err}");
+
+        let err = build_dns_outbound_config(br#"{"rules": [1]}"#).unwrap_err();
+        assert!(err.contains("rules[0] must be an object"), "got: {err}");
+
+        let err = build_dns_outbound_config(br#"{"rule": {}}"#).unwrap_err();
+        assert!(err.contains("rule must be an array"), "got: {err}");
+
+        // `null` = Go nil slice，等价缺省，不拒。
+        let cfg = build_dns_outbound_config(br#"{"rules": null}"#).expect("null rules == absent");
+        assert!(cfg.rule.is_empty());
+    }
+
     /// alwc 验收 ③：未知键产生真实 tracing warn（WarnCapture 模式取自 xray-tls）；
     /// 已知键（双侧方言）不误报。
     #[test]
@@ -6245,11 +8462,6 @@ mod tests {
     /// e2e：UDP Direct 规则 → 原样 query 转发到上游 → 响应回客户端。
     #[tokio::test]
     async fn dns_udp_direct_forwards_raw_roundtrip() {
-        use xray_buf::{
-            io::{Reader as _, Writer as _},
-            multi::MultiBuffer,
-        };
-
         let upstream_resp = dns_make_query(0x7777, "example.com", 1); // 原样回显即可
         let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
             Arc::new(parking_lot::Mutex::new(None));
@@ -6261,53 +8473,48 @@ mod tests {
             std::time::Duration::from_secs(300),
         )
         .unwrap();
-        let bridge = DnsDispatchBridge::new("dns-out", handler, None);
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
         let dest =
             Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(addr.port()));
         let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
 
         let query = dns_make_query(0x1234, "example.com", 1);
-        let mut mb = MultiBuffer::new();
-        mb.merge_bytes(&query);
-        up_w.write_multi_buffer(mb).await.unwrap();
+        write_udp_query(&mut up_w, &dest, &query).await;
 
-        let resp =
-            tokio::time::timeout(std::time::Duration::from_secs(5), dn_r.read_multi_buffer())
-                .await
-                .expect("timeout waiting response")
-                .unwrap();
-        assert_eq!(resp.to_vec(), upstream_resp);
-        // 上游收到原样 query（未重新编码）。
+        let (source, resp) = read_udp_response(&mut dn_r).await;
+        assert_eq!(source, dest, "响应帧来源 = 请求目标");
+        assert_eq!(resp, upstream_resp);
+        // 上游收到原样 query（未重新编码，且帧头已剥）。
         assert_eq!(captured.lock().clone(), Some(query));
     }
 
     /// e2e：默认（无规则）A 查询 → Hijack → DnsService(fakedns) → fake IP 响应。
     #[tokio::test]
     async fn dns_udp_default_a_hijacks_via_fakedns() {
-        use xray_buf::{
-            io::{Reader as _, Writer as _},
-            multi::MultiBuffer,
-        };
-
         let svc = make_fakedns_service("fake-in");
         let handler =
             parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(300)).unwrap();
-        let bridge = DnsDispatchBridge::new("dns-out", handler, Some(svc));
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
         // dest 无所谓（Hijack 不转发）。
         let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
         let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
 
         let query = dns_make_query(0x4242, "fakedns.example.com", 1); // A
-        let mut mb = MultiBuffer::new();
-        mb.merge_bytes(&query);
-        up_w.write_multi_buffer(mb).await.unwrap();
+        write_udp_query(&mut up_w, &dest, &query).await;
 
-        let resp =
-            tokio::time::timeout(std::time::Duration::from_secs(5), dn_r.read_multi_buffer())
-                .await
-                .expect("timeout waiting hijack response")
-                .unwrap();
-        let resp = resp.to_vec();
+        let (_, resp) = read_udp_response(&mut dn_r).await;
         // Header：id 回显 + QR=1。
         assert_eq!(&resp[0..2], &0x4242u16.to_be_bytes());
         assert_eq!(resp[2] & 0x80, 0x80, "response bit");
@@ -6322,9 +8529,7 @@ mod tests {
     #[tokio::test]
     async fn mux_bridge_dispatch_with_access_carries_global_id_for_udp() {
         use tokio::io::AsyncWriteExt as _;
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_buf::io::{Reader as _, Writer as _};
-
+        use xray_buf::io::Reader as _;
         // ---- 捕获 carrier 字节的假 underlying（DialingWorkerFactory 拨号落点）----
         #[derive(Debug)]
         struct CaptureUnderlying {
@@ -6368,8 +8573,11 @@ mod tests {
 
         let dest =
             Destination::udp(Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), Port::new(53));
+        // bd kol4a：GlobalID 派生按 Go 入站白名单判定——用例以白名单族 "socks" 表达
+        // 「生产 relay（handle_udp_associate）接线后的形态」。
         let access = xray_app_dispatcher::default::AccessContext {
             from: "10.0.0.9:5555".to_string(),
+            inbound_name: "socks".to_string(),
             ..Default::default()
         };
         // session done 永不等来（无回程），spawn 丢后半程——只关心 carrier 字节。
@@ -6399,6 +8607,7 @@ mod tests {
             source: "udp:10.0.0.9:5555".to_string(),
             source_network: xray_common::net::network::Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         });
         assert_ne!(expected_gid, [0u8; 8]);
         assert_eq!(
@@ -6413,9 +8622,7 @@ mod tests {
     #[tokio::test]
     async fn mux_bridge_dispatch_with_access_tcp_has_no_global_id() {
         use tokio::io::AsyncWriteExt as _;
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_buf::io::{Reader as _, Writer as _};
-
+        use xray_buf::io::Reader as _;
         #[derive(Debug)]
         struct CaptureUnderlying {
             captured: Arc<parking_lot::Mutex<Vec<u8>>>,
@@ -6489,14 +8696,90 @@ mod tests {
         task.abort();
     }
 
+    /// bd kol4a：入站协议白名单（Go `xudp.go:69-70`）——`from` 非空但
+    /// `inbound_name` 不在白名单（此处以 "vless" 表达：Go vless UDP relay
+    /// 恒零值）时 UDP New 帧不带 GlobalID。
+    #[tokio::test]
+    async fn mux_bridge_dispatch_with_access_non_whitelisted_inbound_has_no_global_id() {
+        use tokio::io::AsyncWriteExt as _;
+        use xray_buf::io::Reader as _;
+        #[derive(Debug)]
+        struct CaptureUnderlying {
+            captured: Arc<parking_lot::Mutex<Vec<u8>>>,
+        }
+        impl DispatchHandler for CaptureUnderlying {
+            fn tag(&self) -> &str {
+                "capture-underlying-gid-vless"
+            }
+
+            fn dispatch(&self, _dest: &Destination, link: Link) -> PinFuture<()> {
+                let captured = Arc::clone(&self.captured);
+                Box::pin(async move {
+                    let mut r = xray_buf::reader::BufferedReader::new(link.reader);
+                    loop {
+                        match r.read_multi_buffer().await {
+                            Ok(mb) if !mb.is_empty() => {
+                                let mut c = captured.lock();
+                                for b in mb.iter() {
+                                    c.extend_from_slice(b.bytes());
+                                }
+                            },
+                            _ => break,
+                        }
+                    }
+                })
+            }
+        }
+
+        let (bridge, _slot) = MuxBridge::new("mux-gid-vless", 4);
+        let captured: Arc<parking_lot::Mutex<Vec<u8>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        bridge.set_underlying(Arc::new(CaptureUnderlying { captured: Arc::clone(&captured) }));
+
+        let (mut child_client, child_server) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(child_server);
+        let link = Link::new(xray_buf::io::new_reader(sr), xray_buf::io::new_writer(sw));
+        child_client.write_all(b"probe").await.unwrap();
+
+        let dest =
+            Destination::udp(Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), Port::new(53));
+        let access = xray_app_dispatcher::default::AccessContext {
+            from: "10.0.0.9:5555".to_string(),
+            inbound_name: "vless".to_string(),
+            ..Default::default()
+        };
+        let fut = bridge.dispatch_with_access(&dest, link, access);
+        let task = tokio::spawn(fut);
+
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let s = captured.lock().clone();
+                if s.len() > 6 {
+                    let meta_len = u16::from_be_bytes([s[0], s[1]]) as usize;
+                    if s.len() >= 2 + meta_len {
+                        break s;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("carrier New frame within timeout");
+
+        let meta_len = u16::from_be_bytes([snap[0], snap[1]]) as usize;
+        let (meta, _) = xray_mux::frame::FrameMetadata::read_from_bytes(&snap[..2 + meta_len])
+            .expect("parse New frame meta");
+        assert_eq!(
+            meta.global_id(),
+            None,
+            "非白名单入站（vless）UDP New 帧不得携带 GlobalID（Go xudp.go:69-70）"
+        );
+        task.abort();
+    }
+
     /// e2e：ownLink（inbound tag = nameserver client tag）→ 原样转发不劫持。
     #[tokio::test]
     async fn dns_udp_own_link_bypasses_rules() {
-        use xray_buf::{
-            io::{Reader as _, Writer as _},
-            multi::MultiBuffer,
-        };
-
         let upstream_resp = dns_make_query(0x9999, "upstream.com", 1);
         let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
             Arc::new(parking_lot::Mutex::new(None));
@@ -6506,7 +8789,13 @@ mod tests {
         let svc = make_fakedns_service("self-loop");
         let handler =
             parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(300)).unwrap();
-        let bridge = DnsDispatchBridge::new("dns-out", handler, Some(svc));
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
         let dest =
             Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(addr.port()));
 
@@ -6517,51 +8806,133 @@ mod tests {
         let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, Some(access));
 
         let query = dns_make_query(0x5678, "raw.example.com", 1);
-        let mut mb = MultiBuffer::new();
-        mb.merge_bytes(&query);
-        up_w.write_multi_buffer(mb).await.unwrap();
+        write_udp_query(&mut up_w, &dest, &query).await;
 
-        let resp =
-            tokio::time::timeout(std::time::Duration::from_secs(5), dn_r.read_multi_buffer())
-                .await
-                .expect("timeout waiting own-link response")
-                .unwrap();
+        let (_, resp) = read_udp_response(&mut dn_r).await;
         // 响应来自 mock（非 fakedns），上游收到原样 query。
-        assert_eq!(resp.to_vec(), upstream_resp);
+        assert_eq!(resp, upstream_resp);
         assert_eq!(captured.lock().clone(), Some(query));
     }
 
     /// e2e：Return 规则 + rCode 5 + TXT 查询 → REFUSED 响应（Go rejectNonIPQuery）。
     #[tokio::test]
     async fn dns_udp_return_rule_responds_rcode() {
-        use xray_buf::{
-            io::{Reader as _, Writer as _},
-            multi::MultiBuffer,
-        };
-
         let handler = parse_dns_outbound_config(
             br#"{"rule":[{"action":"return","qType":[16],"rCode":5}]}"#,
             std::time::Duration::from_secs(300),
         )
         .unwrap();
-        let bridge = DnsDispatchBridge::new("dns-out", handler, None);
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
         let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
         let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
 
         let query = dns_make_query(0x3141, "txt.example.com", 16); // TXT
-        let mut mb = MultiBuffer::new();
-        mb.merge_bytes(&query);
-        up_w.write_multi_buffer(mb).await.unwrap();
+        write_udp_query(&mut up_w, &dest, &query).await;
 
-        let resp =
-            tokio::time::timeout(std::time::Duration::from_secs(5), dn_r.read_multi_buffer())
-                .await
-                .expect("timeout waiting reject response")
-                .unwrap();
-        let resp = resp.to_vec();
+        let (_, resp) = read_udp_response(&mut dn_r).await;
         assert_eq!(&resp[0..2], &0x3141u16.to_be_bytes());
         assert_eq!(resp[2] & 0x80, 0x80, "response bit");
         assert_eq!(resp[3] & 0x0F, 5, "rcode REFUSED");
+    }
+
+    /// e2e（D12 回归钉）：**生产链路** `UdpDispatchSession` → `DnsDispatchBridge`。
+    ///
+    /// session 往 link 写 XUDP 帧、从 link 读 XUDP 帧；dns outbound 必须拆帧取
+    /// payload（帧头不是 DNS 头）再装帧回包。修前 outbound 按裸报文读写 →
+    /// 上游收到整条 46B 帧、回包裸写 → 客户端零应答，而 helper 版单测全绿
+    /// （测试复制了错误契约 = 本 bug 的逃逸点）。
+    /// 同会话连发两包：第二包必须照样往返（修前首包后即 `writer.shutdown()`）。
+    #[tokio::test]
+    async fn dns_udp_dispatch_session_framed_roundtrip() {
+        // mock 上游：逐包回显查询本身，并记录每包收到的字节。
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let captured: Arc<parking_lot::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let datagram = buf[..n].to_vec();
+                cap.lock().push(datagram.clone());
+                let _ = upstream.send_to(&datagram, peer).await;
+            }
+        });
+
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}]}"#,
+            std::time::Duration::from_secs(300),
+        )
+        .unwrap();
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(upstream_addr.port()),
+        );
+
+        let mut session = xray_app_dispatcher::UdpDispatchSession::new(Arc::new(bridge));
+        let q1 = dns_make_query(0x5a1a, "first.session.test", 1);
+        let q2 = dns_make_query(0x5a2b, "second.session.test", 1);
+        for q in [&q1, &q2] {
+            session.send_packet(&dest, q).await.expect("send XUDP query");
+            let (source, resp) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), session.recv_packet())
+                    .await
+                    .expect("timeout waiting response")
+                    .expect("recv_packet")
+                    .expect("session must stay open across packets");
+            assert_eq!(source, dest, "回包来源 = 请求目标");
+            assert_eq!(&resp, q, "响应 payload 必须是裸 DNS 报文（帧已拆）");
+        }
+        // 上游每包收到的都是剥帧后的裸 DNS 报文（不是 46B 整帧）。
+        assert_eq!(captured.lock().clone(), vec![q1, q2]);
+    }
+
+    /// 会话寿命（D12 风险项）：多包循环不得让 UDP 会话永活——空闲超过
+    /// policy ConnectionIdle（此处注入 150ms）后 outbound 退出、link 关闭，
+    /// 会话侧 `recv_packet` 收到 EOF。
+    #[tokio::test]
+    async fn dns_udp_session_closes_after_idle_timeout() {
+        let svc = make_fakedns_service("fake-idle");
+        let handler =
+            parse_dns_outbound_config(b"{}", std::time::Duration::from_millis(150)).unwrap();
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+
+        let mut session = xray_app_dispatcher::UdpDispatchSession::new(Arc::new(bridge));
+        let query = dns_make_query(0x7210, "idle.example.com", 1);
+        session.send_packet(&dest, &query).await.expect("send XUDP query");
+        let (_, resp) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.recv_packet())
+                .await
+                .expect("timeout waiting response")
+                .expect("recv_packet")
+                .expect("session open");
+        assert_eq!(resp[2] & 0x80, 0x80, "hijack response bit");
+
+        // 空闲 > 150ms → outbound 读超时退出 → link 关闭。
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), session.recv_packet())
+            .await
+            .expect("idle session must close, not live forever");
+        assert!(matches!(closed, Ok(None)), "idle session must see link EOF: {closed:?}");
     }
 
     /// e2e：TCP 双路 loop——Direct 规则经 TCP 上游多查询 pipeline 往返。
@@ -6607,7 +8978,13 @@ mod tests {
             std::time::Duration::from_secs(300),
         )
         .unwrap();
-        let bridge = DnsDispatchBridge::new("dns-out", handler, None);
+        let bridge = DnsDispatchBridge::new(
+            "dns-out",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
         let dest =
             Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
         let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
@@ -6655,6 +9032,117 @@ mod tests {
         assert_eq!(&acc[off + 2..off + 4], &0x2222u16.to_be_bytes());
         assert_eq!(l1, q1.len(), "frame1 length");
         assert_eq!(l2, q2.len(), "frame2 length");
+    }
+
+    /// GH #276：半帧滴灌不得给空闲窗续命——同一个未解出完整帧的字节流共享一个
+    /// deadline（Go dns.go:226/240：只在完整 `ReadMessage` 后 `timer.Update`）。
+    #[tokio::test]
+    async fn dns_tcp_half_frame_dribble_does_not_extend_idle_deadline() {
+        use xray_buf::{
+            io::{Reader as _, Writer as _},
+            multi::MultiBuffer,
+        };
+
+        let idle = std::time::Duration::from_millis(500);
+        let handler =
+            parse_dns_outbound_config(br#"{"rule":[{"action":"direct","qType":[1]}]}"#, idle)
+                .unwrap();
+        let bridge = DnsDispatchBridge::new(
+            "dns-dribble",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        // 半帧永不成帧 ⇒ 从不拨上游，dest 只需可解析。
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(9));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        // 每 100ms 滴一点：先发声明 64 字节的长度前缀，再逐字节滴 payload——
+        // 永不凑满一帧。持续 2s（远长于 idle 窗）并同时盯客户端读端收尾；
+        // 会话必须在**滴灌期间**关（≈idle 后）。「最后一次滴灌之后再等一个 idle
+        // 窗才关」= 每次 read 重建超时的旧行为（GH #276）。
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+        ticker.tick().await; // 吃掉 interval 的立即首拍
+        let start = std::time::Instant::now();
+        let mut closed_at = None;
+        let mut prefix_sent = false;
+        while start.elapsed() < std::time::Duration::from_millis(2000) {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let mut mb = MultiBuffer::new();
+                    if prefix_sent {
+                        mb.merge_bytes(&[0u8]);
+                    } else {
+                        // 长度前缀 0x0040 = 64 字节 payload，随后永不凑满。
+                        mb.merge_bytes(&[0u8, 0x40]);
+                        prefix_sent = true;
+                    }
+                    if up_w.write_multi_buffer(mb).await.is_err() {
+                        closed_at = Some(start.elapsed());
+                        break;
+                    }
+                },
+                r = dn_r.read_multi_buffer() => {
+                    assert!(
+                        r.is_err() || r.as_ref().is_ok_and(|mb| mb.is_empty()),
+                        "会话收尾前客户端读到过数据（半帧不该产出应答）"
+                    );
+                    closed_at = Some(start.elapsed());
+                    break;
+                },
+            }
+        }
+        let closed_at = closed_at.expect("会话必须在半帧滴灌期间收尾（GH #276）");
+        assert!(
+            closed_at <= std::time::Duration::from_millis(1200),
+            "空闲窗从总 deadline 起算（≈{idle:?}），不得被滴灌续到 {closed_at:?}"
+        );
+    }
+
+    /// 对照（同一修复不得误杀）：完整帧之间的间隔 < idle 窗时 deadline 每帧重置，
+    /// 会话继续服务（Go `timer.Update` 语义）。
+    #[tokio::test]
+    async fn dns_tcp_complete_frames_reset_idle_deadline() {
+        use xray_buf::{
+            io::{Reader as _, Writer as _},
+            multi::MultiBuffer,
+        };
+
+        let idle = std::time::Duration::from_secs(1);
+        // action=return → 直接回空响应，无需上游。
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"return","qType":[1],"rCode":0}]}"#,
+            idle,
+        )
+        .unwrap();
+        let bridge = DnsDispatchBridge::new(
+            "dns-reset",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(9));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        // 4 轮 × 400ms 间隔（总 1.6s > idle）：只有「每帧重置」才活得下来——
+        // 固定 deadline 的版本会在第 4 轮前收尾；单帧间隔 400ms 远小于 idle，
+        // 慢机器上也不会误判。
+        for id in 0..4u16 {
+            let query = dns_make_query(0x3000 + id, "keep.example.com", 1);
+            let framed = xray_proxy_dns::encode_tcp_dns_message(&query).unwrap();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&framed);
+            up_w.write_multi_buffer(mb).await.expect("write query frame");
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(2), dn_r.read_multi_buffer())
+                    .await
+                    .unwrap_or_else(|_| panic!("round {id}: 完整帧后 deadline 必须已重置"))
+                    .unwrap_or_else(|e| panic!("round {id}: read response: {e}"));
+            assert!(!resp.is_empty(), "round {id}: 必须有响应帧");
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
     }
 
     /// bd czwu③：freedom settings.userLevel 决定出站 DialBridge policy 档位
@@ -6715,6 +9203,7 @@ mod tests {
                 None,
                 &std::collections::HashMap::new(),
                 Some(&feat),
+                None,
             )
             .unwrap()
             .0
@@ -6780,8 +9269,6 @@ mod tests {
     /// TCP 载荷静默发出、响应永不回流。
     #[tokio::test]
     async fn tuic_udp_dispatch_relays_xudp_frames() {
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_buf::io::{Reader as _, Writer as _};
         use xray_xudp::packet::{PacketReader, PacketWriter};
 
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -6827,6 +9314,7 @@ mod tests {
             &mut Vec::new(),
             None,
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .expect("build tuic outbound");
@@ -6884,5 +9372,2175 @@ mod tests {
         let pkt = pr.read_packet().expect("parse resp xudp frame").expect("empty stream");
         let (data, _src) = pkt.into_parts();
         assert_eq!(data, b"tuic-udp-e2e");
+    }
+
+    /// bd w06sd (b)：TUIC UDP 出站**复用同一条 QUIC 连接**——两条并发 UDP 流只建
+    /// 1 条（修前每条流各自 `connect_with` + 新空池 ⇒ 2 条连接 + 2 个 endpoint +
+    /// 2 个心跳任务）。判据 = mock server 的 accept 计数。
+    #[tokio::test]
+    async fn tuic_udp_flows_share_one_quic_connection() {
+        use xray_xudp::packet::{PacketReader, PacketWriter};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let uuid = uuid::Uuid::new_v4();
+        let (server, _cert) = xray_proxy_tuic::TuicMockServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "localhost",
+            uuid,
+            "udp-share".to_string(),
+        )
+        .await
+        .expect("mock server bind");
+        let server_addr = server.local_addr();
+        let accepted = server.accepted_connections();
+        tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, peer)) = echo.recv_from(&mut buf).await else {
+                    break;
+                };
+                if echo.send_to(&buf[..n], peer).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let settings = format!(
+            r#"{{"servers":[{{"address":"{ip}","port":{port},"uuid":"{uuid}","password":"udp-share","insecure":true}}]}}"#,
+            ip = server_addr.ip(),
+            port = server_addr.port(),
+        );
+        let (handler, _, _) = try_build_handler(
+            &make_outbound("tuic", "tuic-udp-share", &settings),
+            None,
+            &mut Vec::new(),
+            None,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+        )
+        .expect("build tuic outbound");
+
+        let std::net::IpAddr::V4(echo_v4) = echo_addr.ip() else {
+            panic!("expected v4 echo addr");
+        };
+        let dest = Destination::udp(Address::IPv4(echo_v4), Port::new(echo_addr.port()));
+
+        let mut flows = Vec::new();
+        for payload in [&b"flow-a"[..], &b"flow-b"[..]] {
+            let handler = Arc::clone(&handler);
+            let dest = dest.clone();
+            flows.push(tokio::spawn(async move {
+                let (up_r, mut up_w) =
+                    xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+                let (mut dn_r, dn_w) =
+                    xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+                let fut = handler.dispatch(
+                    &dest,
+                    Link::new(
+                        Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+                        Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+                    ),
+                );
+                tokio::spawn(fut);
+
+                let mut frame = Vec::new();
+                {
+                    let mut pw = PacketWriter::new(&mut frame, dest.clone(), [9u8; 8]);
+                    pw.write_packet(payload).unwrap();
+                }
+                let mut mb = xray_buf::multi::MultiBuffer::new();
+                mb.push(xray_buf::buffer::Buffer::from_vec(frame));
+                up_w.write_multi_buffer(mb).await.unwrap();
+
+                let mut resp_bytes = Vec::new();
+                for _ in 0..100 {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        dn_r.read_multi_buffer(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(mb2)) if !mb2.is_empty() => {
+                            resp_bytes.extend_from_slice(&mb2.to_vec());
+                            break;
+                        },
+                        Ok(Ok(_)) => continue,
+                        Ok(Err(e)) => panic!("read resp: {e}"),
+                        Err(_) => continue,
+                    }
+                }
+                let mut cursor = std::io::Cursor::new(&resp_bytes[..]);
+                let mut pr = PacketReader::new(&mut cursor);
+                let pkt = pr.read_packet().expect("parse resp xudp frame").expect("empty stream");
+                let (data, _src) = pkt.into_parts();
+                assert_eq!(data, payload);
+            }));
+        }
+        for flow in flows {
+            flow.await.expect("udp flow task");
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "UDP 各流必须复用同一条 QUIC 连接"
+        );
+    }
+
+    // ===== GH #271/#272/#273/#274：DNS proxy 查询路径 =====
+
+    use std::future::Future;
+
+    /// 构造带 EDNS0 OPT、多问题与非默认 flags 的 DNS 查询（验证 Direct 原样保留）。
+    fn dns_raw_query_with_edns() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x6A6Au16.to_be_bytes()); // ID
+        buf.extend_from_slice(&0x0120u16.to_be_bytes()); // flags: RD + AD
+        buf.extend_from_slice(&2u16.to_be_bytes()); // QDCOUNT=2
+        buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+        buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        buf.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT（EDNS0 OPT）
+        for (name, qtype) in [("raw.example.com", 1u16), ("extra.example.org", 28u16)] {
+            for label in name.split('.') {
+                buf.push(label.len() as u8);
+                buf.extend_from_slice(label.as_bytes());
+            }
+            buf.push(0);
+            buf.extend_from_slice(&qtype.to_be_bytes());
+            buf.extend_from_slice(&1u16.to_be_bytes()); // IN
+        }
+        // EDNS0 OPT RR：root name, TYPE=41, UDP payload=1232, TTL=0, RDLEN=0
+        buf.push(0);
+        buf.extend_from_slice(&41u16.to_be_bytes());
+        buf.extend_from_slice(&1232u16.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf
+    }
+
+    /// 与请求逐字节不同的上游响应（非默认 flags + 尾部扩展字段）。
+    fn dns_raw_upstream_response(query: &[u8]) -> Vec<u8> {
+        let mut resp = query.to_vec();
+        resp[2] = 0x85;
+        resp[3] = 0xA0;
+        resp.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        resp
+    }
+
+    async fn write_udp_query_with_gid(
+        w: &mut Box<dyn xray_buf::io::Writer>,
+        dest: &Destination,
+        payload: &[u8],
+        gid: [u8; 8],
+    ) {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_xudp::packet::PacketWriter;
+
+        let mut frames = Vec::new();
+        let mut pw = PacketWriter::new(&mut frames, dest.clone(), gid);
+        pw.write_packet(payload).expect("encode XUDP query frame");
+        drop(pw);
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frames);
+        w.write_multi_buffer(mb).await.expect("write XUDP query frame");
+    }
+
+    /// 读取一帧响应并解出 (来源目标, GlobalID, DNS 载荷)。
+    async fn read_udp_response_with_meta(
+        r: &mut Box<dyn xray_buf::io::Reader>,
+    ) -> (Destination, [u8; 8], Vec<u8>) {
+        use xray_buf::io::Reader as _;
+        use xray_xudp::packet::FrameMetadata;
+
+        let mut accum: Vec<u8> = Vec::new();
+        loop {
+            if accum.len() >= 2 {
+                let body_len = u16::from_be_bytes([accum[0], accum[1]]) as usize;
+                if body_len >= 4 && accum.len() >= 2 + body_len {
+                    if let Ok((meta, _)) = FrameMetadata::from_bytes(&accum[..2 + body_len]) {
+                        if meta.has_data() && accum.len() >= 2 + body_len + 2 {
+                            let data_len =
+                                u16::from_be_bytes([accum[2 + body_len], accum[2 + body_len + 1]])
+                                    as usize;
+                            if accum.len() >= 2 + body_len + 2 + data_len {
+                                let payload =
+                                    accum[2 + body_len + 2..2 + body_len + 2 + data_len].to_vec();
+                                let target = meta
+                                    .target()
+                                    .cloned()
+                                    .expect("response frame must carry target");
+                                let gid = meta.global_id().copied().unwrap_or([0u8; 8]);
+                                return (target, gid, payload);
+                            }
+                        }
+                    }
+                }
+            }
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
+                .await
+                .expect("timeout waiting response frame")
+                .expect("read response frame");
+            assert!(!n.is_empty(), "response link closed before full frame");
+            accum.extend_from_slice(&n.to_vec());
+        }
+    }
+
+    fn dns_skip_name(msg: &[u8], mut off: usize) -> usize {
+        loop {
+            let len = msg[off] as usize;
+            if len == 0 {
+                return off + 1;
+            }
+            if len & 0xC0 == 0xC0 {
+                return off + 2;
+            }
+            off += 1 + len;
+        }
+    }
+
+    /// 简易解析响应 Answer 段 → `(TYPE, TTL, RDATA)` 列表（测试断言用）。
+    fn dns_parse_answers(msg: &[u8]) -> Vec<(u16, u32, Vec<u8>)> {
+        let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+        let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
+        let mut off = 12;
+        for _ in 0..qd {
+            off = dns_skip_name(msg, off);
+            off += 4;
+        }
+        let mut out = Vec::with_capacity(an);
+        for _ in 0..an {
+            off = dns_skip_name(msg, off);
+            let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+            off += 2;
+            off += 2; // class
+            let ttl = u32::from_be_bytes([msg[off], msg[off + 1], msg[off + 2], msg[off + 3]]);
+            off += 4;
+            let rdlen = u16::from_be_bytes([msg[off], msg[off + 1]]) as usize;
+            off += 2;
+            out.push((rtype, ttl, msg[off..off + rdlen].to_vec()));
+            off += rdlen;
+        }
+        out
+    }
+
+    enum NameResult {
+        Ips { v4: Vec<std::net::IpAddr>, v6: Vec<std::net::IpAddr>, ttl: u32 },
+        RCode(u16),
+    }
+
+    type SeenQueries = Arc<parking_lot::Mutex<Vec<(String, bool, bool, bool)>>>;
+
+    /// 可控 nameserver：记录实际收到的查询选项，按族返回 v4/v6 或 rcode 错误。
+    struct FixedNameServer {
+        name: &'static str,
+        result: NameResult,
+        seen: SeenQueries,
+    }
+
+    impl xray_app_dns::nameserver::Server for FixedNameServer {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn is_disable_cache(&self) -> bool {
+            true
+        }
+
+        fn query_ip<'a>(
+            &'a self,
+            domain: &'a str,
+            option: xray_app_dns::config::IpOption,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = std::result::Result<
+                            (Vec<std::net::IpAddr>, u32),
+                            xray_app_dns::error::DnsError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let domain = domain.to_string();
+            let seen = Arc::clone(&self.seen);
+            let result = match &self.result {
+                NameResult::Ips { v4, v6, ttl } => {
+                    let mut ips = Vec::new();
+                    if option.ipv4_enable {
+                        ips.extend(v4.iter().copied());
+                    }
+                    if option.ipv6_enable {
+                        ips.extend(v6.iter().copied());
+                    }
+                    Ok((ips, *ttl))
+                },
+                NameResult::RCode(rc) => Err(xray_app_dns::error::DnsError::RCodeError(*rc)),
+            };
+            Box::pin(async move {
+                seen.lock().push((
+                    domain,
+                    option.ipv4_enable,
+                    option.ipv6_enable,
+                    option.fake_enable,
+                ));
+                result
+            })
+        }
+    }
+
+    /// Hijack 并发测试用：指定域名查询挂起，其他域名立即返回。
+    struct GatedNameServer {
+        slow_domain: &'static str,
+        gate: Arc<tokio::sync::Notify>,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    impl xray_app_dns::nameserver::Server for GatedNameServer {
+        fn name(&self) -> &str {
+            "gated-ns"
+        }
+
+        fn is_disable_cache(&self) -> bool {
+            true
+        }
+
+        fn query_ip<'a>(
+            &'a self,
+            domain: &'a str,
+            _option: xray_app_dns::config::IpOption,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = std::result::Result<
+                            (Vec<std::net::IpAddr>, u32),
+                            xray_app_dns::error::DnsError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let slow = domain == self.slow_domain;
+            let gate = Arc::clone(&self.gate);
+            let seen = Arc::clone(&self.seen);
+            let domain = domain.to_string();
+            Box::pin(async move {
+                seen.lock().push(domain);
+                if slow {
+                    gate.notified().await;
+                }
+                Ok((vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 8, 7))], 5))
+            })
+        }
+    }
+
+    struct ArcHolderMulti(Arc<xray_app_dns::fakedns::HolderMulti>);
+
+    impl xray_app_dns::nameserver::fakedns::FakeDnsEngine for ArcHolderMulti {
+        fn get_fake_ip_for_domain(&self, domain: &str) -> Vec<std::net::IpAddr> {
+            self.0.get_fake_ip_for_domain(domain)
+        }
+
+        fn get_fake_ip_for_domain_3(
+            &self,
+            domain: &str,
+            ipv4: bool,
+            ipv6: bool,
+        ) -> Vec<std::net::IpAddr> {
+            self.0.get_fake_ip_for_domain_3(domain, ipv4, ipv6)
+        }
+
+        fn get_domain_from_fake_dns(&self, ip: std::net::IpAddr) -> Option<String> {
+            self.0.get_domain_from_fake_dns(ip)
+        }
+
+        fn is_ip_in_pool(&self, ip: std::net::IpAddr) -> bool {
+            self.0.is_ip_in_pool(ip)
+        }
+    }
+
+    fn make_dns_service_ext(
+        client_tag: &str,
+        server: Box<dyn xray_app_dns::nameserver::Server>,
+        hosts: xray_app_dns::hosts::StaticHosts,
+    ) -> Arc<xray_app_dns::server::DnsService> {
+        use xray_app_dns::nameserver::{Client, NameServerConfig};
+
+        let ns = NameServerConfig { tag: client_tag.to_string(), ..Default::default() };
+        let client = Client::new(ns, xray_app_dns::config::IpOption::all(), server).unwrap();
+        Arc::new(xray_app_dns::server::DnsService::new(xray_app_dns::server::DnsServiceConfig {
+            client_ip: Vec::new(),
+            query_strategy: xray_app_dns::config::QueryStrategy::UseIp,
+            tag: "test-dns".into(),
+            hosts,
+            clients: vec![Arc::new(client)],
+            disable_fallback: false,
+            disable_fallback_if_match: false,
+            enable_parallel_query: false,
+            disable_cache: false,
+            serve_stale: false,
+            serve_expired_ttl: 0,
+            use_system_hosts: false,
+            domain_matcher: None,
+            matcher_infos: Vec::new(),
+            script: None,
+        }))
+    }
+
+    fn empty_hosts() -> xray_app_dns::hosts::StaticHosts {
+        xray_app_dns::hosts::StaticHosts::new(Vec::new()).expect("empty hosts")
+    }
+
+    /// GH #271：仅 rewritePort 配置 → 实际 UDP 上游 socket 命中改写端口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_rewrite_port_only_reaches_rewritten_udp_port() {
+        let upstream_resp = dns_make_query(0x2711, "rewritten.example.com", 1);
+        let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let addr = spawn_dns_udp_mock(upstream_resp.clone(), Arc::clone(&captured)).await;
+        let cfg = format!(
+            r#"{{"rule":[{{"action":"direct","qType":[1]}}],"rewritePort":{}}}"#,
+            addr.port()
+        );
+        let handler = parse_dns_outbound_config(cfg.as_bytes(), std::time::Duration::from_secs(2))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-rw-port",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(9));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x2712, "rewritten.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (source, resp) = read_udp_response(&mut dn_r).await;
+        assert_eq!(source, dest);
+        assert_eq!(resp, upstream_resp);
+        assert_eq!(captured.lock().clone(), Some(query));
+    }
+
+    /// GH #271：仅 rewriteAddress 配置 → 原端口保留、地址改写生效。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_rewrite_address_only_keeps_original_port() {
+        let upstream_resp = dns_make_query(0x2721, "addr.example.com", 1);
+        let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let addr = spawn_dns_udp_mock(upstream_resp.clone(), Arc::clone(&captured)).await;
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}],"rewriteAddress":"127.0.0.1"}"#,
+            std::time::Duration::from_secs(1),
+        )
+        .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-rw-addr",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        // 原地址不可达（192.0.2.0/24）；仅改地址后命中本地 mock 原端口。
+        let dest =
+            Destination::udp(Address::from_ipv4_bytes([192, 0, 2, 1]), Port::new(addr.port()));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x2722, "addr.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (_, resp) = read_udp_response(&mut dn_r).await;
+        assert_eq!(resp, upstream_resp);
+        assert_eq!(captured.lock().clone(), Some(query));
+    }
+
+    /// GH #271：仅 rewriteNetwork 配置（tcp）→ 实际拨 TCP 上游并按 TCP 帧收发。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_rewrite_network_only_uses_tcp_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind tcp mock");
+        let tcp_port = listener.local_addr().expect("addr").port();
+        let upstream_resp = dns_make_query(0x2A2A, "net-rewrite.example.com", 1);
+        let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let resp_for_server = upstream_resp.clone();
+        let cap_for_server = Arc::clone(&captured);
+        let server = xray_common::testing::spawn("mock-dns-tcp-net-rewrite", async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut len = [0u8; 2];
+            sock.read_exact(&mut len).await.expect("read len");
+            let n = u16::from_be_bytes(len) as usize;
+            let mut q = vec![0u8; n];
+            sock.read_exact(&mut q).await.expect("read query");
+            *cap_for_server.lock() = Some(q);
+            let mut framed = Vec::with_capacity(2 + resp_for_server.len());
+            framed.extend_from_slice(&(resp_for_server.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&resp_for_server);
+            sock.write_all(&framed).await.expect("write response");
+        });
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}],"rewriteNetwork":"tcp"}"#,
+            std::time::Duration::from_secs(2),
+        )
+        .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-rw-net",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(tcp_port));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x2A2B, "net-rewrite.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (source, resp) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), read_udp_response(&mut dn_r))
+                .await
+                .expect("response timeout");
+        assert_eq!(source, dest);
+        assert_eq!(resp, upstream_resp);
+        assert_eq!(captured.lock().clone(), Some(query));
+        server.await.expect("tcp server");
+    }
+
+    /// GH #271：显式零/未知 rewrite 字段不覆盖原始目标。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_rewrite_zero_and_unknown_fields_preserve_destination() {
+        let upstream_resp = dns_make_query(0x2731, "zero.example.com", 1);
+        let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let addr = spawn_dns_udp_mock(upstream_resp.clone(), Arc::clone(&captured)).await;
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}],"rewriteNetwork":"bogus","rewriteAddress":"","rewritePort":0}"#,
+            std::time::Duration::from_secs(2),
+        )
+        .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-rw-zero",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest =
+            Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(addr.port()));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x2732, "zero.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (_, resp) = read_udp_response(&mut dn_r).await;
+        assert_eq!(resp, upstream_resp);
+        assert_eq!(captured.lock().clone(), Some(query));
+    }
+
+    /// GH #272：UDP Direct 原样保留 EDNS0/多问题/非默认 flags，响应字节原样回传。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_udp_direct_preserves_raw_edns_and_multi_question_dns() {
+        let query = dns_raw_query_with_edns();
+        let upstream_resp = dns_raw_upstream_response(&query);
+        let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let addr = spawn_dns_udp_mock(upstream_resp.clone(), Arc::clone(&captured)).await;
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}]}"#,
+            std::time::Duration::from_secs(2),
+        )
+        .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-raw-udp",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest =
+            Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(addr.port()));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (source, resp) = read_udp_response(&mut dn_r).await;
+        assert_eq!(source, dest);
+        assert_eq!(captured.lock().clone(), Some(query.clone()), "上游收到的请求必须逐字节一致");
+        assert_eq!(resp, upstream_resp, "上游响应必须原样回传");
+    }
+
+    /// GH #272：TCP Direct 原样保留请求/响应字节（含 rewriteServer 目标）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_tcp_direct_preserves_raw_bytes_with_rewrite() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use xray_buf::io::{Reader as _, Writer as _};
+
+        let query = dns_raw_query_with_edns();
+        let upstream_resp = dns_raw_upstream_response(&query);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind tcp mock");
+        let tcp_port = listener.local_addr().expect("addr").port();
+        let captured: Arc<parking_lot::Mutex<Option<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let resp_for_server = upstream_resp.clone();
+        let cap_for_server = Arc::clone(&captured);
+        let server = xray_common::testing::spawn("mock-dns-tcp-raw", async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut len = [0u8; 2];
+            sock.read_exact(&mut len).await.expect("read len");
+            let n = u16::from_be_bytes(len) as usize;
+            let mut q = vec![0u8; n];
+            sock.read_exact(&mut q).await.expect("read query");
+            *cap_for_server.lock() = Some(q);
+            let mut framed = Vec::with_capacity(2 + resp_for_server.len());
+            framed.extend_from_slice(&(resp_for_server.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&resp_for_server);
+            sock.write_all(&framed).await.expect("write response");
+        });
+        let cfg =
+            format!(r#"{{"rule":[{{"action":"direct","qType":[1]}}],"rewritePort":{tcp_port}}}"#);
+        let handler = parse_dns_outbound_config(cfg.as_bytes(), std::time::Duration::from_secs(2))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-raw-tcp",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(9));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let framed = xray_proxy_dns::encode_tcp_dns_message(&query).expect("frame query");
+        let mut mb = xray_buf::multi::MultiBuffer::new();
+        mb.merge_bytes(&framed);
+        up_w.write_multi_buffer(mb).await.expect("write query frame");
+
+        let mut acc: Vec<u8> = Vec::new();
+        let mut body = None;
+        for _ in 0..100 {
+            if acc.len() >= 2 {
+                let len = u16::from_be_bytes([acc[0], acc[1]]) as usize;
+                if acc.len() >= 2 + len {
+                    body = Some(acc[2..2 + len].to_vec());
+                    break;
+                }
+            }
+            let chunk =
+                tokio::time::timeout(std::time::Duration::from_secs(2), dn_r.read_multi_buffer())
+                    .await
+                    .expect("response timeout")
+                    .expect("read response");
+            assert!(!chunk.is_empty(), "response link closed before frame complete");
+            acc.extend_from_slice(&chunk.to_vec());
+        }
+        let body = body.expect("complete TCP DNS response frame");
+        assert_eq!(body, upstream_resp, "TCP 响应体必须逐字节原样");
+        assert_eq!(captured.lock().clone(), Some(query), "TCP 请求体必须逐字节原样");
+        server.await.expect("tcp server");
+    }
+
+    /// GH #273：A/AAAA Hijack 经配置的 Xray nameserver（族过滤 + TTL 保留）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_hijack_uses_configured_nameserver_family_and_ttl() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server = FixedNameServer {
+            name: "fixed-ns",
+            result: NameResult::Ips {
+                v4: vec!["10.20.30.40".parse().expect("v4")],
+                v6: vec!["2001:db8::42".parse().expect("v6")],
+                ttl: 77,
+            },
+            seen: Arc::clone(&seen),
+        };
+        let svc = make_dns_service_ext("ns-client", Box::new(server), empty_hosts());
+        let handler = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(2))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-hijack-ns",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query_a = dns_make_query(0x0A01, "family.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query_a).await;
+        let (_, _, resp_a) = read_udp_response_with_meta(&mut dn_r).await;
+        assert_eq!(&resp_a[0..2], &0x0A01u16.to_be_bytes());
+        assert_eq!(resp_a[3] & 0x0F, 0, "rcode NOERROR");
+        let ans = dns_parse_answers(&resp_a);
+        assert_eq!(ans.len(), 1);
+        assert_eq!(ans[0].0, 1, "A type");
+        assert_eq!(ans[0].1, 77, "TTL 保留");
+        assert_eq!(ans[0].2, vec![10, 20, 30, 40]);
+
+        let query_aaaa = dns_make_query(0x0A02, "family.example.com", 28);
+        write_udp_query(&mut up_w, &dest, &query_aaaa).await;
+        let (_, _, resp_aaaa) = read_udp_response_with_meta(&mut dn_r).await;
+        assert_eq!(&resp_aaaa[0..2], &0x0A02u16.to_be_bytes());
+        let ans6 = dns_parse_answers(&resp_aaaa);
+        assert_eq!(ans6.len(), 1);
+        assert_eq!(ans6[0].0, 28, "AAAA type");
+        assert_eq!(ans6[0].1, 77);
+        assert_eq!(
+            ans6[0].2,
+            "2001:db8::42".parse::<std::net::Ipv6Addr>().expect("addr").octets().to_vec()
+        );
+
+        let seen = seen.lock().clone();
+        assert_eq!(seen.len(), 2, "两个查询各到 nameserver 一次");
+        assert_eq!(seen[0], ("family.example.com".to_string(), true, false, true));
+        assert_eq!(seen[1], ("family.example.com".to_string(), false, true, true));
+    }
+
+    /// GH #273：Hijack 命中配置的静态 hosts（不走上游 nameserver）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_hijack_uses_configured_static_hosts() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server = FixedNameServer {
+            name: "unused-ns",
+            result: NameResult::Ips {
+                v4: vec!["10.0.0.99".parse().expect("v4")],
+                v6: Vec::new(),
+                ttl: 11,
+            },
+            seen: Arc::clone(&seen),
+        };
+        let hosts = xray_app_dns::hosts::StaticHosts::new(vec![xray_app_dns::hosts::HostMapping {
+            domain: "hosts.example".into(),
+            ips: vec!["10.9.8.7".parse().expect("host ip")],
+            proxied_domain: String::new(),
+            matcher_rules: Vec::new(),
+        }])
+        .expect("hosts");
+        let svc = make_dns_service_ext("hosts-client", Box::new(server), hosts);
+        let handler = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(2))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-hijack-hosts",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x0B01, "hosts.example", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (_, _, resp) = read_udp_response_with_meta(&mut dn_r).await;
+        let ans = dns_parse_answers(&resp);
+        assert_eq!(ans.len(), 1, "hosts 记录应答");
+        assert_eq!(ans[0].0, 1);
+        assert_eq!(ans[0].2, vec![10, 9, 8, 7]);
+        assert!(seen.lock().is_empty(), "命中 hosts 后不得再查 nameserver");
+    }
+
+    /// GH #273：Hijack 的 RCodeError 映射为响应 RCODE。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_hijack_maps_rcode_error() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server = FixedNameServer {
+            name: "rcode-ns",
+            result: NameResult::RCode(3),
+            seen: Arc::clone(&seen),
+        };
+        let svc = make_dns_service_ext("rcode-client", Box::new(server), empty_hosts());
+        let handler = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(2))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-hijack-rcode",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x0C01, "nx.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (_, _, resp) = read_udp_response_with_meta(&mut dn_r).await;
+        assert_eq!(&resp[0..2], &0x0C01u16.to_be_bytes());
+        assert_eq!(resp[3] & 0x0F, 3, "RCODE 来自 nameserver 错误");
+        assert!(dns_parse_answers(&resp).is_empty());
+    }
+
+    /// GH #273：FakeDNS 池分配 + 同引擎反查（dispatcher 侧桥） + AAAA 空响应。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_hijack_fakedns_pool_and_reverse_lookup() {
+        use xray_app_dns::{
+            fakedns::{FakeDnsPool, HolderMulti},
+            nameserver::fakedns::FakeDnsServer,
+        };
+
+        let multi = Arc::new(HolderMulti::new(vec![FakeDnsPool::default_v4()]).expect("holder"));
+        let fake: Box<dyn xray_app_dns::nameserver::Server> =
+            Box::new(FakeDnsServer::new(ArcHolderMulti(Arc::clone(&multi))));
+        let svc = make_dns_service_ext("fake-client", fake, empty_hosts());
+        let handler = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(2))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-hijack-fake",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let query = dns_make_query(0x0D01, "fakedns.pool.example", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        let (_, _, resp) = read_udp_response_with_meta(&mut dn_r).await;
+        let ans = dns_parse_answers(&resp);
+        assert_eq!(ans.len(), 1, "fake IP 一条 A 记录");
+        assert_eq!(ans[0].0, 1);
+        assert_eq!(ans[0].1, 1, "FakeDNS TTL=1");
+        let ip_bytes: [u8; 4] = ans[0].2.as_slice().try_into().expect("4 bytes");
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip_bytes));
+        assert!(multi.is_ip_in_pool(ip), "返回 IP 必须在 FakeDNS 池内");
+        assert_eq!(multi.get_domain_from_fake_dns(ip).as_deref(), Some("fakedns.pool.example"));
+        let dispatcher_bridge = crate::register::fake_dns_engine_bridge(Arc::clone(&multi));
+        assert_eq!(
+            dispatcher_bridge.get_domain_from_fake_dns(&ip),
+            "fakedns.pool.example",
+            "dispatcher 反查同引擎同池"
+        );
+
+        // v4 池上 AAAA 查询：FakeDNS 返回空 → NOERROR 空响应（Go ErrEmptyResponse 语义）。
+        let query_aaaa = dns_make_query(0x0D02, "fakedns.pool.example", 28);
+        write_udp_query(&mut up_w, &dest, &query_aaaa).await;
+        let (_, _, resp_aaaa) = read_udp_response_with_meta(&mut dn_r).await;
+        assert_eq!(&resp_aaaa[0..2], &0x0D02u16.to_be_bytes());
+        assert_eq!(resp_aaaa[3] & 0x0F, 0, "EmptyResponse → rcode 0");
+        assert!(dns_parse_answers(&resp_aaaa).is_empty());
+    }
+
+    /// GH #273：两个 Instance/bridge 各自持有 DnsService，互不串用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_hijack_two_instances_remain_isolated() {
+        let seen_a = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let svc_a = make_dns_service_ext(
+            "tag-a",
+            Box::new(FixedNameServer {
+                name: "ns-a",
+                result: NameResult::Ips {
+                    v4: vec!["10.0.0.1".parse().expect("v4")],
+                    v6: Vec::new(),
+                    ttl: 11,
+                },
+                seen: Arc::clone(&seen_a),
+            }),
+            empty_hosts(),
+        );
+        let seen_b = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let svc_b = make_dns_service_ext(
+            "tag-b",
+            Box::new(FixedNameServer {
+                name: "ns-b",
+                result: NameResult::Ips {
+                    v4: vec!["10.0.0.2".parse().expect("v4")],
+                    v6: Vec::new(),
+                    ttl: 22,
+                },
+                seen: Arc::clone(&seen_b),
+            }),
+            empty_hosts(),
+        );
+        let handler_a = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(2))
+            .expect("dns handler a");
+        let handler_b = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(2))
+            .expect("dns handler b");
+        let bridge_a = DnsDispatchBridge::new(
+            "dns-a",
+            handler_a,
+            DnsResolver::Service(svc_a),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let bridge_b = DnsDispatchBridge::new(
+            "dns-b",
+            handler_b,
+            DnsResolver::Service(svc_b),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let (mut up_w_a, mut dn_r_a) = spawn_dns_bridge(&bridge_a, &dest, None);
+        let (mut up_w_b, mut dn_r_b) = spawn_dns_bridge(&bridge_b, &dest, None);
+
+        let query_a = dns_make_query(0x0E01, "same.example.com", 1);
+        write_udp_query(&mut up_w_a, &dest, &query_a).await;
+        let (_, _, resp_a) = read_udp_response_with_meta(&mut dn_r_a).await;
+        let ans_a = dns_parse_answers(&resp_a);
+        assert_eq!(ans_a.len(), 1);
+        assert_eq!(ans_a[0].2, vec![10, 0, 0, 1]);
+        assert_eq!(ans_a[0].1, 11);
+
+        let query_b = dns_make_query(0x0E02, "same.example.com", 1);
+        write_udp_query(&mut up_w_b, &dest, &query_b).await;
+        let (_, _, resp_b) = read_udp_response_with_meta(&mut dn_r_b).await;
+        let ans_b = dns_parse_answers(&resp_b);
+        assert_eq!(ans_b.len(), 1);
+        assert_eq!(ans_b[0].2, vec![10, 0, 0, 2]);
+        assert_eq!(ans_b[0].1, 22);
+        assert_eq!(seen_a.lock().len(), 1);
+        assert_eq!(seen_b.lock().len(), 1);
+    }
+
+    /// GH #274：UDP Direct 并发——第一条上游挂起时第二条立即完成（乱序回包）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_udp_direct_queries_complete_out_of_order() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind mock");
+        let upstream_port = sock.local_addr().expect("addr").port();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let server_gate = Arc::clone(&gate);
+        let server = xray_common::testing::spawn("mock-dns-udp-gated", async move {
+            let sock = Arc::new(sock);
+            let mut buf = [0u8; 1500];
+            let mut joins = Vec::new();
+            for _ in 0..2 {
+                let (n, peer) = sock.recv_from(&mut buf).await.expect("recv");
+                let data = buf[..n].to_vec();
+                let id = u16::from_be_bytes([data[0], data[1]]);
+                let s = Arc::clone(&sock);
+                let g = Arc::clone(&server_gate);
+                joins.push(tokio::spawn(async move {
+                    if id == 0x1111 {
+                        g.notified().await;
+                    }
+                    let _ = s.send_to(&data, peer).await;
+                }));
+            }
+            for j in joins {
+                let _ = j.await;
+            }
+        });
+
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}]}"#,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-conc-direct",
+            handler,
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest =
+            Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let gid = [0x5Au8; 8];
+        let q1 = dns_make_query(0x1111, "slow.example.com", 1);
+        let q2 = dns_make_query(0x2222, "fast.example.com", 1);
+        write_udp_query_with_gid(&mut up_w, &dest, &q1, gid).await;
+        write_udp_query_with_gid(&mut up_w, &dest, &q2, gid).await;
+
+        // 第一条尚未获释，第二条响应必须先到（未串行）。
+        let (source2, gid2, resp2) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_udp_response_with_meta(&mut dn_r),
+        )
+        .await
+        .expect("second query must not wait for first");
+        assert_eq!(&resp2[0..2], &0x2222u16.to_be_bytes(), "later query completes first");
+        assert_eq!(source2, dest, "响应来源保持请求目标");
+        assert_eq!(gid2, gid, "响应 GlobalID 沿用请求");
+
+        gate.notify_one();
+        let (source1, gid1, resp1) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_udp_response_with_meta(&mut dn_r),
+        )
+        .await
+        .expect("first response after gate release");
+        assert_eq!(&resp1[0..2], &0x1111u16.to_be_bytes());
+        assert_eq!(source1, dest);
+        assert_eq!(gid1, gid);
+        server.await.expect("server");
+    }
+
+    /// GH #274：UDP Hijack 并发——第一条慢查询不阻塞后续 Hijack。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_udp_hijack_queries_complete_out_of_order() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let svc = make_dns_service_ext(
+            "hijack-client",
+            Box::new(GatedNameServer {
+                slow_domain: "slow.hijack.example",
+                gate: Arc::clone(&gate),
+                seen: Arc::clone(&seen),
+            }),
+            empty_hosts(),
+        );
+        let handler = parse_dns_outbound_config(b"{}", std::time::Duration::from_secs(5))
+            .expect("dns handler");
+        let bridge = DnsDispatchBridge::new(
+            "dns-conc-hijack",
+            handler,
+            DnsResolver::Service(svc),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        let gid = [0x6Bu8; 8];
+        let slow = dns_make_query(0x3333, "slow.hijack.example", 1);
+        let fast = dns_make_query(0x4444, "fast.hijack.example", 1);
+        write_udp_query_with_gid(&mut up_w, &dest, &slow, gid).await;
+        write_udp_query_with_gid(&mut up_w, &dest, &fast, gid).await;
+
+        let (_, _, resp_fast) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_udp_response_with_meta(&mut dn_r),
+        )
+        .await
+        .expect("fast hijack must not wait for slow lookup");
+        assert_eq!(&resp_fast[0..2], &0x4444u16.to_be_bytes());
+        let ans_fast = dns_parse_answers(&resp_fast);
+        assert_eq!(ans_fast.len(), 1);
+        assert_eq!(ans_fast[0].2, vec![10, 9, 8, 7]);
+
+        gate.notify_one();
+        let (_, _, resp_slow) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_udp_response_with_meta(&mut dn_r),
+        )
+        .await
+        .expect("slow hijack after gate release");
+        assert_eq!(&resp_slow[0..2], &0x3333u16.to_be_bytes());
+        let ans_slow = dns_parse_answers(&resp_slow);
+        assert_eq!(ans_slow.len(), 1);
+        assert_eq!(ans_slow[0].2, vec![10, 9, 8, 7]);
+        let mut seen = seen.lock().clone();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec!["fast.hijack.example".to_string(), "slow.hijack.example".to_string()]
+        );
+    }
+
+    /// GH #274：会话关闭（客户端 EOF）时在途查询任务被取消、managed scope 归零。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_udp_session_shutdown_cancels_in_flight_queries() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let seen_server = Arc::clone(&seen);
+        let server = xray_common::testing::spawn("mock-dns-udp-blackhole", async move {
+            let mut buf = [0u8; 1500];
+            let (_n, _peer) = upstream.recv_from(&mut buf).await.expect("recv");
+            seen_server.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}]}"#,
+            std::time::Duration::from_secs(30),
+        )
+        .expect("dns handler");
+        let ctx = Arc::new(xray_frame::PluginContext::for_plugin("dns"));
+        let bridge = DnsDispatchBridge::new(
+            "dns-shutdown",
+            handler,
+            test_dns_resolver(),
+            Arc::clone(&ctx),
+            local_dialer(),
+        );
+        let dest =
+            Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
+        let (up_r, up_w) = xray_buf::pipe::new();
+        let mut up_w: Box<dyn xray_buf::io::Writer> = Box::new(up_w);
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let fut = bridge.dispatch(&dest, Link::new(Box::new(up_r), Box::new(dn_w)));
+        let task = tokio::spawn(async move {
+            let _ = fut.await;
+        });
+
+        let query = dns_make_query(0x5555, "blackhole.example.com", 1);
+        write_udp_query(&mut up_w, &dest, &query).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), seen.notified())
+            .await
+            .expect("upstream receives query");
+        assert!(ctx.arm_scope().in_flight() >= 1, "query task must be tracked in managed scope");
+
+        // 关闭客户端请求侧 → 会话 EOF → 收尾取消在途任务。
+        {
+            use xray_buf::io::Writer as _;
+            up_w.shutdown();
+        }
+        drop(up_w);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("session closes on client EOF")
+            .expect("session task join");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if ctx.arm_scope().in_flight() == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "in-flight query must be cancelled/drained on session shutdown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(200), dn_r.read_multi_buffer())
+                .await;
+        if let Ok(Ok(mb)) = closed {
+            assert!(mb.is_empty(), "cancelled query must not emit response");
+        }
+        server.abort();
+    }
+
+    /// GH #274：单会话并发在途查询受显式准入限约束（超限包留痕丢弃不无界堆积）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_udp_in_flight_queries_are_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        let received = Arc::new(AtomicUsize::new(0));
+        let recv_counter = Arc::clone(&received);
+        let server = xray_common::testing::spawn("mock-dns-udp-count", async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok(_r) = upstream.recv_from(&mut buf).await else { break };
+                recv_counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"direct","qType":[1]}]}"#,
+            std::time::Duration::from_secs(30),
+        )
+        .expect("dns handler");
+        let ctx = Arc::new(xray_frame::PluginContext::for_plugin("dns"));
+        let bridge = DnsDispatchBridge::new(
+            "dns-bounded",
+            handler,
+            test_dns_resolver(),
+            Arc::clone(&ctx),
+            local_dialer(),
+        );
+        let dest =
+            Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
+        let (up_r, up_w) = xray_buf::pipe::new();
+        let mut up_w: Box<dyn xray_buf::io::Writer> = Box::new(up_w);
+        let (_dn_r, dn_w) = xray_buf::pipe::new();
+        let fut = bridge.dispatch(&dest, Link::new(Box::new(up_r), Box::new(dn_w)));
+        let task = tokio::spawn(async move {
+            let _ = fut.await;
+        });
+
+        let total = DNS_UDP_MAX_IN_FLIGHT + 5;
+        for i in 0..total {
+            let query = dns_make_query(0x6000 + i as u16, &format!("q{i}.example.com"), 1);
+            write_udp_query(&mut up_w, &dest, &query).await;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.load(Ordering::SeqCst) < DNS_UDP_MAX_IN_FLIGHT {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {DNS_UDP_MAX_IN_FLIGHT} in-flight forwards, saw {}",
+                received.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            DNS_UDP_MAX_IN_FLIGHT,
+            "excess queries over admission limit must not reach upstream"
+        );
+
+        {
+            use xray_buf::io::Writer as _;
+            up_w.shutdown();
+        }
+        drop(up_w);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("session closes")
+            .expect("join");
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ctx.arm_scope().in_flight() > 0 {
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "in-flight tasks must drain on session shutdown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        server.abort();
+    }
+}
+
+/// uwq9n：DNS-over-TCP 客户端「连上却不读响应」的会话收尾回归 / 反证。
+///
+/// 修前两侧 loop 抢一把 `Mutex<Box<dyn Writer>>` 且**持锁跨写 await**：客户端
+/// 不读 → 写卡死在不可取消的 `write_multi_buffer` future 里 → 另一 loop 卡在
+/// 同一把锁上 → 两侧读超时都不再被 poll → 会话永不结束（本模块两条用例修前
+/// 全红：本条挂死、并发条在同进程里等不到收尾）。
+#[cfg(test)]
+mod dns_client_writer_queue {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "测试面批量豁免（bd 1z3pl ARCH-10）：2 处 spawn 起 dispatch_dns_link 测试会话、1 处 std Instant 为测试超时预算墙钟读数（uwq9n 收尾门）；生产禁令不松，理由同 mod tests 头"
+    )]
+    use std::{
+        future::Future,
+        pin::Pin,
+        time::{Duration, Instant},
+    };
+
+    use xray_buf::{buffer::Buffer, io, multi::MultiBuffer, pipe};
+
+    use super::{tests::local_dialer, *};
+
+    fn test_dns_resolver() -> DnsResolver {
+        DnsResolver::Client(std::sync::Arc::new(xray_features::dns::DefaultDnsFeature))
+    }
+
+    /// 客户端 TCP 长度前缀查询帧（`Return` 规则命中 → 规则应答，不碰上游）。
+    fn query_frame() -> Vec<u8> {
+        let mut query = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for label in ["example", "com"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let mut frame = vec![(query.len() >> 8) as u8, query.len() as u8];
+        frame.extend_from_slice(&query);
+        frame
+    }
+
+    /// `Return` 规则 → 规则应答（Go dns.go:250-260 同分支），无需真实上游。
+    fn respond_handler(idle: Duration) -> xray_proxy_dns::Handler {
+        let cfg = xray_proxy_dns::Config {
+            rule: vec![xray_proxy_dns::DnsRuleConfig {
+                action: xray_proxy_dns::RuleAction::Return,
+                q_type: vec![1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        xray_proxy_dns::Handler::init(&cfg, idle)
+    }
+
+    /// 永不完成的写端 = 客户端不读响应（TCP send buffer 满时 `poll_write` 恒
+    /// Pending 的同一形态：写 future 不可取消）。
+    struct StalledWriter;
+
+    impl io::Writer for StalledWriter {
+        fn write_multi_buffer(
+            &mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn stalled_dest() -> Destination {
+        Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53))
+    }
+
+    /// 挂死会话：客户端先投一帧查询、此后既不发也不关（pipe 无 EOF → 只能靠
+    /// 空闲超时收尾），响应写端永不完成。
+    ///
+    /// 返回的 pipe 写端必须保活——drop 即 close = 给读端 EOF（会走 EOF 收尾而
+    /// 非本用例要验的空闲超时路径）。
+    async fn spawn_stalled_client(idle: Duration) -> (tokio::task::JoinHandle<()>, pipe::Writer) {
+        let (link_reader, mut client_query_tx) = pipe::new();
+        client_query_tx
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame())))
+            .await
+            .expect("seed query frame");
+        let session = tokio::spawn(dispatch_dns_link(
+            "uwq9n-stalled".into(),
+            respond_handler(idle),
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+            stalled_dest(),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(StalledWriter)),
+        ));
+        (session, client_query_tx)
+    }
+
+    /// 反证主体：客户端连上、发一帧、永不读响应 → 会话必须在空闲窗内收尾。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_client_session_ends_within_idle_window() {
+        let idle = Duration::from_millis(300);
+        // 预算 = 读空闲窗 + 一个排空窗 + 调度余量（墙钟截止轮询，非固定 sleep）。
+        let budget = idle * 3 + Duration::from_millis(700);
+        let (session, _client_query_tx) = spawn_stalled_client(idle).await;
+
+        let start = Instant::now();
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "客户端不读响应时会话必须收尾：{budget:?} 内未结束（修前挂死形态）"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+    }
+
+    /// 慢客户端不阻塞其它会话：挂死会话空闲窗 5s，健康会话必须在 1s 内完成一个
+    /// 完整往返（防修复引入跨会话串行——共享锁 / 全局写队列）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_session_does_not_block_healthy_session() {
+        let (stalled, _stalled_query_tx) = spawn_stalled_client(Duration::from_secs(5)).await;
+
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let (mut client_resp_reader, link_writer) = pipe::new();
+        let healthy = tokio::spawn(dispatch_dns_link(
+            "uwq9n-healthy".into(),
+            respond_handler(idle),
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+            stalled_dest(),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(link_writer)),
+        ));
+
+        client_query_tx
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame())))
+            .await
+            .expect("client query write");
+        let resp =
+            tokio::time::timeout(Duration::from_secs(1), client_resp_reader.read_multi_buffer())
+                .await
+                .expect("健康会话必须远早于挂死会话的空闲窗完成往返")
+                .expect("read response");
+
+        let mut bytes = Vec::new();
+        for b in resp.iter() {
+            bytes.extend_from_slice(b.bytes());
+        }
+        assert_eq!(
+            bytes.len(),
+            2 + u16::from_be_bytes([bytes[0], bytes[1]]) as usize,
+            "回写必须是完整长度前缀帧"
+        );
+        assert_eq!(&bytes[2..4], &[0xAB, 0xCD], "响应 ID 必须与查询一致");
+
+        healthy.abort();
+        stalled.abort();
+    }
+}
+
+/// GH #285 / GH #280：DNS proxy TCP 失败策略。
+///
+/// - GH #285：上游写失败必须上抛为「会话收尾」旗（Go request 臂 `connWriter.WriteMessage` 出错即
+///   return err → task.Run 终结）；修前吞错返回 `()`，坏 writer 留在 slot 里， 后续查询全走死写端。
+/// - GH #280：客户端回写必须**背压**而非丢弃（Go `writer.WriteMessage` 是阻塞写）；阻塞 上限 =
+///   会话空闲窗（Go `CancelAfterInactivity` 到点 `terminate`）。修前 `try_send`
+///   失败仅告警、会话继续接查询，被丢响应的请求永久无应答。
+#[cfg(test)]
+mod dns_tcp_failure_policy {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "测试面批量豁免（bd 1z3pl ARCH-10）：spawn 起测试会话/上游泵、std Instant 为测试超时预算墙钟读数（uwq9n 同款）；生产禁令不松"
+    )]
+    use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+    use xray_buf::{buffer::Buffer, io, multi::MultiBuffer, pipe};
+
+    use super::{tests::local_dialer, *};
+
+    fn test_dns_resolver() -> DnsResolver {
+        DnsResolver::Client(Arc::new(xray_features::dns::DefaultDnsFeature))
+    }
+
+    /// 客户端 TCP 长度前缀查询帧（可带自定义 id 便于多帧连发）。
+    fn query_frame(id: u16) -> Vec<u8> {
+        let mut query =
+            vec![(id >> 8) as u8, (id & 0xFF) as u8, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for label in ["example", "com"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let mut frame = vec![(query.len() >> 8) as u8, query.len() as u8];
+        frame.extend_from_slice(&query);
+        frame
+    }
+
+    /// `Return` 规则 → 规则应答（不碰上游），与 uwq9n 测试同款。
+    fn respond_handler(idle: Duration) -> xray_proxy_dns::Handler {
+        let cfg = xray_proxy_dns::Config {
+            rule: vec![xray_proxy_dns::DnsRuleConfig {
+                action: xray_proxy_dns::RuleAction::Return,
+                q_type: vec![1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        xray_proxy_dns::Handler::init(&cfg, idle)
+    }
+
+    /// 永不完成的写端 = 客户端不读响应（uwq9n 同款替身）。
+    struct StalledWriter;
+
+    impl io::Writer for StalledWriter {
+        fn write_multi_buffer(
+            &mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// GH #280（单元）：队列填满时 `write_client_frame` 必须**背压等待**，既不
+    /// 丢帧也不立返致命。修前 `try_send` 立返 `true`（帧丢 + 会话被关）。
+    #[tokio::test]
+    async fn full_queue_backpressures_instead_of_dropping() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ClientWrite>(1);
+        tx.try_send(ClientWrite::Frame(MultiBuffer::from_buffer(Buffer::from_vec(vec![0u8; 1]))))
+            .expect("先占满 1 容量队列");
+
+        let idle = Duration::from_secs(5);
+        let waiter = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                write_client_frame(&tx, "gh280-backpressure", &query_frame(0x2222), idle).await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "队满必须背压等待，不得立即返回");
+
+        assert!(matches!(rx.recv().await.expect("取走占位帧"), ClientWrite::Frame(_)));
+        let fatal = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("占位帧被消费后背压必须放行")
+            .expect("task must not panic");
+        assert!(!fatal, "背压成功后不得判会话收尾");
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("响应必须真的入队（GH #280：不得丢）")
+                    .expect("队列未关"),
+                ClientWrite::Frame(_)
+            ),
+            "队里必须是被背压的那一帧响应"
+        );
+    }
+
+    /// 客户端写永久失败 ⇒ 写者任务退出、队列关闭 ⇒ 后续响应一个都送不出去，
+    /// 会话必须收尾（同「不丢帧」政策），不得丢帧后继续接查询。
+    struct FailingWriter;
+
+    impl io::Writer for FailingWriter {
+        fn write_multi_buffer(
+            &mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async { Err(io::Error::WriteError("peer gone".into())) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn client_write_failure_ends_session_instead_of_dropping() {
+        // 空闲窗远离预算 ⇒ 会话只可能因写失败收尾，而不是等读超时。
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-client-gone".into(),
+            respond_handler(idle),
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(FailingWriter)),
+        ));
+
+        // 持续喂查询：写者任务写失败退出后，之后每个响应都撞「队列已关」⇒
+        // 必须收尾（预算 2s ≪ 空闲窗 5s，排除读超时收尾）。
+        let pump = tokio::spawn(async move {
+            for i in 0u16..200 {
+                let mb = MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5000 + i)));
+                if client_query_tx.write_multi_buffer(mb).await.is_err() {
+                    break; // 会话已收尾（读端 drop → pipe 关闭）
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(2);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "客户端写失败后会话必须收尾（GH #280），{budget:?} 内未结束"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+        pump.abort();
+    }
+
+    /// GH #280：客户端不读 → 写者卡死 → 请求循环在背压上等满空闲窗 ⇒ 会话
+    /// 确定性收尾（Go `CancelAfterInactivity` 同语义）。持续喂查询不得让它永活
+    /// （Go 此形态会泄漏阻塞写 goroutine，这里取有界收尾）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_client_with_continuous_queries_ends_after_idle_window() {
+        let idle = Duration::from_millis(300);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-stalled".into(),
+            respond_handler(idle),
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(StalledWriter)),
+        ));
+
+        let pump = tokio::spawn(async move {
+            for i in 0u16..200 {
+                let mb = MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x1000 + i)));
+                if client_query_tx.write_multi_buffer(mb).await.is_err() {
+                    break; // 会话已收尾（读端 drop → pipe 关闭）
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let budget = idle * 3 + Duration::from_millis(700);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "客户端不读时背压必须在空闲窗内收尾会话（GH #280），{budget:?} 内未结束"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+        pump.abort();
+    }
+
+    /// 写端先卡住、由测试放行后正常收字节（= 客户端短暂不读）。
+    struct GatedWriter {
+        release: tokio::sync::watch::Receiver<bool>,
+        out: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl io::Writer for GatedWriter {
+        fn write_multi_buffer(
+            &mut self,
+            mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                let mut release = self.release.clone();
+                while !*release.borrow() {
+                    if release.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let out = self.out.clone();
+                let mut buf = out.lock().expect("gate buffer");
+                for b in mb.iter() {
+                    buf.extend_from_slice(b.bytes());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// GH #280（e2e）：客户端短暂不读（写端卡住）⇒ 会话必须活着背压等待，
+    /// 放行后 **40 个响应全部送达**且 ID 一个不少。修前 `try_send` 只送前 17 个
+    /// 就把会话关了，其余请求永久无应答。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn responses_survive_transient_write_stall() {
+        const QUERIES: u16 = 40;
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-no-drop".into(),
+            respond_handler(idle),
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(
+                Box::new(link_reader),
+                Box::new(GatedWriter { release: release_rx, out: out.clone() }),
+            ),
+        ));
+
+        for i in 0..QUERIES {
+            client_query_tx
+                .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(
+                    0x3000 + i,
+                ))))
+                .await
+                .expect("feed query frame");
+        }
+        // 16 帧队列填满后请求循环在背压上等；客户端此时仍未读。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!session.is_finished(), "写端短暂卡住不得关会话（GH #280：背压而非丢弃）");
+        release_tx.send(true).expect("放行写端");
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(3);
+        let mut ids = std::collections::BTreeSet::new();
+        while ids.len() < QUERIES as usize {
+            assert!(
+                start.elapsed() < budget,
+                "放行后 {QUERIES} 个响应必须全部送达，实到 {} 个",
+                ids.len()
+            );
+            let bytes = out.lock().expect("gate buffer").clone();
+            ids.clear();
+            let mut rest = &bytes[..];
+            while rest.len() >= 2 {
+                let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                if rest.len() < 2 + len {
+                    break;
+                }
+                if len >= 2 {
+                    ids.insert(u16::from_be_bytes([rest[2], rest[3]]));
+                }
+                rest = &rest[2 + len..];
+            }
+            if ids.len() < QUERIES as usize {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        session.abort();
+    }
+
+    /// GH #285（单元）：slot 里缓存的 writer 写失败 ⇒ `write_or_inline_upstream`
+    /// 必须返回「会话须收尾」。上游 accept 后立刻断开（RST），轮询写直到写端
+    /// 确认坏（首写可能被内核缓冲吞掉，RST 未到时 Ok 属预期）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upstream_write_failure_reports_session_fatal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            // 立刻 drop ⇒ RST（回环毫秒级到达）
+        });
+
+        let conn = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port)).await.unwrap();
+        let (_rh, mut wh) =
+            tokio::io::split(Box::new(conn) as Box<dyn xray_proxy_dns::DnsUpstreamStream>);
+        server.await.unwrap();
+
+        use tokio::io::AsyncWriteExt as _;
+        let mut broken = false;
+        for _ in 0..40 {
+            match wh.write(&[0u8; 16]).await {
+                Err(_) => {
+                    broken = true;
+                    break;
+                },
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(broken, "上游断开后写端必须在 2s 内报错");
+
+        let write_slot = Arc::new(tokio::sync::Mutex::new(Some(wh)));
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(1);
+        let (client_tx, _client_rx) = tokio::sync::mpsc::channel::<ClientWrite>(16);
+        let upstream =
+            Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
+
+        let fatal = write_or_inline_upstream(
+            &write_slot,
+            &read_tx,
+            &client_tx,
+            "gh285-unit",
+            &upstream,
+            &query_frame(0x4242),
+            Duration::from_secs(5),
+            local_dialer().as_ref(),
+        )
+        .await;
+        assert!(fatal, "上游写失败必须上抛为会话收尾旗（GH #285）");
+    }
+
+    /// GH #285（e2e）：上游连接被对端断开 ⇒ 会话必须终结，客户端 link 全程
+    /// 不关（无 EOF、空闲窗远未到）——回归钉「上游坏连接不得续会话」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upstream_breakage_terminates_session() {
+        // 上游：accept → 250ms 后断开（查询已留在对端缓冲 ⇒ RST）。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(sock);
+        });
+
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let (client_resp_reader, link_writer) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh285-e2e".into(),
+            respond_handler(idle),
+            test_dns_resolver(),
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+            Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port)),
+            idle,
+            true, // own_link：查询原样转发上游（Go dns.go:242-247 防环路径）
+            false,
+            Link::new(Box::new(link_reader), Box::new(link_writer)),
+        ));
+
+        client_query_tx
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x0101))))
+            .await
+            .expect("write query frame");
+        // 保活响应读端（不读）：客户端 link 两侧都在，会话只能因上游故障收尾。
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(2);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "上游断开后会话必须终结（GH #285），空闲窗 {idle:?} 远未到"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+        let _ = client_resp_reader; // 保活到会话结束之后
+    }
+}
+
+/// bd 9c8k6 ③：动态 AddOutbound 的「查重 + 插入」必须原子。
+///
+/// 修前 `ApiOutboundRuntime::add_outbound` = `get_handler` 查重 + `ohm.add`
+/// 插入**两步**：并发同 tag 的两个请求都能通过查重，后者 `ohm.add` 静默覆盖
+/// 前者的 handler —— 两个调用都返回 Ok，赢家/输家无从分辨（"静默覆盖"）。
+///
+/// 修后权威判定落在 `SimpleOhm::add_if_absent`（查重与插入同一临界区）：并发同
+/// tag 恰好一个成功，其余拿到明确失败（`existing tag found: <tag>`）。
+#[cfg(test)]
+mod api_outbound_atomic_add {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "测试面批量豁免（bd 1z3pl ARCH-10）：1 处 spawn 起并发 add_outbound 竞态测试任务；生产禁令不松，理由同 mod tests 头"
+    )]
+    use std::sync::Arc;
+
+    use xray_app_commander::OutboundRuntime as _;
+    use xray_proto::xray::{common::serial::TypedMessage, core::OutboundHandlerConfig};
+
+    use super::*;
+
+    /// 一个最小可建 handler 的出站配置（freedom + 空 settings）。
+    fn freedom_outbound(tag: &str) -> OutboundHandlerConfig {
+        OutboundHandlerConfig {
+            tag: tag.to_string(),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.freedom.Config".to_string(),
+                value: Vec::new(),
+            }),
+            sender_settings: None,
+            expire: 0,
+            comment: String::new(),
+        }
+    }
+
+    /// 并发同 tag：恰好 1 成功、N-1 失败，且失败方读到明确错误。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_same_tag_add_outbound_exactly_one_wins() {
+        const N: usize = 8;
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = Arc::new(ApiOutboundRuntime::new(Arc::clone(&ohm)));
+        let barrier = Arc::new(tokio::sync::Barrier::new(N));
+        let mut tasks = Vec::new();
+        for _ in 0..N {
+            let runtime = Arc::clone(&runtime);
+            let barrier = Arc::clone(&barrier);
+            let cfg = freedom_outbound("dyn-tag");
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                runtime.add_outbound(&cfg)
+            }));
+        }
+        let mut ok = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        for task in tasks {
+            match task.await.expect("add_outbound task join") {
+                Ok(()) => ok += 1,
+                Err(e) => errs.push(e),
+            }
+        }
+        assert_eq!(ok, 1, "并发同 tag 必须恰好 1 个成功（其余明确失败）");
+        assert_eq!(errs.len(), N - 1, "其余 {N} - 1 个调用必须失败");
+        for e in &errs {
+            assert!(
+                e.contains("existing tag found"),
+                "失败方必须读到明确错误（existing tag found），实得: {e}"
+            );
+        }
+        assert!(
+            ohm.get_handler("dyn-tag").is_some(),
+            "赢家注册的 handler 必须仍在表内（不得被静默覆盖掉）"
+        );
+        assert_eq!(
+            ohm.get_default_handler().expect("first inserted handler becomes default").tag(),
+            "dyn-tag",
+            "GH #379: default must be the same registration that won the concurrent add"
+        );
+    }
+
+    /// 串行重复添加同 tag：第二次明确失败（不覆盖首个 handler）。
+    #[tokio::test]
+    async fn duplicate_tag_add_outbound_is_rejected_without_overwrite() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        runtime.add_outbound(&freedom_outbound("dup")).expect("first add");
+        let err = runtime.add_outbound(&freedom_outbound("dup")).expect_err("dup must fail");
+        assert!(err.contains("existing tag found"), "实得: {err}");
+        assert!(ohm.get_handler("dup").is_some(), "首个 handler 仍在表内");
+    }
+
+    /// GH #385：非空 tag 的 RemoveOutbound 幂等（Go `RemoveHandler` 直接
+    /// `delete`，不存在也返 nil）；空 tag 才是错（Go `common.ErrNoClue`）。
+    #[tokio::test]
+    async fn remove_outbound_is_idempotent_for_unknown_tag() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        runtime.add_outbound(&freedom_outbound("gone")).expect("add");
+        runtime.remove_outbound("gone").expect("remove existing");
+        assert!(ohm.get_handler("gone").is_none(), "handler 必须已被摘除");
+        runtime.remove_outbound("gone").expect("重复 remove 必须幂等（GH #385）");
+        runtime.remove_outbound("never-existed").expect("未知非空 tag 不得报错（GH #385）");
+
+        let err = runtime.remove_outbound("").expect_err("空 tag 必须报错");
+        assert!(err.contains("not enough information"), "Go ErrNoClue 文案，实得: {err}");
+    }
+
+    /// GH #381/#379/#385：动态 AddOutbound 接受多个空 tag（untagged 有序列表），
+    /// 首条成 default、列表面同时列出 untagged 与 tagged；空 tag remove 失败。
+    #[tokio::test]
+    async fn dynamic_untagged_outbounds_coexist_listed_and_first_is_default() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        runtime.add_outbound(&freedom_outbound("")).expect("first untagged outbound");
+        runtime.add_outbound(&freedom_outbound("")).expect("second untagged outbound");
+        runtime.add_outbound(&freedom_outbound("tagged")).expect("tagged outbound");
+        assert_eq!(
+            runtime.list_outbound_tags(),
+            vec![String::new(), String::new(), "tagged".to_string()],
+            "ListOutbounds must include untagged templates plus tagged entries"
+        );
+        let first = ohm.get_default_handler().expect("first untagged handler is default");
+        assert_eq!(first.tag(), "", "first untagged handler becomes default");
+        runtime.remove_outbound("").expect_err("empty tag remove must fail (ErrNoClue)");
+        runtime.remove_outbound("tagged").expect("remove tagged");
+        assert_eq!(
+            ohm.list_handler_tags(),
+            vec![String::new(), String::new()],
+            "removing tagged outbound must not remove untagged entries"
+        );
+    }
+
+    // ===== GH #277：DNS outbound 无 dns app 时用 DefaultDnsFeature =====
+
+    fn raw_dns_query(domain: &str, qtype: u16) -> Vec<u8> {
+        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in domain.trim_end_matches('.').split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&[0, 1]);
+        q
+    }
+
+    struct StubDnsClient {
+        seen: parking_lot::Mutex<Vec<(String, bool, bool, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl xray_features::dns::DnsClient for StubDnsClient {
+        async fn lookup_ip(
+            &self,
+            domain: &str,
+            option: xray_features::dns::IpOption,
+        ) -> Result<(Vec<std::net::IpAddr>, u32), xray_features::dns::DnsError> {
+            self.seen.lock().push((
+                domain.to_string(),
+                option.ipv4_enable,
+                option.ipv6_enable,
+                option.fake_enable,
+            ));
+            match domain.trim_end_matches('.') {
+                "empty.test" => Err(xray_features::dns::DnsError::EmptyResponse),
+                "nx.test" => Err(xray_features::dns::DnsError::Rcode(3)),
+                _ if option.ipv4_enable => {
+                    Ok((vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 2, 3, 4))], 77))
+                },
+                _ => Ok((vec![std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)], 77)),
+            }
+        }
+    }
+
+    /// GH #277：无 dns app 时 Hijack A/AAAA 经 DefaultDnsFeature 客户端解析并返回，
+    /// localdns 不启用 FakeDNS。
+    #[tokio::test]
+    async fn dns_hijack_uses_fallback_client_without_dns_app() {
+        let stub = Arc::new(StubDnsClient { seen: parking_lot::Mutex::new(Vec::new()) });
+        let resolver = DnsResolver::Client(stub.clone());
+
+        let query_a = raw_dns_query("fallback.test", xray_proxy_dns::QTYPE_A);
+        let resp = handle_ip_query(&query_a, &resolver).await.expect("A response");
+        assert_eq!(&resp[..2], &[0xAB, 0xCD], "ID echoed");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1, "one answer");
+        assert_eq!(&resp[resp.len() - 4..], &[10, 2, 3, 4], "A rdata from fallback client");
+
+        let query_aaaa = raw_dns_query("fallback.test", xray_proxy_dns::QTYPE_AAAA);
+        let resp6 = handle_ip_query(&query_aaaa, &resolver).await.expect("AAAA response");
+        assert_eq!(u16::from_be_bytes([resp6[6], resp6[7]]), 1);
+        assert_eq!(
+            &resp6[resp6.len() - 16..],
+            &std::net::Ipv6Addr::LOCALHOST.octets(),
+            "AAAA rdata"
+        );
+
+        let seen = stub.seen.lock().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "fallback.test");
+        assert!(seen[0].1);
+        assert!(!seen[0].2, "A query enables only v4");
+        assert!(!seen[0].3, "default localdns must not enable FakeDNS");
+        assert!(!seen[1].1 && seen[1].2, "AAAA query enables only v6");
+    }
+
+    /// GH #277：fallback 客户端的 EmptyResponse/Rcode 映射为 DNS 响应码。
+    #[tokio::test]
+    async fn dns_hijack_maps_fallback_client_errors_to_rcodes() {
+        let stub = Arc::new(StubDnsClient { seen: parking_lot::Mutex::new(Vec::new()) });
+        let resolver = DnsResolver::Client(stub);
+
+        let resp = handle_ip_query(&raw_dns_query("empty.test", 1), &resolver)
+            .await
+            .expect("empty response still replies");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0, "no answers");
+        assert_eq!(resp[3] & 0x0F, 0, "rcode 0");
+
+        let resp = handle_ip_query(&raw_dns_query("nx.test", 1), &resolver)
+            .await
+            .expect("NXDOMAIN still replies");
+        assert_eq!(resp[3] & 0x0F, 3, "rcode propagated");
+    }
+
+    /// GH #277：配置的 DnsService 优先于默认客户端；两者皆无时回退 DefaultDnsFeature（Go
+    /// localdns）。
+    #[tokio::test]
+    async fn dns_outbound_requires_resolver_and_prefers_configured_service() {
+        let stub: Arc<dyn xray_features::dns::DnsClient> =
+            Arc::new(StubDnsClient { seen: parking_lot::Mutex::new(Vec::new()) });
+        let svc = Arc::new(xray_app_dns::DnsService::new(
+            serde_json::from_str::<xray_app_dns::DnsAppConfig>("{}").unwrap().build().unwrap(),
+        ));
+
+        assert!(matches!(select_dns_resolver(None, None).unwrap(), DnsResolver::Client(_)));
+        assert!(matches!(select_dns_resolver(None, Some(&stub)).unwrap(), DnsResolver::Client(_)));
+        assert!(matches!(
+            select_dns_resolver(Some(&svc), Some(&stub)).unwrap(),
+            DnsResolver::Service(_)
+        ));
+
+        // 生产构造入口：无显式解析器时回退 DefaultDnsFeature（Go localdns）也能构造。
+        let ob = xray_conf::BuiltOutbound {
+            entry: xray_conf::BuiltEntry {
+                kind: "dns".to_string(),
+                data: br#"{"servers":["8.8.8.8"]}"#.to_vec(),
+            },
+            tag: "dns-out".to_string(),
+            send_through: None,
+            stream_settings_json: None,
+            proxy_settings_json: None,
+            mux_json: None,
+            target_strategy: None,
+        };
+        let mut bridges = Vec::new();
+        let empty_rules = std::collections::HashMap::new();
+        build_protocol_handler(&ob, None, &mut bridges, None, None, &empty_rules, None)
+            .expect("dns outbound without explicit resolver must fall back to DefaultDnsFeature");
+        let mut bridges = Vec::new();
+        build_protocol_handler(&ob, None, &mut bridges, None, Some(&stub), &empty_rules, None)
+            .expect("dns outbound with fallback client must construct");
+    }
+
+    /// GH #534：loopback 出站配置（GH #396：标准类型名下 TypedMessage.value 必须是 protobuf
+    /// wire）。
+    fn loopback_outbound(tag: &str, inbound_tag: &str) -> OutboundHandlerConfig {
+        use prost::Message as _;
+        OutboundHandlerConfig {
+            tag: tag.to_string(),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.loopback.Config".to_string(),
+                value: xray_proto::xray::proxy::loopback::Config {
+                    inbound_tag: inbound_tag.to_string(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }),
+            sender_settings: None,
+            expire: 0,
+            comment: String::new(),
+        }
+    }
+
+    /// 回显 handler：记录重分发 access 并把收到的上行字节原样回写。
+    #[derive(Debug)]
+    struct EchoDispatch {
+        seen: Arc<parking_lot::Mutex<Vec<xray_app_dispatcher::AccessContext>>>,
+    }
+
+    impl DispatchHandler for EchoDispatch {
+        fn tag(&self) -> &str {
+            "echo-out"
+        }
+
+        fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
+            self.dispatch_with_access(dest, link, xray_app_dispatcher::AccessContext::default())
+        }
+
+        fn dispatch_with_access(
+            &self,
+            _dest: &Destination,
+            link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> PinFuture<()> {
+            self.seen.lock().push(access);
+            Box::pin(async move {
+                use xray_buf::io::{Reader, Writer};
+                let Link { mut writer, mut reader } = link;
+                if let Ok(mb) = reader.read_multi_buffer().await {
+                    let _ = writer.write_multi_buffer(mb).await;
+                }
+                writer.shutdown();
+            })
+        }
+    }
+
+    /// GH #534：无 dispatcher sink 的动态 loopback AddOutbound 必须显式失败，
+    /// 不得注册一个流量黑洞式 handler（API success + data-plane failure）。
+    #[tokio::test]
+    async fn dynamic_loopback_without_sink_is_rejected_explicitly() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        let err = runtime
+            .add_outbound(&loopback_outbound("dyn-lb", "target-in"))
+            .expect_err("sink-less loopback must fail");
+        assert!(err.contains("loopback"), "error must name loopback: {err}");
+        assert!(err.contains("sink"), "error must name missing sink: {err}");
+        assert!(ohm.get_handler("dyn-lb").is_none(), "sink-less loopback must not register");
+        assert!(ohm.list_tags().is_empty(), "no tags after rejected add");
+    }
+
+    /// GH #534：注入实例 sink 后动态 loopback AddOutbound 重分发到默认出站并
+    /// 完成回显往返；Remove 后 handler 释放。
+    #[tokio::test]
+    async fn dynamic_loopback_with_instance_sink_reinjects_and_echoes() {
+        use xray_buf::multi::MultiBuffer;
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        ohm.set_default(
+            Arc::new(EchoDispatch { seen: Arc::clone(&seen) }) as Arc<dyn DispatchHandler>
+        );
+
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let sink: Arc<dyn LoopbackSink> =
+            Arc::new(DispatcherLoopbackSink::new(Arc::clone(&dispatcher)));
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm)).with_loopback_sink(sink);
+
+        runtime
+            .add_outbound(&loopback_outbound("dyn-lb", "target-in"))
+            .expect("loopback with instance sink registers");
+        let handler = ohm.get_handler("dyn-lb").expect("dynamic loopback handler present");
+
+        let origin = xray_app_dispatcher::AccessContext {
+            from: "10.0.0.9:5555".to_string(),
+            email: "u@example.com".to_string(),
+            inbound_tag: "client-in".to_string(),
+            inbound_name: "vless".to_string(),
+            level: 7,
+            ..Default::default()
+        };
+        let dest = Destination::new(
+            Address::Domain("loopback.test".to_string()),
+            Port::new(80),
+            xray_common::net::network::Network::TCP,
+        );
+        let (up_r, mut up_w) = xray_buf::pipe::new();
+        let (dn_r, dn_w) = xray_buf::pipe::new();
+        let outbound_link = Link::new(Box::new(up_r), Box::new(dn_w));
+
+        handler.dispatch_with_access(&dest, outbound_link, origin).await;
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"ping-loopback");
+        up_w.write_multi_buffer(mb).await.expect("write upstream ping");
+
+        let mut down = dn_r;
+        let resp =
+            tokio::time::timeout(std::time::Duration::from_secs(5), down.read_multi_buffer())
+                .await
+                .expect("loopback echo within 5s")
+                .expect("read echo");
+        let got: Vec<u8> = resp.iter().flat_map(|b| b.bytes().to_vec()).collect();
+        assert_eq!(got, b"ping-loopback".to_vec(), "dynamic loopback must echo payload");
+
+        let captured = seen.lock().first().cloned().expect("reinjected access recorded");
+        assert_eq!(captured.inbound_tag, "target-in", "inbound tag replaced");
+        assert!(captured.skip_dns_resolve, "loopback sets SkipDNSResolve");
+        assert_eq!(captured.from, "10.0.0.9:5555", "source preserved");
+        assert_eq!(captured.email, "u@example.com", "user preserved");
+        assert_eq!(captured.level, 7, "level preserved");
+
+        runtime.remove_outbound("dyn-lb").expect("remove dynamic loopback");
+        assert!(ohm.get_handler("dyn-lb").is_none(), "handler removed from table");
+        let weak = Arc::downgrade(&handler);
+        drop(handler);
+        tokio::task::yield_now().await;
+        assert!(weak.upgrade().is_none(), "removed dynamic handler must be released");
     }
 }

@@ -3,10 +3,13 @@
 //! 对应 Go 版本 `common/signal` 包，包含 Done 信号、Notifier、
 //! ActivityTimer、PubSub 和 Semaphore 等并发原语。
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 use parking_lot::Mutex;
-use tokio::sync::{Notify, Semaphore as TokioSemaphore, watch};
+use tokio::sync::{Notify, Semaphore as TokioSemaphore, mpsc, watch};
 
 // ========== Done 信号 (Go: signal/done) ==========
 
@@ -136,6 +139,10 @@ impl ActivityTimer {
     ///
     /// 每次收到活动通知会重置超时计时。
     /// 此方法应在一个独立的 tokio 任务中运行。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "sleep_until 的 deadline 必须是 tokio 虚拟钟 Instant（Clock 只出 std Instant，tokio::time::sleep_until 不接受 std 面；本 crate 无 PluginContext 注入面）→ 保留裸 tokio 锚点，待 tokio 面 Clock 桥接落地后迁"
+    )]
     pub async fn run(&self) {
         // Sliding window：每轮循环读当前 timeout（可被 set_timeout 重置），
         // 用 sleep_until 到 deadline。性能开销可忽略（每轮一次 sleep）。
@@ -203,12 +210,6 @@ impl ActivityTimer {
     pub fn timeout(&self) -> std::time::Duration {
         *self.timeout.lock()
     }
-
-    /// 兼容别名：保留旧 `done()` 调用方（`xray-app-proxyman` worker 等）。
-    #[deprecated(note = "use done_signal for clarity; kept for backward compat")]
-    pub fn done(&self) -> Done {
-        self.done.clone()
-    }
 }
 
 // ========== PubSub (Go: signal/pubsub) ==========
@@ -247,24 +248,34 @@ impl std::fmt::Display for PubSubTopic {
     }
 }
 
-/// 订阅者表：主题 → 该主题的 watch 发送端列表。
-type SubscriberMap<T> = HashMap<String, Vec<watch::Sender<Option<T>>>>;
+/// Go `pubsub.NewSubscriber`：`make(chan interface{}, 16)`。
+///
+/// 每个订阅者一条有界队列；发布侧非阻塞写入，队满时**丢弃新消息**（Go
+/// `push` 的 `select { case s.buffer <- msg: default: }`）。
+const PUBSUB_QUEUE_CAPACITY: usize = 16;
+
+/// 订阅者表：主题 → 该主题的订阅者发送端列表（每个订阅者独立有界队列）。
+type SubscriberMap<T> = HashMap<String, Vec<mpsc::Sender<T>>>;
 
 /// 发布-订阅服务，用于事件广播。
 ///
 /// 对应 Go 版本 `signal/pubsub.Service`，支持多个订阅者同时监听消息。
 ///
-/// **主题路由**：内部用 `HashMap<String, Vec<watch::Sender>>` 按主题分组；
+/// **主题路由**：内部用 `HashMap<String, Vec<mpsc::Sender>>` 按主题分组；
 /// - 旧 `subscribe()` / `publish()` 不传主题等价 `PubSubTopic::Global`（向后兼容）。
 /// - `subscribe_topic(topic)` / `publish_topic(topic, msg)` 走指定主题。
+///
+/// **队列语义（GH #692）**：每订阅者保留最近 `PUBSUB_QUEUE_CAPACITY` 条未消费
+/// 消息（FIFO），对齐 Go 的 16 容量 channel；旧 `watch` 实现只留最新值，慢订阅者
+/// 会丢掉中间事件。
 pub struct PubSub<T: Clone + Send + Sync + 'static> {
-    subscribers: Arc<tokio::sync::RwLock<SubscriberMap<T>>>,
+    subscribers: Arc<RwLock<SubscriberMap<T>>>,
 }
 
 impl<T: Clone + Send + Sync + 'static> PubSub<T> {
     /// 创建新的 PubSub 服务。
     pub fn new() -> Self {
-        Self { subscribers: Arc::new(tokio::sync::RwLock::new(HashMap::new())) }
+        Self { subscribers: Arc::new(RwLock::new(HashMap::new())) }
     }
 
     /// 订阅全局主题（无主题名），返回订阅者。
@@ -283,16 +294,19 @@ impl<T: Clone + Send + Sync + 'static> PubSub<T> {
 
     /// 订阅自定义主题名（Rust 扩展，让外部 crate 注册私有主题）。
     pub async fn subscribe_named(&self, name: &str) -> PubSubSubscriber<T> {
-        let (tx, rx) = watch::channel(None);
-        let mut subs = self.subscribers.write().await;
-        // 清理该主题内已断开的订阅者
-        if let Some(bucket) = subs.get_mut(name) {
-            bucket.retain(|s| s.receiver_count() > 0);
-            bucket.push(tx);
-        } else {
-            subs.insert(name.to_string(), vec![tx]);
+        let (tx, rx) = mpsc::channel(PUBSUB_QUEUE_CAPACITY);
+        let subscribers = Arc::clone(&self.subscribers);
+        {
+            let mut subs = subscribers.write().expect("pubsub lock poisoned");
+            // 清理该主题内已断开的订阅者（对应 Go Cleanup 的惰性路径）
+            if let Some(bucket) = subs.get_mut(name) {
+                bucket.retain(|s| !s.is_closed());
+                bucket.push(tx.clone());
+            } else {
+                subs.insert(name.to_string(), vec![tx.clone()]);
+            }
         }
-        PubSubSubscriber { receiver: rx }
+        PubSubSubscriber { sender: tx, receiver: rx, subscribers, topic: name.to_string() }
     }
 
     /// 向全局主题发布消息。
@@ -311,10 +325,18 @@ impl<T: Clone + Send + Sync + 'static> PubSub<T> {
 
     /// 向自定义主题名发布消息（Rust 扩展）。
     pub async fn publish_named(&self, name: &str, message: T) {
-        let mut subs = self.subscribers.write().await;
+        let mut subs = self.subscribers.write().expect("pubsub lock poisoned");
+        let mut remove_topic = false;
         if let Some(bucket) = subs.get_mut(name) {
-            // retain：移除已断开的订阅者；send 失败时 retain 会丢弃。
-            bucket.retain(|s| s.send(Some(message.clone())).is_ok());
+            // Go `push`：非阻塞写，队满丢弃**新**消息（`TrySendError::Full` 保留订阅者），
+            // 仅当订阅者已断开（`Closed`）时摘除。
+            bucket.retain(|s| {
+                !matches!(s.try_send(message.clone()), Err(mpsc::error::TrySendError::Closed(_)))
+            });
+            remove_topic = bucket.is_empty();
+        }
+        if remove_topic {
+            subs.remove(name);
         }
         // 未订阅主题 → no-op（Go 同行为，subs[name] 不存在则 range 空）。
     }
@@ -322,7 +344,7 @@ impl<T: Clone + Send + Sync + 'static> PubSub<T> {
     /// 当前每个主题的活跃订阅者数量（按主题聚合）。
     /// 主要用于测试 / 诊断。
     pub async fn subscribers_by_topic(&self) -> HashMap<String, usize> {
-        let subs = self.subscribers.read().await;
+        let subs = self.subscribers.read().expect("pubsub lock poisoned");
         subs.iter().map(|(k, v)| (k.clone(), v.len())).collect()
     }
 }
@@ -335,20 +357,36 @@ impl<T: Clone + Send + Sync + 'static> Default for PubSub<T> {
 
 /// PubSub 订阅者。
 pub struct PubSubSubscriber<T: Clone + Send + Sync + 'static> {
-    receiver: watch::Receiver<Option<T>>,
+    /// 与内部订阅者表同通道的发送端副本，仅用于 Drop 时按通道身份摘除自己。
+    sender: mpsc::Sender<T>,
+    receiver: mpsc::Receiver<T>,
+    subscribers: Arc<RwLock<SubscriberMap<T>>>,
+    topic: String,
+}
+
+/// GH #678：Drop 即反注册（Go 靠 30s `task.Periodic` 扫已 Close 的订阅者；
+/// Rust 的订阅者生命周期就是 receiver 的生命周期，drop 时直接摘除 ⇒ 无需
+/// 后续该主题的流量或周期任务即可回收）。
+impl<T: Clone + Send + Sync + 'static> Drop for PubSubSubscriber<T> {
+    fn drop(&mut self) {
+        let mut subs = self.subscribers.write().expect("pubsub lock poisoned");
+        let mut remove_topic = false;
+        if let Some(bucket) = subs.get_mut(&self.topic) {
+            bucket.retain(|s| !s.same_channel(&self.sender));
+            remove_topic = bucket.is_empty();
+        }
+        if remove_topic {
+            subs.remove(&self.topic);
+        }
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> PubSubSubscriber<T> {
-    /// 等待下一条消息。
+    /// 等待下一条消息（FIFO，对应 Go `Subscriber.Wait` 的 `<-s.buffer`）。
     ///
-    /// 返回 `None` 表示发布者已断开。
+    /// 返回 `None` 表示发布端已全部断开。
     pub async fn wait(&mut self) -> Option<T> {
-        while self.receiver.changed().await.is_ok() {
-            if let Some(msg) = self.receiver.borrow().clone() {
-                return Some(msg);
-            }
-        }
-        None
+        self.receiver.recv().await
     }
 }
 
@@ -430,7 +468,7 @@ mod tests {
     async fn test_done_wait_then_cancel() {
         let mut done = Done::new();
         let done_clone = done.clone();
-        tokio::spawn(async move {
+        crate::testing::spawn("done-wait-then-cancel", async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             done_clone.cancel();
         });
@@ -458,7 +496,7 @@ mod tests {
     async fn test_notifier_wait_notify() {
         let notifier = Notifier::new();
         let notifier_clone = notifier.clone();
-        tokio::spawn(async move {
+        crate::testing::spawn("notifier-wait-notify", async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             notifier_clone.notify();
         });
@@ -493,7 +531,7 @@ mod tests {
         let timer_ref = ActivityTimer::new(Duration::from_millis(200));
 
         // 在超时前发送活动通知
-        tokio::spawn(async move {
+        crate::testing::spawn("activity-timer-touch", async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             timer_ref.update_activity();
         });
@@ -509,7 +547,7 @@ mod tests {
         let mut done = timer.done_signal();
 
         // spawn timer run，超时后 done 信号应触发
-        tokio::spawn(async move {
+        crate::testing::spawn("activity-timer-run", async move {
             timer.run().await;
         });
 
@@ -548,9 +586,57 @@ mod tests {
         pubsub.publish(1).await;
         pubsub.publish(2).await;
 
-        let msg1 = sub.wait().await;
-        // watch channel 只保留最新值，可能丢失中间消息
-        assert!(msg1.is_some());
+        // GH #692：按 Go 16 容量队列 FIFO 投递，先到的消息不丢。
+        assert_eq!(sub.wait().await, Some(1));
+        assert_eq!(sub.wait().await, Some(2));
+    }
+
+    /// GH #692：队列容量与丢弃策略对齐 Go `make(chan interface{}, 16)` + 非阻塞
+    /// `push`——前 16 条入队，第 17 条起丢弃新消息（不是覆盖旧值）。
+    #[tokio::test]
+    async fn test_pubsub_queue_capacity_matches_go_16() {
+        let pubsub: PubSub<i32> = PubSub::new();
+        let mut sub = pubsub.subscribe().await;
+
+        for i in 0..20 {
+            pubsub.publish(i).await;
+        }
+
+        for i in 0..16 {
+            assert_eq!(sub.wait().await, Some(i), "16 条按 FIFO 顺序投递");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.wait()).await.is_err(),
+            "第 17 条起必须被丢弃（Go 队满丢新消息，不是 watch 的最新值语义）"
+        );
+    }
+
+    /// GH #678：订阅者 drop 即反注册，不需要后续该主题的流量或周期任务。
+    #[tokio::test]
+    async fn test_pubsub_drop_reclaims_last_subscriber() {
+        let pubsub: PubSub<i32> = PubSub::new();
+        {
+            let _sub = pubsub.subscribe_topic(PubSubTopic::DnsStats).await;
+            assert_eq!(pubsub.subscribers_by_topic().await.get("dns.stats"), Some(&1));
+        }
+        assert!(
+            pubsub.subscribers_by_topic().await.is_empty(),
+            "最后一个订阅者 drop 后主题必须回收（旧实现要等下一次 publish 才清）"
+        );
+    }
+
+    /// GH #678：只摘除 drop 的那一个，其余订阅者与发布路由不受影响。
+    #[tokio::test]
+    async fn test_pubsub_drop_keeps_other_subscribers() {
+        let pubsub: PubSub<i32> = PubSub::new();
+        let mut kept = pubsub.subscribe().await;
+        {
+            let _gone = pubsub.subscribe().await;
+        }
+        assert_eq!(pubsub.subscribers_by_topic().await.get(""), Some(&1));
+
+        pubsub.publish(7).await;
+        assert_eq!(kept.wait().await, Some(7));
     }
 
     // ---- Semaphore 测试 ----
@@ -575,7 +661,7 @@ mod tests {
         let _permit = sem.acquire().await;
         assert_eq!(sem.available_permits(), 0);
 
-        let handle = tokio::spawn(async move {
+        let handle = crate::testing::spawn("semaphore-acquire", async move {
             let _p = sem_clone.acquire().await;
         });
 

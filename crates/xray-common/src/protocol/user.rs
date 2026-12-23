@@ -192,6 +192,18 @@ mod tests {
         assert_eq!(user.account(), Some(&account));
     }
 
+    /// 账户凭据字节不得经 User 的 derive(Debug) 泄出（GH #632）。
+    #[test]
+    fn test_user_debug_redacts_account_payload() {
+        let user = User::new("u@example.com")
+            .with_level(1)
+            .with_account(TypedMessage::new("t", b"uuid-secret".to_vec()));
+        assert_eq!(
+            format!("{user:?}"),
+            "User { account: Some(TypedMessage { type_url: \"t\", value: [REDACTED; 11 bytes] }), email: \"u@example.com\", level: 1 }"
+        );
+    }
+
     #[test]
     fn test_user_equality() {
         let a = User::new("test@example.com").with_level(5);

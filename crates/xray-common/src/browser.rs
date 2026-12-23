@@ -14,15 +14,29 @@
 use std::sync::LazyLock;
 
 use rand::Rng;
+use skeleton::clock::{Clock, SystemClock};
 
-/// HTTP header 列表的 Set 语义：替换首个同名（大小写不敏感），否则追加。
+/// HTTP header 列表的 Set 语义：删除所有同名（大小写不敏感）条目后只保留一个值。
+///
+/// 对齐 Go `http.Header.Set`：替换该 key 的**完整**值列表，不是只改第一个匹配项
+/// （否则重复/混合大小写条目会把旧值一起发出去）。保留首个匹配项的位置。
 ///
 /// pub：httpupgrade `build_upgrade_request` 对 Connection/Upgrade 用同样的
 /// Set 语义（Go `req.Header.Set`，dialer.go:100-101）。
 pub fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
-    if let Some(slot) = headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
-        slot.1 = value.to_string();
-    } else {
+    let mut replaced = false;
+    headers.retain_mut(|(k, v)| {
+        if !k.eq_ignore_ascii_case(name) {
+            return true;
+        }
+        if replaced {
+            return false;
+        }
+        replaced = true;
+        *v = value.to_string();
+        true
+    });
+    if !replaced {
         headers.push((name.to_string(), value.to_string()));
     }
 }
@@ -33,7 +47,8 @@ fn get_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
 
 /// UTC 当天秒数 → epoch 天数（对齐 Go `time.Now().Unix() / 86400`）。
 fn today_unix_days() -> i64 {
-    std::time::SystemTime::now()
+    SystemClock
+        .now_system()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64 / 86400)
         .unwrap_or(0)
@@ -134,7 +149,8 @@ pub fn safari_version() -> String {
 fn sample_safari_version() -> String {
     const SAFARI_MINOR_MAP: [i64; 25] =
         [0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6];
-    let now_secs: i64 = std::time::SystemTime::now()
+    let now_secs: i64 = SystemClock
+        .now_system()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
@@ -235,6 +251,20 @@ fn get_greased_ch_ua(major_version: i64, fork_name: &str) -> String {
         },
     };
     shuffled.join(", ")
+}
+
+/// Chrome 的 `Sec-CH-UA` 头值（GREASE 品牌 + Chromium + Google Chrome）。
+///
+/// 对齐 Go `utils.ChromeUACH`（`common/utils/browser.go:157`）=
+/// `getGreasedChUa(AnchoredChromeVersion, "chrome")`： 版本进程级锚定（与 [`chrome_version`]
+/// 同源），品牌顺序按版本洗牌。
+///
+/// 供 TCP 伪装头路径（`transport/internet/headers/http` 的默认 12 头）使用——
+/// Go 该路径用 `utils.ChromeUA` / `utils.ChromeUACH`（`infra/conf/transport_method.go:70-73`），
+/// 硬编码版本号会让所有部署的 UA 指纹完全一致（可被 DPI 按版本区分）。
+#[must_use]
+pub fn chrome_sec_ch_ua() -> String {
+    get_greased_ch_ua(chrome_version(), "chrome")
 }
 
 /// 按浏览器名生成动态版本 UA（H8：grpc 与 ws/xhttp 共享同一实现，
@@ -620,5 +650,32 @@ mod tests {
         set_header(&mut h, "Connection", "Upgrade");
         assert_eq!(h.len(), 1);
         assert_eq!(get(&h, "Connection"), Some("Upgrade"));
+    }
+
+    /// Go `http.Header.Set` 替换完整值列表：混合大小写的重复条目都必须删掉，
+    /// 只留一个 set 的新值（否则旧 Connection/Upgrade 值会被一起发出）。
+    #[test]
+    fn set_header_removes_all_case_insensitive_duplicates() {
+        let mut h = vec![
+            ("User-Agent".to_string(), "old-1".to_string()),
+            ("Accept".to_string(), "*/*".to_string()),
+            ("user-agent".to_string(), "old-2".to_string()),
+            ("USER-AGENT".to_string(), "old-3".to_string()),
+            ("User-Agent".to_string(), "old-4".to_string()),
+        ];
+        set_header(&mut h, "user-agent", "new");
+        let ua: Vec<_> = h.iter().filter(|(k, _)| k.eq_ignore_ascii_case("user-agent")).collect();
+        assert_eq!(ua.len(), 1, "exactly one User-Agent must remain: {h:?}");
+        assert_eq!(ua[0].1, "new");
+        assert_eq!(h.len(), 2, "unrelated Accept header preserved: {h:?}");
+        assert_eq!(get(&h, "Accept"), Some("*/*"));
+    }
+
+    #[test]
+    fn set_header_appends_when_absent() {
+        let mut h = vec![("Accept".to_string(), "*/*".to_string())];
+        set_header(&mut h, "Upgrade", "websocket");
+        assert_eq!(h.len(), 2);
+        assert_eq!(get(&h, "upgrade"), Some("websocket"));
     }
 }

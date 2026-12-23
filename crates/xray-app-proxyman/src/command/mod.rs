@@ -268,7 +268,7 @@ pub trait OutboundHandlerProvider: Send + Sync {
     fn list_outbound_tags(&self) -> Vec<(String, Option<String>, String)>;
 }
 
-/// Inbound 添加器（让 HandlerService 能调用 InboundManager.add_handler）
+/// Inbound 添加器（让 HandlerService 能注册新 inbound handler）
 pub trait InboundRegistrar: Send + Sync {
     /// 注册一个新 inbound handler（Go `core.AddInboundHandler`）
     fn add_inbound_handler(&self, handler: Arc<dyn InboundHandler>) -> Result<(), ProxymanError>;
@@ -522,16 +522,21 @@ impl HandlerService for DefaultHandlerService {
         &self,
         req: RemoveOutboundRequest,
     ) -> Result<RemoveOutboundResponse, ProxymanError> {
+        // Go `outbound.Manager.RemoveHandler`（proxyman/outbound/outbound.go:130-145）：
+        // 空 tag 才报错（`common.ErrNoClue`），非空 tag 的 `delete` 不存在也返 nil
+        // （幂等，GH #385）。
+        if req.tag.is_empty() {
+            return Err(ProxymanError::NoClue);
+        }
         let provider = self
             .outbound_provider
             .as_ref()
             .ok_or_else(|| ProxymanError::Other("outbound provider not set".into()))?;
-        if provider.get_outbound(&req.tag).is_none() {
-            return Err(ProxymanError::HandlerNotFound(req.tag.clone()));
-        }
-        // 实际移除：委托 OutboundRemover
-        if let Some(remover) = &self.outbound_remover {
-            remover.remove_outbound_handler(&req.tag)?;
+        // 实际移除：委托 OutboundRemover（未知 tag = Go `delete` 的 no-op）
+        if provider.get_outbound(&req.tag).is_some() {
+            if let Some(remover) = &self.outbound_remover {
+                remover.remove_outbound_handler(&req.tag)?;
+            }
         }
         Ok(RemoveOutboundResponse {})
     }
@@ -1014,6 +1019,10 @@ mod tests {
 
         fn sender_type_url(&self) -> Option<&str> {
             Some("sender_url")
+        }
+
+        fn sender_settings(&self) -> Option<&xray_proto::xray::app::proxyman::SenderConfig> {
+            None
         }
 
         fn proxy_type_url(&self) -> &str {

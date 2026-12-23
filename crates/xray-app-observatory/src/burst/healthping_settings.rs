@@ -29,7 +29,10 @@ pub struct HealthPingConfig {
 }
 
 /// Go `duration.Duration` JSON 双形态反序列化：整数 = 纳秒；
-/// 字符串 = Go duration（`time.ParseDuration` 正数子集：`ns|us|µs|ms|s|m|h` 单位序列）。
+/// 字符串 = Go duration（统一走 [`xray_common::go_duration::parse_duration_ns`]，
+/// `time.ParseDuration` 字节级移植——GH #512：此前是本文件私有的 f64 方言
+/// 解析器（trim 空白、无 µs/μs 微符号、`checked_add` 截断），与 Go 分歧且与
+/// Plain observatory 不是同一个实现）。
 mod duration_nanos {
     use serde::{Deserialize, Deserializer};
 
@@ -52,36 +55,7 @@ mod duration_nanos {
 
     /// `"300ms"` / `"1.5h"` / `"2h45m"` → 纳秒。非法输入返回 `None`。
     pub(super) fn parse_go_duration(s: &str) -> Option<i64> {
-        let s = s.trim();
-        if s.is_empty() {
-            return None;
-        }
-        let mut total: i64 = 0;
-        let mut rest = s;
-        while !rest.is_empty() {
-            let num_end =
-                rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
-            if num_end == 0 {
-                return None;
-            }
-            let num: f64 = rest[..num_end].parse().ok()?;
-            rest = &rest[num_end..];
-            // 单位最长匹配在前（"ms" 先于 "m"）
-            let (unit, mult): (&str, i64) = [
-                ("ns", 1),
-                ("us", 1_000),
-                ("µs", 1_000),
-                ("ms", 1_000_000),
-                ("s", 1_000_000_000),
-                ("m", 60_000_000_000),
-                ("h", 3_600_000_000_000),
-            ]
-            .into_iter()
-            .find(|(u, _)| rest.starts_with(u))?;
-            rest = &rest[unit.len()..];
-            total = total.checked_add((num * mult as f64) as i64)?;
-        }
-        Some(total)
+        xray_common::go_duration::parse_duration_ns(s)
     }
 }
 
@@ -134,6 +108,14 @@ pub const MIN_INTERVAL_NANOS: i64 = 10_000_000_000;
 
 /// 默认 sampling count。
 pub const DEFAULT_SAMPLING_COUNT: i32 = 10;
+
+/// sampling_count 上界（GH #316 残余面）：环形缓冲按 `sampling_count` 预分配
+/// （每条样本 = time + value = 16 B），proto `int32` 上界（2³¹−1）会让首个样本
+/// 写入时尝试分配 ~34 GB——失败形态是 OOM abort 而非可见配置错误。Go 侧
+/// `make([]int64, samplingCount)` 同样无护栏（且会减半分配）；Rust 按 redesign
+/// 对齐条款在构造期显式拒绝 oversized 值。65536 = 每 tag 环 1 MiB，远超任何
+/// 健康采样档位（默认 10）。
+pub const MAX_SAMPLING_COUNT: i32 = 65_536;
 
 /// 默认 timeout（5 秒，纳秒）。
 pub const DEFAULT_TIMEOUT_NANOS: i64 = 5_000_000_000;
@@ -198,6 +180,28 @@ impl HealthPingSettings {
         s
     }
 
+    /// 调度 tick 周期 `interval × sampling_count`（纳秒），checked 乘法。
+    /// 溢出 → [`ObservatoryError::InvalidConfig`]。
+    pub(super) fn tick_interval_nanos(&self) -> Result<i64, ObservatoryError> {
+        self.interval.checked_mul(self.sampling_count as i64).ok_or_else(|| {
+            ObservatoryError::InvalidConfig(format!(
+                "interval * sampling_count overflows i64: interval={}, sampling_count={}",
+                self.interval, self.sampling_count
+            ))
+        })
+    }
+
+    /// RTT 有效期 `interval × sampling_count × 2`（纳秒），checked 乘法。
+    /// 溢出 → [`ObservatoryError::InvalidConfig`]。
+    pub(super) fn validity_nanos(&self) -> Result<i64, ObservatoryError> {
+        self.tick_interval_nanos()?.checked_mul(2).ok_or_else(|| {
+            ObservatoryError::InvalidConfig(format!(
+                "interval * sampling_count * 2 overflows i64: interval={}, sampling_count={}",
+                self.interval, self.sampling_count
+            ))
+        })
+    }
+
     /// 校验配置自洽性。
     pub fn validate(&self) -> Result<(), ObservatoryError> {
         if self.sampling_count <= 0 {
@@ -212,12 +216,21 @@ impl HealthPingSettings {
                 self.interval
             )));
         }
+        if self.sampling_count > MAX_SAMPLING_COUNT {
+            return Err(ObservatoryError::InvalidConfig(format!(
+                "sampling_count must be <= {MAX_SAMPLING_COUNT} (ring preallocation bound), got {}",
+                self.sampling_count
+            )));
+        }
         if self.timeout <= 0 {
             return Err(ObservatoryError::InvalidConfig(format!(
                 "timeout must be > 0, got {}",
                 self.timeout
             )));
         }
+        // 派生周期（tick / RTT 有效期）checked 乘法 + i64 上界：溢出即拒，
+        // 不让构造/调度阶段 panic（debug）或 wrap（release）。
+        self.validity_nanos()?;
         Ok(())
     }
 }
@@ -388,6 +401,48 @@ mod tests {
         let mut s = HealthPingSettings::default();
         s.interval = 0;
         assert!(s.validate().is_err());
+    }
+
+    /// GH #316 残余面：oversized sampling_count 在构造期显式拒绝（错误点名
+    /// 字段与上界），不让首个样本写入时才撞 ~34 GB 的环形预分配。
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    fn validate_rejects_sampling_count_above_cap() {
+        let mut s = HealthPingSettings::default();
+        s.sampling_count = MAX_SAMPLING_COUNT + 1;
+        let err = s.validate().unwrap_err();
+        assert!(
+            matches!(&err, ObservatoryError::InvalidConfig(m)
+                if m.contains("sampling_count") && m.contains(&MAX_SAMPLING_COUNT.to_string())),
+            "must name field and cap, got: {err}"
+        );
+        // 上界本身合法。
+        let mut at_cap = HealthPingSettings::default();
+        at_cap.sampling_count = MAX_SAMPLING_COUNT;
+        assert!(at_cap.validate().is_ok(), "cap value itself must validate");
+    }
+
+    /// GH #316 残余面：构造路径（BurstObserver::new）同样拒绝 oversized
+    /// sampling_count——不等到 put_sample 的环形预分配才失败。
+    #[test]
+    fn observer_new_rejects_oversized_sampling_count() {
+        let s = HealthPingSettings {
+            sampling_count: MAX_SAMPLING_COUNT + 1,
+            ..HealthPingSettings::default()
+        };
+        assert!(matches!(
+            crate::burst::BurstObserver::new(s),
+            Err(ObservatoryError::InvalidConfig(m)) if m.contains("sampling_count")
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    fn validate_fails_for_interval_sampling_overflow() {
+        let mut s = HealthPingSettings::default();
+        s.interval = i64::MAX / 2;
+        s.sampling_count = 10;
+        assert!(matches!(s.validate(), Err(ObservatoryError::InvalidConfig(_))));
     }
 
     #[test]

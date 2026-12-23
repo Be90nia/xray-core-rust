@@ -9,12 +9,20 @@
 //! 本 crate 只保留纯业务：counter name 解析、stats 快照结构、observation 快照结构、
 //! 启动编排顺序。
 
-use std::{collections::HashMap, net::ToSocketAddrs, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::ToSocketAddrs,
+    sync::Arc,
+};
 
 use parking_lot::Mutex;
+use skeleton::clock::{Clock, SystemClock};
+use skeleton_infra::fx::{CancelSource, CancelToken, Spawned, cancel_pair};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     config::MetricsConfig,
+    debug::ServiceUptime,
     error::{MetricsError, at_error, at_warning},
     outbound::{Outbound, OutboundListener},
 };
@@ -27,21 +35,49 @@ pub struct TrafficCount {
 }
 
 /// Stats 快照：按 inbound/outbound/user 三类聚合的流量计数。
+///
+/// GH #387：`other` 保的自定义命名空间（Go `MetricsHandler.stats` 对任意
+/// typeName 都建 map 发布，type→tag→direction→value；扩展/插件在共享
+/// Stats Manager 注册的自有命名空间不再被静默丢弃）。`BTreeMap` 让导出
+/// 面输出键序确定。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatsSnapshot {
     pub inbound: HashMap<String, TrafficCount>,
     pub outbound: HashMap<String, TrafficCount>,
     pub user: HashMap<String, TrafficCount>,
+    /// 自定义命名空间：typeName → tag → direction → 计数（GH #387）。
+    pub other: BTreeMap<String, HashMap<String, HashMap<String, i64>>>,
 }
 
-/// Observation 单条记录：outbound_tag + 灵活的 extra 键值对。
+/// HealthPing 统计快照（对应 proto `HealthPingMeasurementResult`）。
 ///
-/// 上层 observatory 实现负责填充 extra 字段（alive/delay/last_seen 等），
-/// metrics crate 只关心 outbound_tag 用于 map 索引。
-#[derive(Debug, Clone, Default)]
+/// 计数为样本条数；`deviation`/`average`/`max`/`min` 单位纳秒（Go `time.Duration`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservationHealthPing {
+    pub all: i64,
+    pub fail: i64,
+    pub deviation: i64,
+    pub average: i64,
+    pub max: i64,
+    pub min: i64,
+}
+
+/// Observation 单条记录（typed，对应 Go `observatory.OutboundStatus`）。
+///
+/// 观测面值均为数值/布尔类型：Prometheus 样本值只从这些字段格式化，
+/// 错误文本只作为 info 指标 label 出现，不可能进入样本值。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservationEntry {
     pub outbound_tag: String,
-    pub extra: Vec<(String, String)>,
+    pub alive: bool,
+    /// 最近探测延迟（毫秒；失败时为占位值）。
+    pub delay: i64,
+    pub last_error_reason: String,
+    /// 最近成功探测时刻（Unix 秒）。
+    pub last_seen_time: i64,
+    /// 最近探测尝试时刻（Unix 秒）。
+    pub last_try_time: i64,
+    pub health_ping: Option<ObservationHealthPing>,
 }
 
 /// Observation 快照。
@@ -53,25 +89,15 @@ pub struct ObservationSnapshot {
 /// Counter name 解析。
 ///
 /// 对应 Go `strings.Split(name, ">>>")`，提取 `type/tag_or_user/direction`。
-/// name 格式必须为 4 段 `{type}>>>{tag_or_user}>>>traffic>>>{direction}`；
-/// 3 段的 `user>>>{email}>>>ip` 在 Go 版会 panic，Rust 翻译稳健地跳过。
-pub fn parse_counter_name(name: &str) -> Option<(&'static str, &str, &'static str)> {
+/// Go `MetricsHandler.stats` 的口径（GH #387）：**少于 4 段跳过**；type 取
+/// `parts[0]`（任意命名空间合法——扩展/插件计数不再被拒）、tag 取 `parts[1]`、
+/// direction 取 `parts[3]`。返回值第 1 项是借用的 type 串。
+pub fn parse_counter_name(name: &str) -> Option<(&str, &str, &str)> {
     let parts: Vec<&str> = name.split(">>>").collect();
-    if parts.len() != 4 {
+    if parts.len() < 4 {
         return None;
     }
-    let type_name = match parts[0] {
-        "inbound" => "inbound",
-        "outbound" => "outbound",
-        "user" => "user",
-        _ => return None,
-    };
-    let direction = match parts[3] {
-        "uplink" => "uplink",
-        "downlink" => "downlink",
-        _ => return None,
-    };
-    Some((type_name, parts[1], direction))
+    Some((parts[0], parts[1], parts[3]))
 }
 
 /// 把一组 (counter name, value) 聚合为 StatsSnapshot。
@@ -86,17 +112,26 @@ where
         let Some((type_name, tag, direction)) = parse_counter_name(name) else {
             continue;
         };
-        let bucket = match type_name {
-            "inbound" => &mut out.inbound,
-            "outbound" => &mut out.outbound,
-            "user" => &mut out.user,
-            _ => continue,
-        };
-        let entry = bucket.entry(tag.to_string()).or_default();
-        match direction {
-            "uplink" => entry.uplink += value,
-            "downlink" => entry.downlink += value,
-            _ => {},
+        // GH #387：标准三类之外的任意命名空间进 `other`（type→tag→direction）。
+        if type_name == "inbound" || type_name == "outbound" || type_name == "user" {
+            let bucket = match type_name {
+                "inbound" => &mut out.inbound,
+                "outbound" => &mut out.outbound,
+                _ => &mut out.user,
+            };
+            let entry = bucket.entry(tag.to_string()).or_default();
+            match direction {
+                "uplink" => entry.uplink += value,
+                "downlink" => entry.downlink += value,
+                _ => {},
+            }
+        } else {
+            let tag_map = out.other.entry(type_name.to_string()).or_default();
+            *tag_map
+                .entry(tag.to_string())
+                .or_default()
+                .entry(direction.to_string())
+                .or_default() += value;
         }
     }
     out
@@ -127,6 +162,10 @@ pub trait MetricsHttpServer: Send + Sync {
         stats: Arc<dyn StatsCollector>,
         obs: Option<Arc<dyn ObservationCollector>>,
     ) -> Result<(), MetricsError>;
+
+    /// 回滚 [`Self::start_http_listen`] 已获取的资源（GH #375 启动事务）：
+    /// 停 accept loop、释放端口。默认 no-op（测试替身可记录调用）。
+    fn stop_http_listen(&self) {}
 
     /// 通过 Outbound 路由 HTTP（对应 Go 版 `http.Serve(listener, ...)` 分支）。
     /// 实现应从 outbound.listener() 接受连接并处理。
@@ -204,6 +243,28 @@ impl OutboundRegistrar for RecordingOutboundRegistrar {
     }
 }
 
+/// 生产实现：dispatcher `SimpleOhm` 后端（对应 Go `ohm.RemoveHandler` +
+/// `ohm.AddHandler`，metrics.go:82-94）。
+///
+/// `add` 把 [`Outbound`] 包成 [`crate::outbound::MetricsDispatchHandler`] 注册进出站表——路由规则
+/// `outboundTag` 命中该 tag 的连接即被灌进 metrics HTTP server（Go
+/// outbound.go:66-84 Dispatch 语义）。`remove` 按 tag 注销（不存在 = no-op，
+/// 对齐 Go `RemoveHandler` 的容忍语义）。
+pub struct SimpleOhmOutboundRegistrar(pub Arc<xray_app_dispatcher::default::SimpleOhm>);
+
+impl OutboundRegistrar for SimpleOhmOutboundRegistrar {
+    fn remove(&self, tag: &str) -> Result<(), MetricsError> {
+        self.0.remove(tag);
+        Ok(())
+    }
+
+    fn add(&self, outbound: Arc<Outbound>) -> Result<(), MetricsError> {
+        let tag = outbound.tag().to_string();
+        self.0.add(&tag, Arc::new(crate::outbound::MetricsDispatchHandler::new(outbound)));
+        Ok(())
+    }
+}
+
 /// MetricsHandler：metrics crate 的主入口。
 ///
 /// 不持有 stats/observability/http 实例的引用，而是把这些依赖作为 trait 参数
@@ -241,15 +302,27 @@ impl MetricsHandler {
         obs: Option<Arc<dyn ObservationCollector>>,
         outbound_registrar: &dyn OutboundRegistrar,
     ) -> Result<(), MetricsError> {
+        // GH #375 启动事务：逐段获取资源，任一段失败按逆序回滚已获取段——
+        // 不留半启动的 listener / outbound task，后续 start 可重试。
+        let mut direct_listening = false;
         if !self.config.listen.is_empty() {
             http_server.start_http_listen(&self.config.listen, stats.clone(), obs.clone())?;
+            direct_listening = true;
         }
 
         let listener = OutboundListener::new();
         let outbound = Arc::new(Outbound::new(self.config.tag.clone(), listener));
         outbound.start();
 
-        http_server.serve_outbound(outbound.clone(), stats, obs)?;
+        let serve = http_server.serve_outbound(outbound.clone(), stats, obs);
+        if let Err(e) = serve {
+            outbound.close();
+            if direct_listening {
+                http_server.stop_http_listen();
+            }
+            at_error(&e);
+            return Err(e);
+        }
 
         // 容忍 remove 失败（tag 可能本来就不存在，与 Go 版 `errors.LogInfo` 一致）
         if let Err(e) = outbound_registrar.remove(&self.config.tag) {
@@ -259,9 +332,14 @@ impl MetricsHandler {
             )));
         }
 
-        outbound_registrar.add(outbound.clone()).inspect_err(|e| {
-            at_error(e);
-        })?;
+        if let Err(e) = outbound_registrar.add(outbound.clone()) {
+            outbound.close();
+            if direct_listening {
+                http_server.stop_http_listen();
+            }
+            at_error(&e);
+            return Err(e);
+        }
 
         *self.outbound.lock() = Some(outbound);
         Ok(())
@@ -291,16 +369,103 @@ pub fn format_prometheus(stats: &StatsSnapshot, obs: Option<&ObservationSnapshot
     emit_traffic(&mut out, "inbound", &stats.inbound);
     emit_traffic(&mut out, "outbound", &stats.outbound);
     emit_traffic(&mut out, "user", &stats.user);
-    if let Some(obs) = obs {
-        out.push_str("\n# HELP xray_observation_extra Per-outbound observation key/value pairs\n");
-        out.push_str("# TYPE xray_observation_extra gauge\n");
-        for entry in &obs.entries {
-            for (k, v) in &entry.extra {
+    // GH #387：自定义命名空间不静默丢弃——同名指标 + type 标签发自定义命名空间。
+    for (type_name, tags) in &stats.other {
+        let mut tags_sorted: Vec<(&String, _)> = tags.iter().collect();
+        tags_sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (tag, directions) in tags_sorted {
+            let mut dirs: Vec<(&String, &i64)> = directions.iter().collect();
+            dirs.sort_by(|a, b| a.0.cmp(b.0));
+            for (direction, value) in dirs {
                 out.push_str(&format!(
-                    "xray_observation_extra{{outbound=\"{}\",key=\"{}\"}} {}\n",
-                    escape_label(entry.outbound_tag.as_str()),
-                    escape_label(k.as_str()),
-                    escape_value(v.as_str()),
+                    "xray_traffic_bytes{{type=\"{}\",tag=\"{}\",direction=\"{}\"}} {value}\n",
+                    escape_label(type_name),
+                    escape_label(tag),
+                    escape_label(direction),
+                ));
+            }
+        }
+    }
+    if let Some(obs) = obs {
+        out.push_str(
+            "\n# HELP xray_observation_alive Whether the outbound is alive (1) or dead (0)\n",
+        );
+        out.push_str("# TYPE xray_observation_alive gauge\n");
+        out.push_str("# HELP xray_observation_delay_ms Last probe delay in milliseconds\n");
+        out.push_str("# TYPE xray_observation_delay_ms gauge\n");
+        out.push_str("# HELP xray_observation_last_seen_time_seconds Last successful probe time in Unix seconds\n");
+        out.push_str("# TYPE xray_observation_last_seen_time_seconds gauge\n");
+        out.push_str("# HELP xray_observation_last_try_time_seconds Last probe attempt time in Unix seconds\n");
+        out.push_str("# TYPE xray_observation_last_try_time_seconds gauge\n");
+        out.push_str(
+            "# HELP xray_observation_last_error_info Last probe error reason (value is always 1)\n",
+        );
+        out.push_str("# TYPE xray_observation_last_error_info gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_all Total health-ping samples\n");
+        out.push_str("# TYPE xray_observation_health_ping_all gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_fail Failed health-ping samples\n");
+        out.push_str("# TYPE xray_observation_health_ping_fail gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_deviation_nanoseconds Health-ping deviation in nanoseconds\n");
+        out.push_str("# TYPE xray_observation_health_ping_deviation_nanoseconds gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_average_nanoseconds Health-ping average in nanoseconds\n");
+        out.push_str("# TYPE xray_observation_health_ping_average_nanoseconds gauge\n");
+        out.push_str(
+            "# HELP xray_observation_health_ping_max_nanoseconds Health-ping max in nanoseconds\n",
+        );
+        out.push_str("# TYPE xray_observation_health_ping_max_nanoseconds gauge\n");
+        out.push_str(
+            "# HELP xray_observation_health_ping_min_nanoseconds Health-ping min in nanoseconds\n",
+        );
+        out.push_str("# TYPE xray_observation_health_ping_min_nanoseconds gauge\n");
+        for entry in &obs.entries {
+            let outbound = escape_label(entry.outbound_tag.as_str());
+            // 样本值只来自 typed i64/bool 字段：不存在非有限/非数值文本进入样本值。
+            out.push_str(&format!(
+                "xray_observation_alive{{outbound=\"{outbound}\"}} {}\n",
+                u8::from(entry.alive),
+            ));
+            out.push_str(&format!(
+                "xray_observation_delay_ms{{outbound=\"{outbound}\"}} {}\n",
+                entry.delay,
+            ));
+            out.push_str(&format!(
+                "xray_observation_last_seen_time_seconds{{outbound=\"{outbound}\"}} {}\n",
+                entry.last_seen_time,
+            ));
+            out.push_str(&format!(
+                "xray_observation_last_try_time_seconds{{outbound=\"{outbound}\"}} {}\n",
+                entry.last_try_time,
+            ));
+            if !entry.last_error_reason.is_empty() {
+                out.push_str(&format!(
+                    "xray_observation_last_error_info{{outbound=\"{outbound}\",reason=\"{}\"}} 1\n",
+                    escape_label(entry.last_error_reason.as_str()),
+                ));
+            }
+            if let Some(hp) = &entry.health_ping {
+                out.push_str(&format!(
+                    "xray_observation_health_ping_all{{outbound=\"{outbound}\"}} {}\n",
+                    hp.all,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_fail{{outbound=\"{outbound}\"}} {}\n",
+                    hp.fail,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_deviation_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.deviation,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_average_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.average,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_max_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.max,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_min_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.min,
                 ));
             }
         }
@@ -346,9 +511,20 @@ fn escape_label(s: &str) -> String {
     out
 }
 
-/// 转义 Prometheus 指标值（非引号/反斜杠/换行字符直接保留）。
-fn escape_value(s: &str) -> String {
-    escape_label(s)
+/// 取消后等待任务自退的宽限；超时即 abort 残留（票 #388）。
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// 终局句柄簿记的回收轮询窗（join_next 分支的等价面；50ms 粒度足够——
+/// metrics 连接是低频抓取面，不是吞吐路径）。
+const CONN_REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// 单请求绝对截止：覆盖请求头读、快照采集与响应写（票 #388）。
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 停机结果（票 #388）：`timed_out` = 宽限期内未退出、已被 abort 的任务数。
+/// 原先 5s 超时被静默丢弃；现在作为显式读数返回。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    pub timed_out: usize,
 }
 
 /// 基于 tokio 的最小 Prometheus HTTP server 实现 [`MetricsHttpServer`]。
@@ -359,41 +535,109 @@ fn escape_value(s: &str) -> String {
 /// ## 行为
 /// - `start_http_listen`: 绑定 `listen` 地址，spawn accept loop， 每个 conn task 解析请求行后返回
 ///   `200 OK` + Prometheus 文本。 仅处理 `GET /metrics`；其他路径返回 `404 Not Found`。
-/// - `serve_outbound`: 当前 stub（仅 log），真实实现需等 dispatcher 切片3 把
-///   OutboundListener.accept 桥接到 tokio task。
+/// - `serve_outbound`: 从 `OutboundListener` accept 连接（tag 形态——dispatcher 经路由规则灌入的 cnc
+///   连接，bd 0z7zt）走同一 HTTP 处理逻辑。
 ///
 /// ## 优雅关闭
-/// `TokioHttpServer::shutdown()` 通过 Notify 唤醒所有 task，等待 5s 超时。
-/// 未显式 shutdown 时随 tokio runtime drop 自动释放。
+/// 取消 = udf 粘性取消源（票 #376：替换丢信号的 `Notify::notify_waiters`）。
+/// `TokioHttpServer::shutdown()` 取消后按宽限等待 accept-loop 退出；超时 abort 残留并计入
+/// [`ShutdownReport`]。未显式 shutdown 时随 tokio runtime drop 自动释放。
+/// 同步关闭面见 [`TokioHttpServer::close_now`]（abort 档，端口立即释放）。
 #[derive(Clone)]
 pub struct TokioHttpServer {
     inner: Arc<TokioHttpServerInner>,
 }
 
 struct TokioHttpServerInner {
-    shutdown: Arc<tokio::sync::Notify>,
-    join_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// 粘性取消 `(源, 令牌)`（票 #376）：任务即使晚于取消才首次轮询 `cancelled()` 也
+    /// 立即返回；与 `Notify` 的一次性唤醒不同，不存在「取消先于订阅即丢失」窗口。
+    /// 粘性取消不可重置，故同一实例 restart 时换新 pair（见 `spawn_token`）。
+    shutdown: Mutex<(CancelSource, CancelToken)>,
+    /// B6（bd t975）：后台任务唯一托管口（坑约束 5）。本 crate 不在此处 close——
+    /// 停机走 `shutdown()`/`close_now()`，scope 随 server drop 兜底 abort。
+    fx: ComponentScope,
+    join_handles: Mutex<Vec<Spawned<()>>>,
+    /// GH #382：服务运行时长（锚点 = 本 server 构造时刻，非首次抓取）。
+    /// `MetricsFeature::new` → `TokioHttpServer` 构造链即服务构造时刻；仅重启
+    /// HTTP server（同实例 close 后再 listen）不复位锚点，重新构造即复位。
+    uptime: ServiceUptime,
 }
 
 impl TokioHttpServer {
     /// 创建一个新的 TokioHttpServer，未启动任何 listener。
+    ///
+    /// uptime 锚点（GH #382）在本构造调用内以真实钟捕获；确定性时钟走
+    /// [`Self::with_clock`]。
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    /// 注入时钟创建（713x6 P1-12 同款 `Arc<dyn Clock>`；测试用 MockClock 零 sleep）。
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             inner: Arc::new(TokioHttpServerInner {
-                shutdown: Arc::new(tokio::sync::Notify::new()),
+                shutdown: Mutex::new(cancel_pair()),
+                fx: ComponentScope::new("xray_app_metrics::http-server"),
                 join_handles: Mutex::new(Vec::new()),
+                uptime: ServiceUptime::new(clock),
             }),
         }
     }
 
-    /// 优雅关闭：notify + 等待所有 task 退出（超时 5s/task）。
-    pub async fn shutdown(&self) {
-        self.inner.shutdown.notify_waiters();
-        let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
-        let timeout = std::time::Duration::from_secs(5);
-        for h in handles {
-            let _ = tokio::time::timeout(timeout, h).await;
+    /// 取本次 run 的取消令牌：上一次 run 已取消（同一实例 restart）则换新 pair，
+    /// 否则复用当前 pair（listen 与 outbound 两个 loop 共享同一取消）。
+    fn spawn_token(&self) -> CancelToken {
+        let mut state = self.inner.shutdown.lock();
+        if state.1.is_cancelled() {
+            *state = cancel_pair();
         }
+        state.1.clone()
+    }
+
+    /// 触发当前 pair 的粘性取消（幂等）。
+    fn cancel_shutdown(&self) {
+        self.inner.shutdown.lock().0.cancel();
+    }
+
+    /// 优雅关闭（票 #376/#388）：粘性取消唤醒所有 loop/连接任务，按 `DRAIN_GRACE` 宽限
+    /// 等待 accept-loop 退出（其退出即代表连接任务句柄簿记已排空或已 abort）；超时则 abort
+    /// 残留并计入报告，不再静默丢弃。
+    pub async fn shutdown(&self) -> ShutdownReport {
+        self.cancel_shutdown();
+        let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
+        // 整体宽限（一次计时覆盖全部 accept-loop；非逐任务计时累加）。
+        let within_grace = tokio::time::timeout(DRAIN_GRACE, async {
+            while !handles.iter().all(Spawned::is_finished) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let timed_out = if within_grace.is_err() {
+            let n = handles.iter().filter(|h| !h.is_finished()).count();
+            for h in &handles {
+                h.abort();
+            }
+            n
+        } else {
+            0
+        };
+        ShutdownReport { timed_out }
+    }
+
+    /// 同步关闭面（#725 第 5 步）：粘性取消 + abort accept-loop / serve 任务——listener
+    /// 由任务体持有，任务体析构即释放端口（不再接受连接），不等优雅排空。abort 直接取消
+    /// 任务，同样覆盖「取消先于任务首次轮询」的窗口（票 #376）。
+    ///
+    /// 幂等（cancel / abort 均可重复；簿记已 drain）。返回时仍可能在飞的任务数：abort
+    /// 是取消请求，任务体在下一个让渡点才析构，调用方据此打收据。异步优雅面见
+    /// [`Self::shutdown`]。
+    pub fn close_now(&self) -> usize {
+        self.cancel_shutdown();
+        let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
+        for h in &handles {
+            h.abort();
+        }
+        self.inner.fx.in_flight()
     }
 }
 
@@ -446,31 +690,50 @@ impl MetricsHttpServer for TokioHttpServer {
         };
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .map_err(|e| MetricsError::ListenInvalid(format!("from_std: {e}")))?;
-        let shutdown = self.inner.shutdown.clone();
-        let handle = tokio::spawn(async move {
-            // 每连接 task 由本 task 内的 JoinSet 持有：完成即收割（join_next 分支），
-            // 不再 push 到共享 Vec——否则句柄簿记随抓取次数线性增长（票 fu4y）。
-            let mut conn_tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.notified() => break,
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    accept = listener.accept() => {
-                        let Ok((stream, _)) = accept else { continue; };
-                        let stats = stats.clone();
-                        let obs = obs.clone();
-                        let shutdown = shutdown.clone();
-                        conn_tasks.spawn(serve_one(stream, stats, obs, shutdown));
+        let shutdown = self.spawn_token();
+        let uptime = self.inner.uptime.clone();
+        // 单账本（ADR-0004 §2.7）：每连接 task 直接归本 ComponentScope，句柄只在
+        // accept task 内做簿记（终局即 retain 回收，不随抓取次数线性增长——票 fu4y）。
+        let fx = self.inner.fx.clone();
+        let handle = self
+            .inner
+            .fx
+            .spawn(async move {
+                let mut conn_tasks: Vec<Spawned<()>> = Vec::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        // 终局句柄回收（join_next 分支的等价面：非空即保活轮询）。
+                        _ = tokio::time::sleep(CONN_REAP_POLL), if !conn_tasks.is_empty() => {
+                            conn_tasks.retain(|h| !h.is_finished());
+                        }
+                        accept = listener.accept() => {
+                            let Ok((stream, _)) = accept else { continue; };
+                            let stats = stats.clone();
+                            let obs = obs.clone();
+                            let shutdown = shutdown.clone();
+                            let uptime = uptime.clone();
+                            // scope 已关（停机竞态）= 拒发即丢弃该连接（fail-visible 面
+                            // 在 scope 分流件）。
+                            if let Ok(h) = fx.spawn(serve_one(stream, stats, obs, shutdown, uptime)) {
+                                conn_tasks.push(h);
+                                conn_tasks.retain(|h| !h.is_finished());
+                            }
+                        }
                     }
                 }
-            }
-            // 关闭：等待残留连接任务退出
-            while conn_tasks.join_next().await.is_some() {}
-        });
+                drain_conn_tasks(&mut conn_tasks).await;
+            })
+            .map_err(|e| MetricsError::Other(Box::new(e)))?;
         // 仅 accept-loop 自身的 handle 入共享簿记（shutdown 时等待其退出）
         self.inner.join_handles.lock().push(handle);
         Ok(())
+    }
+
+    /// GH #375 启动事务回滚面：abort accept-loop + 释放端口（同 `close_now`）。
+    fn stop_http_listen(&self) {
+        self.close_now();
     }
 
     fn serve_outbound(
@@ -479,81 +742,222 @@ impl MetricsHttpServer for TokioHttpServer {
         stats: Arc<dyn StatsCollector>,
         obs: Option<Arc<dyn ObservationCollector>>,
     ) -> Result<(), MetricsError> {
-        let shutdown = self.inner.shutdown.clone();
+        let shutdown = self.spawn_token();
         let listener = outbound.listener_clone();
-        let handle = tokio::spawn(async move {
-            // 每连接 task 由本 task 内的 JoinSet 持有：完成即收割（票 fu4y）
-            let mut conn_tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.notified() => break,
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    conn = tokio::task::spawn_blocking({
-                        let l = listener.clone();
-                        move || l.accept()
-                    }) => {
-                        let Ok(boxed) = conn else { continue; };
-                        let Ok(conn) = boxed else { break; };
-                        let stats = stats.clone();
-                        let obs = obs.clone();
-                        let shutdown = shutdown.clone();
-                        conn_tasks.spawn(serve_boxed_conn(conn, stats, obs, shutdown));
+        let uptime = self.inner.uptime.clone();
+        // 单账本（ADR-0004 §2.7）：同上，per-conn task 归本 ComponentScope。
+        let fx = self.inner.fx.clone();
+        let handle = self
+            .inner
+            .fx
+            .spawn(async move {
+                let mut conn_tasks: Vec<Spawned<()>> = Vec::new();
+                // 单个常驻阻塞 accept 循环，连接经有界 channel 交回 async 侧：阻塞 accept
+                // 不逐轮重建——丢弃 JoinHandle 不会取消 blocking work，逐轮重建会遗留
+                // 脱离线程（票 #376）。
+                let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel(1024);
+                let accept_thread = tokio::task::spawn_blocking({
+                    let l = listener.clone();
+                    move || {
+                        // listener 已关 ⇒ accept 返回 Err 结束；async 侧已退出 ⇒
+                        // blocking_send 返回 Err 结束。
+                        while let Ok(conn) = l.accept() {
+                            if conn_tx.blocking_send(conn).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        // 终局句柄回收（join_next 分支的等价面：非空即保活轮询）。
+                        _ = tokio::time::sleep(CONN_REAP_POLL), if !conn_tasks.is_empty() => {
+                            conn_tasks.retain(|h| !h.is_finished());
+                        }
+                        Some(conn) = conn_rx.recv() => {
+                            let stats = stats.clone();
+                            let obs = obs.clone();
+                            let shutdown = shutdown.clone();
+                            let uptime = uptime.clone();
+                            if let Ok(h) =
+                                fx.spawn(serve_boxed_conn(conn, stats, obs, shutdown, uptime))
+                            {
+                                conn_tasks.push(h);
+                                conn_tasks.retain(|h| !h.is_finished());
+                            }
+                        }
+                        // 阻塞 accept 线程已退出（listener 关）且无残留连接：停。
+                        else => break,
                     }
                 }
-            }
-            // 关闭：等待残留连接任务退出
-            while conn_tasks.join_next().await.is_some() {}
-        });
+                // 关闭：close listener 唤醒阻塞 accept，drop 接收端让 blocking_send 返回
+                // Err，再 join 该 blocking 线程（丢弃 JoinHandle 不会取消它，票 #376）。
+                listener.close();
+                drop(conn_rx);
+                let _ = accept_thread.await;
+                drain_conn_tasks(&mut conn_tasks).await;
+            })
+            .map_err(|e| MetricsError::Other(Box::new(e)))?;
         self.inner.join_handles.lock().push(handle);
         Ok(())
     }
 }
 
+/// 取消后按宽限排空连接任务：先让 serve_one 经取消自退（join 等终局），超时则
+/// 逐个请求 abort 再收尸（票 #388：drain 不再无上界）。Spawned drop 不 abort
+/// （udf 语义）⇒ 残留必须显式 abort。
+async fn drain_conn_tasks(conn_tasks: &mut Vec<Spawned<()>>) {
+    if tokio::time::timeout(DRAIN_GRACE, async {
+        for h in conn_tasks.iter() {
+            while !h.is_finished() {
+                tokio::time::sleep(CONN_REAP_POLL).await;
+            }
+        }
+    })
+    .await
+    .is_err()
+    {
+        for h in conn_tasks.iter() {
+            h.abort();
+        }
+    }
+    for h in conn_tasks.drain(..) {
+        let _ = h.join().await;
+    }
+}
+
 /// 处理单个 HTTP/1.1 连接：解析 method+path 路由到 `/metrics` 与 `/debug/*` 端点，未知返回 404。
-async fn serve_one(
-    mut stream: tokio::net::TcpStream,
+///
+/// 对流类型泛型：`tokio::net::TcpStream`（listen 形态）与
+/// `ContentNetworkConnection`（tag 形态，dispatcher Link 伪装）共用同一处理逻辑。
+async fn serve_one<S>(
+    stream: S,
     stats: Arc<dyn StatsCollector>,
     obs: Option<Arc<dyn ObservationCollector>>,
-    shutdown: Arc<tokio::sync::Notify>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 1024];
-    let body: &[u8] = tokio::select! {
-        biased;
-        _ = shutdown.notified() => return,
-        r = stream.read(&mut buf) => match r {
-            Ok(0) | Err(_) => return,
-            Ok(n) => &buf[..n],
-        },
-    };
-    let request_line = body.split(|&b| b == b'\n').next().unwrap_or(&[]);
-    let line = String::from_utf8_lossy(request_line);
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    // path 剥离 query（Go /debug/pprof/goroutine?debug=1 形态）
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-    let response = match (method, path) {
-        ("GET", "/metrics") => {
-            let snapshot = stats.collect();
-            let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
-            let body = format_prometheus(&snapshot, obs_snapshot.as_ref());
-            ok_response("text/plain; version=0.0.4; charset=utf-8", &body)
-        },
-        ("GET", "/debug/vars") => {
-            ok_response("application/json; charset=utf-8", &crate::debug::expvars_json())
-        },
-        ("GET", "/debug/pprof/goroutine") => {
-            ok_response("text/plain; charset=utf-8", &crate::debug::pprof_goroutine_snapshot())
-        },
-        ("GET", "/debug/pprof") | ("GET", "/debug/pprof/") => {
-            ok_response("text/html; charset=utf-8", &crate::debug::pprof_index())
-        },
-        _ => not_found_response(),
-    };
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    shutdown: CancelToken,
+    uptime: ServiceUptime,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    // 单请求绝对截止：timeout 从本次调用起算，覆盖请求头读 + 采集 + 响应写（票 #388）。
+    let _ = tokio::time::timeout(REQUEST_DEADLINE, async move {
+        let mut stream = stream;
+        use tokio::io::AsyncWriteExt;
+        // 分片容忍（票 #377）：请求头可能跨多次 read 到达，累积到 CRLFCRLF 再解析。
+        let head = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            h = read_request_head(&mut stream) => h,
+        };
+        let head = match head {
+            HeadRead::Complete(head) => head,
+            // 对端未发任何字节即关闭：Go net/http 静默关连接，不写响应。
+            HeadRead::ClientClosed => {
+                let _ = stream.shutdown().await;
+                return;
+            },
+            HeadRead::Incomplete => {
+                let _ = stream.write_all(BAD_REQUEST_RESPONSE.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            },
+            HeadRead::TooLarge => {
+                let _ = stream.write_all(HEAD_TOO_LARGE_RESPONSE.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            },
+        };
+        let request_line = head.split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let line = String::from_utf8_lossy(request_line);
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
+        // path 剥离 query（Go /debug/pprof/goroutine?debug=1 形态）
+        let path = target.split('?').next().unwrap_or("");
+        // 请求行缺项 / 非 HTTP 版本 → 400（Go net/http 同判），不再误报 404。
+        let malformed = method.is_empty() || target.is_empty() || !version.starts_with("HTTP/");
+        let response = match (method, path) {
+            _ if malformed => BAD_REQUEST_RESPONSE.to_string(),
+            ("GET", "/metrics") => {
+                let snapshot = stats.collect();
+                let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
+                let body = format_prometheus(&snapshot, obs_snapshot.as_ref());
+                ok_response("text/plain; version=0.0.4; charset=utf-8", &body)
+            },
+            ("GET", "/debug/vars") => {
+                let snapshot = stats.collect();
+                let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
+                let body = crate::debug::expvars_json(&snapshot, obs_snapshot.as_ref(), &uptime);
+                ok_response("application/json; charset=utf-8", &body)
+            },
+            ("GET", "/debug/pprof/goroutine") => ok_response(
+                "text/plain; charset=utf-8",
+                &crate::debug::pprof_goroutine_snapshot(&uptime),
+            ),
+            ("GET", "/debug/pprof") | ("GET", "/debug/pprof/") => {
+                ok_response("text/html; charset=utf-8", &crate::debug::pprof_index())
+            },
+            _ => not_found_response(),
+        };
+        // 阻塞写计入取消：客户端停止读取大响应时由停机/截止打断（票 #388）。
+        let _ = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            r = stream.write_all(response.as_bytes()) => r,
+        };
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
+
+/// 请求头累计上限（票 #377）：超过即 431，避免对端不发终止空行导致无界累积。
+/// 8 KiB 够任何抓取器的请求行 + 头，且远小于 `REQUEST_DEADLINE` 的 30s 预算。
+const MAX_REQUEST_HEAD: usize = 8 * 1024;
+
+/// 请求头读取结果（票 #377）。
+enum HeadRead {
+    /// 已读到终止 CRLFCRLF（含）。
+    Complete(Vec<u8>),
+    /// 对端在任何字节前关闭。
+    ClientClosed,
+    /// 未收全请求头即 EOF / IO 失败。
+    Incomplete,
+    /// 超出 [`MAX_REQUEST_HEAD`]。
+    TooLarge,
+}
+
+/// 增量累积请求头直到 CRLFCRLF（TCP 是字节流，请求行/头可能跨多次 read）。
+async fn read_request_head<S>(stream: &mut S) -> HeadRead
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(end + 4);
+            return HeadRead::Complete(head);
+        }
+        if head.len() >= MAX_REQUEST_HEAD {
+            return HeadRead::TooLarge;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) if head.is_empty() => return HeadRead::ClientClosed,
+            Ok(0) => return HeadRead::Incomplete,
+            Ok(n) => head.extend_from_slice(&chunk[..n]),
+            Err(_) => return HeadRead::Incomplete,
+        }
+    }
+}
+
+const BAD_REQUEST_RESPONSE: &str =
+    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+const HEAD_TOO_LARGE_RESPONSE: &str = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// 200 响应模板：Content-Length 按 body 字节数。
 fn ok_response(content_type: &str, body: &str) -> String {
@@ -570,27 +974,51 @@ fn not_found_response() -> String {
 
 /// 处理从 OutboundListener 接受的 BoxedConn。
 ///
-/// 期望 conn 内部是 `tokio::net::TcpStream`（或任何可 AsyncRead+AsyncWrite 的类型），
-/// 目前仅支持 TcpStream。若类型不匹配则静默丢弃（与 Go 版一致）。
+/// 支持两种生产形态（bd 0z7zt）：
+/// - `tokio::net::TcpStream`：listen 形态直连（测试/直监听路径）；
+/// - `xray_transport::cnc::ContentNetworkConnection`：**tag 形态**——dispatcher 把 Link
+///   伪装成的连接（Go `cnc.NewConnection`，outbound.go:78-80）。
+///
+/// 其余类型 warn 后丢弃（连接随即 Drop 关闭对端）。
 async fn serve_boxed_conn(
     conn: crate::outbound::BoxedConn,
     stats: Arc<dyn StatsCollector>,
     obs: Option<Arc<dyn ObservationCollector>>,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: CancelToken,
+    uptime: ServiceUptime,
 ) {
-    let stream = match conn.downcast::<tokio::net::TcpStream>() {
-        Ok(s) => *s,
-        Err(_) => {
-            tracing::warn!(target: "xray_app_metrics", "serve_boxed_conn: unsupported conn type, expected TcpStream");
-            return;
-        },
+    // downcast 吃所有权：tag 形态（生产路径）先试，回落 listen 形态，未命中走兜底。
+    let fallback = match conn.downcast::<xray_transport::cnc::ContentNetworkConnection>() {
+        Ok(c) => return serve_one(c, stats, obs, shutdown, uptime).await,
+        Err(other) => other,
     };
-    serve_one(stream, stats, obs, shutdown).await;
+    if let Ok(s) = fallback.downcast::<tokio::net::TcpStream>() {
+        return serve_one(*s, stats, obs, shutdown, uptime).await;
+    }
+    tracing::warn!(target: "xray_app_metrics", "serve_boxed_conn: unsupported conn type, conn dropped");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GH #387：自定义命名空间不丢——任意 typeName 进 `other`
+    /// （type→tag→direction→value），direction 为任意串；少于 4 段照旧跳过。
+    #[test]
+    fn custom_counter_namespaces_are_preserved() {
+        let snap = aggregate_counters([
+            ("custom>>>tag_a>>>traffic>>>uplink", 5),
+            ("custom>>>tag_a>>>traffic>>>errors", 2),
+            ("plugin>>>tag_b>>>traffic>>>downlink", 7),
+        ]);
+        assert_eq!(snap.other["custom"]["tag_a"]["uplink"], 5);
+        assert_eq!(snap.other["custom"]["tag_a"]["errors"], 2);
+        assert_eq!(snap.other["plugin"]["tag_b"]["downlink"], 7);
+        assert!(snap.inbound.is_empty() && snap.user.is_empty());
+
+        let skipped = aggregate_counters([("custom>>>tag>>>uplink", 1)]);
+        assert!(skipped.other.is_empty(), "少于 4 段照旧跳过");
+    }
 
     struct ConstStats(i64);
     impl StatsCollector for ConstStats {
@@ -634,18 +1062,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_invalid_unknown_type_returns_none() {
-        assert!(parse_counter_name("unknown>>>x>>>traffic>>>uplink").is_none());
+    fn parse_custom_type_is_accepted_into_other() {
+        // GH #387：未知 type 不再判畸形（Go stats() 对任意 typeName 建 map
+        // 发布）——`unknown` 合法，聚合时进 `other`。
+        assert_eq!(
+            parse_counter_name("unknown>>>x>>>traffic>>>uplink"),
+            Some(("unknown", "x", "uplink"))
+        );
     }
 
     #[test]
-    fn parse_invalid_unknown_direction_returns_none() {
-        assert!(parse_counter_name("inbound>>>x>>>traffic>>>sideways").is_none());
+    fn parse_arbitrary_direction_is_accepted() {
+        // GH #387：direction 取 parts[3] 原样（Go 同款，任意串都是合法键）。
+        assert_eq!(
+            parse_counter_name("inbound>>>x>>>traffic>>>sideways"),
+            Some(("inbound", "x", "sideways"))
+        );
     }
 
     #[test]
-    fn parse_invalid_5_segments_returns_none() {
-        assert!(parse_counter_name("a>>>b>>>c>>>d>>>e").is_none());
+    fn parse_5_segments_uses_first_four_fields_like_go() {
+        // GH #387：Go 只按 `len < 4` 跳过——5 段名取 parts[0]/[1]/[3] 照常发布。
+        assert_eq!(parse_counter_name("a>>>b>>>c>>>d>>>e"), Some(("a", "b", "d")));
     }
 
     #[test]
@@ -813,7 +1251,12 @@ mod tests {
     fn observation_entry_default_empty() {
         let e = ObservationEntry::default();
         assert!(e.outbound_tag.is_empty());
-        assert!(e.extra.is_empty());
+        assert!(!e.alive);
+        assert_eq!(e.delay, 0);
+        assert!(e.last_error_reason.is_empty());
+        assert_eq!(e.last_seen_time, 0);
+        assert_eq!(e.last_try_time, 0);
+        assert!(e.health_ping.is_none());
     }
 
     #[test]
@@ -873,38 +1316,194 @@ mod tests {
         assert!(out.contains("tag=\"a\\\"b\\\\c\\n\""));
     }
 
+    /// 校验 Prometheus text exposition 语法：每条样本行为 `name{labels} value`，
+    /// 标签转义合法且样本值为有限数值（拒收字符串/NaN/Inf 样本值）。
+    fn assert_valid_prometheus(body: &str) {
+        for line in body.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (head, value) = line
+                .rsplit_once(' ')
+                .unwrap_or_else(|| panic!("sample line missing value: {line}"));
+            let parsed: f64 =
+                value.parse().unwrap_or_else(|_| panic!("non-numeric sample value: {line}"));
+            assert!(parsed.is_finite(), "non-finite sample value: {line}");
+            let open =
+                head.find('{').unwrap_or_else(|| panic!("sample line missing labels: {line}"));
+            assert!(head.ends_with('}'), "sample line missing closing brace: {line}");
+            let name = &head[..open];
+            assert!(
+                !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':'),
+                "invalid metric name: {line}"
+            );
+            let labels = &head[open + 1..head.len() - 1];
+            let bytes = labels.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let key_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                assert!(i > key_start, "invalid label name: {line}");
+                assert!(bytes[i..].starts_with(b"=\""), "invalid label syntax: {line}");
+                i += 2;
+                loop {
+                    assert!(i < bytes.len(), "unterminated label value: {line}");
+                    match bytes[i] {
+                        b'"' => {
+                            i += 1;
+                            break;
+                        },
+                        b'\\' => {
+                            i += 1;
+                            assert!(i < bytes.len(), "unterminated label escape: {line}");
+                            assert!(
+                                matches!(bytes[i], b'\\' | b'"' | b'n'),
+                                "invalid label escape: {line}"
+                            );
+                            i += 1;
+                        },
+                        b'\n' => panic!("raw newline in label: {line}"),
+                        _ => i += 1,
+                    }
+                }
+                if i < bytes.len() {
+                    assert_eq!(bytes[i], b',', "expected comma between labels: {line}");
+                    i += 1;
+                }
+            }
+        }
+    }
+
     #[test]
     fn format_prometheus_emits_observation_when_provided() {
         let stats = StatsSnapshot::default();
         let mut obs = ObservationSnapshot::default();
         obs.entries.push(ObservationEntry {
             outbound_tag: "out1".into(),
-            extra: vec![("alive".into(), "true".into()), ("delay".into(), "42".into())],
+            alive: true,
+            delay: 42,
+            last_error_reason: String::new(),
+            last_seen_time: 1000,
+            last_try_time: 1001,
+            health_ping: None,
         });
         let out = format_prometheus(&stats, Some(&obs));
-        assert!(out.contains("# TYPE xray_observation_extra gauge"));
-        assert!(out.contains("xray_observation_extra{outbound=\"out1\",key=\"alive\"} true"));
-        assert!(out.contains("xray_observation_extra{outbound=\"out1\",key=\"delay\"} 42"));
+        assert!(out.contains("# TYPE xray_observation_alive gauge"));
+        assert!(out.contains("xray_observation_alive{outbound=\"out1\"} 1"));
+        assert!(out.contains("xray_observation_delay_ms{outbound=\"out1\"} 42"));
+        assert!(out.contains("xray_observation_last_seen_time_seconds{outbound=\"out1\"} 1000"));
+        assert!(out.contains("xray_observation_last_try_time_seconds{outbound=\"out1\"} 1001"));
+        assert!(!out.contains("xray_observation_last_error_info{"));
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_emits_zero_for_dead_outbound() {
+        let obs = ObservationSnapshot {
+            entries: vec![ObservationEntry {
+                outbound_tag: "dead".into(),
+                alive: false,
+                delay: 99_999_999,
+                last_seen_time: 10,
+                last_try_time: 20,
+                ..ObservationEntry::default()
+            }],
+        };
+        let out = format_prometheus(&StatsSnapshot::default(), Some(&obs));
+        assert!(out.contains("xray_observation_alive{outbound=\"dead\"} 0"));
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_emits_health_ping_fields_numerically() {
+        let obs = ObservationSnapshot {
+            entries: vec![ObservationEntry {
+                outbound_tag: "hp".into(),
+                alive: true,
+                delay: 12,
+                last_seen_time: 100,
+                last_try_time: 101,
+                health_ping: Some(ObservationHealthPing {
+                    all: 3,
+                    fail: 1,
+                    deviation: 500,
+                    average: 1_000,
+                    max: 2_000,
+                    min: 100,
+                }),
+                ..ObservationEntry::default()
+            }],
+        };
+        let out = format_prometheus(&StatsSnapshot::default(), Some(&obs));
+        for (metric, value) in [
+            ("xray_observation_health_ping_all", 3),
+            ("xray_observation_health_ping_fail", 1),
+            ("xray_observation_health_ping_deviation_nanoseconds", 500),
+            ("xray_observation_health_ping_average_nanoseconds", 1_000),
+            ("xray_observation_health_ping_max_nanoseconds", 2_000),
+            ("xray_observation_health_ping_min_nanoseconds", 100),
+        ] {
+            assert!(
+                out.contains(&format!("{metric}{{outbound=\"hp\"}} {value}")),
+                "missing {metric} sample in: {out}"
+            );
+        }
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_escapes_error_reason_as_label() {
+        let reason = "line1 \"quoted\" \\ path\nline2 with spaces";
+        let obs = ObservationSnapshot {
+            entries: vec![ObservationEntry {
+                outbound_tag: "err".into(),
+                last_error_reason: reason.into(),
+                ..ObservationEntry::default()
+            }],
+        };
+        let out = format_prometheus(&StatsSnapshot::default(), Some(&obs));
+        assert!(
+            out.contains(
+                r#"xray_observation_last_error_info{outbound="err",reason="line1 \"quoted\" \\ path\nline2 with spaces"} 1"#
+            ),
+            "error reason must be an escaped info label: {out}"
+        );
+        // 错误文本不得出现在样本值位置。
+        assert!(!out.contains("} line1"));
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_without_observation_is_valid() {
+        assert_valid_prometheus(&format_prometheus(&StatsSnapshot::default(), None));
     }
 
     #[test]
     fn format_prometheus_skips_observation_section_when_none() {
         let stats = StatsSnapshot::default();
         let out = format_prometheus(&stats, None);
-        assert!(!out.contains("xray_observation_extra"));
+        assert!(!out.contains("xray_observation_"));
     }
 
-    /// 票 fu4y：Prometheus 抓取句柄不随连接数累积——每连接 task 由 JoinSet
+    /// 票 fu4y：Prometheus 抓取句柄不随连接数累积——每连接 task 句柄只在
     /// 完成即收割，join_handles 只保留 accept-loop 自身（恒 ≤1）。
     #[tokio::test]
     async fn repeated_scrapes_do_not_accumulate_handles() {
-        // 先 bind 再释放，拿一个大概率空闲的端口
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-
-        let server = TokioHttpServer::new();
-        server.start_http_listen(&addr.to_string(), Arc::new(ConstStats(1)), None).unwrap();
+        // TOCTOU 加固：bind(:0)→drop→start_http_listen 之间端口可能被并行测试
+        // /其他进程抢占（Windows 10048 / Unix EADDRINUSE）——占用时换端口重试。
+        let (addr, server) = loop {
+            let port = xray_common::testing::pick_free_ports(1).await[0];
+            let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let server = TokioHttpServer::new();
+            match server.start_http_listen(&addr.to_string(), Arc::new(ConstStats(1)), None) {
+                Ok(()) => break (addr, server),
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("start_http_listen: {e}"),
+            }
+        };
 
         // 千次抓取（票验收口径）
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -929,5 +1528,102 @@ mod tests {
             server.inner.join_handles.lock().len() <= 1,
             "per-connection JoinHandles must be reaped, not accumulated"
         );
+    }
+
+    // ===== 票 #377：请求头跨 TCP 分片累积 =====
+
+    /// 起一个 serve_one 处理 duplex 服务端，返回客户端半边。
+    /// `capacity` 控制单次 read 可见字节上限：1 = 确定性逐字节分段。
+    fn spawn_serve_one_capacity(capacity: usize) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(capacity);
+        let stats: Arc<dyn StatsCollector> = Arc::new(ConstStats(7));
+        let (_source, token) = skeleton_infra::fx::cancel_pair();
+        let uptime = ServiceUptime::new(Arc::new(SystemClock));
+        xray_common::testing::spawn("serve-one", serve_one(server, stats, None, token, uptime));
+        client
+    }
+
+    async fn read_response(client: &mut tokio::io::DuplexStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.read_to_end(&mut buf))
+            .await
+            .expect("response within 2s")
+            .expect("read");
+        String::from_utf8(buf).expect("utf8")
+    }
+
+    /// duplex 容量 1 ⇒ 每次 read 只能拿到 1 字节，等于把请求头切在每个字节边界。
+    /// 旧实现单次 `read(&mut [u8; 1024])` 会把首字节 "G" 当请求行解析后误报 404。
+    #[tokio::test]
+    async fn serve_one_accepts_request_head_fragmented_at_every_boundary() {
+        use tokio::io::AsyncWriteExt;
+        let head = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut client = spawn_serve_one_capacity(1);
+        client.write_all(head).await.expect("write head");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+    }
+
+    /// 请求头未收全即 EOF → 有界 400，而不是把残行当请求行后误报 404。
+    #[tokio::test]
+    async fn serve_one_eof_mid_head_returns_400() {
+        use tokio::io::AsyncWriteExt;
+        let mut client = spawn_serve_one_capacity(64 * 1024);
+        client.write_all(b"GET /metr").await.expect("write partial");
+        client.shutdown().await.expect("shutdown write side");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+    }
+
+    /// 无终止空行且超出上限 → 431（有界拒绝，不无限累积）。
+    #[tokio::test]
+    async fn serve_one_oversized_head_returns_431() {
+        use tokio::io::AsyncWriteExt;
+        let mut client = spawn_serve_one_capacity(64 * 1024);
+        let mut oversized = Vec::with_capacity(MAX_REQUEST_HEAD + 512);
+        oversized.extend_from_slice(b"GET /metrics HTTP/1.1\r\n");
+        while oversized.len() <= MAX_REQUEST_HEAD + 256 {
+            oversized.extend_from_slice(b"X: y\r\n");
+        }
+        client.write_all(&oversized).await.expect("write oversized head");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 431"), "got: {resp}");
+    }
+
+    /// 请求行缺 HTTP 版本 → 400（旧实现遇此返回 404）。
+    #[tokio::test]
+    async fn serve_one_malformed_request_line_returns_400() {
+        use tokio::io::AsyncWriteExt;
+        let mut client = spawn_serve_one_capacity(64 * 1024);
+        client.write_all(b"GET /metrics\r\n\r\n").await.expect("write");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+    }
+
+    /// GH #382 回归（HTTP 面端到端，fake clock 零 sleep）：服务构造后推进 1h，
+    /// 首个 `/debug/vars` 请求必须报 uptime=3600——旧 LazyLock 态首抓才锚定
+    /// （报 ≈0；RED 探针 2026-12-17 实证 2s 延迟首抓报 0）。
+    #[tokio::test]
+    async fn debug_vars_reports_uptime_from_construction_anchor_not_first_scrape() {
+        let clock = Arc::new(skeleton::clock::MockClock::new());
+        let uptime = ServiceUptime::new(clock.clone());
+        clock.advance(std::time::Duration::from_secs(3600));
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let stats: Arc<dyn StatsCollector> = Arc::new(ConstStats(7));
+        let (_source, token) = skeleton_infra::fx::cancel_pair();
+        xray_common::testing::spawn("serve-one", serve_one(server, stats, None, token, uptime));
+        use tokio::io::AsyncWriteExt;
+        client.write_all(b"GET /debug/vars HTTP/1.1\r\nHost: t\r\n\r\n").await.expect("write");
+        let resp = read_response(&mut client).await;
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(
+            parsed["metrics_service_uptime_seconds"], 3600,
+            "首抓必须报构造起算的 1h（旧 LazyLock 态报 ≈0）"
+        );
+        // mock 挂钟面起点 UNIX_EPOCH：start = now_system(3600) − uptime(3600) = 0
+        assert_eq!(parsed["metrics_service_start_time_unix"], 0);
     }
 }

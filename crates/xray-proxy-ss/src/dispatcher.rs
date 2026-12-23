@@ -6,9 +6,11 @@
 //!
 //! ## Connection wrapper
 //!
-//! [`SSStream`] 不直接实现 `AsyncRead`/`AsyncWrite`（SS chunk 天然分帧），
-//! 因此 [`SsConnection`] 包装 `SSStream<TcpStream>`，用
-//! `write_chunk`/`read_chunk` 循环桥接到 `AsyncRead`/`AsyncWrite` trait。
+//! **TCP**：出站连接 = [`crate::conn::SsStreamConn`]——`AsyncRead`/`AsyncWrite` 两半各自
+//! 直挂 SS chunk 流（无 `tokio::io::duplex` 环、无泵任务、无双向 `select!` 串行推进）。
+//!
+//! **UDP**：[`SsConnection`] 包装 `tokio::io::duplex` + XUDP↔数据报泵（UDP 无按字节
+//! `AsyncRead`/`AsyncWrite` 语义可直挂）。
 //!
 //! [`DialBridge`]: xray_app_dispatcher::default::DialBridge
 //! [`DialFn`]: xray_app_dispatcher::default::DialFn
@@ -17,28 +19,34 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
 };
 
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
-    net::{TcpStream, UdpSocket},
-    task::JoinHandle,
+    net::UdpSocket,
 };
 use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
+use xray_frame::{LogFacade, PluginContext};
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     client::Client,
     config::MemoryAccount,
     protocol::{decode_udp_packet_into, encode_udp_packet_into},
-    ss2022::UdpOverTcpConfig,
-    stream::SSStream,
     validator::{MemoryUser, Validator},
 };
+
+/// 泵诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "ss"，target `xray_frame::ss` +
+/// mask_secrets。只在 pump 错误分支发射；pump 函数循环外取一次引用（坑约束⑫
+/// 热路径零每包开销）。
+static SS_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("ss", vec![]));
 
 /// SS duplex 缓冲（与 hysteria/tuic 一致：64 KiB）。
 const DUPLEX_BUF_SIZE: usize = 64 * 1024;
@@ -46,47 +54,58 @@ const DUPLEX_BUF_SIZE: usize = 64 * 1024;
 /// XUDP GlobalID 长度（与 Go `xudp` / hysteria dispatcher 一致）。
 const GLOBAL_ID_LEN: usize = 8;
 
-/// SS 加密流 → Connection trait 实现。
+/// SS **UDP** 出站连接：duplex + pump → Connection trait。
 ///
-/// 桥接 `SSStream<Box<dyn Connection>>` 的 `write_chunk`/`read_chunk` 到
-/// ``AsyncRead`/`AsyncWrite`：spawn 一个 `pump_ss_stream` task，在 SS 加密`
-/// chunk 流与 `tokio::io::duplex` 明文 IO 之间双向搬运。`SsConnection` 自身只
-/// 持有 duplex 客户端半 + pump task 句柄，trait 方法全部委托给 duplex。
+/// TCP 面不再有中转层——出站 TCP 直接返回 [`crate::conn::SsStreamConn`]
+/// （读写两半直挂 SS wire，无 duplex 环、无泵任务）。
 ///
-/// `_pump` 字段保证桥接 task 生命周期与连接一致——drop 时自动 abort。
+/// UDP 面仍是 `[XUDP 帧流] ↔ duplex ↔ [SS 数据报泵]`：UDP 无按字节的
+/// `AsyncRead/AsyncWrite` 语义可直挂，泵保留。
+///
+/// `_ctx` 字段让连接自持 `Arc<PluginContext>`：泵记在 ctx 的 FxScope 账上，
+/// scope drop（JoinSet drop → abort_all）会杀泵——若连接不持引用，直接构造
+/// 路径（如测试传临时 ctx）会在语句结束即断 scope，泵刚 spawn 就被收。
+/// `_pump` 仅保留 Spawned 句柄，drop 不 abort（契约见 skeleton-infra fx）；
+/// 连接 drop → duplex 对端断 → 泵自然退出，无泄漏。
 pub struct SsConnection {
     inner: DuplexStream,
-    _pump: JoinHandle<()>,
-}
-
-impl SsConnection {
-    /// 从已写完首帧（addr+port）的 `SSStream` 构造。
-    /// 首帧由 `Client::dial_target` 写入，本包装只负责 body 加密透传。
-    #[must_use]
-    pub fn new(stream: SSStream<Box<dyn Connection>>) -> Self {
-        let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        let pump = tokio::spawn(pump_ss_stream(stream, server_io));
-        Self { inner: client_io, _pump: pump }
-    }
+    _pump: Spawned<()>,
+    _ctx: Arc<PluginContext>,
 }
 
 impl SsConnection {
     /// UDP 变体：从已 connect 到 SS 服务器 UDP 端口的 socket 构造，
     /// spawn XUDP 帧 ↔ SS UDP 数据报 pump（[`pump_ss_udp`]）。
-    fn new_udp(sock: UdpSocket, account: MemoryAccount, default_dest: Destination) -> Self {
+    fn new_udp(
+        ctx: &Arc<PluginContext>,
+        sock: UdpSocket,
+        account: MemoryAccount,
+        default_dest: Destination,
+    ) -> Result<Self, String> {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        let pump = tokio::spawn(pump_ss_udp(sock, account, server_io, default_dest));
-        Self { inner: client_io, _pump: pump }
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：泵缺位 = 连接不可用，禁 panic。
+        let pump = ctx
+            .spawn(pump_ss_udp(sock, account, server_io, default_dest))
+            .map_err(|err| format!("ss udp pump spawn rejected: {err}"))?;
+        Ok(Self { inner: client_io, _pump: pump, _ctx: Arc::clone(ctx) })
     }
 }
 
 impl SsConnection {
     /// UDP 变体（SS-2022）：从已 connect 到 SS 服务器 UDP 端口的 socket 构造，
     /// spawn XUDP 帧 ↔ SS-2022 UDP 会话帧 pump（[`pump_ss2022_udp`]）。
-    fn new_udp_2022(sock: UdpSocket, params: Ss2022DialParams, default_dest: Destination) -> Self {
+    fn new_udp_2022(
+        ctx: &Arc<PluginContext>,
+        sock: UdpSocket,
+        params: Ss2022DialParams,
+        default_dest: Destination,
+    ) -> Result<Self, String> {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        let pump = tokio::spawn(pump_ss2022_udp(sock, params, server_io, default_dest));
-        Self { inner: client_io, _pump: pump }
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：泵缺位 = 连接不可用，禁 panic。
+        let pump = ctx
+            .spawn(pump_ss2022_udp(sock, params, server_io, default_dest))
+            .map_err(|err| format!("ss2022 udp pump spawn rejected: {err}"))?;
+        Ok(Self { inner: client_io, _pump: pump, _ctx: Arc::clone(ctx) })
     }
 }
 
@@ -128,108 +147,6 @@ impl Connection for SsConnection {
     }
 }
 
-/// 双向 pump：在 `SSStream`（加密 chunk 流）与 `DuplexStream`（明文 IO）之间桥接。
-///
-/// - up：read duplex（8KB）→ `write_chunk` → flush（明文 → 密文 chunk）
-/// - down：底层单次 read（cancel-safe）→ `pending` 缓冲 → `try_open_chunk` 完整解帧（nonce
-///   只在整帧解出时推进，select! 取消不损流状态）
-///
-/// `SSStream` 的 `write_chunk`/`read_chunk` 共享单一 nonce 计数器且均需 `&mut self`，
-/// 不可并发持有（也无法像 hysteria 那样 `split` 成独立读写半）。故采用 `select!` 串行
-/// 推进：down 方向不直接调 async `read_chunk`（其内部 read_exact 半途被取消会丢字节），
-/// 而是用 cancel-safe 的单次底层 `read` 喂 `pending`，再同步解帧；up 方向用
-/// cancel-safe 的 `AsyncReadExt::read`。连接为 transport 层产物
-/// `Box<dyn Connection>`（ws+tls 包装或裸 TCP），无 TcpStream::readable 可用。
-async fn pump_ss_stream(mut stream: SSStream<Box<dyn Connection>>, server_io: DuplexStream) {
-    let (mut rd, mut wr) = tokio::io::split(server_io);
-    let mut up_buf = vec![0u8; 8 * 1024];
-    let mut down_buf = vec![0u8; 16 * 1024];
-    let mut pending: Vec<u8> = Vec::new();
-    // SS-2022 客户端请求头首写待发兜底（Go 在 Process 里立即写请求头，Rust 首写
-    // 在 pump 侧才出现）：上游 200ms 内无数据也必须发出（padding-only 请求），
-    // 否则 server-speaks-first 目标（FTP/SMTP banner）会双向等死锁。
-    let mut hdr_timer = stream
-        .has_pending_client_2022()
-        .then(|| Box::pin(tokio::time::sleep(std::time::Duration::from_millis(200))));
-    loop {
-        // 先把 pending 中完整帧全部解出（NeedMore 才进 select 等新数据）
-        loop {
-            match stream.try_open_chunk(&mut pending) {
-                Ok(crate::stream::ChunkOut::Message(plaintext)) => {
-                    if wr.write_all(&plaintext).await.is_err() {
-                        return;
-                    }
-                    let _ = wr.flush().await;
-                },
-                Ok(crate::stream::ChunkOut::NeedMore) => break,
-                Ok(crate::stream::ChunkOut::End) => {
-                    // 0 长度 chunk = 流结束标记
-                    let _ = wr.shutdown().await;
-                    return;
-                },
-                Err(e) => {
-                    tracing::debug!("ss pump down decode error: {e}");
-                    return;
-                },
-            }
-        }
-        tokio::select! {
-            // up: 明文 duplex 读 → 加密 chunk 写到 SS wire
-            n = rd.read(&mut up_buf) => {
-                match n {
-                    Ok(0) => {
-                        // 半关闭：请求头尚未落线（无任何首写）时兜底发出
-                        // （Go requestDone 恒写请求头，payload 可为空）
-                        let _ = stream.flush_pending_client_2022().await;
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if stream.write_chunk(&up_buf[..n]).await.is_err() {
-                            break;
-                        }
-                        if stream.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!("ss pump up read error: {e}");
-                        break;
-                    }
-                }
-            }
-            // SS-2022 请求头空闲兜底：上游迟迟无首写也要发 padding-only 请求头
-            _ = async {
-                if let Some(t) = hdr_timer.as_mut() {
-                    t.as_mut().await;
-                }
-            }, if hdr_timer.is_some() => {
-                if stream.flush_pending_client_2022().await.is_err() {
-                    break;
-                }
-                // 兜底只发一次：推远避免反复唤醒（pending 已清，语义等价停表）
-                if let Some(t) = hdr_timer.as_mut() {
-                    t.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(3600));
-                }
-            }
-            // down: cancel-safe 单次底层读 → pending（解帧在循环顶部同步完成）
-            n = stream.get_mut().read(&mut down_buf) => {
-                match n {
-                    Ok(0) => {
-                        let _ = wr.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => pending.extend_from_slice(&down_buf[..n]),
-                    Err(e) => {
-                        tracing::debug!("ss pump down read error: {e}");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// SS outbound 配置。
 #[derive(Debug, Clone)]
 pub struct SsOutboundConfig {
@@ -245,8 +162,6 @@ pub struct SsOutboundConfig {
     pub email: String,
     /// SS-2022 出站参数（method 命中 2022-blake3-* 时 Some，account 字段不用于该路径）。
     pub ss2022: Option<Ss2022DialParams>,
-    /// UDP-over-TCP 配置（仅 SS-2022 路径填充；Go 旧 AEAD ClientConfig 无 UoT 字段）。
-    pub udp_over_tcp: UdpOverTcpConfig,
     /// 可选 streamSettings（TLS/WS/...）。None 走 raw TCP（与 trojan/vmess dispatcher 一致）。
     pub stream_settings: Option<xray_transport::dialer::StreamSettings>,
 }
@@ -271,7 +186,6 @@ impl SsOutboundConfig {
             level: 0,
             email: String::new(),
             ss2022: None,
-            udp_over_tcp: UdpOverTcpConfig::default(),
             stream_settings: None,
         }
     }
@@ -306,13 +220,6 @@ impl SsOutboundConfig {
         self.ss2022 = Some(params);
         self
     }
-
-    /// 设置 UDP-over-TCP 配置（builder 风格）。
-    #[must_use]
-    pub fn with_udp_over_tcp(mut self, cfg: UdpOverTcpConfig) -> Self {
-        self.udp_over_tcp = cfg;
-        self
-    }
 }
 
 /// 解析 SS outbound settings JSON → `SsOutboundConfig`。
@@ -322,12 +229,27 @@ impl SsOutboundConfig {
 ///   "password": "..." }] }`（Go infra/conf/shadowsocks.go 标准）
 /// - 裸字段形态：`{ "address": "...", "port": 8388, "method": "...", "password": "..." }` （v2rayN
 ///   / 旧 v2ray-core，2022 节点亦用此形）
+///
+/// SS-2022 的 `uot`/`uotVersion` 扩展不受支持（UoT 传输未实现）：任一键出现
+/// 即配置拒绝，不再保留「已解析但运行期忽略」的假生效状态（GH #11）。
+///
+/// `servers` 数组基数对齐 Go `infra/conf/shadowsocks.go:214`：`len != 1`（空/
+/// 多条目）一律配置即拒——多条目静默取第一条会让运维误以为 failover/balancer
+/// 生效（GH #507）；多端点应拆多个 outbound + 路由 balancer。
 pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     // 形 1: servers 数组; 形 2: settings 裸字段(顶层含 address)。两种都映射到 `first`。
     let first: &serde_json::Value = match v.get("servers") {
         Some(serde_json::Value::Array(arr)) => {
-            arr.first().ok_or_else(|| "servers array is empty".to_string())?
+            if arr.len() != 1 {
+                return Err(
+                    "Shadowsocks settings: \"servers\" should have one and only one member. \
+                     Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds \
+                     and routing balancer instead"
+                        .to_string(),
+                );
+            }
+            &arr[0]
         },
         None if v.get("address").is_some() => &v,
         _ => return Err("missing servers array".to_string()),
@@ -354,11 +276,17 @@ pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
         let port = u16::try_from(port).map_err(|_| "port out of range")?;
         let level = first.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let email = first.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        // uot/uotVersion → UdpOverTcpConfig（Go shadowsocks.go:243-244，零值 false/0）。
-        let uot_cfg = UdpOverTcpConfig {
-            enabled: first.get("uot").and_then(|v| v.as_bool()).unwrap_or(false),
-            version: first.get("uotVersion").and_then(|v| v.as_i64()).unwrap_or(0) as u32,
-        };
+        // uot/uotVersion 是 Rust 侧扩展（Go 无此字段），UoT 传输未实现：静默忽略
+        // 会让 uot:true 假装生效（GH #11），故这两个键一出现就配置即拒。
+        // shortcut: 只支持原生 UDP；实现真实 UoT 传输后再放开该键。
+        if first.get("uot").is_some_and(|v| v != &serde_json::Value::Bool(false))
+            || first.get("uotVersion").is_some()
+        {
+            return Err(
+                "ss2022 uot (UDP-over-TCP) is not implemented; remove \"uot\"/\"uotVersion\" to use native UDP"
+                    .to_string(),
+            );
+        }
         // Go ParsePSKList：密码按 ':' 拆 PSK 链（收全段）；chacha + 多 PSK
         // 硬错（Go outbound.go:48-50，NewClient 构造期错误 → 配置即拒）。
         let psk_list_b64: Vec<String> = password.split(':').map(str::to_string).collect();
@@ -383,7 +311,6 @@ pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
         return Ok(SsOutboundConfig::new(placeholder, Address::Domain(address.to_string()), port)
             .with_level(level)
             .with_email(email)
-            .with_udp_over_tcp(uot_cfg)
             .with_ss2022(Ss2022DialParams { method: method.to_string(), psk_list_b64 }));
     }
     let cipher_type = crate::config::CipherType::from_name(method)
@@ -414,16 +341,30 @@ pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
 /// # Panics
 ///
 /// 不会 panic；任何错误以 `Err(String)` 返回。
+/// 构造 SS outbound DialFn（自持 ctx 便捷形）。
+///
+/// 兼容接缝：`xray-core` 既有测试（`inbound.rs` tests，非本代理面）与
+/// `xray-cli` framework 族仍以本名构造。生产装配走
+/// [`make_ss_dial_fn_with_ctx`]（`arm_builders` 注入 `arm_plugin_ctx`）。
 pub fn make_ss_dial_fn(config: Arc<SsOutboundConfig>) -> DialFn {
+    make_ss_dial_fn_with_ctx(config, Arc::new(PluginContext::for_plugin("shadowsocks")))
+}
+
+/// 构造 SS outbound DialFn（ctx 注入版；坑约束 5 异步托管唯一口）。
+///
+/// 闭包捕获 `Arc<SsOutboundConfig>` + 装配注入的 [`PluginContext`]，泵任务
+/// 全部经 `ctx.spawn` 托管。
+pub fn make_ss_dial_fn_with_ctx(config: Arc<SsOutboundConfig>, ctx: Arc<PluginContext>) -> DialFn {
     Arc::new(move |dest: &Destination| {
         let config = Arc::clone(&config);
+        let ctx = Arc::clone(&ctx);
         let target_addr = dest.address().clone();
         let target_port = dest.port().value();
         let network = dest.network();
         Box::pin(async move {
             match network {
                 // TCP：先建到 SS 服务器的传输连接（streamSettings 走 transport
-                // dialer（ws+tls/...），否则裸 TCP），再在其上跑 SS 协议握手
+                // dialer（ws+tls/...），否则 dial_system），再在其上跑 SS 协议握手
                 Network::TCP => {
                     let host = match &config.server_address {
                         Address::Domain(d) => d.clone(),
@@ -455,22 +396,15 @@ pub fn make_ss_dial_fn(config: Arc<SsOutboundConfig>) -> DialFn {
                                 Some(s) => xray_transport::dialer::dial(&server_dest, s, &sockopt)
                                     .await
                                     .map_err(|e| format!("ss dial server ({}): {e}", s.protocol)),
-                                None => {
-                                    let sa =
-                                        resolve_server(&config.server_address, config.server_port)
-                                            .await
-                                            .map_err(|e| format!("ss resolve server: {e}"))?;
-                                    let tcp = TcpStream::connect(sa)
-                                        .await
-                                        .map_err(|e| format!("ss dial server (tcp): {e}"))?;
-                                    tcp.set_nodelay(true).ok();
-                                    Ok(
-                                        Box::new(xray_transport::connection::TcpConnection::new(
-                                            tcp,
-                                        ))
-                                            as Box<dyn Connection>,
-                                    )
-                                },
+                                // bd 81ed NF-3：与 vmess/trojan 同位置一致走 dial_system
+                                // （多地址回退 + Happy Eyeballs + dialer controllers/DNS
+                                // 语义），不再本地 lookup_host().next() 后裸连。
+                                None => xray_transport::system_dialer::dial_system(
+                                    &server_dest,
+                                    &sockopt,
+                                )
+                                .await
+                                .map_err(|e| format!("ss dial server (tcp): {e}")),
                             }
                         })
                         .await
@@ -487,10 +421,10 @@ pub fn make_ss_dial_fn(config: Arc<SsOutboundConfig>) -> DialFn {
                         )
                         .map_err(|e| format!("ss2022 client: {e}"))?;
                         // dial_target_on 已 mark_response_rekey_2022 设响应 rekey 状态机；
-                        // 请求头登记为首写待发状态，pump_ss_stream 首写时与首段
-                        // body 合并落线（Go WriteTCPRequest(payload)）。响应读侧在
-                        // pump 首次 try_open_chunk 时经 drive_2022_rekey 解
-                        // salt+fixed+var（payload=0 时只读 salt+fixed）。
+                        // 请求头登记为首写待发状态，直挂连接首写时与首段 body 合并落线
+                        // （Go WriteTCPRequest(payload)）。响应读侧在首个
+                        // try_open_chunk 时经 drive_2022_rekey 解 salt+fixed+var
+                        // （payload=0 时只读 salt+fixed）。
 
                         client
                             .dial_target_on(conn, &target_str, target_port)
@@ -503,7 +437,11 @@ pub fn make_ss_dial_fn(config: Arc<SsOutboundConfig>) -> DialFn {
                             .await
                             .map_err(|e| format!("ss dial: {e}"))?
                     };
-                    Ok(Box::new(SsConnection::new(stream)) as Box<dyn Connection>)
+                    // 3. 直挂 wire：TCP 出站不再经 duplex + 单任务泵中转
+                    //    （[`crate::conn::SsStreamConn`] 读写两半各自直挂 SS chunk 流）。
+                    // SS-2022 请求头登记为首写待发，直挂连接在首写时与首段 body
+                    // 合并落线（Go WriteTCPRequest(payload)）。
+                    Ok(Box::new(crate::conn::SsStreamConn::new(stream)) as Box<dyn Connection>)
                 },
                 // UDP：dial SS 服务器的 UDP 端口（Go internet dialer 的 network
                 // 跟随 dest）。legacy：每数据报独立 [salt][AEAD(addr+port+payload)]；
@@ -514,19 +452,25 @@ pub fn make_ss_dial_fn(config: Arc<SsOutboundConfig>) -> DialFn {
                         .await
                         .map_err(|e| format!("ss udp dial: {e}"))?;
                     let local = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-                    let sock =
-                        UdpSocket::bind(local).await.map_err(|e| format!("ss udp bind: {e}"))?;
+                    let sock = xray_transport::udp::bind_udp_no_connreset(local)
+                        .await
+                        .map_err(|e| format!("ss udp bind: {e}"))?;
                     sock.connect(server).await.map_err(|e| format!("ss udp connect: {e}"))?;
                     let default_dest = Destination::udp(target_addr, Port::new(target_port));
                     if let Some(p) = &config.ss2022 {
-                        Ok(Box::new(SsConnection::new_udp_2022(sock, p.clone(), default_dest))
-                            as Box<dyn Connection>)
+                        Ok(Box::new(SsConnection::new_udp_2022(
+                            &ctx,
+                            sock,
+                            p.clone(),
+                            default_dest,
+                        )?) as Box<dyn Connection>)
                     } else {
                         Ok(Box::new(SsConnection::new_udp(
+                            &ctx,
                             sock,
                             config.account.clone(),
                             default_dest,
-                        )) as Box<dyn Connection>)
+                        )?) as Box<dyn Connection>)
                     }
                 },
                 Network::Unix => Err("ss outbound does not support unix network".to_string()),
@@ -562,6 +506,7 @@ async fn pump_ss_udp(
     server_io: DuplexStream,
     default_dest: Destination,
 ) {
+    let log = &*SS_LOG;
     let sock = Arc::new(sock);
     let (mut rd, mut wr) = tokio::io::split(server_io);
     // 回包解码 validator：单用户（出站只有一个 account）
@@ -575,14 +520,15 @@ async fn pump_ss_udp(
         let mut buf = vec![0u8; 8 * 1024];
         let mut enc = Vec::with_capacity(2048);
         loop {
-            // 先把 accum 里所有完整帧消费掉
-            let mut progress = true;
-            while progress {
+            // 先把 accum 里能切的帧消费完；流结束帧（End）与 link EOF 同路径收尾
+            loop {
                 match parse_and_send(&up_sock, &account, &mut accum, &default_dest, &mut enc).await
                 {
-                    Ok(made) => progress = made,
+                    Ok(UplinkStep::Frame) => {},
+                    Ok(UplinkStep::NeedMore) => break,
+                    Ok(UplinkStep::Ended) => return,
                     Err(e) => {
-                        tracing::debug!("ss udp up forward error: {e}");
+                        log.debug(format!("ss udp up forward error: {e}"));
                         return;
                     },
                 }
@@ -591,7 +537,7 @@ async fn pump_ss_udp(
                 Ok(0) => return, // link EOF
                 Ok(n) => accum.extend_from_slice(&buf[..n]),
                 Err(e) => {
-                    tracing::debug!("ss udp up read error: {e}");
+                    log.debug(format!("ss udp up read error: {e}"));
                     return;
                 },
             }
@@ -609,7 +555,7 @@ async fn pump_ss_udp(
             let n = match sock.recv(&mut rbuf).await {
                 Ok(n) => n,
                 Err(e) => {
-                    tracing::debug!("ss udp down recv error: {e}");
+                    log.debug(format!("ss udp down recv error: {e}"));
                     break;
                 },
             };
@@ -657,6 +603,7 @@ async fn pump_ss2022_udp(
         packet::ClientUdpSession2022,
     };
 
+    let log = &*SS_LOG;
     let kind = CipherKind2022::from_name(&params.method);
     let session = match kind.map_err(|e| e.to_string()).and_then(|kind| {
         // PSK 链（Go ParsePSKList 顺序：iPSK…:uPSK；chacha 多 PSK 已在 parse 硬错）
@@ -669,7 +616,7 @@ async fn pump_ss2022_udp(
     }) {
         Ok(s) => std::sync::Arc::new(s),
         Err(e) => {
-            tracing::debug!("ss2022 udp session init: {e}");
+            log.debug(format!("ss2022 udp session init: {e}"));
             return;
         },
     };
@@ -686,8 +633,8 @@ async fn pump_ss2022_udp(
         let mut enc = Vec::with_capacity(2048);
         let mut plain = Vec::with_capacity(2048);
         loop {
-            let mut progress = true;
-            while progress {
+            // 先把 accum 里能切的帧消费完；流结束帧（End）与 link EOF 同路径收尾
+            loop {
                 match parse_and_send_2022(
                     &up_sock,
                     &up_session,
@@ -698,9 +645,11 @@ async fn pump_ss2022_udp(
                 )
                 .await
                 {
-                    Ok(made) => progress = made,
+                    Ok(UplinkStep::Frame) => {},
+                    Ok(UplinkStep::NeedMore) => break,
+                    Ok(UplinkStep::Ended) => return,
                     Err(e) => {
-                        tracing::debug!("ss2022 udp up forward error: {e}");
+                        log.debug(format!("ss2022 udp up forward error: {e}"));
                         return;
                     },
                 }
@@ -709,7 +658,7 @@ async fn pump_ss2022_udp(
                 Ok(0) => return, // link EOF
                 Ok(n) => accum.extend_from_slice(&buf[..n]),
                 Err(e) => {
-                    tracing::debug!("ss2022 udp up read error: {e}");
+                    log.debug(format!("ss2022 udp up read error: {e}"));
                     return;
                 },
             }
@@ -727,7 +676,7 @@ async fn pump_ss2022_udp(
             let n = match sock.recv(&mut rbuf).await {
                 Ok(n) => n,
                 Err(e) => {
-                    tracing::debug!("ss2022 udp down recv error: {e}");
+                    log.debug(format!("ss2022 udp down recv error: {e}"));
                     break;
                 },
             };
@@ -755,9 +704,19 @@ async fn pump_ss2022_udp(
     }
 }
 
+/// 上行拆帧结论（parse_and_send_2022 / parse_and_send 的返回值）。
+#[derive(Debug, PartialEq, Eq)]
+enum UplinkStep {
+    /// 消费了一帧，`accum` 里可能还有完整帧
+    Frame,
+    /// `accum` 为空或帧不完整：等更多字节
+    NeedMore,
+    /// 读到流结束帧（XUDP End）：上行 EOF 收尾，不再等承载
+    Ended,
+}
+
 /// 从 accum 前端解析一个 XUDP 帧 → 2022 帧编码（`enc`/`plain` scratch 复用）→ `sock.send`。
 ///
-/// 返回 `true` 表示消费了一帧；accum 为空或帧不完整返回 `false`；
 /// 致命错误返回 `Err`。
 async fn parse_and_send_2022(
     sock: &Arc<UdpSocket>,
@@ -766,36 +725,33 @@ async fn parse_and_send_2022(
     default_dest: &Destination,
     enc: &mut Vec<u8>,
     plain: &mut Vec<u8>,
-) -> io::Result<bool> {
+) -> io::Result<UplinkStep> {
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(UplinkStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        let r = pr.read_packet();
-        (r, cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, target) = pkt.into_parts();
-            let dest = target.unwrap_or_else(|| default_dest.clone());
-            session
-                .encode_into(dest.address(), dest.port().value(), &data, enc, plain)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            sock.send(&enc[..]).await?;
-            Ok(true)
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
+        // 半帧：等更多字节
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        Ok(None) => Ok(false), // 帧不完整，等更多数据
-        Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-    }
+    };
+    let consumed = pkt.consumed;
+    // 载荷借用 accum：最后一次使用之后再清理已消费字节
+    let dest = pkt.target.clone().unwrap_or_else(|| default_dest.clone());
+    session
+        .encode_into(dest.address(), dest.port().value(), pkt.data, enc, plain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    accum.drain(..consumed);
+    sock.send(&enc[..]).await?;
+    Ok(UplinkStep::Frame)
 }
 
 /// 从 accum 前端解析一个 XUDP 帧 → `encode_udp_packet_into`（`enc` scratch 复用）→ `sock.send`。
 ///
-/// 返回 `true` 表示消费了一帧；accum 为空或帧不完整返回 `false`；
 /// 致命错误返回 `Err`。
 async fn parse_and_send(
     sock: &Arc<UdpSocket>,
@@ -803,30 +759,28 @@ async fn parse_and_send(
     accum: &mut Vec<u8>,
     default_dest: &Destination,
     enc: &mut Vec<u8>,
-) -> io::Result<bool> {
+) -> io::Result<UplinkStep> {
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(UplinkStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        let r = pr.read_packet();
-        (r, cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, target) = pkt.into_parts();
-            let dest = target.unwrap_or_else(|| default_dest.clone());
-            encode_udp_packet_into(account, dest.address(), dest.port().value(), &data, enc)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            sock.send(&enc[..]).await?;
-            Ok(true)
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
+        // 半帧：等更多字节
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        Ok(None) => Ok(false), // 帧不完整，等更多数据
-        Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-    }
+    };
+    let consumed = pkt.consumed;
+    // 载荷借用 accum：最后一次使用之后再清理已消费字节
+    let dest = pkt.target.clone().unwrap_or_else(|| default_dest.clone());
+    encode_udp_packet_into(account, dest.address(), dest.port().value(), pkt.data, enc)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    accum.drain(..consumed);
+    sock.send(&enc[..]).await?;
+    Ok(UplinkStep::Frame)
 }
 
 #[cfg(test)]
@@ -851,30 +805,256 @@ mod tests {
         assert_eq!(cfg.server_port, 8388);
     }
 
+    /// GH #721：上行拆帧对 End / 半帧 / 跨批半帧 的结论。
+    #[tokio::test]
+    async fn uplink_pump_ends_at_end_frame_and_waits_for_split_frames() {
+        let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(peer.local_addr().unwrap()).await.unwrap();
+        let account = make_account();
+        let dest = Destination::new(
+            Address::IPv4(std::net::Ipv4Addr::new(8, 8, 4, 4)),
+            xray_common::net::port::Port::new(53),
+            xray_common::net::network::Network::UDP,
+        );
+        let mut enc = Vec::new();
+
+        // 一帧分两次到达：第一次只报「等更多字节」且保留半帧，补齐后才发出
+        let mut frame = Vec::new();
+        PacketWriter::new(&mut frame, dest.clone(), [0x42; 8]).write_packet(b"split").unwrap();
+        let (head, tail) = frame.split_at(frame.len() - 2);
+        let mut accum = head.to_vec();
+        let step = parse_and_send(&sock, &account, &mut accum, &dest, &mut enc).await.unwrap();
+        assert_eq!(step, UplinkStep::NeedMore);
+        assert_eq!(accum.len(), head.len(), "半帧必须保留");
+        accum.extend_from_slice(tail);
+        let step = parse_and_send(&sock, &account, &mut accum, &dest, &mut enc).await.unwrap();
+        assert_eq!(step, UplinkStep::Frame);
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), peer.recv(&mut buf))
+            .await
+            .expect("补齐后应发出一个 SS UDP 数据报")
+            .unwrap();
+        assert!(n > b"split".len(), "数据报含头部与载荷");
+
+        // End 帧：上行 EOF 收尾，不再等承载
+        accum.extend_from_slice(&[0x00, 0x04, 0x00, 0x00, 0x03, 0x00]);
+        let step = parse_and_send(&sock, &account, &mut accum, &dest, &mut enc).await.unwrap();
+        assert_eq!(step, UplinkStep::Ended);
+    }
+
     /// bd cjwc G6（Go client.go:64 / ss2022 outbound.go:90 共用环）：dial 拒绝退避
-    /// 5 次。None 分支走裸 TcpStream::connect（无内部定时器）→ start_paused 虚拟
-    /// 时钟精确断言 sleep 阶梯（末次失败不再延迟：0+100+200+300=600ms）+ 最终错误。
-    #[tokio::test(start_paused = true)]
+    /// 5 次。None 分支自 bd 81ed NF-3 起走 dial_system，其环路带内部定时器
+    /// （16s connect timeout）污染虚拟时钟 → 真实时钟断言 sleep 阶梯下界
+    /// （末次失败不再延迟：0+100+200+300=600ms；单次尝试零 sleep 立即失败，
+    /// ≥600ms 只可能来自跑满 5 次环）+ 最终错误。
+    #[tokio::test]
     async fn dial_to_closed_server_backs_off_five_times() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // 立即关闭 → connect 全拒
+        let dest = Destination::tcp(Address::new_domain("example.com"), Port::new(80));
+        // 死端口探针（bd m5o6o）：端口被并发用例抢到监听则 dial 意外 Ok 或跳过退避阶梯；
+        // 换新死端口重试，错误与阶梯断言不变。
+        let mut last = String::new();
+        for _ in 0..5 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener); // 立即关闭 → connect 全拒
+
+            let cfg = Arc::new(SsOutboundConfig::new(
+                make_account(),
+                Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            ));
+            let dial_fn = make_ss_dial_fn(cfg);
+
+            let start = xray_frame::compat::clock().now_instant();
+            let r = dial_fn(&dest).await;
+            let elapsed = start.elapsed();
+            if r.is_err()
+                && elapsed >= std::time::Duration::from_millis(600)
+                // 上界对齐既有 vmess/freedom 重试测试的 30s 宽限（dial_system 单次可耗 ~2s）。
+                && elapsed < std::time::Duration::from_secs(30)
+            {
+                return;
+            }
+            last = format!("is_ok={} elapsed={elapsed:?}", r.is_ok());
+        }
+        panic!("连续 5 次探针未得到「失败 + 600ms 退避阶梯」（端口被抢占或回归）：{last}");
+    }
+
+    /// bd 81ed NF-3 契约：TCP 拨号经 `dial_system`，不再是本地
+    /// `lookup_host().next()` + 裸 `TcpStream::connect`。
+    ///
+    /// 断言面：注入探针 `SystemDialer` 截获 `dial_system` 下发的目标。服务器
+    /// 地址用域名 `localhost`——若 ss 仍本地解析后裸连，探针一条记录都不会有；
+    /// 探针收到 `Address::Domain("localhost")` 即证明解析/多地址回退语义已下沉到
+    /// dial_system（vmess/trojan 同位置形态），随后的 SS 握手 + 加解密 echo 往返
+    /// 证明这条拨号出来的连接真实可用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_routes_through_dial_system() {
+        use std::{future::Future, net::SocketAddr, pin::Pin};
+
+        use tokio::net::TcpListener;
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DefaultSystemDialer, SystemDialer, use_alternative_system_dialer},
+        };
+
+        use crate::inbound::SsInbound;
+
+        /// 探针拨号器：记录目标后委托默认实现（真实建链不变）。
+        struct ProbeDialer {
+            seen: Arc<std::sync::Mutex<Vec<Destination>>>,
+            inner: DefaultSystemDialer,
+        }
+
+        impl SystemDialer for ProbeDialer {
+            fn dial<'a>(
+                &'a self,
+                src: Option<SocketAddr>,
+                destination: &'a Destination,
+                sockopt: &'a SocketOptions,
+            ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Connection>>> + Send + 'a>>
+            {
+                self.seen.lock().unwrap().push(destination.clone());
+                self.inner.dial(src, destination, sockopt)
+            }
+        }
+
+        // 1. SS 服务器端：握手 → 读一段 body → 原样回声
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind inbound");
+        let inbound_addr = listener.local_addr().unwrap();
+        let ib = Arc::new(SsInbound::new(make_account(), "u@dial.local"));
+        let server = xray_common::testing::spawn("dial-accept", async move {
+            let (conn, _) = listener.accept().await.expect("inbound accept");
+            let (_header, mut ss) = ib.handle_conn(conn).await.expect("handshake");
+            let body = ss.read_chunk().await.expect("read body").expect("non-empty");
+            ss.write_chunk(&body).await.expect("echo back");
+            ss.flush().await.expect("flush echo");
+        });
+
+        // 2. 客户端：服务器地址是域名 → 解析只可能发生在 dial_system 内
+        let seen: Arc<std::sync::Mutex<Vec<Destination>>> = Arc::default();
+        use_alternative_system_dialer(Some(Box::new(ProbeDialer {
+            seen: Arc::clone(&seen),
+            inner: DefaultSystemDialer::new(),
+        })));
+        let dial_result = async {
+            let cfg = Arc::new(SsOutboundConfig::new(
+                make_account(),
+                Address::new_domain("localhost"),
+                inbound_addr.port(),
+            ));
+            let dial_fn = make_ss_dial_fn(cfg);
+            let dest = Destination::tcp(Address::new_domain("example.com"), Port::new(80));
+            let mut conn = dial_fn(&dest).await?;
+
+            let payload = b"hello dial_system!";
+            conn.write_all(payload).await.map_err(|e| e.to_string())?;
+            conn.flush().await.map_err(|e| e.to_string())?;
+            let mut got = vec![0u8; payload.len()];
+            conn.read_exact(&mut got).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(got == payload)
+        }
+        .await;
+        use_alternative_system_dialer(None); // 复原全局拨号器
+
+        assert!(dial_result.expect("ss dial + echo roundtrip"), "echo payload mismatch");
+        server.await.expect("server task join");
+
+        // 3. 契约断言：dial_system 收到未解析的服务器域名 + 端口
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|d| d.address() == &Address::new_domain("localhost")
+                && d.port().value() == inbound_addr.port()),
+            "ss TCP dial must route through dial_system with the unresolved server domain, \
+             seen: {seen:?}"
+        );
+    }
+
+    /// half-close 专项（client→server）：客户端只关写方向后，服务端仍能读完客户端
+    /// 已发出的全部字节（EOF 只结束读，不丢已到数据）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ss_pump_half_close_client_to_server_delivers_all_bytes() {
+        use tokio::net::TcpListener;
+
+        use crate::inbound::SsInbound;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let inbound_addr = listener.local_addr().unwrap();
+        let ib = Arc::new(SsInbound::new(make_account(), "u@halfclose.c2s"));
+        let server = xray_common::testing::spawn("ss-halfclose-c2s", async move {
+            let (conn, _) = listener.accept().await.expect("accept");
+            let (_header, mut ss) = ib.handle_conn(conn).await.expect("handshake");
+            let mut got = Vec::new();
+            while let Some(chunk) = ss.read_chunk().await.expect("server read") {
+                got.extend_from_slice(&chunk);
+            }
+            got
+        });
 
         let cfg = Arc::new(SsOutboundConfig::new(
             make_account(),
-            Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
-            port,
+            Address::new_domain("127.0.0.1"),
+            inbound_addr.port(),
         ));
         let dial_fn = make_ss_dial_fn(cfg);
         let dest = Destination::tcp(Address::new_domain("example.com"), Port::new(80));
+        let mut conn = dial_fn(&dest).await.expect("dial");
 
-        let start = tokio::time::Instant::now();
-        let r = dial_fn(&dest).await;
-        let elapsed = start.elapsed();
+        let payload: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        conn.write_all(&payload).await.expect("write 64KiB");
+        conn.flush().await.expect("flush");
+        // 半关闭：只关写方向，读方向仍可用
+        conn.shutdown().await.expect("half close");
 
-        assert!(r.is_err(), "dial to closed listener must fail");
-        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        assert!((600..=800).contains(&ms), "5 attempts = 600ms virtual, got {ms}ms");
+        let got = server.await.expect("server join");
+        assert_eq!(got.len(), payload.len(), "half-close 后服务端必须收到全部 64KiB");
+        assert!(got == payload, "字节内容必须一致");
+    }
+
+    /// half-close 专项（server→client）：服务端写完即关写方向，客户端仍要读完
+    /// 全部 64 KiB（不是提前 EOF）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ss_pump_half_close_server_to_client_delivers_all_bytes() {
+        use tokio::net::TcpListener;
+
+        use crate::inbound::SsInbound;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let inbound_addr = listener.local_addr().unwrap();
+        let ib = Arc::new(SsInbound::new(make_account(), "u@halfclose.s2c"));
+        let payload: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let server_payload = payload.clone();
+        let server = xray_common::testing::spawn("ss-halfclose-s2c", async move {
+            let (conn, _) = listener.accept().await.expect("accept");
+            let (_header, mut ss) = ib.handle_conn(conn).await.expect("handshake");
+            ss.write_chunk(&server_payload).await.expect("write 64KiB");
+            ss.flush().await.expect("flush");
+            ss.shutdown().await.expect("half close write side");
+        });
+
+        let cfg = Arc::new(SsOutboundConfig::new(
+            make_account(),
+            Address::new_domain("127.0.0.1"),
+            inbound_addr.port(),
+        ));
+        let dial_fn = make_ss_dial_fn(cfg);
+        let dest = Destination::tcp(Address::new_domain("example.com"), Port::new(80));
+        let mut conn = dial_fn(&dest).await.expect("dial");
+
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = conn.read(&mut buf).await.expect("client read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        server.await.expect("server join");
+
+        assert_eq!(got.len(), payload.len(), "半关闭只结束流，不得截断已发数据");
+        assert!(got == payload, "字节内容必须一致");
     }
 
     #[test]
@@ -954,40 +1134,46 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// GH #11：UoT 未实现 → `uot`（非 false）/`uotVersion` 任一出现即配置拒绝，
+    /// 不再保留「已解析但运行期忽略」的假生效状态；缺省/false 保持原生 UDP 路径。
     #[test]
-    fn parse_ss_config_maps_uot_to_udp_over_tcp() {
-        // 2022 路径：uot/uotVersion → UdpOverTcpConfig（Go shadowsocks.go:243-244）。
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
-            "method":"2022-blake3-aes-256-gcm",
-            "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ==",
-            "uot":true,"uotVersion":1}]}"#;
-        let cfg = parse_ss_config(data).unwrap();
-        assert!(cfg.udp_over_tcp.enabled);
-        assert_eq!(cfg.udp_over_tcp.version, 1);
-
-        // 缺省 uot → false/0。
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
-            "method":"2022-blake3-aes-256-gcm",
-            "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="}]}"#;
-        let cfg = parse_ss_config(data).unwrap();
-        assert!(!cfg.udp_over_tcp.enabled);
-        assert_eq!(cfg.udp_over_tcp.version, 0);
-
-        // 旧 AEAD 路径：Go 旧 ClientConfig 无 UoT 字段 → 保持默认。
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
-            "method":"aes-256-gcm","password":"secret","uot":true,"uotVersion":1}]}"#;
-        let cfg = parse_ss_config(data).unwrap();
-        assert!(!cfg.udp_over_tcp.enabled);
-        assert_eq!(cfg.udp_over_tcp.version, 0);
+    fn parse_ss_config_rejects_uot() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{"servers":[{{"address":"ss.example.com","port":8388,
+                "method":"2022-blake3-aes-256-gcm",
+                "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="{extra}}}]}}"#
+            )
+        };
+        for extra in [
+            r#","uot":true"#,
+            r#","uot":true,"uotVersion":1"#,
+            r#","uot":true,"uotVersion":99"#,
+            r#","uot":"true""#,
+            r#","uot":false,"uotVersion":1"#,
+            r#","uotVersion":1"#,
+        ] {
+            let err = parse_ss_config(base(extra).as_bytes()).unwrap_err();
+            assert!(
+                err.contains("uot (UDP-over-TCP) is not implemented"),
+                "extra={extra}, got {err}"
+            );
+        }
+        // 缺省 / 显式 false：原生 UDP 路径不变。
+        for extra in ["", r#","uot":false"#] {
+            let cfg =
+                parse_ss_config(base(extra).as_bytes()).expect("native UDP config must parse");
+            assert!(cfg.ss2022.is_some());
+        }
     }
 
-    /// `SsConnection`（duplex pump）端到端：客户端 AsyncRead/AsyncWrite → 加密 chunk →
+    /// `SsStreamConn`（直挂 wire）端到端：客户端 AsyncRead/AsyncWrite → 加密 chunk →
     /// SS inbound 解密 → echo → 加密回响 → 客户端读回。
     ///
-    /// 直接证明 SsConnection 的 pump 走 SS 加密层：若退化为明文透传（旧行为），
-    /// inbound 的 `read_chunk` 会 AEAD open 失败而 panic。
+    /// 直接证明直挂连接走 SS 加密层：若退化为明文透传，inbound 的 `read_chunk`
+    /// 会 AEAD open 失败而 panic。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ss_connection_pump_roundtrips_through_inbound_echo() {
+    async fn ss_stream_conn_roundtrips_through_inbound_echo() {
         use std::net::{IpAddr, SocketAddr};
 
         use tokio::{
@@ -1001,11 +1187,14 @@ mod tests {
         // 1. echo server
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
         let echo_addr = echo_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (sock, _) = echo_listener.accept().await.expect("echo accept");
-            let (mut rd, mut wr) = tokio::io::split(sock);
-            let _ = tokio::io::copy(&mut rd, &mut wr).await;
-        });
+        xray_common::testing::spawn(
+            "ss-stream-conn-roundtrips-through-inbound-echo-accept",
+            async move {
+                let (sock, _) = echo_listener.accept().await.expect("echo accept");
+                let (mut rd, mut wr) = tokio::io::split(sock);
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
+            },
+        );
 
         // 2. SS inbound：handle_conn 握手 → read_chunk body → echo → write_chunk 回响
         let inbound_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind inbound");
@@ -1018,23 +1207,24 @@ mod tests {
         };
         let echo_socket = SocketAddr::new(IpAddr::V4(echo_v4), echo_addr.port());
 
-        let server_handle = tokio::spawn({
-            let ib = std::sync::Arc::clone(&ib);
-            async move {
-                let (conn, _) = inbound_listener.accept().await.expect("inbound accept");
-                let (_header, mut ss_stream) = ib.handle_conn(conn).await.expect("handshake");
-                let body = ss_stream.read_chunk().await.expect("read body").expect("non-empty");
-                let mut ec = TcpStream::connect(echo_socket).await.expect("connect echo");
-                ec.write_all(&body).await.expect("fwd echo");
-                ec.flush().await.expect("flush echo");
-                let mut echoed = vec![0u8; body.len()];
-                ec.read_exact(&mut echoed).await.expect("read echo back");
-                ss_stream.write_chunk(&echoed).await.expect("write resp chunk");
-                ss_stream.flush().await.expect("flush resp");
-            }
-        });
+        let server_handle =
+            xray_common::testing::spawn("ss-stream-conn-roundtrips-through-inbound-echo-accept", {
+                let ib = std::sync::Arc::clone(&ib);
+                async move {
+                    let (conn, _) = inbound_listener.accept().await.expect("inbound accept");
+                    let (_header, mut ss_stream) = ib.handle_conn(conn).await.expect("handshake");
+                    let body = ss_stream.read_chunk().await.expect("read body").expect("non-empty");
+                    let mut ec = TcpStream::connect(echo_socket).await.expect("connect echo");
+                    ec.write_all(&body).await.expect("fwd echo");
+                    ec.flush().await.expect("flush echo");
+                    let mut echoed = vec![0u8; body.len()];
+                    ec.read_exact(&mut echoed).await.expect("read echo back");
+                    ss_stream.write_chunk(&echoed).await.expect("write resp chunk");
+                    ss_stream.flush().await.expect("flush resp");
+                }
+            });
 
-        // 3. client：dial_target（写 IV + 首帧）→ SsConnection::new → AsyncRead/Write
+        // 3. client：dial_target（写 IV + 首帧）→ SsStreamConn 直挂 → AsyncRead/Write
         let client = Client::new(account, inbound_addr.ip().to_string(), inbound_addr.port());
         let tcp = TcpStream::connect((inbound_addr.ip(), inbound_addr.port()))
             .await
@@ -1048,17 +1238,82 @@ mod tests {
             )
             .await
             .expect("dial_target_for_proxy_on");
-        let mut conn = SsConnection::new(stream);
+        let mut conn = crate::conn::SsStreamConn::new(stream);
 
-        let payload = b"hello ss duplex pump!";
+        let payload = b"hello ss direct wire!";
         conn.write_all(payload).await.expect("ss write");
         conn.flush().await.expect("ss flush");
 
         let mut got = vec![0u8; payload.len()];
         conn.read_exact(&mut got).await.expect("ss read");
 
-        assert_eq!(&got[..], payload, "echo through SsConnection pump");
+        assert_eq!(&got[..], payload, "echo through SsStreamConn");
         server_handle.await.expect("server task join");
+    }
+
+    /// SS-2022 走直挂连接：首写合并（salt+EIH+fixed+var 单块）+ 暂存余量续封
+    /// 两条路径同测——70 KB 单次写先撞 65520 满块（首写并 header），余量再封第二块。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ss_stream_conn_ss2022_first_write_and_leftover() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+
+        use crate::ss2022::{Ss2022Inbound, client::Client2022};
+
+        const METHOD: &str = "2022-blake3-aes-128-gcm";
+        let psk_b64 = {
+            use base64::Engine as _;
+            let psk: Vec<u8> = (0..16).map(|_| rand::random::<u8>()).collect();
+            base64::engine::general_purpose::STANDARD.encode(psk)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind inbound");
+        let inbound_addr = listener.local_addr().unwrap();
+        let ib = Ss2022Inbound::new(METHOD, &psk_b64, "u@ss2022.local").expect("inbound");
+
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let expect = payload.clone();
+        let server = xray_common::testing::spawn("ss2022-direct-conn-echo", async move {
+            let (conn, _) = listener.accept().await.expect("inbound accept");
+            let result = ib.handle_conn(conn).await.expect("handshake");
+            let mut s = result.stream;
+            let mut body = Vec::new();
+            while body.len() < expect.len() {
+                let part = s.read_chunk().await.expect("read chunk").expect("non-empty");
+                body.extend_from_slice(&part);
+            }
+            assert_eq!(body, expect, "服务端解出的 2022 请求体逐字节一致");
+            s.write_chunk(&body).await.expect("write resp");
+            s.flush().await.expect("flush resp");
+        });
+
+        let client = Client2022::new(
+            METHOD,
+            &[psk_b64],
+            &inbound_addr.ip().to_string(),
+            inbound_addr.port(),
+        )
+        .expect("client2022");
+        let tcp = TcpStream::connect(inbound_addr).await.expect("connect inbound");
+        let stream = client
+            .dial_target_on(
+                Box::new(xray_transport::connection::TcpConnection::new(tcp))
+                    as Box<dyn Connection>,
+                "1.2.3.4",
+                80,
+            )
+            .await
+            .expect("dial_target_on");
+        let mut conn = crate::conn::SsStreamConn::new(stream);
+
+        conn.write_all(&payload).await.expect("write 70KB");
+        conn.flush().await.expect("flush");
+        let mut got = vec![0u8; payload.len()];
+        conn.read_exact(&mut got).await.expect("read echo");
+        assert_eq!(got, payload, "SS-2022 直挂连接回环逐字节一致");
+        server.await.expect("server task join");
     }
 
     /// UDP 分支 e2e：`make_ss_dial_fn`(UDP dest) → dial SS 服务器 UDP 端口 →
@@ -1081,7 +1336,7 @@ mod tests {
         let srv_account = make_account();
         let validator = Validator::new();
         validator.add(MemoryUser::new("srv", srv_account.clone())).expect("add user");
-        tokio::spawn(async move {
+        xray_common::testing::spawn("ss-udp-dial-fn-roundtrips-through-udp-echo-udp", async move {
             let mut b = [0u8; 65_535];
             while let Ok((n, from)) = server.recv_from(&mut b).await {
                 let Ok((header, payload)) = decode_udp_packet(&validator, &b[..n]) else {
@@ -1164,5 +1419,30 @@ mod tests {
     fn parse_ss_config_empty_settings_still_errors() {
         let data = b"{}";
         assert!(parse_ss_config(data).is_err());
+    }
+
+    /// GH #507：`servers` 数组多条目/空数组一律配置即拒（Go infra/conf/
+    /// shadowsocks.go:214 `len != 1` 同文案），不再静默取第一条。
+    #[test]
+    fn parse_ss_config_multi_servers_rejected() {
+        let one = r#"{"address":"a.com","port":8388,"method":"aes-256-gcm","password":"pw"}"#;
+        let psk22 = "aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ==";
+        let one22 = format!(
+            r#"{{"address":"a.com","port":8388,"method":"2022-blake3-aes-256-gcm","password":"{psk22}"}}"#
+        );
+        for arr in [
+            // legacy 两条目
+            format!(r#"{{"servers":[{one},{one}]}}"#),
+            // ss2022 两条目
+            format!(r#"{{"servers":[{one22},{one22}]}}"#),
+            // 空数组（Go len != 1 同一条文案）
+            r#"{"servers":[]}"#.to_string(),
+        ] {
+            let err = parse_ss_config(arr.as_bytes()).unwrap_err();
+            assert!(
+                err.contains("should have one and only one member"),
+                "multi/empty servers must be rejected, got {err}"
+            );
+        }
     }
 }

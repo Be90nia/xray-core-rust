@@ -46,7 +46,7 @@ pub async fn tcp_race_dial(
     cfg: &HappyEyeballsConfig,
 ) -> io::Result<Box<dyn Connection>> {
     let sorted = sort_ips(ips, cfg.prioritize_ipv6, cfg.interleave);
-    tracing::debug!(domain_ips = ?sorted, "happy eyeballs racing dial");
+    crate::LOG.debug(format!("domain_ips={sorted:?} happy eyeballs racing dial"));
     let addrs: Vec<SocketAddr> =
         sorted.iter().map(|ip| SocketAddr::new(*ip, port.value())).collect();
     let sockopt = sockopt.clone();
@@ -73,6 +73,10 @@ pub async fn tcp_race_dial(
 ///   task abort 直接关闭
 ///
 /// `make_attempt(idx)` 返回第 `idx` 个地址的拨号 future（被 spawn，需 `'static`）。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Sleep::reset 只收 tokio::time::Instant（deadline::Budget 刻意不外露绝对时刻）；tokio 虚拟钟面无法用 xray_frame::compat::clock（std Instant 面）取时，本 crate 亦无 ctx.clock() 注入面 → 待 Budget 补 timer-arm 面后迁"
+)]
 async fn race_dial<T, F, Fut>(
     addrs: &[SocketAddr],
     try_delay: Duration,
@@ -97,6 +101,9 @@ where
     let mut winner: Option<T> = None;
     let mut last_err: Option<io::Error> = None;
     // Go timer.NewTimer(0)：第 0 个地址立即启动。
+    // 面 3 步 3 例外（本文件 2 处 reset 取时）：`Sleep::reset` 只收
+    // `tokio::time::Instant`，而 `xray_frame::deadline::Budget` 刻意不外露绝对
+    // 时刻（双源统一入口的构造约束）→ 本站留原形态，待 Budget 补 timer-arm 面再收。
     let mut timer: Pin<Box<Sleep>> = Box::pin(tokio::time::sleep(Duration::ZERO));
 
     loop {
@@ -107,7 +114,7 @@ where
                     Some(Ok((idx, Ok(v)))) => {
                         active -= 1;
                         if winner.is_none() {
-                            tracing::debug!(index = idx, addr = %addrs[idx], "happy eyeballs: connection established");
+                            crate::LOG.debug(format!("index={idx} addr={} happy eyeballs: connection established", addrs[idx]));
                             winner = Some(v);
                             // 对齐 Go cancel()：立即中止其余在飞尝试。
                             inflight.abort_all();
@@ -116,7 +123,7 @@ where
                     }
                     Some(Ok((idx, Err(e)))) => {
                         active -= 1;
-                        tracing::debug!(index = idx, addr = %addrs[idx], error = %e, "happy eyeballs: attempt failed");
+                        crate::LOG.debug(format!("index={idx} addr={} error={e} happy eyeballs: attempt failed", addrs[idx]));
                         last_err = Some(e);
                         if winner.is_none() && next < addrs.len() {
                             // 失败立即补充下一个（Go timer.Reset(0)）。
@@ -222,8 +229,6 @@ pub(crate) fn sort_ips(ips: &[IpAddr], prioritize_ipv6: bool, interleave: u32) -
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant as StdInstant;
-
     use super::*;
 
     fn v4(n: u8) -> IpAddr {
@@ -275,7 +280,7 @@ mod tests {
     #[tokio::test]
     async fn race_slow_v6_fast_v4_picks_v4() {
         let addrs = [addr(v6(1), 80), addr(v4(1), 80)];
-        let start = StdInstant::now();
+        let start = xray_frame::compat::clock().now_instant();
         let winner: io::Result<String> =
             race_dial(&addrs, Duration::from_millis(50), 2, |idx: usize| async move {
                 if idx == 0 {
@@ -325,7 +330,7 @@ mod tests {
     #[tokio::test]
     async fn race_backfills_immediately_after_failure() {
         let addrs = [addr(v6(1), 80), addr(v4(1), 80)];
-        let start = StdInstant::now();
+        let start = xray_frame::compat::clock().now_instant();
         let winner: io::Result<String> = race_dial(
             &addrs,
             Duration::from_millis(60_000), // 不补充的话第二个永远不会启动
@@ -367,6 +372,7 @@ mod tests {
             }
             return;
         }
+        #[allow(clippy::disallowed_methods, reason = "测试：happy-eyeballs echo 任务")]
         let echo = tokio::spawn(async move {
             let (mut c, _) = v4l.accept().await.unwrap();
             let mut b = [0u8; 3];

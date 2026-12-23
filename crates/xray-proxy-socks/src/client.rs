@@ -13,7 +13,7 @@
 //!
 //! [`Connection`]: xray_transport::connection::Connection
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,9 +23,8 @@ use tokio::{
 use crate::{
     error::{Result, SocksError},
     protocol::{
-        ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NO_MATCHING_METHOD, AUTH_NOT_REQUIRED,
-        AUTH_PASSWORD, CMD_TCP_CONNECT, SOCKS5_VERSION, STATUS_SUCCESS, SocksAddr,
-        write_address_port,
+        ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NOT_REQUIRED, AUTH_PASSWORD, CMD_TCP_CONNECT,
+        SOCKS5_VERSION, STATUS_SUCCESS, SocksAddr, host_from_ipv6_bytes, write_address_port,
     },
 };
 
@@ -131,7 +130,7 @@ impl SocksClient {
 
         // 3. CONNECT 请求
         let mut req = vec![SOCKS5_VERSION, CMD_TCP_CONNECT, 0x00];
-        let _ = write_address_port(&mut req, target);
+        write_address_port(&mut req, target)?;
         stream.write_all(&req).await?;
 
         // 4. 读响应头 [VER, REP, RSV, ATYP]
@@ -177,27 +176,25 @@ pub(crate) async fn negotiate(stream: &mut TcpStream, config: &ClientConfig) -> 
         )));
     }
 
-    match resp[1] {
-        AUTH_NOT_REQUIRED => {},
-        AUTH_PASSWORD => {
-            let (u, p) = match (&config.username, &config.password) {
-                (Some(u), Some(p)) => (u.as_str(), p.as_str()),
-                _ => {
-                    return Err(SocksError::AuthFailed(
-                        "server picked password auth but client provided no credentials".into(),
-                    ));
-                },
-            };
-            auth_password(stream, u, p).await?;
-        },
-        AUTH_NO_MATCHING_METHOD => {
-            return Err(SocksError::AuthFailed("server returned no matching method".into()));
-        },
-        other => {
-            return Err(SocksError::HandshakeFailed(format!(
-                "server picked unknown method: {other:#x}"
-            )));
-        },
+    // Go `ClientHandshake`（protocol.go:443-455）：server 选中的 method 必须等于
+    // 客户端**唯一**提供的那个（`b.Byte(1) != authByte` 即拒）。只按「是否认得」
+    // 分支会让带凭据客户端被降级到 0x00 no-auth（GH #519）。
+    if resp[1] != auth_method {
+        return Err(SocksError::HandshakeFailed(format!(
+            "server selected method {:#x}, expected {auth_method:#x}",
+            resp[1]
+        )));
+    }
+    if auth_method == AUTH_PASSWORD {
+        let (u, p) = match (&config.username, &config.password) {
+            (Some(u), Some(p)) => (u.as_str(), p.as_str()),
+            _ => {
+                return Err(SocksError::AuthFailed(
+                    "client configured with username but missing password".into(),
+                ));
+            },
+        };
+        auth_password(stream, u, p).await?;
     }
     Ok(())
 }
@@ -253,7 +250,9 @@ pub(crate) async fn read_reply_addr(stream: &mut TcpStream, atyp: u8) -> Result<
             stream.read_exact(&mut octets).await?;
             let mut port = [0u8; 2];
             stream.read_exact(&mut port).await?;
-            Ok(SocksAddr::ipv6(Ipv6Addr::from(octets), u16::from_be_bytes(port)))
+            // Go `ClientHandshake` 的 BND.ADDR 走 `ReadAddressPort` → `net.IPAddress`：
+            // 映射形式归一化为 IPv4（GH #71），与入站解析同口径。
+            Ok(SocksAddr { host: host_from_ipv6_bytes(octets), port: u16::from_be_bytes(port) })
         },
         ATYP_DOMAIN => {
             let mut len_buf = [0u8; 1];
@@ -287,21 +286,30 @@ mod tests {
     /// （末次失败不再延迟：0+100+200+300=600ms）+ 最终错误（握手从不启动，
     /// 无握手字节重复）。
     #[tokio::test(start_paused = true)]
+    // nn8os 2b 残余豁免：tokio 虚拟钟（start_paused）的 Instant 是测试基建
+    // 配套，非插件能力面（Clock 注入断言归 xray-frame l4 夹具）。
+    #[allow(clippy::disallowed_methods, reason = "start_paused 虚拟钟测试配套，非生产时钟取用")]
     async fn dial_connect_refused_backs_off_five_times() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener); // 立即关闭 → connect 全拒
-
-        let client = SocksClient::new(ClientConfig::new_noauth(addr.to_string()));
         let target = SocksAddr::ipv4(std::net::Ipv4Addr::LOCALHOST, 80);
+        // 死端口探针（bd m5o6o）：探针端口可能被并发用例抢到监听 ⇒ handshake 启动/
+        // 超时，阶梯计时失真。换新死端口重试，错误与虚拟钟阶梯断言不变。
+        let mut last = String::new();
+        for _ in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener); // 立即关闭 → connect 全拒
 
-        let start = tokio::time::Instant::now();
-        let r = client.dial(&target).await;
-        let elapsed = start.elapsed();
-
-        assert!(r.is_err(), "dial to closed listener must fail: {r:?}");
-        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        assert!((600..=800).contains(&ms), "5 attempts = 600ms virtual, got {ms}ms");
+            let client = SocksClient::new(ClientConfig::new_noauth(addr.to_string()));
+            let start = tokio::time::Instant::now();
+            let r = client.dial(&target).await;
+            let elapsed = start.elapsed();
+            let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            if r.is_err() && (600..=800).contains(&ms) {
+                return;
+            }
+            last = format!("is_ok={} ms={ms} err={:?}", r.is_ok(), r.as_ref().err());
+        }
+        panic!("连续 5 次探针未得到 600..=800ms 退避阶梯（死端口被抢占或退避回归）：{last}");
     }
 
     /// 启动一个 mock SOCKS5 server：完成 handshake，然后把 client 的流量 echo 给 target。
@@ -310,10 +318,10 @@ mod tests {
         listener: TcpListener,
         server_config: ServerConfig,
     ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
+        xray_common::testing::spawn("start-echo-socks-server-accept", async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let cfg = server_config.clone();
-                tokio::spawn(async move {
+                xray_common::testing::spawn("start-echo-socks-server-echo", async move {
                     // 1. handshake 解析 client 想连哪
                     let target = match socks5_server_handshake(&mut sock, &cfg).await {
                         Ok(t) => t,
@@ -357,6 +365,22 @@ mod tests {
             .expect("timeout")
             .unwrap();
         assert_eq!(&buf[..n], b"hello socks");
+
+        server.abort();
+    }
+
+    /// GH #513：CONNECT 目标域名 > 255 字节 → 编码期即拒，不向代理发错位帧
+    /// （旧实现钳位长度字段却追加整个域名 ⇒ 接收端把域名尾部当端口）。
+    #[tokio::test]
+    async fn dial_rejects_domain_longer_than_255() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = start_echo_socks_server(listener, ServerConfig::default());
+
+        let client = SocksClient::new(ClientConfig::new_noauth(server_addr.to_string()));
+        let target = SocksAddr::domain("a".repeat(256), 443);
+        let err = client.dial(&target).await.unwrap_err();
+        assert!(matches!(err, SocksError::InvalidFrame(_)), "got: {err:?}");
 
         server.abort();
     }
@@ -430,12 +454,15 @@ mod tests {
         // 必须 [05 01 02]；此前发 [05 02 00 02]（nmethods=2）是 DPI 可辨指纹。
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
-        let acceptor = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut first = [0u8; 3];
-            sock.read_exact(&mut first).await.unwrap();
-            first
-        });
+        let acceptor = xray_common::testing::spawn(
+            "dial-with-credentials-sends-single-method-0x02-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut first = [0u8; 3];
+                sock.read_exact(&mut first).await.unwrap();
+                first
+            },
+        );
         let client = SocksClient::new(ClientConfig::new_with_auth(
             server_addr.to_string(),
             "user1",
@@ -448,6 +475,46 @@ mod tests {
         assert_eq!(first, [SOCKS5_VERSION, 0x01, AUTH_PASSWORD]);
     }
 
+    /// GH #519：server 选中的 method 必须等于客户端唯一提供的那个（Go
+    /// `ClientHandshake` 的 `b.Byte(1) != authByte` 即拒）。带凭据客户端被降级到
+    /// no-auth 必须在发 CONNECT 前失败。
+    #[tokio::test]
+    async fn dial_rejects_server_selected_method_not_offered() {
+        for (with_credentials, selected) in [
+            (true, AUTH_NOT_REQUIRED), // 降级面
+            (false, AUTH_PASSWORD),    // 反向
+            (false, 0xff),             // no acceptable
+            (true, 0x03),              // 未知
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+            let acceptor = xray_common::testing::spawn(
+                "dial-rejects-server-selected-method-not-offered",
+                async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut greet = [0u8; 3];
+                    sock.read_exact(&mut greet).await.unwrap();
+                    sock.write_all(&[SOCKS5_VERSION, selected]).await.unwrap();
+                    // 客户端应直接断链（不发 RFC1929/CONNECT）；读到 EOF 保持连接。
+                    let mut rest = [0u8; 8];
+                    let _ = sock.read(&mut rest).await;
+                },
+            );
+            let client = if with_credentials {
+                SocksClient::new(ClientConfig::new_with_auth(server_addr.to_string(), "u", "p"))
+            } else {
+                SocksClient::new(ClientConfig::new_noauth(server_addr.to_string()))
+            };
+            let err =
+                client.dial(&SocksAddr::ipv4(std::net::Ipv4Addr::LOCALHOST, 80)).await.unwrap_err();
+            assert!(
+                matches!(err, SocksError::HandshakeFailed(_)),
+                "with_credentials={with_credentials} selected={selected:#x}: {err:?}"
+            );
+            acceptor.await.unwrap();
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn handshake_silent_server_times_out_after_60s() {
         // bd cjwc G4（Go client.go:104 SetDeadline(now+Handshake)）：服务端
@@ -455,14 +522,20 @@ mod tests {
         // 60s（policy 缺省）触发 TimedOut。暂停时钟自动推进，真实耗时毫秒级。
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (_sock, _) = listener.accept().await.unwrap();
-            // 沉默服务端：不回 method 选择（虚拟 sleep 只为持有 socket）。
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        });
+        xray_common::testing::spawn(
+            "handshake-silent-server-times-out-after-60s-accept",
+            async move {
+                let (_sock, _) = listener.accept().await.unwrap();
+                // 沉默服务端：不回 method 选择（虚拟 sleep 只为持有 socket）。
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            },
+        );
         let client = SocksClient::new(ClientConfig::new_noauth(addr.to_string()));
         let target = SocksAddr::ipv4(std::net::Ipv4Addr::LOCALHOST, 80);
-        let dial_task = tokio::spawn(async move { client.dial(&target).await });
+        let dial_task = xray_common::testing::spawn(
+            "handshake-silent-server-times-out-after-60s",
+            async move { client.dial(&target).await },
+        );
         let err = dial_task.await.unwrap().unwrap_err();
         assert!(
             matches!(&err, SocksError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
@@ -479,7 +552,10 @@ mod tests {
         let server = start_echo_socks_server(listener, ServerConfig::default());
         let client = SocksClient::new(ClientConfig::new_noauth(server_addr.to_string()));
         let target = SocksAddr::domain("example.com", 443);
-        let dial_task = tokio::spawn(async move { client.dial(&target).await });
+        let dial_task = xray_common::testing::spawn(
+            "data-plane-not-limited-by-handshake-deadline",
+            async move { client.dial(&target).await },
+        );
         // advance 步进：给真实 loopback 握手 I/O 完成窗口（10s 虚拟预算，
         // 远小于 60s deadline）。
         for _ in 0..1000 {

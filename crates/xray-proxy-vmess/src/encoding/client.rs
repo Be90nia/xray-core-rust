@@ -10,6 +10,7 @@
 //! - **留 follow-up**：AuthenticatedLength option + ShakeSizeParser（ChunkMasking）+ async 化
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use xray_common::{
     bitmask::Bitmask,
+    drain::{BehaviorSeedLimitedDrainer, Drainer as _},
     net::address::Address,
     protocol::{
         Command, RequestHeader, ResponseCommand, ResponseHeader, SecurityType, SwitchAccountCommand,
@@ -54,12 +56,39 @@ pub struct ClientSession {
     pub response_body_iv: [u8; 16],
     /// 响应头首字节（1B 随机，用于服务端响应校验）。
     pub response_header: u8,
+    /// 响应头解码失败时的排空器（Go `readDrainer`，抗探测指纹）。
+    pub read_drainer: Arc<BehaviorSeedLimitedDrainer>,
+    /// `NoTerminationSignal` 实验（Go `MemoryAccount.NoTerminationSignal`）：客户端
+    /// **本地**开关，不占 wire option 字节（Go `common/protocol` 没有该位）。仅决定
+    /// [`Self::encode_request_body`] 是否写请求侧终止 chunk（Go `outbound.go:180`）。
+    pub no_termination_signal: bool,
+}
+
+/// 响应头 AEAD length 段的线上长度（2B 长度 + 16B tag）。
+const RESP_HEADER_LEN_SEALED: usize = 18;
+
+/// 响应头增量解码结果（poll 直挂连接用：wire 半头是正常中间态，不得报错）。
+#[derive(Debug, Clone)]
+pub(crate) enum ResponseHeaderProgress {
+    /// 已解出：响应头 + 本条响应头占用的线上字节数。
+    Done(ResponseHeader, usize),
+    /// 字节不足：还需累计这么多字节。
+    Need(usize),
 }
 
 impl ClientSession {
-    /// 创建新会话：生成 33B 随机（16 key + 16 iv + 1 header），派生 body key/IV。
+    /// 创建新会话（无行为种子：排空量按种子 0 派生，等价 Go 测试路径）。
     #[must_use]
     pub fn new() -> Self {
+        Self::with_behavior_seed(0)
+    }
+
+    /// 创建新会话，用 Go `NewClientSession(ctx, behaviorSeed)` 的行为种子初始化排空器。
+    ///
+    /// 种子由出站用户身份派生（HMAC-SHA256("VMessBF", UUID) → crc64.ISO），见
+    /// `dispatcher::behavior_seed`。排空量 = `18 + Intn(3266) + Intn(Intn(64)+1)`。
+    #[must_use]
+    pub fn with_behavior_seed(behavior_seed: i64) -> Self {
         use rand::RngCore;
         let mut buf = [0u8; 33];
         rand::rng().fill_bytes(&mut buf);
@@ -82,7 +111,34 @@ impl ClientSession {
             response_body_key,
             response_body_iv,
             response_header,
+            read_drainer: Arc::new(BehaviorSeedLimitedDrainer::new(behavior_seed, 18, 3266, 64)),
+            no_termination_signal: false,
         }
+    }
+
+    /// 响应头阶段已从 wire 读掉的字节记账（Go `readDrainer.AcknowledgeReceive`）。
+    pub fn acknowledge_header_bytes(&self, size: usize) {
+        self.read_drainer.acknowledge_receive(size);
+    }
+
+    /// 响应头解码失败后仍需从连接读掉的字节数（Go `BehaviorSeedLimitedDrainer.Drain`，
+    /// 预算已耗尽 = 0）。调用方必须先 [`Self::acknowledge_header_bytes`]。
+    #[must_use]
+    pub fn header_drain_remaining(&self) -> usize {
+        usize::try_from(self.read_drainer.drain_size()).unwrap_or(0)
+    }
+
+    /// 响应头解码失败后按 Go 口径排空连接，然后原样返回解码错误。
+    async fn drain_after_header_error<R: AsyncRead + Unpin + Send>(
+        &self,
+        reader: &mut R,
+        consumed: usize,
+        err: VmessError,
+    ) -> VmessError {
+        self.acknowledge_header_bytes(consumed);
+        // 排空侧错误不覆盖原始错误（Go `drain.WithError` 也是把原始错误放内层）。
+        let _ = self.read_drainer.drain(reader).await;
+        err
     }
 
     /// 编码请求头（对应 Go `EncodeRequestHeader`）。
@@ -99,6 +155,7 @@ impl ClientSession {
     /// # Errors
     ///
     /// - [`VmessError::AeadReadFailed`]：AEAD 加密失败。
+    /// - [`VmessError::DomainTooLong`]：目标域名超过 1 字节线长上限（GH #535）。
     pub fn encode_request_header(
         &self,
         header: &RequestHeader,
@@ -141,7 +198,7 @@ impl ClientSession {
         if vmess_cmd != VmessCommand::Mux {
             let addr = header.destination.address();
             let port = header.destination.port().value();
-            write_address_port(&mut buffer, addr, port);
+            write_address_port(&mut buffer, addr, port)?;
         }
 
         // padding
@@ -156,6 +213,12 @@ impl ClientSession {
         buffer.extend_from_slice(&auth.to_be_bytes());
 
         // AEAD seal
+        // 713x6 台账：VMess AEAD header seal 时间戳为协议 wire 字段（Go
+        // sealVMessAEADHeader time.Now() 对齐）；encoding 层纯 codec 无 ctx。
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "VMess AEAD seal 时间戳 wire 字段；encoding 纯 codec 无 ctx 注入面（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
+        )]
         let now =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         aead::seal_vmess_aead_header(cmd_key, &buffer, now).map_err(|e| match e {
@@ -225,7 +288,7 @@ impl ClientSession {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            self.no_termination_signal,
         )?;
         Ok(())
     }
@@ -233,6 +296,10 @@ impl ClientSession {
     /// 解码响应头：AEAD 解密响应头 length + payload，返回 ResponseHeader。
     ///
     /// 对应 Go `DecodeResponseHeader`。
+    ///
+    /// **不排空**：本同步入口只有测试在用（生产走
+    /// [`decode_response_header_async`](Self::decode_response_header_async) 或
+    /// dispatcher 的 poll 增量解码，抗探测排空在那边）。
     ///
     /// # 算法
     ///
@@ -250,36 +317,63 @@ impl ClientSession {
         &self,
         reader: &mut R,
     ) -> Result<ResponseHeader> {
+        let mut buf = Vec::new();
+        let mut need = RESP_HEADER_LEN_SEALED;
+        loop {
+            let have = buf.len();
+            buf.resize(need, 0);
+            reader.read_exact(&mut buf[have..])?;
+            match self.decode_response_header_from_buf(&buf)? {
+                ResponseHeaderProgress::Done(header, _) => return Ok(header),
+                ResponseHeaderProgress::Need(n) => need = n,
+            }
+        }
+    }
+
+    /// 从**已读到的字节**解响应头（poll 直挂连接用）。
+    ///
+    /// 与 [`decode_response_header`](Self::decode_response_header) 同算法、同线上字节，
+    /// 唯一区别：字节不够时返回 [`ResponseHeaderProgress::Need`] 而不是报错——服务端会把
+    /// 响应头缓冲到首块下行数据才 flush（Go `SetFlushNext`），**半截响应头是正常中间态**。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`decode_response_header`](Self::decode_response_header)（仅在实际解出的字节非法时）。
+    pub(crate) fn decode_response_header_from_buf(
+        &self,
+        buf: &[u8],
+    ) -> Result<ResponseHeaderProgress> {
         // 1. 派生 len key/IV
         let len_key = aead::kdf16(&self.response_body_key, &[consts::AEAD_RESP_HEADER_LEN_KEY]);
         let len_iv_full = aead::kdf(&self.response_body_iv, &[consts::AEAD_RESP_HEADER_LEN_IV]);
-        let len_nonce = &len_iv_full[..12];
         let len_cipher = Aes128Gcm::new(&len_key)?;
 
-        // 2. 读 18B 加密 length + AEAD Open
-        let mut encrypted_len = [0u8; 18];
-        reader.read_exact(&mut encrypted_len)?;
+        // 2. 18B 加密 length + AEAD Open
+        if buf.len() < RESP_HEADER_LEN_SEALED {
+            return Ok(ResponseHeaderProgress::Need(RESP_HEADER_LEN_SEALED));
+        }
         let decrypted_len_bytes = len_cipher
-            .open(len_nonce, &[], &encrypted_len)
+            .open(&len_iv_full[..12], &[], &buf[..RESP_HEADER_LEN_SEALED])
             .map_err(|_| VmessError::DecryptResponseHeaderLengthFailed)?;
         if decrypted_len_bytes.len() < 2 {
             return Err(VmessError::ReadResponseHeaderFailed);
         }
         let payload_len = u16::from_be_bytes([decrypted_len_bytes[0], decrypted_len_bytes[1]]);
+        let total = RESP_HEADER_LEN_SEALED + usize::from(payload_len) + 16;
+        if buf.len() < total {
+            return Ok(ResponseHeaderProgress::Need(total));
+        }
 
         // 3. 派生 payload key/IV
         let payload_key =
             aead::kdf16(&self.response_body_key, &[consts::AEAD_RESP_HEADER_PAYLOAD_KEY]);
         let payload_iv_full =
             aead::kdf(&self.response_body_iv, &[consts::AEAD_RESP_HEADER_PAYLOAD_IV]);
-        let payload_nonce = &payload_iv_full[..12];
         let payload_cipher = Aes128Gcm::new(&payload_key)?;
 
-        // 4. 读 (payload_len+16)B 加密 payload + AEAD Open
-        let mut encrypted_payload = vec![0u8; usize::from(payload_len) + 16];
-        reader.read_exact(&mut encrypted_payload)?;
+        // 4. (payload_len+16)B 加密 payload + AEAD Open
         let payload = payload_cipher
-            .open(payload_nonce, &[], &encrypted_payload)
+            .open(&payload_iv_full[..12], &[], &buf[RESP_HEADER_LEN_SEALED..total])
             .map_err(|_| VmessError::DecryptResponseHeaderPayloadFailed)?;
 
         // 5. 解析 payload
@@ -296,7 +390,10 @@ impl ClientSession {
         let option = Bitmask::new(payload[1]);
         // payload[2] = cmd_id, payload[3] = data_len
         let response_command = Self::parse_response_command(&payload[2..])?;
-        Ok(ResponseHeader { command: Command::Tcp, option, response_command })
+        Ok(ResponseHeaderProgress::Done(
+            ResponseHeader { command: Command::Tcp, option, response_command },
+            total,
+        ))
     }
 
     /// 解析 VMess 响应命令。
@@ -493,7 +590,7 @@ impl ClientSession {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            self.no_termination_signal,
         )
         .await?;
         Ok(())
@@ -504,53 +601,30 @@ impl ClientSession {
     /// 逻辑与 [`decode_response_header`](Self::decode_response_header) 相同，
     /// IO 用 `tokio::io::AsyncRead`。AEAD open 是 CPU 密集型，直接调同步 API。
     ///
+    /// 失败时按 Go `DecodeResponseHeader` 口径先排空连接（行为种子派生的确定性
+    /// 字节量，已读字节从预算中扣除）再返回原始错误——不排空就是探测指纹。
+    ///
     /// # Errors
     ///
     /// 同 [`decode_response_header`](Self::decode_response_header)。
-    pub async fn decode_response_header_async<R: AsyncRead + Unpin>(
+    pub async fn decode_response_header_async<R: AsyncRead + Unpin + Send>(
         &self,
         reader: &mut R,
     ) -> Result<ResponseHeader> {
-        let len_key = aead::kdf16(&self.response_body_key, &[consts::AEAD_RESP_HEADER_LEN_KEY]);
-        let len_iv_full = aead::kdf(&self.response_body_iv, &[consts::AEAD_RESP_HEADER_LEN_IV]);
-        let len_nonce = &len_iv_full[..12];
-        let len_cipher = Aes128Gcm::new(&len_key)?;
-
-        let mut encrypted_len = [0u8; 18];
-        reader.read_exact(&mut encrypted_len).await?;
-        let decrypted_len_bytes = len_cipher
-            .open(len_nonce, &[], &encrypted_len)
-            .map_err(|_| VmessError::DecryptResponseHeaderLengthFailed)?;
-        if decrypted_len_bytes.len() < 2 {
-            return Err(VmessError::ReadResponseHeaderFailed);
+        let mut buf = Vec::new();
+        let mut need = RESP_HEADER_LEN_SEALED;
+        loop {
+            let have = buf.len();
+            buf.resize(need, 0);
+            if let Err(e) = reader.read_exact(&mut buf[have..]).await {
+                return Err(self.drain_after_header_error(reader, buf.len(), e.into()).await);
+            }
+            match self.decode_response_header_from_buf(&buf) {
+                Ok(ResponseHeaderProgress::Done(header, _)) => return Ok(header),
+                Ok(ResponseHeaderProgress::Need(n)) => need = n,
+                Err(e) => return Err(self.drain_after_header_error(reader, buf.len(), e).await),
+            }
         }
-        let payload_len = u16::from_be_bytes([decrypted_len_bytes[0], decrypted_len_bytes[1]]);
-
-        let payload_key =
-            aead::kdf16(&self.response_body_key, &[consts::AEAD_RESP_HEADER_PAYLOAD_KEY]);
-        let payload_iv_full =
-            aead::kdf(&self.response_body_iv, &[consts::AEAD_RESP_HEADER_PAYLOAD_IV]);
-        let payload_nonce = &payload_iv_full[..12];
-        let payload_cipher = Aes128Gcm::new(&payload_key)?;
-
-        let mut encrypted_payload = vec![0u8; usize::from(payload_len) + 16];
-        reader.read_exact(&mut encrypted_payload).await?;
-        let payload = payload_cipher
-            .open(payload_nonce, &[], &encrypted_payload)
-            .map_err(|_| VmessError::DecryptResponseHeaderPayloadFailed)?;
-
-        if payload.len() < 4 {
-            return Err(VmessError::ReadResponseHeaderFailed);
-        }
-        if payload[0] != self.response_header {
-            return Err(VmessError::UnexpectedResponseHeader {
-                expected: self.response_header,
-                actual: payload[0],
-            });
-        }
-        let option = Bitmask::new(payload[1]);
-        let response_command = Self::parse_response_command(&payload[2..])?;
-        Ok(ResponseHeader { command: Command::Tcp, option, response_command })
     }
 
     /// 解码响应 body（async 版）。
@@ -637,10 +711,15 @@ mod tests {
     fn new_session_has_random_keys() {
         let s1 = ClientSession::new();
         let s2 = ClientSession::new();
-        // 极大概率两次随机会得到不同 key/iv
+        // 极大概率两次随机会得到不同 key/iv（各 16 字节）
         assert_ne!(s1.request_body_key, s2.request_body_key);
         assert_ne!(s1.request_body_iv, s2.request_body_iv);
-        assert_ne!(s1.response_header, s2.response_header);
+        // response_header 只有 1 字节：两次相同属正常（概率 1/256），不能断言不等
+        // ——改看多样本，64 次全同的概率是 256^-63，只可能是随机源坏了。
+        let mut headers: Vec<u8> = (0..64).map(|_| ClientSession::new().response_header).collect();
+        headers.sort_unstable();
+        headers.dedup();
+        assert!(headers.len() > 1, "response_header 应为随机字节，实际 64 次全同");
     }
 
     #[test]
@@ -659,6 +738,18 @@ mod tests {
         let mut expected = [0u8; 16];
         expected.copy_from_slice(&hash[..16]);
         assert_eq!(s.response_body_iv, expected);
+    }
+
+    /// GH #556：`NoTerminationSignal` 是客户端本地开关，只吞掉请求侧终止 chunk。
+    #[test]
+    fn encode_request_body_no_termination_signal_skips_request_terminator() {
+        let mut session = ClientSession::new();
+        session.no_termination_signal = true;
+        let header = sample_request_header_tcp();
+        let mut out = Vec::new();
+        session.encode_request_body(&header, b"abc", &mut out).expect("encode");
+        // 只有数据 chunk：[2B plain size][3B 明文 + 16B AEAD tag]；无 18B 空终止 chunk。
+        assert_eq!(out.len(), 2 + 3 + 16);
     }
 
     #[test]
@@ -764,6 +855,62 @@ mod tests {
         assert_eq!(decoded.option.bits(), 0);
     }
 
+    /// 响应头**半截**是正常中间态（Go `SetFlushNext` 把响应头缓冲到首块下行数据）：
+    /// 按已读字节解时，任何真前缀都只能返回 `Need`，**禁止报错**；整头到齐才 `Done`。
+    ///
+    /// 判别器覆盖两段：① < 18B（连长度段都不够）② 18B ≤ n < 全长（长度已解出、
+    /// payload 半截）——② 是旧 `read_exact` 形态唯一会阻塞的窗口，也是直挂 poll 形态
+    /// 最容易误报错的位置。
+    #[test]
+    fn response_header_partial_bytes_needs_more_without_error() {
+        use xray_common::protocol::ResponseHeader;
+
+        use crate::{
+            encoding::server::{ServerSession, SessionHistory},
+            validator::{MemoryUser, TimedUserValidator},
+        };
+
+        let validator = TimedUserValidator::new();
+        let history = SessionHistory::new();
+        let uuid = UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid");
+        validator
+            .add(MemoryUser::new("bob@example.com", crate::account::MemoryAccount::new(uuid)))
+            .expect("add");
+        let client_session = ClientSession::new();
+        let mut server = ServerSession::new(&validator, &history);
+        server.request_body_key = client_session.request_body_key;
+        server.request_body_iv = client_session.request_body_iv;
+        server.response_header = client_session.response_header;
+
+        let resp_header = ResponseHeader {
+            command: Command::Tcp,
+            option: Bitmask::new(0),
+            response_command: ResponseCommand::None,
+        };
+        let mut wire: Vec<u8> = Vec::new();
+        server.encode_response_header(&resp_header, &mut wire).expect("server encode");
+        assert!(wire.len() > RESP_HEADER_LEN_SEALED, "响应头必须跨过第二段才有判别力");
+
+        for n in 0..wire.len() {
+            match client_session
+                .decode_response_header_from_buf(&wire[..n])
+                .expect("半截响应头不得报错")
+            {
+                ResponseHeaderProgress::Need(need) => {
+                    assert!(n < need, "Need({need}) 必须大于已有 {n} 字节");
+                },
+                ResponseHeaderProgress::Done(..) => panic!("{n}B 不足以解出响应头"),
+            }
+        }
+        match client_session.decode_response_header_from_buf(&wire).expect("整头") {
+            ResponseHeaderProgress::Done(decoded, used) => {
+                assert_eq!(decoded.option.bits(), 0);
+                assert_eq!(used, wire.len(), "消费字节数必须等于响应头线长");
+            },
+            ResponseHeaderProgress::Need(need) => panic!("整头到齐仍报缺 {need}B"),
+        }
+    }
+
     #[test]
     fn decode_response_body_roundtrip_with_server_encode() {
         // 客户端 decode_response_body ↔ 服务端 encode_response_body 往返
@@ -823,5 +970,55 @@ mod tests {
         assert_eq!(s1.request_body_key, s2.request_body_key);
         assert_eq!(s1.request_body_iv, s2.request_body_iv);
         assert_eq!(s1.response_header, s2.response_header);
+    }
+
+    /// GH #543（Go `DecodeResponseHeader` 的 readDrainer 口径）：长度段 AEAD
+    /// 失败时先把已读的 18B 计入预算，再排空剩余预算字节，最后返回原始错误。
+    #[tokio::test]
+    async fn decode_response_header_async_drains_budget_after_length_failure() {
+        let session = ClientSession::with_behavior_seed(1_967_772_642_352_020_455);
+        let budget = session.header_drain_remaining();
+        assert!((1706..1758).contains(&budget), "drain budget {budget}");
+
+        // 18B 垃圾长度段（tag 必错）+ 足够排空的后续字节。
+        let mut reader = std::io::Cursor::new(vec![0u8; 8192]);
+        let err = session.decode_response_header_async(&mut reader).await.unwrap_err();
+        assert!(matches!(err, VmessError::DecryptResponseHeaderLengthFailed), "{err:?}");
+        assert_eq!(reader.position() as usize, budget, "已读 18B 计入预算，余量须全部排空");
+    }
+
+    /// 排空只发生在失败路径：成功解出的响应头不得吃掉 body 字节。
+    #[tokio::test]
+    async fn decode_response_header_async_does_not_drain_on_success() {
+        use crate::{
+            encoding::server::{ServerSession, SessionHistory},
+            validator::{MemoryUser, TimedUserValidator},
+        };
+
+        let validator = TimedUserValidator::new();
+        let history = SessionHistory::new();
+        let uuid = UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid");
+        validator
+            .add(MemoryUser::new("alice@example.com", crate::account::MemoryAccount::new(uuid)))
+            .expect("add");
+        let session = ClientSession::with_behavior_seed(42);
+        let mut server = ServerSession::new(&validator, &history);
+        server.request_body_key = session.request_body_key;
+        server.request_body_iv = session.request_body_iv;
+        server.response_body_key = session.response_body_key;
+        server.response_body_iv = session.response_body_iv;
+        // 响应头首字节必须回显客户端期望值（Go 服务端 echo RequestHeader.responseHeader）。
+        server.response_header = session.response_header;
+
+        let mut wire: Vec<u8> = Vec::new();
+        server
+            .encode_response_header(&ResponseHeader::new(Command::Tcp), &mut wire)
+            .expect("server encode header");
+        let header_len = wire.len();
+        wire.extend_from_slice(b"body-bytes-must-survive");
+
+        let mut reader = std::io::Cursor::new(wire);
+        session.decode_response_header_async(&mut reader).await.expect("header");
+        assert_eq!(reader.position() as usize, header_len, "成功路径只消费响应头字节");
     }
 }

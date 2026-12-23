@@ -37,34 +37,53 @@ impl<B: Bridge, P: Portal> Reverse<B, P> {
 
     /// Init：用工厂构造所有 bridge + portal。
     ///
-    /// 任一构造失败则返回 Err（已构造的保留在 self 中，与 Go 行为一致）。
+    /// 任一构造失败即回滚已构造的子件（safe-before-start close：未 start 的
+    /// bridge/portal close 幂等成功），保留原始错误。
     pub fn init<F: BridgeFactory<Bridge = B>, G: PortalFactory<Portal = P>>(
         &mut self,
         bridge_factory: &F,
         portal_factory: &G,
     ) -> Result<(), ReverseError> {
-        for cfg in &self.config.bridges {
-            let b = bridge_factory.create(cfg)?;
-            self.bridges.push(b);
-        }
-        for cfg in &self.config.portals {
-            let p = portal_factory.create(cfg)?;
-            self.portals.push(p);
+        let result = (|| {
+            for cfg in &self.config.bridges {
+                let b = bridge_factory.create(cfg)?;
+                self.bridges.push(b);
+            }
+            for cfg in &self.config.portals {
+                let p = portal_factory.create(cfg)?;
+                self.portals.push(p);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if let Err(ce) = self.close() {
+                at_warning(&ce);
+            }
+            return Err(e);
         }
         Ok(())
     }
 
     /// Start：先启动 bridges，再启动 portals。
+    ///
+    /// 任一启动失败即回滚已启动（及尚未启动）的子件，保留原始错误；回滚失败
+    /// 仅上报，由上层（ReverseFeature）决定是否保留候选为 CloseFailed。
     pub fn start(&self) -> Result<(), ReverseError> {
         for b in &self.bridges {
             if let Err(e) = b.start() {
                 at_error(&e);
+                if let Err(ce) = self.close() {
+                    at_warning(&ce);
+                }
                 return Err(e);
             }
         }
         for p in &self.portals {
             if let Err(e) = p.start() {
                 at_error(&e);
+                if let Err(ce) = self.close() {
+                    at_warning(&ce);
+                }
                 return Err(e);
             }
         }
@@ -108,10 +127,7 @@ impl<B: Bridge, P: Portal> Reverse<B, P> {
 // [`ReverseFeature::set_deps`] 注入（对应 Go core.RequireFeatures）后 start。
 // ===========================================================================
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use xray_features::{Feature, FeatureError};
 
@@ -127,14 +143,17 @@ pub struct ReverseDeps {
     pub registrar: Arc<dyn OutboundRegistrar>,
 }
 
-/// Bridge 工厂：[`RuntimeBridge`]。
-pub struct RuntimeBridgeFactory(pub Arc<dyn LinkDispatch>);
+/// Bridge 工厂：[`RuntimeBridge`]（GH #710：所属 Instance 的 XUDP 管理器随工厂注入）。
+pub struct RuntimeBridgeFactory(
+    pub Arc<dyn LinkDispatch>,
+    pub Option<Arc<xray_mux::session::XUDPManager>>,
+);
 
 impl crate::bridge::BridgeFactory for RuntimeBridgeFactory {
     type Bridge = RuntimeBridge;
 
     fn create(&self, config: &crate::config::BridgeConfig) -> Result<RuntimeBridge, ReverseError> {
-        RuntimeBridge::new(config, Arc::clone(&self.0))
+        Ok(RuntimeBridge::new(config, Arc::clone(&self.0))?.with_xudp_manager(self.1.clone()))
     }
 }
 
@@ -149,6 +168,18 @@ impl crate::bridge::PortalFactory for RuntimePortalFactory {
     }
 }
 
+/// ReverseFeature 生命周期状态（GH #143 §4）：单一 owner 锁下维护，避免独立
+/// started 标志与 runtime 所有权发散。
+enum FeatureLifecycle {
+    Stopped,
+    Started(Reverse<RuntimeBridge, RuntimePortal>),
+    /// close 不完整：保留 runtime 所有权供重试；重试成功前 start 被拒。
+    CloseFailed {
+        runtime: Reverse<RuntimeBridge, RuntimePortal>,
+        error: String,
+    },
+}
+
 /// Reverse Feature：编排 bridges + portals（对应 Go `Reverse` struct，reverse.go:38-94）。
 ///
 /// 生命周期：`new(config)` → `set_deps`（dispatcher + registrar）→ `start`
@@ -156,8 +187,10 @@ impl crate::bridge::PortalFactory for RuntimePortalFactory {
 pub struct ReverseFeature {
     config: ReverseConfig,
     deps: parking_lot::RwLock<Option<ReverseDeps>>,
-    inner: parking_lot::RwLock<Option<Reverse<RuntimeBridge, RuntimePortal>>>,
-    started: AtomicBool,
+    /// 所属 Instance 的 XUDP 管理器（GH #710；本 feature 的全部 bridge worker 共用）。
+    xudp_manager: parking_lot::Mutex<Option<Arc<xray_mux::session::XUDPManager>>>,
+    /// start/close 事务的唯一串行化锁（同步 API 全程持锁）。
+    inner: parking_lot::Mutex<FeatureLifecycle>,
 }
 
 impl ReverseFeature {
@@ -166,9 +199,14 @@ impl ReverseFeature {
         Self {
             config,
             deps: parking_lot::RwLock::new(None),
-            inner: parking_lot::RwLock::new(None),
-            started: AtomicBool::new(false),
+            xudp_manager: parking_lot::Mutex::new(None),
+            inner: parking_lot::Mutex::new(FeatureLifecycle::Stopped),
         }
+    }
+
+    /// 注入所属 Instance 的 XUDP 管理器（GH #710；start 前调用）。
+    pub fn set_xudp_manager(&self, manager: Option<Arc<xray_mux::session::XUDPManager>>) {
+        *self.xudp_manager.lock() = manager;
     }
 
     /// 注入运行时依赖（对应 Go `core.RequireFeatures`，factory 时刻不可得）。
@@ -196,34 +234,87 @@ impl Feature for ReverseFeature {
             message: e.to_string(),
         };
         let Some(deps) = self.deps.read().clone() else {
-            // 未注入依赖（对应 Go RequireFeatures 失败）：warn + 跳过
-            tracing::warn!(
-                target: "xray_app_reverse",
-                "reverse feature start skipped: no dispatcher/registrar injected"
-            );
-            return Ok(());
+            // bd nip4p：缺依赖 = 装配 bug（Go `core.RequireFeatures` 失败即硬错）。
+            // 旧行为是 warn + Ok(())——配置通过、启动通过、运行期反向静默无效，
+            // 正是本票要根除的静默失效形态，改为 fail-visible。
+            return Err(FeatureError::StartFailed {
+                name: "ReverseFeature",
+                message: "no dispatcher/registrar injected (assembly must call set_deps)"
+                    .to_string(),
+            });
         };
-        if self.started.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        let mut state = self.inner.lock();
+        match &*state {
+            FeatureLifecycle::Started(_) => return Ok(()),
+            FeatureLifecycle::CloseFailed { error, .. } => {
+                // 上一轮 close 未达终态：须先显式 close 重试成功才允许再启动。
+                return Err(FeatureError::StartFailed {
+                    name: "ReverseFeature",
+                    message: format!("previous close incomplete (retry close first): {error}"),
+                });
+            },
+            FeatureLifecycle::Stopped => {},
         }
+        // 事务全程持锁（防并发双启）；失败仅在回滚到终态后才回到 Stopped
+        // 可重试（GH #51/#143）。
+        let xudp_manager = self.xudp_manager.lock().clone();
         let mut reverse = Reverse::new(self.config.clone());
-        reverse
-            .init(&RuntimeBridgeFactory(deps.dispatcher), &RuntimePortalFactory(deps.registrar))
-            .map_err(err)?;
-        reverse.start().map_err(err)?;
-        *self.inner.write() = Some(reverse);
+        if let Err(init_err) = reverse.init(
+            &RuntimeBridgeFactory(deps.dispatcher, xudp_manager),
+            &RuntimePortalFactory(deps.registrar),
+        ) {
+            let original = init_err.to_string();
+            return match reverse.close() {
+                Ok(()) => {
+                    *state = FeatureLifecycle::Stopped;
+                    Err(err(init_err))
+                },
+                Err(cleanup_err) => {
+                    let message =
+                        format!("startup failed: {original}; rollback failed: {cleanup_err}");
+                    *state =
+                        FeatureLifecycle::CloseFailed { runtime: reverse, error: message.clone() };
+                    Err(FeatureError::StartFailed { name: "ReverseFeature", message })
+                },
+            };
+        }
+        if let Err(start_err) = reverse.start() {
+            let original = start_err.to_string();
+            return match reverse.close() {
+                Ok(()) => {
+                    *state = FeatureLifecycle::Stopped;
+                    Err(err(start_err))
+                },
+                Err(cleanup_err) => {
+                    let message =
+                        format!("startup failed: {original}; rollback failed: {cleanup_err}");
+                    *state =
+                        FeatureLifecycle::CloseFailed { runtime: reverse, error: message.clone() };
+                    // 保留原始启动错误作为主错误，附回滚失败详情。
+                    Err(FeatureError::StartFailed { name: "ReverseFeature", message })
+                },
+            };
+        }
+        *state = FeatureLifecycle::Started(reverse);
         Ok(())
     }
 
     fn close(&self) -> Result<(), FeatureError> {
-        self.started.store(false, Ordering::Release);
-        if let Some(r) = self.inner.read().as_ref() {
-            r.close().map_err(|e| FeatureError::CloseFailed {
-                name: "ReverseFeature",
-                message: e.to_string(),
-            })?;
+        let mut state = self.inner.lock();
+        let previous = std::mem::replace(&mut *state, FeatureLifecycle::Stopped);
+        let runtime = match previous {
+            FeatureLifecycle::Stopped => return Ok(()),
+            FeatureLifecycle::Started(r) => r,
+            FeatureLifecycle::CloseFailed { runtime, .. } => runtime,
+        };
+        match runtime.close() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let message = e.to_string();
+                *state = FeatureLifecycle::CloseFailed { runtime, error: message.clone() };
+                Err(FeatureError::CloseFailed { name: "ReverseFeature", message })
+            },
         }
-        Ok(())
     }
 }
 
@@ -454,6 +545,8 @@ mod tests {
 
 #[cfg(test)]
 mod feature_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use xray_buf::pipe;
     use xray_common::net::destination::Destination;
 
@@ -463,6 +556,36 @@ mod feature_tests {
         config::{BridgeConfig, PortalConfig},
         outbound::StubOutboundRegistrar,
     };
+
+    /// 前 N 次 add_handler 失败、之后成功的注册器（验证失败后可重试）。
+    struct FlakyRegistrar {
+        inner: StubOutboundRegistrar,
+        fail_add: AtomicUsize,
+    }
+
+    impl FlakyRegistrar {
+        fn new(fail_add: usize) -> Self {
+            Self { inner: StubOutboundRegistrar::new(), fail_add: AtomicUsize::new(fail_add) }
+        }
+    }
+
+    impl crate::outbound::OutboundRegistrar for FlakyRegistrar {
+        fn add_handler(
+            &self,
+            tag: &str,
+            handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), ReverseError> {
+            if self.fail_add.load(Ordering::SeqCst) > 0 {
+                self.fail_add.fetch_sub(1, Ordering::SeqCst);
+                return Err(ReverseError::WorkerStopped);
+            }
+            self.inner.add_handler(tag, handler)
+        }
+
+        fn remove_handler(&self, tag: &str) -> Result<(), ReverseError> {
+            self.inner.remove_handler(tag)
+        }
+    }
 
     #[derive(Default)]
     struct MockLinkDispatch;
@@ -517,11 +640,14 @@ mod feature_tests {
     }
 
     #[test]
-    fn feature_start_without_deps_warns_and_skips() {
+    fn feature_start_without_deps_fails_visible() {
         let feature = ReverseFeature::new(sample_config());
-        // 无依赖：warn + Ok（对应 Go RequireFeatures 失败场景的安全降级）
-        feature.start().expect("start skipped without deps");
-        feature.close().expect("close");
+        // bd nip4p：缺依赖不再静默跳过——装配 bug 必须在启动期炸出来
+        let err = feature.start().unwrap_err();
+        assert!(
+            matches!(&err, FeatureError::StartFailed { message, .. } if message.contains("set_deps")),
+            "missing deps must fail visibly: {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -540,5 +666,223 @@ mod feature_tests {
             matches!(err, FeatureError::StartFailed { .. }),
             "invalid bridge config propagates: {err:?}"
         );
+        let err2 = feature.start().unwrap_err();
+        assert!(
+            matches!(err2, FeatureError::StartFailed { .. }),
+            "invalid config must fail again on retry (no stale started flag): {err2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn feature_start_retries_after_registrar_failure() {
+        let registrar = Arc::new(FlakyRegistrar::new(1));
+        let feature = ReverseFeature::new(sample_config());
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+
+        let err = feature.start().unwrap_err();
+        assert!(
+            matches!(err, FeatureError::StartFailed { .. }),
+            "first start fails visibly: {err:?}"
+        );
+        assert_eq!(registrar.inner.count(), 0);
+
+        feature.start().expect("second start retries and succeeds");
+        assert_eq!(registrar.inner.count(), 1, "portal outbound registered");
+        feature.close().expect("close");
+        assert_eq!(registrar.inner.count(), 0);
+    }
+
+    /// remove_handler 可注入失败的 registrar（close 保留 CloseFailed 用）。
+    struct FlakyRemoveRegistrar {
+        inner: StubOutboundRegistrar,
+        fail_remove: std::sync::atomic::AtomicBool,
+    }
+
+    impl FlakyRemoveRegistrar {
+        fn new(fail: bool) -> Self {
+            Self {
+                inner: StubOutboundRegistrar::new(),
+                fail_remove: std::sync::atomic::AtomicBool::new(fail),
+            }
+        }
+    }
+
+    impl crate::outbound::OutboundRegistrar for FlakyRemoveRegistrar {
+        fn add_handler(
+            &self,
+            tag: &str,
+            handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), ReverseError> {
+            self.inner.add_handler(tag, handler)
+        }
+
+        fn remove_handler(&self, tag: &str) -> Result<(), ReverseError> {
+            if self.fail_remove.load(Ordering::SeqCst) {
+                return Err(ReverseError::WorkerStopped);
+            }
+            self.inner.remove_handler(tag)
+        }
+    }
+
+    /// 可控 add/remove 失败的 registrar（启动回滚失败 -> CloseFailed 用）。
+    struct ConfigurableRegistrar {
+        inner: StubOutboundRegistrar,
+        reject_second_add: std::sync::atomic::AtomicBool,
+        fail_remove: std::sync::atomic::AtomicBool,
+    }
+
+    impl ConfigurableRegistrar {
+        fn new() -> Self {
+            Self {
+                inner: StubOutboundRegistrar::new(),
+                reject_second_add: std::sync::atomic::AtomicBool::new(false),
+                fail_remove: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl crate::outbound::OutboundRegistrar for ConfigurableRegistrar {
+        fn add_handler(
+            &self,
+            tag: &str,
+            handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), ReverseError> {
+            if self.reject_second_add.load(Ordering::SeqCst) && self.inner.count() >= 1 {
+                return Err(ReverseError::WorkerStopped);
+            }
+            self.inner.add_handler(tag, handler)
+        }
+
+        fn remove_handler(&self, tag: &str) -> Result<(), ReverseError> {
+            if self.fail_remove.load(Ordering::SeqCst) {
+                return Err(ReverseError::WorkerStopped);
+            }
+            self.inner.remove_handler(tag)
+        }
+    }
+
+    #[tokio::test]
+    async fn feature_close_failure_retains_runtime_and_rejects_start_until_retry() {
+        let registrar = Arc::new(FlakyRemoveRegistrar::new(true));
+        let feature = ReverseFeature::new(sample_config());
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+        feature.start().expect("start");
+        assert_eq!(registrar.inner.count(), 1);
+
+        let err = feature.close().expect_err("remove failure => incomplete close");
+        assert!(
+            matches!(&err, FeatureError::CloseFailed { message, .. } if message.contains("client worker stopped")),
+            "got {err:?}"
+        );
+        assert_eq!(registrar.inner.count(), 1, "handler retained for close retry");
+
+        let err = feature.start().expect_err("start rejected while CloseFailed");
+        assert!(
+            matches!(&err, FeatureError::StartFailed { message, .. } if message.contains("previous close incomplete")),
+            "got {err:?}"
+        );
+        assert_eq!(registrar.inner.count(), 1, "no new registration while CloseFailed");
+
+        registrar.fail_remove.store(false, Ordering::SeqCst);
+        feature.close().expect("close retry completes cleanup");
+        assert_eq!(registrar.inner.count(), 0);
+        feature.start().expect("start allowed after terminal close");
+        assert_eq!(registrar.inner.count(), 1);
+        feature.close().expect("final close");
+    }
+
+    #[tokio::test]
+    async fn feature_start_rollback_failure_is_retained_and_retryable_after_close() {
+        let cfg = ReverseConfig {
+            bridges: vec![],
+            portals: vec![
+                PortalConfig { tag: "p1".into(), domain: "p1.example.com".into() },
+                PortalConfig { tag: "p2".into(), domain: "p2.example.com".into() },
+            ],
+        };
+        let registrar = Arc::new(ConfigurableRegistrar::new());
+        registrar.reject_second_add.store(true, Ordering::SeqCst);
+        registrar.fail_remove.store(true, Ordering::SeqCst);
+        let feature = ReverseFeature::new(cfg);
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+
+        let err = feature.start().expect_err("second portal add fails");
+        assert!(
+            matches!(&err, FeatureError::StartFailed { message, .. }
+                if message.contains("startup failed") && message.contains("rollback failed")),
+            "original startup error must be preserved with rollback failure: {err:?}"
+        );
+        assert_eq!(registrar.inner.count(), 1, "p1 registration retained by CloseFailed candidate");
+
+        let err = feature.start().expect_err("start rejected until close succeeds");
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "got {err:?}");
+        assert_eq!(registrar.inner.count(), 1);
+
+        registrar.fail_remove.store(false, Ordering::SeqCst);
+        feature.close().expect("close retry completes rollback");
+        assert_eq!(registrar.inner.count(), 0);
+
+        registrar.reject_second_add.store(false, Ordering::SeqCst);
+        feature.start().expect("start succeeds after rollback reached terminal");
+        assert_eq!(registrar.inner.count(), 2);
+        feature.close().expect("final close");
+        assert_eq!(registrar.inner.count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn feature_concurrent_synchronous_starts_serialize_to_one_runtime() {
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let feature = Arc::new(ReverseFeature::new(sample_config()));
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let feature = Arc::clone(&feature);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                feature.start()
+            }));
+        }
+        barrier.wait().await;
+        for h in handles {
+            h.await.expect("join").expect("concurrent start observes Started/Ok");
+        }
+        assert_eq!(registrar.count(), 1, "exactly one runtime generation registered");
+        feature.close().expect("close");
+        assert_eq!(registrar.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn feature_restart_after_close() {
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let feature = ReverseFeature::new(sample_config());
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+
+        feature.start().expect("first start");
+        assert_eq!(registrar.count(), 1);
+        feature.close().expect("first close");
+        assert_eq!(registrar.count(), 0);
+
+        feature.start().expect("restart after close");
+        assert_eq!(registrar.count(), 1);
+        feature.close().expect("second close");
+        assert_eq!(registrar.count(), 0);
+        feature.close().expect("close is idempotent after inner is taken");
     }
 }

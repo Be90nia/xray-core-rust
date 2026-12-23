@@ -29,14 +29,6 @@ use xray_core::functions::start_full;
 /// VMess 测试 UUID（与 e2e_test.rs 惯例一致）。
 const VMESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
-/// bind :0 取空闲端口再释放。
-async fn pick_free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    port
-}
-
 /// freedom outbound（default 兜底；显式放行回环，同 e2e_test.rs 逃逸门先例）。
 fn freedom_default() -> BuiltOutbound {
     BuiltOutbound {
@@ -67,7 +59,7 @@ fn server_cfg(vmess_port: u16, policy_json: &[u8]) -> BuiltConfig {
             .into_bytes(),
         },
         tag: "vmess-in".into(),
-        port: Some(vmess_port),
+        ports: vec![vmess_port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -95,7 +87,7 @@ fn client_cfg(
             data: format!(r#"{{"address":"127.0.0.1","port":{dest_port}}}"#).into_bytes(),
         },
         tag: "dok-in".into(),
-        port: Some(dok_port),
+        ports: vec![dok_port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -124,12 +116,27 @@ async fn start_pair(
     client_policy: Option<&[u8]>,
     dest_port: u16,
 ) -> (u16, Vec<tokio::task::JoinHandle<()>>) {
-    let vmess_port = pick_free_port().await;
-    let dok_port = pick_free_port().await;
-    let (_si, _soh, mut s_handles) =
-        start_full(&server_cfg(vmess_port, server_policy)).await.unwrap();
-    let (_ci, _coh, mut c_handles) =
-        start_full(&client_cfg(dok_port, vmess_port, dest_port, client_policy)).await.unwrap();
+    // 端口探测 TOCTOU 加固：占用（Windows 10048 / Unix EADDRINUSE）时换端口重试至多 5 次。
+    let (sports, _si, _soh, mut s_handles) = loop {
+        let ports = xray_common::testing::pick_free_ports(1).await;
+        let vmess_port = ports[0];
+        match start_full(&server_cfg(vmess_port, server_policy)).await {
+            Ok((si, soh, h)) => break (ports, si, soh, h),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("policy server start: {e:?}"),
+        }
+    };
+    let vmess_port = sports[0];
+    let (cports, _ci, _coh, mut c_handles) = loop {
+        let ports = xray_common::testing::pick_free_ports(1).await;
+        let dok_port = ports[0];
+        match start_full(&client_cfg(dok_port, vmess_port, dest_port, client_policy)).await {
+            Ok((ci, coh, h)) => break (ports, ci, coh, h),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("policy client start: {e:?}"),
+        }
+    };
+    let dok_port = cports[0];
     tokio::time::sleep(Duration::from_millis(100)).await;
     s_handles.append(&mut c_handles);
     (dok_port, s_handles)
@@ -193,13 +200,23 @@ async fn zero_buffer_still_carries_one_mb() {
     // 写读并发（避免双端写缓冲互塞的回环死锁）；into_split 供写半部进独立 task。
     let (mut rh, mut wh) = stream.into_split();
     let to_send = payload.clone();
-    let writer = tokio::spawn(async move { wh.write_all(&to_send).await });
+    // 写完**不得** drop 写半部：drop 会发 FIN，echo 侧 `read` 立刻得 Ok(0) 收场并关
+    // socket，把还在飞的 1MB 回显截断 ⇒ `read_exact` 提前 UnexpectedEof（bd 56xmi 的
+    // 「跨优化档两红一绿」即此竞态，慢 runner 必撞）。写完后挂起，由外层 abort 收尾。
+    let writer = tokio::spawn(async move {
+        wh.write_all(&to_send).await?;
+        std::future::pending::<()>().await;
+        #[allow(unreachable_code)]
+        Ok::<(), std::io::Error>(())
+    });
     let mut got = vec![0u8; size];
     tokio::time::timeout(Duration::from_secs(30), rh.read_exact(&mut got))
         .await
         .expect("1MB 往返超时")
         .unwrap();
-    writer.await.unwrap().unwrap();
+    // 写半部到此才收尾（abort ⇒ drop ⇒ FIN）；写失败会体现为 got 少字节，由上方
+    // assert_eq 兜住，故不再单独 unwrap writer 结果。
+    writer.abort();
     assert_eq!(got, payload, "零缓冲（bufferSize:0）下 1MB 流量必须完整往返");
     for h in handles {
         h.abort();

@@ -16,20 +16,27 @@
 //! - **Commander 仅是配置 + service 容器**：实际 gRPC server 启动 / listen / outbound handler
 //!   注册全部留 trait + stub（依赖 transport 全链路）
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use parking_lot::{Mutex, RwLock};
-use tokio::task::JoinHandle;
+use skeleton_infra::fx::{Spawned, TaskError};
 use xray_features::{Feature, FeatureError};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
-    error::{CommanderError, log_warning},
+    error::{CommanderError, log_error, log_warning},
     grpc,
     server::OutboundHandlerRegistry,
 };
+
+/// 关闭等待后台 gRPC serve task 终止的默认预算（GH #491，对齐默认停机预算）。
+const COMMANDER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -41,8 +48,13 @@ pub struct Config {
     /// 对应 Go `Config.Tag`。
     pub tag: String,
     /// 监听地址（`Some("127.0.0.1:8080")` / `Some("/path/to/unix.sock")`）。
-    /// `None` 表示走 outbound 模式（通过 OutboundHandler 接收连接）。
+    /// `None` 表示走 outbound 模式（通过 OutboundHandlerImpl 接收连接）。
     /// 对应 Go `Config.Listen`。
+    ///
+    /// **TCP 形态只许 loopback**（bd tbva2）：此面是 Rust 特有扩展（Go 只有 inband
+    /// 模式，门在路由规则），起的 gRPC server **无鉴权无 TLS**，`0.0.0.0`/`[::]`/
+    /// 任意网卡地址会在启动期被拒（`parse_listen_spec` 的 loopback 门）。远程管理
+    /// 走 SSH 隧道到本机 loopback，或用 Unix socket（权限由文件系统给）。
     pub listen: Option<String>,
     /// Service 配置列表（TypedMessage stub）。
     /// 对应 Go `Config.Service []TypedMessage`。
@@ -249,12 +261,26 @@ pub struct Commander {
     listen: Option<String>,
     services: RwLock<Vec<Arc<dyn Service>>>,
     running: AtomicBool,
-    /// outbound 模式下使用的 handler 注册器（由上层注入）。
-    outbound_registrar: Option<Arc<dyn crate::outbound::HandlerManager>>,
+    /// start/close 串行闸（GH #696）：单靠 `running` CAS 挡不住「A 在 setup 中 →
+    /// B close 复位 → C start 再占位」——两代 serve 同时在跑、后者覆盖前者的 task
+    /// 句柄。占位→setup、复位→拆除各自整段持锁，任意时刻至多一代。
+    /// 锁跨 bind / spawn / registrar 回调持有：注入的 registrar 或 handler 回调里
+    /// 禁重入同一 Commander 的 start / close（现状生产实现不回调）。
+    lifecycle: Mutex<()>,
     /// HandlerService gRPC 操作的共享 handler 注册中心。
     handler_registry: Arc<OutboundHandlerRegistry>,
-    /// gRPC server 后台 task 的 JoinHandle（listen 模式启动后持有，close 时 abort）。
-    grpc_task: Mutex<Option<JoinHandle<()>>>,
+    /// gRPC server 后台 task 句柄（listen 模式启动后持有，close 时 abort）。
+    /// B6（bd t975）：任务经 FxScope 托管（坑约束 5），句柄为 Spawned（abort 语义同）。
+    grpc_task: Mutex<Option<Spawned<()>>>,
+    /// B6（bd t975）：gRPC serve 任务唯一托管口（坑约束 5）。scope 随 Commander
+    /// drop 兜底 abort；显式停机仍走 close() 的 handle.abort()（语义不变）。
+    fx: ComponentScope,
+    /// 当前一代 gRPC serve task 的优雅停机信号（GH #491）：同步 close 只发信号
+    /// 请求停止；终局等待由 [`Self::close_async`] / `Instance::close_async` 负责。
+    serve_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// 已请求停止、等待终局确认的 serve task 句柄（GH #491）：同步 close 入槽
+    /// 不阻塞，`close_async` 取出做有界 await。
+    stopped_task: Mutex<Option<Spawned<()>>>,
     /// 可选的 StatsService gRPC 后端（注入后、且 `services` 声明了 StatsService
     /// 时注册到 tonic server）。`RwLock` 支持上层在 `Arc<Commander>` 上注入。
     stats_service: RwLock<Option<Arc<dyn xray_app_stats::command::StatsService>>>,
@@ -274,6 +300,13 @@ pub struct Commander {
     handler_service: RwLock<Option<Arc<dyn xray_app_proxyman::command::HandlerService>>>,
     /// outbound 模式的 listener（start 后存在；close 时关闭以终止 serve）。
     outbound_listener: RwLock<Option<Arc<crate::server::OutboundListenerImpl>>>,
+    /// 本次 outbound 模式注册进出站表的 handler（teardown 时置 closed；只关自己
+    /// 这一代，同 tag 已被后一代替换时不影响新 handler）。
+    outbound_handler: RwLock<Option<Arc<crate::server::OutboundHandlerImpl>>>,
+    /// 本次 unix listen 绑定并拥有的文件系统 socket 守卫（GH #585）；close/回滚
+    /// 时 unlink（仅当路径仍是本 listener 创建的 inode）。抽象 socket 不设守卫。
+    #[cfg(unix)]
+    unix_socket: Mutex<Option<Arc<OwnedUnixSocket>>>,
 }
 
 impl Commander {
@@ -289,9 +322,12 @@ impl Commander {
             listen,
             services: RwLock::new(Vec::new()),
             running: AtomicBool::new(false),
-            outbound_registrar: None,
+            lifecycle: Mutex::new(()),
             handler_registry: Arc::new(OutboundHandlerRegistry::new()),
             grpc_task: Mutex::new(None),
+            serve_shutdown: Mutex::new(None),
+            stopped_task: Mutex::new(None),
+            fx: ComponentScope::new("xray_app_commander::commander"),
             stats_service: RwLock::new(None),
             routing_service: RwLock::new(None),
             observatory_service: RwLock::new(None),
@@ -300,6 +336,9 @@ impl Commander {
             dispatch_registrar: RwLock::new(None),
             handler_service: RwLock::new(None),
             outbound_listener: RwLock::new(None),
+            outbound_handler: RwLock::new(None),
+            #[cfg(unix)]
+            unix_socket: Mutex::new(None),
         }
     }
 
@@ -322,12 +361,6 @@ impl Commander {
     /// 监听地址（`None` 走 outbound 模式）。
     pub fn listen(&self) -> Option<&str> {
         self.listen.as_deref()
-    }
-
-    /// 设置 outbound handler 注册器（ outbound 模式下使用）。
-    /// 要求对象同时实现 `OutboundRegistrar` 与 [`crate::outbound::HandlerManager`]。
-    pub fn set_outbound_registrar(&mut self, registrar: Arc<dyn crate::outbound::HandlerManager>) {
-        self.outbound_registrar = Some(registrar);
     }
 
     /// 注入 StatsService gRPC 后端。`&self`（内部 RwLock）：上层在
@@ -362,6 +395,7 @@ impl Commander {
 
     /// 注入 DispatchHandler 注册器（bd pa7）。`&self`（内部 RwLock）：
     /// outbound 模式 start 前注入，commander 把自身 handler 注册进 SimpleOhm。
+    /// outbound 模式缺失即启动失败（GH #587）。
     pub fn set_dispatch_registrar(&self, reg: Arc<dyn crate::server::DispatchRegistrar>) {
         *self.dispatch_registrar.write() = Some(reg);
     }
@@ -436,39 +470,63 @@ impl Commander {
         &self,
         registrar: &mut R,
     ) -> Result<(), CommanderError> {
-        // 已运行则幂等返回
+        self.start_transaction(|| {
+            // 注册每个 service
+            let services = self.services.read().clone();
+            for s in &services {
+                registrar.register(s.as_ref())?;
+            }
+
+            // listen 模式判断
+            match &self.listen {
+                Some(addr) => {
+                    tracing::info!("commander would listen on `{addr}` (actual bind deferred)");
+                },
+                None => {
+                    tracing::info!(
+                        "commander in outbound mode (tag=`{}`) — no listen address configured",
+                        self.tag
+                    );
+                },
+            }
+            Ok(())
+        })
+    }
+
+    /// start 的事务骨架（两个 start 入口共用，GH #696）：占位 running → 执行
+    /// `setup`；setup 失败 ⇒ 走 `close` 同一条拆除路径回收本次创建的资源、复位
+    /// running、返回原错误——失败的 start 不留「running=true 但没有 listener」的
+    /// 僵尸，同一实例可直接重试。真正运行中时幂等（no-op `Ok`）。
+    fn start_transaction(
+        &self,
+        setup: impl FnOnce() -> Result<(), CommanderError>,
+    ) -> Result<(), CommanderError> {
+        let _lifecycle = self.lifecycle.lock();
         if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             log_warning("commander already running, start is no-op");
             return Ok(());
         }
-
-        // 注册每个 service
-        let services = self.services.read().clone();
-        for s in &services {
-            registrar.register(s.as_ref())?;
-        }
-
-        // listen 模式判断
-        match &self.listen {
-            Some(addr) => {
-                tracing::info!("commander would listen on `{addr}` (actual bind deferred)");
-            },
-            None => {
-                // outbound 模式：若已注入 outbound_registrar，注册自身 handler
-                if let Some(ref _reg) = self.outbound_registrar {
-                    tracing::info!(
-                        "commander in outbound mode (tag=`{}`) — outbound handler register delegated",
+        match setup() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                match self.teardown() {
+                    Ok(Some(handle)) => {
+                        // 启动失败无异步等待者：显式取消兜底，并留待后续 close_async 确认。
+                        handle.abort();
+                        if let Some(previous) = self.stopped_task.lock().replace(handle) {
+                            previous.abort();
+                        }
+                    },
+                    Ok(None) => {},
+                    Err(teardown) => log_error(format!(
+                        "commander start rollback hit an error (tag=`{}`): {teardown}",
                         self.tag
-                    );
-                } else {
-                    tracing::info!(
-                        "commander in outbound mode (tag=`{}`) — no outbound registrar injected",
-                        self.tag
-                    );
+                    )),
                 }
+                Err(err)
             },
         }
-        Ok(())
     }
 
     /// 启动 gRPC server（三种模式，对应 Go `Commander.Start` commander.go:64-116）。
@@ -491,15 +549,59 @@ impl Commander {
         let declared = |url: &str| self.services().iter().any(|s| s.type_url() == url);
         let enable_reflection = declared(api_services::REFLECTION);
         let enable_handler = declared(api_services::HANDLER);
-        let logger =
-            declared(api_services::LOGGER).then(|| self.logger_service.read().clone()).flatten();
-        let stats =
-            declared(api_services::STATS).then(|| self.stats_service.read().clone()).flatten();
-        let routing =
-            declared(api_services::ROUTING).then(|| self.routing_service.read().clone()).flatten();
-        let observatory = declared(api_services::OBSERVATORY)
-            .then(|| self.observatory_service.read().clone())
-            .flatten();
+        // bd lu37q：声明了服务但后端未注入 = 装配缺口，**启动即失败**（Go
+        // `app/router/command:139-147` 等 `RequireFeatures(callback, false)` +
+        // `common.Must`：拿不到 feature 直接 panic = 进程退出）。
+        // 旧实现 `.then(|| backend).flatten()` 静默吞 None → 声明的服务恒
+        // UNIMPLEMENTED，而后端实现齐全（routing 8 op / observatory 全无入口）。
+        //
+        // `backend_of` 同时承担「声明集 = 暴露面 allowlist」的老语义：未声明 →
+        // None（不暴露），声明了但后端缺失 → 记入 `missing`。
+        fn backend_of<T: Clone>(
+            declared: bool,
+            name: &'static str,
+            slot: &RwLock<Option<T>>,
+            missing: &mut Vec<&'static str>,
+        ) -> Option<T> {
+            if !declared {
+                return None;
+            }
+            let value = slot.read().clone();
+            if value.is_none() {
+                missing.push(name);
+            }
+            value
+        }
+        let mut missing: Vec<&'static str> = Vec::new();
+        let logger = backend_of(
+            declared(api_services::LOGGER),
+            "LoggerService",
+            &self.logger_service,
+            &mut missing,
+        );
+        let stats = backend_of(
+            declared(api_services::STATS),
+            "StatsService",
+            &self.stats_service,
+            &mut missing,
+        );
+        let routing = backend_of(
+            declared(api_services::ROUTING),
+            "RoutingService",
+            &self.routing_service,
+            &mut missing,
+        );
+        let observatory = backend_of(
+            declared(api_services::OBSERVATORY),
+            "ObservatoryService",
+            &self.observatory_service,
+            &mut missing,
+        );
+        if !missing.is_empty() {
+            // 报错文案带声明集与服务名：用户按 Go 文档声明了服务却没后端，必须
+            // 立刻看见「声明的服务不存在」而不是拿到恒 UNIMPLEMENTED。
+            return Err(CommanderError::ServiceNotRegistered { services: missing.join(", ") });
+        }
         if !enable_handler
             && logger.is_none()
             && stats.is_none()
@@ -523,6 +625,7 @@ impl Commander {
             observatory,
         );
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         match self.listen.as_deref().map(grpc::parse_listen_spec) {
             // TCP listen 模式
             Some(Ok(grpc::ListenSpec::Tcp(addr))) => {
@@ -552,18 +655,29 @@ impl Commander {
                     }
                 })?;
                 tracing::info!("commander gRPC server listening on {addr} (tag=`{}`)", self.tag);
-                let handle = tokio::spawn(async move {
+                // 优雅停机信号（GH #491）：close 发信号停 accept；终局确认走 close_async。
+                let shutdown = async move {
+                    let mut rx = shutdown_rx;
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                };
+                let Ok(handle) = self.fx.spawn(async move {
                     if let Err(e) = router
-                        .serve_with_incoming(
+                        .serve_with_incoming_shutdown(
                             tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(
                                 listener,
                             ),
+                            shutdown,
                         )
                         .await
                     {
                         tracing::error!("commander gRPC server exited with error: {e}");
                     }
-                });
+                }) else {
+                    return Err(CommanderError::GrpcServerFailed(
+                        "gRPC serve task spawn rejected".to_string(),
+                    ));
+                };
+                *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
             },
@@ -575,28 +689,45 @@ impl Commander {
             // 但没有任何 next-step 指引）。
             #[cfg(unix)]
             Some(Ok(grpc::ListenSpec::Unix(path))) => {
-                use tokio::net::UnixListener;
-                let listener =
-                    UnixListener::bind(&path).map_err(|e| CommanderError::InvalidListenAddr {
+                let (listener, owned_socket) =
+                    bind_unix_listener(&path).map_err(|e| CommanderError::InvalidListenAddr {
                         addr: path.clone(),
                         reason: format!("bind unix socket: {e}"),
                     })?;
+                // bind 成功后立刻登记守卫：后续任何失败回滚/close 都经 teardown 回收
+                // 本 listener 创建的路径（GH #585）。
+                *self.unix_socket.lock() = owned_socket.clone();
                 tracing::info!(
                     "commander gRPC server listening on unix:{path} (tag=`{}`)",
                     self.tag
                 );
-                let handle = tokio::spawn(async move {
+                let shutdown = async move {
+                    let mut rx = shutdown_rx;
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                };
+                let Ok(handle) = self.fx.spawn(async move {
                     if let Err(e) = router
-                        .serve_with_incoming(
+                        .serve_with_incoming_shutdown(
                             tonic::codegen::tokio_stream::wrappers::UnixListenerStream::new(
                                 listener,
                             ),
+                            shutdown,
                         )
                         .await
                     {
                         tracing::error!("commander gRPC server exited with error: {e}");
                     }
-                });
+                    // serve 正常/异常终止都回收本次绑定的路径（幂等；close 已回收
+                    // 时为 no-op）。
+                    if let Some(socket) = owned_socket {
+                        socket.remove();
+                    }
+                }) else {
+                    return Err(CommanderError::GrpcServerFailed(
+                        "gRPC serve task spawn rejected".to_string(),
+                    ));
+                };
+                *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
             },
@@ -616,96 +747,232 @@ impl Commander {
             }),
             // outbound 模式：cnc dispatch → OutboundListener → gRPC serve
             None => {
+                // GH #587：outbound 模式没有出站注册器就没有生产路由——缺失依赖
+                // 必须启动期报错（Go RequireFeatures(outbound.Manager)），不是 warn。
+                let reg = self.dispatch_registrar.read().clone().ok_or_else(|| {
+                    CommanderError::MissingDispatchRegistrar { tag: self.tag.clone() }
+                })?;
                 let listener = Arc::new(crate::server::OutboundListenerImpl::new());
                 let handler = Arc::new(crate::server::OutboundHandlerImpl::new(
                     self.tag.clone(),
                     Arc::clone(&listener),
                 ));
                 handler.start()?;
-                match self.dispatch_registrar.read().clone() {
-                    Some(reg) => {
-                        // Go commander.go:108-110：RemoveHandler 旧 tag（忽略错误）后 AddHandler。
-                        let _ = reg.remove_dispatch_handler(&self.tag);
-                        reg.add_dispatch_handler(&self.tag, handler)?;
-                    },
-                    None => {
-                        tracing::warn!(
-                            "commander outbound mode without dispatch registrar — \
-                             connections routed to tag `{}` will not reach the API server",
-                            self.tag
-                        );
-                    },
-                }
+                *self.outbound_handler.write() = Some(Arc::clone(&handler));
+                // Go commander.go:108-110：RemoveHandler 旧 tag（忽略错误）后 AddHandler。
+                let _ = reg.remove_dispatch_handler(&self.tag);
+                reg.add_dispatch_handler(&self.tag, handler)?;
                 let incoming = grpc::ListenerIncoming::new(Arc::clone(&listener));
                 tracing::info!(
                     "commander gRPC server serving via outbound handler (tag=`{}`)",
                     self.tag
                 );
-                let handle = tokio::spawn(async move {
-                    if let Err(e) = router.serve_with_incoming(incoming).await {
+                let shutdown = async move {
+                    let mut rx = shutdown_rx;
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                };
+                let Ok(handle) = self.fx.spawn(async move {
+                    if let Err(e) = router.serve_with_incoming_shutdown(incoming, shutdown).await {
                         tracing::error!("commander gRPC server exited with error: {e}");
                     }
-                });
+                }) else {
+                    return Err(CommanderError::GrpcServerFailed(
+                        "gRPC serve task spawn rejected".to_string(),
+                    ));
+                };
                 *self.outbound_listener.write() = Some(listener);
+                *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
             },
         }
     }
 
-    /// 关闭 Commander。对应 Go `Commander.Close()`。
+    /// 拆除本代 start 创建的资源（`close` 与 start 失败回滚共用，GH #696）。
     ///
-    /// 标记 running=false，关闭 outbound listener（终止 accept stream → serve
-    /// 循环退出），abort 后台 gRPC serve task。
+    /// 返回刚请求停止、尚未确认终局的 serve task 句柄（GH #491）：同步路径
+    /// 只发优雅停机信号并归还资源；终局确认留给 `close_async` 有界 await。
+    fn teardown(&self) -> Result<Option<Spawned<()>>, CommanderError> {
+        // unix：同步回收本 listener 创建的文件系统 socket 路径（Go
+        // `net.UnixListener` unlink-on-close，GH #585）；先于等待终止确保 close
+        // 返回时路径已消失、原地可立即重绑。
+        #[cfg(unix)]
+        if let Some(socket) = self.unix_socket.lock().take() {
+            socket.remove();
+        }
+        // outbound 模式：先关本次 handler（置 closed + 关 listener），同 tag 已被
+        // 后一代替换时只关自己这一代，不影响新登记的 handler。再关 listener
+        //（幂等；accept 返回 None → serve_with_incoming 结束）。
+        if let Some(handler) = self.outbound_handler.write().take() {
+            handler.close()?;
+        }
+        use crate::outbound::OutboundListener as _;
+        if let Some(listener) = self.outbound_listener.write().take() {
+            listener.close()?;
+        }
+        // 确定性停机序：先关 outbound listener（拒新）→ 发 tonic 优雅停机信号
+        // → 句柄交回调用方 await（超时由 close_async 走 abort 兜底）。
+        if let Some(shutdown) = self.serve_shutdown.lock().take() {
+            let _ = shutdown.send(true);
+        }
+        let handle = self.grpc_task.lock().take();
+        if handle.is_some() {
+            tracing::info!("commander gRPC server stop requested (tag=`{}`)", self.tag);
+        }
+        Ok(handle)
+    }
+
+    /// 关闭 Commander（同步）。对应 Go `Commander.Close()` 的“请求停止”半段。
+    ///
+    /// 标记 running=false、关闭 outbound listener、发优雅停机信号；不阻塞等待
+    /// 后台 gRPC serve task 终止（同步 `Feature::close` 在 current_thread
+    /// runtime 内无法阻塞等待，否则自锁）。终局回执走 [`Self::close_async`] /
+    /// `Instance::close_async` 的 async drain 段（GH #491）。
     pub fn close(&self) -> Result<(), CommanderError> {
+        let _lifecycle = self.lifecycle.lock();
         let was_running =
             self.running.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
         if was_running.is_err() {
             log_warning("commander not running, close is no-op");
             return Ok(());
         }
-        // outbound 模式：关 listener（accept 返回 None → serve_with_incoming 结束）
-        use crate::outbound::OutboundListener as _;
-        if let Some(listener) = self.outbound_listener.write().take() {
-            listener.close()?;
-        }
-        // abort 后台 gRPC serve task。
-        if let Some(handle) = self.grpc_task.lock().take() {
-            handle.abort();
-            tracing::info!("commander gRPC server stopped (tag=`{}`)", self.tag);
+        if let Some(handle) = self.teardown()? {
+            if let Some(previous) = self.stopped_task.lock().replace(handle) {
+                // 上一代也尚未确认终局：显式取消请求（仍不阻塞）。
+                previous.abort();
+            }
         }
         tracing::info!("commander closed (tag=`{}`)", self.tag);
         Ok(())
     }
+
+    /// 关闭 Commander 并等待后台 gRPC serve task 有界终止（GH #491）。
+    ///
+    /// 流程：发停机信号 → 优雅期等待 task 结束 → 超时则 abort 兜底 → 再确认
+    /// task future 真正 drop（`fx.in_flight()==0`）。返回 `Ok` 时 listener/
+    /// socket 已释放，可立即在同地址重启；超时未确认终止返回
+    /// [`CommanderError::CloseTimeout`]（不把未终止报成关闭成功）。
+    pub async fn close_async(&self) -> Result<(), CommanderError> {
+        if self.running() {
+            self.close()?;
+        }
+        let Some(handle) = self.stopped_task.lock().take() else {
+            return Ok(());
+        };
+        match handle.join_timeout(COMMANDER_CLOSE_TIMEOUT).await {
+            Ok(()) | Err(TaskError::Cancelled) => Ok(()),
+            Err(TaskError::Panicked(msg)) => {
+                log_error(format!(
+                    "commander gRPC server task panicked while stopping (tag=`{}`): {msg}",
+                    self.tag
+                ));
+                Ok(())
+            },
+            Err(TaskError::TimedOut) => {
+                // join_timeout 已请求 abort；再绑定等待 in_flight 归零才算终局。
+                let wait_aborted = async {
+                    while self.fx.in_flight() != 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                if tokio::time::timeout(COMMANDER_CLOSE_TIMEOUT, wait_aborted).await.is_err() {
+                    return Err(CommanderError::CloseTimeout(COMMANDER_CLOSE_TIMEOUT));
+                }
+                log_warning(format!(
+                    "commander gRPC graceful shutdown timed out; serve task aborted (tag=`{}`)",
+                    self.tag
+                ));
+                Ok(())
+            },
+        }
+    }
 }
 
-impl crate::outbound::HandlerManager for Commander {
-    fn add_handler(
-        &self,
-        handler: Arc<dyn xray_features::outbound::OutboundHandler>,
-    ) -> Result<(), CommanderError> {
-        match self.outbound_registrar.as_ref() {
-            Some(reg) => reg.add_handler(handler),
-            None => {
-                Err(CommanderError::OutboundRegisterFailed("no outbound registrar injected".into()))
-            },
+/// 本 listener 绑定并拥有的文件系统 unix socket 路径（GH #585）。
+///
+/// 清理前核对 dev/ino：路径已被另一进程替换时不动替身。抽象 socket 无文件系统
+/// 节点，不建本守卫。
+#[cfg(unix)]
+struct OwnedUnixSocket {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+    removed: AtomicBool,
+}
+
+#[cfg(unix)]
+impl OwnedUnixSocket {
+    fn from_bound_path(path: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("bound unix path is not a socket: {path}"),
+            ));
         }
+        Ok(Self {
+            path: path.into(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            removed: AtomicBool::new(false),
+        })
     }
 
-    fn remove_handler(&self, tag: &str) -> Result<(), CommanderError> {
-        match self.outbound_registrar.as_ref() {
-            Some(reg) => reg.remove_handler(tag),
-            None => {
-                Err(CommanderError::OutboundRegisterFailed("no outbound registrar injected".into()))
-            },
+    /// 仅当路径仍是本 listener 创建的 socket inode 时删除（幂等）。
+    fn remove(&self) {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        if self.removed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+            if let Err(e) = std::fs::remove_file(&self.path) {
+                tracing::warn!("failed to remove unix socket {}: {e}", self.path.display());
+            }
         }
     }
+}
 
-    fn list_handlers(&self) -> Vec<String> {
-        match self.outbound_registrar.as_ref() {
-            Some(reg) => reg.list_handlers(),
-            None => Vec::new(),
-        }
+#[cfg(unix)]
+impl Drop for OwnedUnixSocket {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// 绑定 commander 的 unix 监听（Go `net.Listen("unix", addr)` 语义）。
+///
+/// **仅 Linux** 把前导 `@` 翻译为抽象命名空间（`\0` 前缀，不落文件系统，进程退出即
+/// 释放）；其他 unix 平台 `@name` 仍是普通相对路径文件名——与 Go 一致（`@`→NUL 的
+/// 重写只存在于 `syscall` 的 Linux 实现，BSD 不翻译）。抽象名允许多实例共存（按名
+/// 而非路径做身份），故 bind 成功不代表独占。
+///
+/// 文件系统路径返回 [`OwnedUnixSocket`] 守卫（close/任务终止时 unlink）；抽象 socket
+/// 返回 `None`。
+#[cfg(unix)]
+fn bind_unix_listener(
+    path: &str,
+) -> std::io::Result<(tokio::net::UnixListener, Option<Arc<OwnedUnixSocket>>)> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+        let std_listener = std::os::unix::net::UnixListener::bind_addr(&addr)?;
+        std_listener.set_nonblocking(true)?;
+        return Ok((tokio::net::UnixListener::from_std(std_listener)?, None));
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    match OwnedUnixSocket::from_bound_path(path) {
+        Ok(owned) => Ok((listener, Some(Arc::new(owned)))),
+        Err(e) => {
+            // 刚 bind 的路径必属本 listener；身份读取失败时退回直接清理。
+            drop(listener);
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        },
     }
 }
 
@@ -716,7 +983,6 @@ impl std::fmt::Debug for Commander {
             .field("listen", &self.listen)
             .field("service_count", &self.service_count())
             .field("running", &self.running())
-            .field("has_outbound_registrar", &self.outbound_registrar.is_some())
             .finish()
     }
 }
@@ -736,14 +1002,8 @@ impl Feature for Commander {
     }
 
     fn start(&self) -> xray_features::Result<()> {
-        // 幂等：已运行直接返回。
-        if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            log_warning("commander already running, start is no-op");
-            return Ok(());
-        }
-        self.serve_grpc()
-            .map_err(|e| FeatureError::StartFailed { name: "commander", message: e.to_string() })?;
-        Ok(())
+        self.start_transaction(|| self.serve_grpc())
+            .map_err(|e| FeatureError::StartFailed { name: "commander", message: e.to_string() })
     }
 
     fn close(&self) -> xray_features::Result<()> {
@@ -986,7 +1246,6 @@ mod tests {
         assert!(s.contains("tag"));
         assert!(s.contains("api"));
         assert!(s.contains("service_count: 1"));
-        assert!(s.contains("has_outbound_registrar: false"));
     }
     // --- NoopRegistrar ---
 
@@ -998,15 +1257,16 @@ mod tests {
 
     // --- Registrar error propagation ---
 
+    /// 对每个 service 的 `register` 都报错的注册器（`GrpcServerRegistrar` 实现侧故障）。
+    struct FailingRegistrar;
+    impl GrpcServerRegistrar for FailingRegistrar {
+        fn register(&mut self, service: &dyn Service) -> Result<(), CommanderError> {
+            Err(CommanderError::Registrar(format!("fail on {}", service.type_url())))
+        }
+    }
+
     #[test]
     fn registrar_error_propagates() {
-        struct FailingRegistrar;
-        impl GrpcServerRegistrar for FailingRegistrar {
-            fn register(&mut self, service: &dyn Service) -> Result<(), CommanderError> {
-                Err(CommanderError::Registrar(format!("fail on {}", service.type_url())))
-            }
-        }
-
         let c = Commander::new("t", None);
         c.add_service(make_stats());
         let mut reg = FailingRegistrar;
@@ -1017,9 +1277,22 @@ mod tests {
             },
             e => panic!("expected Registrar, got {e:?}"),
         }
-        // 失败时 running 标志未回滚（Go 行为一致，错误冒泡给上层）
-        // 这是设计取舍：要么回滚要么不回滚，Go 行为是 server 已创建 + 部分注册
+        // GH #696：失败的 start 回滚本次尝试并复位 running。Go 没有 running 标志
+        //（每次 `Start` 无条件重建 grpc.Server），不存在「失败后不可重试」的状态。
+        assert!(!c.running(), "failed start must not leave running=true");
+    }
+
+    /// GH #696：register 失败后换一个能成功的 registrar 可重试，且确实重新注册。
+    #[test]
+    fn start_with_registrar_is_retryable_after_register_failure() {
+        let c = Commander::new("t", None);
+        c.add_service(make_stats());
+        let mut failing = FailingRegistrar;
+        assert!(c.start_with_registrar(&mut failing).is_err());
+        let mut reg = NoopRegistrar::new();
+        c.start_with_registrar(&mut reg).expect("start must be retryable after a failed register");
         assert!(c.running());
+        assert_eq!(reg.registered.len(), 1, "retry must actually register the services");
     }
 
     // ===== bd pa7：outbound 模式（cnc dispatch → OutboundListener → gRPC）=====
@@ -1057,10 +1330,7 @@ mod tests {
     async fn outbound_mode_serves_grpc_via_dispatch() {
         use std::sync::Arc;
 
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_app_dispatcher::{
-            DispatchHandler as _, OutboundHandlerManager as _, default::SimpleOhm,
-        };
+        use xray_app_dispatcher::{OutboundHandlerManager as _, default::SimpleOhm};
         use xray_common::net::{
             address::Address, destination::Destination, network::Network, port::Port,
         };
@@ -1103,6 +1373,10 @@ mod tests {
             Port::new(0),
             Network::TCP,
         );
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "dispatch 与调用方解耦的后台投递（Go dispatch goroutine 直译）；显式脱管是设计：投递不等结果，寿命随该 gRPC 会话的 duplex 链路（bd hj3jf 裁定）"
+        )]
         tokio::spawn(async move {
             handler.dispatch(&dest, link).await;
         });
@@ -1135,8 +1409,6 @@ mod tests {
     async fn dispatch_handler_delivers_conn_to_listener() {
         use std::sync::Arc;
 
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_app_dispatcher::DispatchHandler as _;
         use xray_common::net::{
             address::Address, destination::Destination, network::Network, port::Port,
         };
@@ -1165,10 +1437,21 @@ mod tests {
 
     // ===== bd dnw3：services 声明集门控实际暴露面（Go api.go/Commander.Start）=====
 
-    /// 预留一个临时本地端口（bind :0 后立即释放）。
-    async fn reserve_port() -> u16 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
+    /// TOCTOU 加固：bind(:0)→drop→`Commander::start` 之间端口可能被并行测试/
+    /// 其他进程抢占（Windows 10048 / Unix EADDRINUSE）——占用时换端口重试至
+    /// 多 5 次。setup 收到本次候选端口构建 Commander，返回实际端口与就绪实例。
+    async fn start_commander_retrying(setup: impl Fn(u16) -> Commander) -> (u16, Commander) {
+        use xray_features::Feature as _;
+        for _ in 0..5 {
+            let port = xray_common::testing::pick_free_ports(1).await[0];
+            let commander = setup(port);
+            match commander.start() {
+                Ok(()) => return (port, commander),
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("commander start: {e}"),
+            }
+        }
+        panic!("commander start: EADDRINUSE persisted across 5 port retries");
     }
 
     /// 带 deadline 退避重试的 dial。
@@ -1211,19 +1494,20 @@ mod tests {
     /// 声明 StatsService + 注入后端 → GetStats 返回真实计数（API 可达）。
     #[tokio::test]
     async fn listen_mode_exposes_declared_stats_service() {
-        use xray_features::Feature as _;
         use xray_proto::xray::app::stats::command::{
             GetStatsRequest, stats_service_client::StatsServiceClient,
         };
 
-        let port = reserve_port().await;
-        let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
-        assert!(commander.add_service(Arc::new(DeclaredServiceMarker::new(
-            "StatsService",
-            api_services::STATS,
-        ))));
-        commander.set_stats_service(stats_backend(42));
-        commander.start().expect("commander start (listen mode)");
+        let (port, commander) = start_commander_retrying(|port| {
+            let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
+            assert!(commander.add_service(Arc::new(DeclaredServiceMarker::new(
+                "StatsService",
+                api_services::STATS,
+            ))));
+            commander.set_stats_service(stats_backend(42));
+            commander
+        })
+        .await;
         let mut client = dial_with_retry(
             || StatsServiceClient::connect(format!("http://127.0.0.1:{port}")),
             "dial commander api",
@@ -1265,17 +1549,18 @@ mod tests {
     /// 对应 Go：`services` 列表不含 statsservice 时 config.Service 无该条目。
     #[tokio::test]
     async fn listen_mode_hides_undeclared_stats_service() {
-        use xray_features::Feature as _;
         use xray_proto::xray::app::stats::command::{
             GetStatsRequest, stats_service_client::StatsServiceClient,
         };
 
-        let port = reserve_port().await;
-        let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
-        // 只声明 HandlerService；stats 后端注入但不声明。
-        assert!(commander.add_service(Arc::new(HandlerServiceMarker)));
-        commander.set_stats_service(stats_backend(7));
-        commander.start().expect("commander start (listen mode)");
+        let (port, commander) = start_commander_retrying(|port| {
+            let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
+            // 只声明 HandlerService；stats 后端注入但不声明。
+            assert!(commander.add_service(Arc::new(HandlerServiceMarker)));
+            commander.set_stats_service(stats_backend(7));
+            commander
+        })
+        .await;
 
         let mut client = dial_with_retry(
             || StatsServiceClient::connect(format!("http://127.0.0.1:{port}")),
@@ -1294,36 +1579,484 @@ mod tests {
         commander.close().unwrap();
     }
 
-    /// 声明 StatsService 但后端未注入 → 同样不暴露（无后端可注册）。
+    /// 声明 StatsService 但后端未注入 → **启动失败**（bd lu37q：对齐 Go
+    /// `RequireFeatures(..., false)` + `common.Must` 的 panic 语义）。
+    /// 旧行为是"静默不注册"，声明的服务恒 UNIMPLEMENTED 而无人知晓。
     #[tokio::test]
-    async fn listen_mode_declared_without_backend_not_exposed() {
+    async fn listen_mode_declared_without_backend_fails_start() {
         use xray_features::Feature as _;
-        use xray_proto::xray::app::stats::command::{
-            GetStatsRequest, stats_service_client::StatsServiceClient,
-        };
 
-        let port = reserve_port().await;
-        let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
+        let commander = Commander::new("api", Some("127.0.0.1:0".to_string()));
         assert!(commander.add_service(Arc::new(DeclaredServiceMarker::new(
             "StatsService",
             api_services::STATS,
         ))));
-        commander.start().expect("commander start (listen mode)");
+        // bind 用 :0，不会撞端口；失败必须来自缺失后端的门。
+        let err = commander.start().expect_err("declared-but-backendless service must fail start");
+        let msg = err.to_string();
+        assert!(msg.contains("StatsService"), "error must name the service: {msg}");
+        assert!(msg.contains("no backend injected"), "unexpected error: {msg}");
+    }
 
-        let mut client = dial_with_retry(
-            || StatsServiceClient::connect(format!("http://127.0.0.1:{port}")),
-            "dial commander api",
-        )
-        .await;
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client
-                .get_stats(GetStatsRequest { name: "unit>>>gate>>>counter".into(), reset: false }),
-        )
-        .await
-        .expect("no timeout")
-        .expect_err("declared-but-backendless service must be unimplemented");
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "got: {err:?}");
+    // ===== GH #696：失败的 start 事务化（回滚本次资源 + 复位 running，可重试）=====
+
+    /// 等本实例的 serve task 归零（abort 是取消请求，任务体在下一个让渡点才
+    /// 终止；5s 墙钟上限防挂死）。
+    async fn wait_serve_tasks_reaped(commander: &Commander) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while commander.fx.in_flight() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leaked serve task(s): {} still in flight after close",
+                commander.fx.in_flight()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// GH #696：admin TCP 端口被占 → start 失败 → 释放端口 → **同一实例**再次
+    /// start 必须真正 bind 成功并 accept 真实连接。
+    ///
+    /// 旧行为：失败后 running 留 true，二次 start 走「already running」no-op
+    /// 返回 Ok，但没有任何 listener（连接被拒）——直到显式 close 才能恢复。
+    #[tokio::test]
+    async fn tcp_bind_failure_rolls_back_so_start_is_retryable() {
+        use xray_features::Feature as _;
+
+        // 端口 TOCTOU：`drop(holder)` → commander bind 之间端口可能被并行测试抢占
+        // ——被抢就换端口重来（Commander 的 listen 不可变，故每轮新建实例）。
+        for _ in 0..5 {
+            let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = holder.local_addr().unwrap().port();
+            let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
+
+            let err = commander.start().expect_err("occupied admin port must fail start");
+            assert!(err.to_string().contains("bind tcp"), "unexpected error: {err}");
+            let running_after_failure = commander.running();
+            drop(holder);
+
+            match commander.start() {
+                Ok(()) => {
+                    // 真实连接：holder 已释放，端口只在本次 start 真正 bind 后才可连。
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .expect("retry start must own a live listener (start was a no-op?)");
+                    assert!(!running_after_failure, "failed start must not leave running=true");
+                    commander.close().unwrap();
+                    assert!(!commander.running());
+                    return;
+                },
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("commander start after freeing the port: {e}"),
+            }
+        }
+        panic!("admin port was re-occupied by other tests 5 times in a row");
+    }
+
+    /// GH #696（unix socket 形态）：socket 路径被同名普通文件占住 → bind 失败 →
+    /// running 复位 → 移除占位文件后同一实例重试成功并 accept 真实连接。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_failure_rolls_back_so_start_is_retryable() {
+        use xray_features::Feature as _;
+
+        // PID 命名的临时目录可能撞上一轮测试的同名残留：先清再建。
+        let dir = std::env::temp_dir().join(format!("xray-commander-696-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let commander = Commander::new("api", Some(path.to_string_lossy().into_owned()));
+        std::fs::write(&path, b"").unwrap();
+
+        let err = commander.start().expect_err("occupied unix socket path must fail start");
+        assert!(err.to_string().contains("bind unix socket"), "unexpected error: {err}");
+        assert!(!commander.running(), "failed start must not leave running=true");
+        assert!(path.exists(), "failed start must not remove the foreign path");
+
+        std::fs::remove_file(&path).unwrap();
+        commander.start().expect("start must be retryable once the path is free");
+        tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("retry start must own a live unix listener");
         commander.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #584（bd r9331）：Linux 上 `listen: "@name"` 走抽象 socket——连通性
+    /// 与字节往返证明，且工作目录不得留下同名 socket 文件（旧行为）。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn abstract_unix_bind_roundtrips_without_filesystem_socket() {
+        use std::{io::Write as _, os::linux::net::SocketAddrExt as _};
+
+        use tokio::io::AsyncReadExt as _;
+
+        let name = format!(
+            "xray-cmd-abstract-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_str()).unwrap();
+        let (listener, owned_socket) =
+            bind_unix_listener(&format!("@{name}")).expect("abstract bind must succeed");
+        assert!(owned_socket.is_none(), "abstract socket has no filesystem path to unlink");
+        let mut client = std::os::unix::net::UnixStream::connect_addr(&addr)
+            .expect("abstract socket must accept connections");
+        client.write_all(b"ping").unwrap();
+        let (mut server, _) = listener.accept().await.expect("accept from abstract socket");
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.expect("read back from abstract socket");
+        assert_eq!(&buf, b"ping");
+        assert!(
+            !std::path::Path::new(&name).exists()
+                && !std::path::Path::new(&format!("@{name}")).exists(),
+            "abstract socket must not create a filesystem entry"
+        );
+    }
+
+    /// GH #584（bd r9331）：生产分派路径 `listen: "@name"` → 抽象 socket 可连。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn commander_start_binds_abstract_unix_socket() {
+        use std::os::linux::net::SocketAddrExt as _;
+
+        let name = format!(
+            "xray-cmd-listen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_str()).unwrap();
+        let commander = Commander::new("api", Some(format!("@{name}")));
+        commander.start().expect("abstract unix listen must bind");
+        std::os::unix::net::UnixStream::connect_addr(&addr)
+            .expect("commander must listen on the abstract name, not a filesystem path");
+        assert!(!std::path::Path::new(&format!("@{name}")).exists());
+        commander.close().unwrap();
+        assert!(
+            !std::path::Path::new(&format!("@{name}")).exists(),
+            "abstract socket close must not touch the filesystem"
+        );
+    }
+
+    /// GH #585：文件系统 unix socket 在 close 时移除路径，同一路径可立即重启。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_close_removes_socket_path_and_allows_immediate_rebind() {
+        use xray_features::Feature as _;
+
+        let dir = std::env::temp_dir().join(format!("xray-commander-585-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let first = Commander::new("api", Some(path_str.clone()));
+        first.start().expect("first start must bind");
+        tokio::net::UnixStream::connect(&path).await.expect("first listener must accept");
+        first.close().unwrap();
+        assert!(!path.exists(), "close must remove the filesystem socket path");
+
+        let second = Commander::new("api", Some(path_str));
+        second.start().expect("restart on same path must succeed without manual cleanup");
+        tokio::net::UnixStream::connect(&path).await.expect("second listener must accept");
+        second.close().unwrap();
+        assert!(!path.exists(), "second close must remove its socket path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #585：路径被另一进程替换（inode 不同）时，close 不得 unlink 替身。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_close_leaves_replaced_path_untouched() {
+        use xray_features::Feature as _;
+
+        let dir = std::env::temp_dir().join(format!("xray-commander-585-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let commander = Commander::new("api", Some(path.to_string_lossy().into_owned()));
+        commander.start().expect("start must bind");
+
+        std::fs::remove_file(&path).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        commander.close().unwrap();
+        assert!(path.exists(), "close must not unlink a replacement path");
+        std::os::unix::net::UnixStream::connect(&path)
+            .expect("replacement listener must remain reachable");
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 可切换故障的 dispatch 注册器：`fail_add` 置真时 add 报错（模拟生产
+    /// `ohm.AddHandler` 失败面），否则登记进真实 SimpleOhm。
+    struct FlakyDispatchRegistrar {
+        ohm: Arc<xray_app_dispatcher::default::SimpleOhm>,
+        fail_add: AtomicBool,
+    }
+
+    impl crate::server::DispatchRegistrar for FlakyDispatchRegistrar {
+        fn add_dispatch_handler(
+            &self,
+            tag: &str,
+            handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), CommanderError> {
+            if self.fail_add.load(Ordering::SeqCst) {
+                return Err(CommanderError::OutboundRegisterFailed(tag.to_string()));
+            }
+            self.ohm.add(tag, handler);
+            Ok(())
+        }
+
+        fn remove_dispatch_handler(&self, tag: &str) -> bool {
+            self.ohm.remove(tag)
+        }
+    }
+
+    /// GH #696：注入的出站注册器报错（`ohm.AddHandler` 失败面）→ start 失败、
+    /// running 复位、本次 handler 未进表、无 listener / task 残留；排除故障后
+    /// 同一实例重试可用。
+    #[tokio::test]
+    async fn outbound_register_failure_rolls_back_so_start_is_retryable() {
+        use xray_app_dispatcher::{OutboundHandlerManager as _, default::SimpleOhm};
+        use xray_features::Feature as _;
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let commander = Commander::new("api", None);
+        let registrar = Arc::new(FlakyDispatchRegistrar {
+            ohm: Arc::clone(&ohm),
+            fail_add: AtomicBool::new(true),
+        });
+        commander.set_dispatch_registrar(registrar.clone());
+
+        let err = commander.start().expect_err("failing dispatch registrar must fail start");
+        assert!(
+            err.to_string().contains("outbound handler register failed for tag `api`"),
+            "original error must surface unchanged: {err}"
+        );
+        assert!(!commander.running(), "failed start must not leave running=true");
+        assert!(ohm.get_handler("api").is_none(), "failed attempt must leave no handler behind");
+        assert!(commander.outbound_listener.read().is_none());
+        assert!(commander.grpc_task.lock().is_none());
+
+        registrar.fail_add.store(false, Ordering::SeqCst);
+        commander.start().expect("start must be retryable once registration succeeds");
+        assert!(commander.running());
+        assert!(ohm.get_handler("api").is_some(), "retry must register the handler");
+        commander.close().unwrap();
+        wait_serve_tasks_reaped(&commander).await;
+    }
+
+    /// add 时阻塞到闸门放行的注册器：把 start 钉在 setup 中段（已占 running、
+    /// 尚未登记 task），让别的线程得以在其间插入 close / start。
+    struct GatedDispatchRegistrar {
+        entered: std::sync::mpsc::Sender<()>,
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl crate::server::DispatchRegistrar for GatedDispatchRegistrar {
+        fn add_dispatch_handler(
+            &self,
+            _tag: &str,
+            _handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), CommanderError> {
+            self.entered.send(()).expect("test thread still listening");
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            Ok(())
+        }
+
+        fn remove_dispatch_handler(&self, _tag: &str) -> bool {
+            false
+        }
+    }
+
+    /// GH #696：start 的 setup 中段并发插入 close 与 start——任意交错下都只允许
+    /// 一个 generation 拥有 listener 与 serve task，收尾 close 后零残留。
+    ///
+    /// 仅靠 running CAS 挡不住「A 在 setup 中 → B close 复位 → C start 再占位 →
+    /// 放行 A」：A、C 各起一代 serve，后写者覆盖 `grpc_task` 句柄而前者无人
+    /// abort（`Spawned` Drop 不 abort）⇒ 泄漏一个永远在跑的 gRPC server。
+    #[tokio::test]
+    async fn concurrent_start_close_never_leaks_a_generation() {
+        use xray_features::Feature as _;
+
+        let commander = Arc::new(Commander::new("api", None));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        commander.set_dispatch_registrar(Arc::new(GatedDispatchRegistrar {
+            entered: entered_tx,
+            gate: Arc::clone(&gate),
+        }));
+
+        // generation A：start 停在 setup 中段。
+        let a = Arc::clone(&commander);
+        let start_a = tokio::task::spawn_blocking(move || a.start());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("start A must reach setup");
+        // 其间插入 close 与 start（阻塞池线程；两者谁先谁后由调度决定）。
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let b = Arc::clone(&commander);
+        let b_ready = ready_tx.clone();
+        let close_b = tokio::task::spawn_blocking(move || {
+            b_ready.send(()).expect("test thread still listening");
+            b.close()
+        });
+        let c = Arc::clone(&commander);
+        let start_c = tokio::task::spawn_blocking(move || {
+            ready_tx.send(()).expect("test thread still listening");
+            c.start()
+        });
+        for _ in 0..2 {
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("close B and start C must be invoked");
+        }
+        // 放行 A。
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        start_a.await.unwrap().expect("start A completes once released");
+        close_b.await.unwrap().expect("close B ok");
+        start_c.await.unwrap().expect("start C ok (fresh generation or idempotent no-op)");
+
+        // 收尾：无论 B/C 交错序如何，显式 close 后不得残留任何一代。
+        commander.close().unwrap();
+        wait_serve_tasks_reaped(&commander).await;
+        assert!(commander.grpc_task.lock().is_none());
+        assert!(commander.outbound_listener.read().is_none());
+        assert!(!commander.running());
+    }
+
+    // ===== GH #587：outbound 模式必须注册进生产出站表 =====
+
+    /// 无 listen 且未注入 dispatch registrar → 启动失败（typed 错误），不是
+    /// warn 后报成功却没有路由。
+    #[tokio::test]
+    async fn outbound_mode_without_dispatch_registrar_fails_start() {
+        use xray_features::Feature as _;
+
+        let commander = Commander::new("api", None);
+        let err = commander.start().expect_err("missing dispatch registrar must fail start");
+        assert!(
+            err.to_string().contains("dispatch registrar") && err.to_string().contains("`api`"),
+            "error must name the missing registrar and tag: {err}"
+        );
+        assert!(!commander.running(), "failed start must not leave running=true");
+        assert!(commander.outbound_listener.read().is_none());
+        assert!(commander.outbound_handler.read().is_none());
+        assert!(commander.grpc_task.lock().is_none());
+    }
+
+    /// 同 tag 第二代替换第一代；第一代 close 只关自己的 handler，不摘掉第二代；
+    /// 多个 Commander 不同 tag 在同一 SimpleOhm 中互不覆盖。
+    #[tokio::test]
+    async fn outbound_duplicate_tag_replacement_and_close_are_isolated() {
+        use xray_app_dispatcher::{OutboundHandlerManager as _, default::SimpleOhm};
+        use xray_features::Feature as _;
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let registrar = || {
+            Arc::new(crate::server::SimpleOhmDispatchRegistrar(Arc::clone(&ohm)))
+                as Arc<dyn crate::server::DispatchRegistrar>
+        };
+
+        let first = Commander::new("api", None);
+        first.set_dispatch_registrar(registrar());
+        first.start().expect("first commander starts");
+        let first_round = ohm.get_handler("api").expect("first generation registered");
+        let first_handler =
+            Arc::clone(first.outbound_handler.read().as_ref().expect("handler tracked"));
+
+        let second = Commander::new("api", None);
+        second.set_dispatch_registrar(registrar());
+        second.start().expect("second commander replaces tag");
+        let second_round = ohm.get_handler("api").expect("replacement registered");
+        assert!(
+            !Arc::ptr_eq(&first_round, &second_round),
+            "replacement must install a new handler"
+        );
+        let second_handler =
+            Arc::clone(second.outbound_handler.read().as_ref().expect("handler tracked"));
+
+        // 陈旧一代 close：只关自己的 handler，不删/不关第二代的登记。
+        first.close().unwrap();
+        assert!(first_handler.closed(), "closing first generation must close its own handler");
+        let current = ohm.get_handler("api").expect("stale close must not remove replacement");
+        assert!(Arc::ptr_eq(&current, &second_round), "replacement must stay registered");
+        assert!(!second_handler.closed(), "replacement handler must stay open");
+
+        // 不同 tag 在同一 SimpleOhm 中互不覆盖。
+        let other = Commander::new("api-alt", None);
+        other.set_dispatch_registrar(registrar());
+        other.start().expect("other tag commander starts");
+        assert!(ohm.get_handler("api").is_some(), "original tag must remain registered");
+        assert!(ohm.get_handler("api-alt").is_some(), "second tag must be registered too");
+
+        second.close().unwrap();
+        other.close().unwrap();
+        wait_serve_tasks_reaped(&second).await;
+        wait_serve_tasks_reaped(&other).await;
+    }
+
+    // ===== GH #491：close_async 等待 serve task 终局后可同地址重启 =====
+
+    /// 异步关闭返回时 serve task 必须已真正终止（listener 释放）：同 TCP 地址
+    /// 立即重启/连接多轮不碰撞、不残留任务。
+    #[tokio::test]
+    async fn close_async_awaits_serve_task_and_allows_same_addr_restart() {
+        use xray_features::Feature as _;
+
+        let (port, commander) = start_commander_retrying(|port| {
+            Commander::new("api", Some(format!("127.0.0.1:{port}")))
+        })
+        .await;
+        for round in 0..3 {
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: connect: {e}"));
+            commander.close_async().await.expect("close_async waits serve task");
+            assert!(!commander.running());
+            assert_eq!(
+                commander.fx.in_flight(),
+                0,
+                "round {round}: serve task must be terminal before close_async returns"
+            );
+            assert!(commander.grpc_task.lock().is_none());
+            assert!(commander.stopped_task.lock().is_none());
+            if round < 2 {
+                commander.start().expect("restart on same listen address after close_async");
+            }
+        }
+    }
+
+    /// GH #491（unix）：close_async 等待 serve task 终局，socket 路径已清理、
+    /// 同一路径可立即重新绑定。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_close_async_allows_immediate_rebind() {
+        use xray_features::Feature as _;
+
+        let dir = std::env::temp_dir().join(format!("xray-commander-491-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let commander = Commander::new("api", Some(path_str.clone()));
+        commander.start().expect("first unix start");
+        tokio::net::UnixStream::connect(&path).await.expect("first listener reachable");
+        commander.close_async().await.expect("close_async waits serve task");
+        assert!(!path.exists(), "close_async must remove owned socket path");
+        assert_eq!(commander.fx.in_flight(), 0);
+
+        commander.start().expect("immediate rebind on same unix path");
+        tokio::net::UnixStream::connect(&path).await.expect("second listener reachable");
+        commander.close_async().await.expect("second close_async");
+        assert!(!path.exists(), "second close_async must remove socket path");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

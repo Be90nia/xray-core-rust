@@ -98,6 +98,33 @@ pub trait Connection: AsyncRead + AsyncWrite + Send + Sync + Unpin {
         0
     }
 
+    /// TLS 层协商出的 ALPN 应用协议名（如 `b"h2"` / `b"http/1.1"`）。
+    ///
+    /// 非 TLS 连接、无 ALPN 扩展或服务端未选择 → `None`。对应 Go
+    /// `tlsConn.ConnectionState().NegotiatedProtocol`（proxy/http/client.go
+    /// `setUpHTTPTunnel` 据此在 HTTP/1.1 与 HTTP/2 CONNECT 间分流，GH #629）。
+    ///
+    /// 默认 `None`：只有真正的 TLS 客户端连接（btls `UConn` / rustls `Conn`）
+    /// 覆写；REALITY/ws/header 等外层包装不转发——Go 的类型断言
+    /// （`*tls.Conn` / `*tls.UConn`）同样拿不到这些包装的内层协商结果。
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// 下行零拷贝读腿钩子（bd oarfu）：连接能直接把收到的 `Bytes` 块作为
+    /// 只读缓冲交出时返回 `Some`（h2/h3 等"数据到达即 `Bytes` 所有权"的传输）。
+    ///
+    /// 桥层拿到后跳过 AsyncRead → 池化缓冲的一次全量 memcpy
+    /// （[`xray_buf::buffer::Buffer::from_bytes_frozen`] 零拷贝接管所有权）。
+    ///
+    /// 缺省 `None`：**包装层不得转发**——TLS/AEAD/vision 等层的数据不是
+    /// "到达即可交付的明文"，直接透传会让上层读到密文/带协议头的字节。
+    /// 同一次连接的读腿只由一方消费：本方法取走视图后，AsyncRead 侧仍保有
+    /// 完整功能（实现方共享底层流），不会出现静默 EOF 形态。
+    fn frozen_reader(&mut self) -> Option<Box<dyn xray_buf::io::Reader>> {
+        None
+    }
+
     /// 下行多缓冲聚合读的 poll 钩子（bd 2o9l，对应 Go ReadVReader 的
     /// `syscall.RawConn` 通道）。TCP 实现覆写为真 readv——一次系统调用
     /// （Unix `readv(2)` / Windows `WSARecv`）把数据分散填入多个 iovec；
@@ -502,6 +529,18 @@ impl Connection for Box<dyn Connection> {
         (**self).tls_readbuf_size()
     }
 
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        // Box 透传：装箱的 TLS 连接（dial() 返回形态）的 ALPN 协商结果必须到达
+        // HTTP 出站选路口（GH #629）——不转发会恒落缺省 None（h1），TLS 协商出
+        // h2 也被静默吞掉。
+        (**self).negotiated_alpn()
+    }
+
+    fn frozen_reader(&mut self) -> Option<Box<dyn xray_buf::io::Reader>> {
+        // Box 透传：装箱的 h2/h3 连接（splithttp SplitConn 等）零拷贝读腿到达桥层。
+        (**self).frozen_reader()
+    }
+
     fn poll_read_multi(
         &mut self,
         cx: &mut Context<'_>,
@@ -559,6 +598,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：TCP server 任务")]
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             TcpConnection::new(stream)
@@ -584,6 +624,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：TCP server 任务")]
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let conn: Box<dyn Connection> = Box::new(TcpConnection::new(stream));
@@ -605,6 +646,7 @@ mod tests {
     async fn tcp_connection_into_inner_recovers_stream() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：TCP server 任务")]
         let server = tokio::spawn(async move {
             let (_s, _) = listener.accept().await.unwrap();
         });

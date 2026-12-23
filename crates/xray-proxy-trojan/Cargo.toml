@@ -21,6 +21,9 @@ prost = { workspace = true }
 
 xray-proto = { path = "../xray-proto" }
 xray-transport = { path = "../xray-transport" }
+# 入站 TLS acceptor 后端二选一（rustls / btls，bd mdpl2）——`InboundTlsAcceptor` 的
+# 家在 xray-tls（btls 服务端装配只在那里），生产面必须生产依赖。
+xray-tls = { path = "../xray-tls" }
 xray-app-dispatcher = { path = "../xray-app-dispatcher" }
 async-trait = "0.1"
 xray-app-proxyman = { path = "../xray-app-proxyman" }
@@ -33,8 +36,16 @@ hmac = "0.12"
 # - crc：CRC64-ECMA behaviorSeed（与 SS 一致，drainer 用）
 crc = "2"
 # - rand：随机 nonce / session id
-md-5 = "0.10"
 rand = { workspace = true }
+# P2 批次 B 插件化：L1/L4 面来自装配框架（src/plugin.rs impl xray_frame::Plugin
+# 是生产代码——cargo 模型下必须生产依赖；xray-frame 不依赖协议 crate，无环，
+# 拍板 P2.1 的"防环"由 xray-frame 单向不引协议 crate 保证）。
+xray-frame = { path = "../xray-frame" }
+# B6（bd t975）：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
+# path 形态同 xray-app-dns（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# plugin.rs 段路由解析（settings → Validator/fallbacks，同规 xray-core build_trojan_*）。
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
@@ -42,4 +53,7 @@ xray-tls = { path = "../xray-tls" }
 tokio-tungstenite = { workspace = true }
 futures-util = "0.3"
 xray-proxy-freedom = { path = "../xray-proxy-freedom" }
-serde_json = { workspace = true }
+# R-1 半开 TLS 握手回归：自签服务端证书（workspace 既有版本，同 xray-transport）
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = "0.13"

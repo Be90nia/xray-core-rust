@@ -244,6 +244,47 @@ pub fn generate_reality_ed25519_cert(auth_key: &[u8]) -> Result<(Vec<u8>, Vec<u8
     Ok((cert_der, dummy.key_der.clone()))
 }
 
+/// `mldsa65Seed` 服务端生产路径的模板载荷（bd b62b5，Go `signedCertMldsa65`
+/// 换模板与 `h.Sum(cert[:len(cert)-64])` HMAC 两步的产物；ML-DSA-65 签名留
+/// 占位全零——它依赖 ServerHello 字节，由 `crate::server::MldsaServerHooks`
+/// 在握手内原位写入）。
+///
+/// btls acceptor 用 `cert_der`/`key_der` 装配 SSL；`public_key_raw` +
+/// `ext_value_off` 交给 hooks（HMAC 重算 + 签名落点），证书消息里的叶子
+/// DER 与 `cert_der` 等长（模板克隆），原位覆盖安全。
+///
+/// # Errors
+/// - HMAC 计算失败 → [`RealityError::EmptySharedKey`]
+pub struct MldsaTemplateInfo {
+    /// 模板 + HMAC 尾（OID 0.0 扩展 value 仍为占位全零）。
+    pub cert_der: Vec<u8>,
+    /// 模板自签 Ed25519 私钥（PKCS#8）。
+    pub key_der: Vec<u8>,
+    /// 模板 Ed25519 公钥（32 字节；HMAC 消息首段，Go `ed25519Priv[32:]`）。
+    pub public_key_raw: [u8; 32],
+    /// OID 0.0 扩展 value 区在 `cert_der` 内的起始偏移（3309B）。
+    pub ext_value_off: usize,
+}
+
+/// [`MldsaTemplateInfo`] 的生成（Go pickCertificate 块 mldsa65 分支的
+/// 前半段：换变体模板 + HMAC 尾，签名留待 ServerHello 就绪）。
+///
+/// # Errors
+/// - HMAC 计算失败 → [`RealityError::EmptySharedKey`]
+pub fn generate_reality_ed25519_cert_mldsa65_hmac(auth_key: &[u8]) -> Result<MldsaTemplateInfo> {
+    let dummy = &*DUMMY_CERT;
+    let mut cert_der = dummy.cert_der_mldsa65.clone();
+    let hmac_sig = crate::crypto::sign_reality_certificate(auth_key, &dummy.public_key_raw)?;
+    let len = cert_der.len();
+    cert_der[len - 64..].copy_from_slice(&hmac_sig);
+    Ok(MldsaTemplateInfo {
+        cert_der,
+        key_der: dummy.key_der.clone(),
+        public_key_raw: dummy.public_key_raw,
+        ext_value_off: dummy.mldsa65_ext_value_off,
+    })
+}
+
 /// ML-DSA-65 变体证书 + 签名（Go `handshake()` pickCertificate 块 mldsa65
 /// 分支的 Rust 等价，cm97）。
 ///
@@ -267,41 +308,37 @@ pub fn generate_reality_ed25519_cert(auth_key: &[u8]) -> Result<(Vec<u8>, Vec<u8
 /// - HMAC 计算失败 → [`RealityError::EmptySharedKey`]
 /// - seed 长度 ≠ 32 → [`RealityError::InvalidMldsa65SeedLen`]
 ///
-/// # 生产接线边界
+/// # 生产接线
 ///
-/// rustls `ResolvesServerCert::resolve()` 只暴露 ClientHello，证书选定前
-/// 拿不到 ServerHello 原始字节（Go 在自家 TLS 栈握手函数内生成证书，无此
-/// 约束；btls 无 server acceptor）。本函数可签可验（契约测试覆盖），但
-/// `server_tls` 生产路径暂无调用点；客户端侧的完整链路（btls ServerHello
-/// 捕获 + 验签）已落地（[`crate::client`]）。
+/// 服务端 btls acceptor 生产路径消费同一算法（bd b62b5）：
+/// [`generate_reality_ed25519_cert_mldsa65_hmac`] 在 accept 期出模板 + HMAC，
+/// `crate::server::MldsaServerHooks` 在握手内捕获 ServerHello 后把签名
+/// 原位写进外发 Certificate 消息（Go 同窗口）。本函数仍是全链等价的
+/// 契约面（离线构造 + Go 交叉向量测试消费）；rustls acceptor 拿不到
+/// ServerHello（`ResolvesServerCert::resolve()` 在 SH 之前定证书），
+/// `mldsa65Seed` + rustls 组合在配置期拒启。
 pub fn generate_reality_ed25519_cert_mldsa65(
     auth_key: &[u8],
     client_hello_raw: &[u8],
     server_hello_raw: &[u8],
     mldsa65_seed: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let dummy = &*DUMMY_CERT;
-
-    let mut cert_der = dummy.cert_der_mldsa65.clone();
-    // Go: h := hmac.New(sha512.New, c.AuthKey); h.Write(ed25519Priv[32:]);
-    //     h.Sum(cert[:len(cert)-64])
-    let hmac_sig = crate::crypto::sign_reality_certificate(auth_key, &dummy.public_key_raw)?;
-    let len = cert_der.len();
-    cert_der[len - 64..].copy_from_slice(&hmac_sig);
+    let info = generate_reality_ed25519_cert_mldsa65_hmac(auth_key)?;
+    let mut cert_der = info.cert_der;
 
     // Go: h.Write(clientHello.original); h.Write(hello.original);
     //     mldsa65.SignTo(key, h.Sum(nil), nil, false, cert[126:])
     let msg = crate::crypto::hmac_reality_message(
         auth_key,
-        &dummy.public_key_raw,
+        &info.public_key_raw,
         client_hello_raw,
         server_hello_raw,
     )?;
     let sig = crate::crypto::sign_mldsa65_signature(mldsa65_seed, &msg)?;
-    let off = dummy.mldsa65_ext_value_off;
+    let off = info.ext_value_off;
     cert_der[off..off + sig.len()].copy_from_slice(&sig);
 
-    Ok((cert_der, dummy.key_der.clone()))
+    Ok((cert_der, info.key_der))
 }
 
 #[cfg(test)]

@@ -1,20 +1,23 @@
 //! AnyTLS 出站处理器。
 //!
-//! 包装 [`AnytlsClient`]，实现 [`OutboundHandler`] trait。
+//! 包装 [`AnytlsClient`]，实现 [`OutboundDialer`] trait。
 //!
 //! ## 流程
 //!
-//! 1. `OutboundHandler::dial(destination)` 被调度器调用
+//! 1. `OutboundDialer::dial(destination)` 被调度器调用
 //! 2. 把 [`Destination`] 转 [`SocksAddr`]
 //! 3. 调 `AnytlsClient::dial` 建立 TLS 连接 + 写 SOCKS5 目标
 //! 4. 返回 `Ok(())`（与 hysteria 一致，连接对象由 dispatcher 通过 DialBridge 获取）
+
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use xray_common::{
     net::{destination::Destination, network::Network},
     session::Session,
 };
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer, OutboundError};
+use xray_frame::LogFacade;
 
 use crate::{
     client::{AnytlsClient, ClientConfig},
@@ -22,9 +25,15 @@ use crate::{
     socks::SocksAddr,
 };
 
+/// 出站诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "anytls"，target `xray_frame::anytls` +
+/// mask_secrets。只在拨号成功事件发射（连接级，非逐包热路径）。
+static OUTBOUND_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("anytls", vec![]));
+
 /// AnyTLS 出站 Handler。
 ///
-/// 持有配置 + `AnytlsClient`（内部复用 TLS 会话池），实现 [`OutboundHandler`]。
+/// 持有配置 + `AnytlsClient`（内部复用 TLS 会话池），实现 [`OutboundDialer`]。
 pub struct AnytlsOutboundHandler {
     tag: String,
     config: ClientConfig,
@@ -38,7 +47,11 @@ impl AnytlsOutboundHandler {
     /// - `tag`：handler 标签（路由匹配用）
     /// - `config`：AnyTLS 客户端配置（server_addr / sni / tls_config 等）
     pub fn new(tag: impl Into<String>, config: ClientConfig) -> Self {
-        let client = AnytlsClient::new(config.clone());
+        // 休眠接缝（仅测试消费）：自持 `for_plugin` ctx；P3 装配接线时改注入。
+        let client = AnytlsClient::new(
+            config.clone(),
+            Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+        );
         Self { tag: tag.into(), config, client }
     }
 
@@ -50,7 +63,7 @@ impl AnytlsOutboundHandler {
 }
 
 #[async_trait]
-impl OutboundHandler for AnytlsOutboundHandler {
+impl OutboundDialer for AnytlsOutboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -72,11 +85,10 @@ impl OutboundHandler for AnytlsOutboundHandler {
             .await
             .map_err(|e| OutboundError::ConnectionFailed(format!("anytls dial: {e}")))?;
 
-        tracing::debug!(
-            tag = %self.tag,
-            dest = %destination,
-            "anytls outbound stream established"
-        );
+        OUTBOUND_LOG.debug(format!(
+            "anytls outbound stream established tag={} dest={}",
+            self.tag, destination
+        ));
         Ok(())
     }
 

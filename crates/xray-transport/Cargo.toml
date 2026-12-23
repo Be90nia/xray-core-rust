@@ -9,9 +9,14 @@ rust-version.workspace = true
 xray-buf = { path = "../xray-buf" }
 xray-common = { path = "../xray-common" }
 xray-features = { path = "../xray-features" }
+# T3.2a 日志收敛：LogFacade（target = xray_frame::transport）统一入口
+xray-frame = { path = "../xray-frame" }
 xray-crypto = { path = "../xray-crypto" }
 # xdns ResolverConfig 无损承载 Go ResolverProto 的 tls_config/quic_config 生成类型
 xray-proto = { path = "../xray-proto" }
+# finalmask `filter`：复用既有 IPMatcher（Go `filter` 同样 import common/geodata，
+# `geodata.IPReg.BuildIPMatcher` 的等价物）。xray-geodata 只依赖 xray-common ⇒ 无环。
+xray-geodata = { path = "../xray-geodata" }
 # xdns Go wire 互操作测试（proto Config decode/encode）
 prost = { workspace = true }
 thiserror = "1"
@@ -49,12 +54,55 @@ num-traits = "0.2"
 num-integer = "0.1"
 # checkAddressPortStrategy 的 SRV/TXT 系统解析（Go 用 net.DefaultResolver）
 hickory-resolver = { workspace = true }
+# xdns DoH resolver（RFC 8484，bd lf69h）：HTTP/2 over TLS 的最小实现。
+# 三件均为 workspace 既有依赖（h2 = "0.4" / http = "1" / bytes = "1"，仓内 xray-tls
+# 与 xray-app-dns 的 DoH 客户端同源），未新增任何外部 crate。
+bytes = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+# xdns DoH-over-QUIC（RFC 8484 over HTTP/3，bd lf69h 后半）：Go `resolver_doh.go:52-104`
+# 的 `http3.Transport` 对位。三件均为 workspace 既有依赖（quinn 0.11 / h3 0.0.8 /
+# h3-quinn 0.0.10，仓内 splithttp H3 / tuic / hysteria 同源），零新增外部 crate。
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+# xdns DoH h2 连接复用（bd 5lpw3）：hyper-util legacy Client = 连接池 + HTTP/2 多路
+# 复用（Go `http.Transport` ForceAttemptHTTP2 + keep-alive 对位）。四件均为 workspace
+# 既有依赖（splithttp 同源；lock 已有 tower-service 0.3），零新增外部 crate。
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+tower-service = "0.3"
+# xdns DoH worker 队列（bd PM-06）：tokio mpsc Receiver 单消费者，多 worker 只能
+# `Mutex<Receiver>` 锁跨 await ⇒ 换 MPMC 有界通道（lock 内既有 async-channel 2.5.0）。
+async-channel = "2"
+# B6（bd t975）第二波：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
+# path 形态同 xray-app-observatory（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio", "pool"] }
+# bd cm2es：retry 机制消费 udf std_ext::retry（重试环/退避/取消安全）；
+# Go 语义失败列表留本仓派生薄壳（crate::retry::RetryError）。
+udf-std-ext = { path = "../udf-frame/std-ext" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# realm 端口映射（finalmask/realm/portmap）：NAT-PMP 必须发往默认网关，
+# Windows 用 GetIpForwardTable 取路由表（workspace 既有 crate，无新增版本）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  # nd006：Windows 环回「连接被拒」默认要等一次 SYN 重传（实测 2.03s），Go net.Dial
+  # 用 SIO_TCP_INITIAL_RTO 关掉重传 → 需要 WSAIoctl（WinSock）+ 其 OVERLAPPED 形参
+  # 类型（Win32_System_IO 门控）。
+  "Win32_Networking_WinSock",
+  "Win32_System_IO",
+] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
+# tls_handshake_gate 测试：自签证书（workspace 既有同版本惯例，如 xray-transport-splithttp）
+rcgen = "0.13"
 [features]
 default = []
 browser-dialer = []

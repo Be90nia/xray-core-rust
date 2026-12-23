@@ -14,7 +14,7 @@
 //! 4. 客户端 write → server echo → 客户端 read，验证数据一致
 
 #![cfg(test)]
-
+#![cfg_attr(test, allow(clippy::disallowed_macros))] // 测试脚手架：直印进度；spawn 走 xray_common::testing（L3 闸不豁免）
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
@@ -22,21 +22,21 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
-use tokio_rustls::TlsAcceptor;
 use xray_proxy_anytls::{
     client::{AnytlsClient, ClientConfig},
     server::AnytlsMockServer,
     socks::SocksAddr,
 };
+use xray_tls::inbound_acceptor::InboundTlsAcceptor;
 
 /// 简单 echo TCP server，返回收到的字节。
 async fn start_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("anytls-echo-accept-loop", async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { break };
-            tokio::spawn(async move {
+            xray_common::testing::spawn("anytls-echo-conn", async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match sock.read(&mut buf).await {
@@ -87,7 +87,7 @@ async fn loopback_echo_works() {
 
     // 2. 自签证书 + server config
     let (server_config, cert_der) = make_server_config();
-    let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let tls_acceptor = Arc::new(InboundTlsAcceptor::Rustls(Arc::new(server_config).into()));
 
     // 3. 起 anytls mock server
     let anytls_server =
@@ -101,7 +101,10 @@ async fn loopback_echo_works() {
         "test-password",
         make_client_config(&cert_der),
     );
-    let client = AnytlsClient::new(client_config);
+    let client = AnytlsClient::new(
+        client_config,
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+    );
 
     // 5. dial 到 echo server
     let target = SocksAddr::ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
@@ -119,7 +122,7 @@ async fn loopback_echo_works() {
     assert_eq!(&got, payload);
 
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }
 
 #[tokio::test]
@@ -127,7 +130,7 @@ async fn loopback_large_payload() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let echo_addr = start_echo_server().await;
     let (server_config, cert_der) = make_server_config();
-    let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let tls_acceptor = Arc::new(InboundTlsAcceptor::Rustls(Arc::new(server_config).into()));
     let anytls_server =
         AnytlsMockServer::start("127.0.0.1:0".parse().unwrap(), tls_acceptor, None).await.unwrap();
     let anytls_addr = anytls_server.local_addr;
@@ -138,7 +141,10 @@ async fn loopback_large_payload() {
         "test-password",
         make_client_config(&cert_der),
     );
-    let client = AnytlsClient::new(client_config);
+    let client = AnytlsClient::new(
+        client_config,
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+    );
     let target = SocksAddr::ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
     let mut conn = tokio::time::timeout(Duration::from_secs(10), client.dial(&target))
         .await
@@ -154,5 +160,5 @@ async fn loopback_large_payload() {
     assert_eq!(got, payload);
 
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }

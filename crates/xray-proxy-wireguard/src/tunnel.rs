@@ -176,9 +176,9 @@ impl Tunnel {
             // 第一次循环后用空 input 继续（boringtun 约定）
             input = &[];
         }
-        // 如果握手完成，更新 last_handshake 时间
+        // 如果握手完成，更新 last_handshake 时间（session key 轮换节拍的单调差值）
         if self.tunn.time_since_last_handshake().is_some() {
-            self.last_handshake = Some(std::time::Instant::now());
+            self.last_handshake = Some(xray_frame::compat::clock().now_instant());
         }
         Ok(out)
     }
@@ -191,7 +191,7 @@ impl Tunnel {
         // ——没有会话可轮换，不得断言「已触发轮转」（z7ya 排查时这条噪音误导了定位）。
         if self.last_handshake.is_some_and(|t| t.elapsed() >= self.session_key_rotation_interval) {
             // boringtun 的 update_timers 内部会处理 rekey
-            tracing::debug!("wg session key rotation triggered");
+            crate::WG_LOG.debug("wg session key rotation triggered");
         }
         let result = self.tunn.update_timers(self.send_buf.as_mut_slice());
         match result {

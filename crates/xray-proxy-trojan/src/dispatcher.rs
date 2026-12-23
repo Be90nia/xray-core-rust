@@ -20,7 +20,10 @@ use std::{
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use xray_app_dispatcher::default::DialFn;
+use xray_app_dispatcher::{
+    default::DialFn,
+    udp_session::{XudpReframer, XudpUnframer, recycle_frame_buf, xudp_frame_target},
+};
 use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_transport::{
     connection::Connection,
@@ -153,19 +156,53 @@ pub fn make_dial_fn(config: Arc<TrojanOutboundConfig>) -> DialFn {
 /// Trojan UDP 分帧连接：把字节流 write 按 Trojan UDP 帧格式包装、read 剥帧。
 ///
 /// 对应 Go `protocol.go::PacketWriter`/`PacketReader`。每帧：
+/// `[addr+port][2B len][CRLF][payload]`。
+///
+/// **两套表示**（bd t0ls1）：内部 dispatch link 跑 XUDP 帧，Trojan wire 跑裸
+/// 载荷 + 自描述目标。上行剥帧（目标取帧头，退回请求头目标），下行按 wire
+/// 帧自带地址裹回 XUDP 帧。
 struct TrojanUdpFramedConn {
     inner: Box<dyn Connection>,
+    /// 会话目标（请求头目标；上行帧无目标时兜底）
     addr: Address,
     port: u16,
+    /// 上行剥帧：XUDP 帧流 → 裸载荷
+    unframer: XudpUnframer,
+    /// 下行裹帧：裸载荷 → XUDP 帧流
+    reframer: XudpReframer,
     rbuf: Vec<u8>,
+    /// rbuf 中未消费数据的起始偏移：部分读只推进游标，整帧消费完才压实/复用
+    /// （GH #201）。
+    rpos: usize,
+    /// 当前帧载荷尚未交付的字节数（载荷自 `rpos` 起）
+    rview: usize,
+    /// 待发的 XUDP 帧头（meta + 2B 载荷长度）
+    hdr: Vec<u8>,
+    hpos: usize,
     /// 待写完的帧（UDP 帧不可分，部分写时缓存剩余）
     wpending: Vec<u8>,
     wpos: usize,
+    /// 本轮 poll_write 已收下的字节数（返回 Pending 后重入不再重复喂）
+    fed: usize,
 }
 
 impl TrojanUdpFramedConn {
     fn new(inner: Box<dyn Connection>, addr: Address, port: u16) -> Self {
-        Self { inner, addr, port, rbuf: Vec::new(), wpending: Vec::new(), wpos: 0 }
+        Self {
+            inner,
+            reframer: XudpReframer::new(Destination::udp(addr.clone(), Port::new(port))),
+            addr,
+            port,
+            unframer: XudpUnframer::new(),
+            rbuf: Vec::new(),
+            rpos: 0,
+            rview: 0,
+            hdr: Vec::with_capacity(64),
+            hpos: 0,
+            wpending: Vec::new(),
+            wpos: 0,
+            fed: 0,
+        }
     }
 }
 
@@ -176,7 +213,41 @@ impl AsyncWrite for TrojanUdpFramedConn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // 1. 先把 pending 帧写完（UDP 帧不可分）
+        // 上一轮已收下 buf（Pending 重入）→ 只排干，不再重复喂
+        if this.fed == 0 {
+            // End 之后上行已 EOF 收尾：其后字节不拆帧、不报错（End 前的帧已全部下发）
+            if this.unframer.ended() {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            // 剥 XUDP 帧，按包构 Trojan UDP 帧（wire 每包自描述目标）
+            let fallback_addr = this.addr.clone();
+            let fallback_port = this.port;
+            let mut framed = std::mem::take(&mut this.wpending);
+            framed.clear();
+            this.wpos = 0;
+            let fed = buf.len();
+            let mut frame_err: Option<String> = None;
+            let res = this.unframer.feed(buf, |meta, payload| {
+                let target = xudp_frame_target(meta).ok().flatten();
+                let (addr, port) = match target {
+                    Some(d) => (d.address().clone(), d.port().value()),
+                    None => (fallback_addr.clone(), fallback_port),
+                };
+                if let Err(e) = crate::protocol::write_udp_packet(&mut framed, &addr, port, payload)
+                {
+                    frame_err = Some(format!("{e}"));
+                }
+            });
+            this.wpending = framed;
+            if let Some(e) = frame_err {
+                return Poll::Ready(Err(io::Error::other(format!("trojan udp: {e}"))));
+            }
+            res.map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("trojan udp: XUDP 帧解析: {e}"))
+            })?;
+            this.fed = fed;
+        }
+        // 排干 pending 帧（UDP 帧不可分）
         while this.wpos < this.wpending.len() {
             let n = std::task::ready!(
                 Pin::new(&mut *this.inner).poll_write(cx, &this.wpending[this.wpos..])
@@ -189,25 +260,12 @@ impl AsyncWrite for TrojanUdpFramedConn {
             }
             this.wpos += n;
         }
-        // 2. 构造新帧并整帧写出
-        let chunk = &buf[..buf.len().min(crate::protocol::MAX_LENGTH)];
-        this.wpending = Vec::with_capacity(chunk.len() + 32);
-        crate::protocol::write_udp_packet(&mut this.wpending, &this.addr, this.port, chunk)
-            .map_err(|e| io::Error::other(format!("trojan udp: {e}")))?;
+        let fed = this.fed;
+        this.fed = 0;
+        let used = this.wpending.len();
+        recycle_frame_buf(&mut this.wpending, used);
         this.wpos = 0;
-        while this.wpos < this.wpending.len() {
-            let n = std::task::ready!(
-                Pin::new(&mut *this.inner).poll_write(cx, &this.wpending[this.wpos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "trojan udp: frame write stalled",
-                )));
-            }
-            this.wpos += n;
-        }
-        Poll::Ready(Ok(chunk.len()))
+        Poll::Ready(Ok(fed))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -226,16 +284,48 @@ impl AsyncRead for TrojanUdpFramedConn {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            // 缓冲里有完整帧 → 剥帧返回 payload
-            if !self.rbuf.is_empty() {
-                match crate::protocol::parse_udp_packet_stream(&self.rbuf) {
-                    Ok(Some((_addr, _port, payload, consumed))) => {
-                        let n = payload.len().min(buf.remaining());
-                        buf.put_slice(&payload[..n]);
-                        // 剩余 payload（buf 满时截断的部分）保留在缓冲头部
-                        let keep_from = consumed - payload.len() + n;
-                        self.rbuf.drain(..keep_from);
-                        return Poll::Ready(Ok(()));
+            // 1) 待发的 XUDP 帧头优先（帧头必须排在载荷之前）
+            if self.hpos < self.hdr.len() {
+                let n = (self.hdr.len() - self.hpos).min(buf.remaining());
+                buf.put_slice(&self.hdr[self.hpos..self.hpos + n]);
+                self.hpos += n;
+                return Poll::Ready(Ok(()));
+            }
+            // 2) 当前帧载荷未交付完 → 交付（只推进游标，不搬移未读尾部）
+            if self.rview > 0 {
+                let n = self.rview.min(buf.remaining());
+                let end = self.rpos + n;
+                buf.put_slice(&self.rbuf[self.rpos..end]);
+                self.rpos = end;
+                self.rview -= n;
+                return Poll::Ready(Ok(()));
+            }
+            // 3) 游标处有完整帧 → 剥帧、裹 XUDP 帧头（目标取 wire 自带地址）
+            if self.rpos < self.rbuf.len() {
+                let parsed = crate::protocol::parse_udp_packet_stream(&self.rbuf[self.rpos..]);
+                match parsed {
+                    Ok(Some((addr, port, payload, consumed))) => {
+                        let payload_len = payload.len();
+                        let header_len = consumed - payload_len;
+                        let target = Destination::udp(addr, Port::new(port));
+                        // 跳过 wire 帧头（payload 留在游标处），再裹帧头
+                        self.rpos += header_len;
+                        if payload_len == 0 {
+                            continue;
+                        }
+                        let mut hdr = std::mem::take(&mut self.hdr);
+                        self.reframer.write_header(payload_len, Some(&target), &mut hdr).map_err(
+                            |e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("trojan udp: XUDP 应答帧头: {e}"),
+                                )
+                            },
+                        )?;
+                        self.hdr = hdr;
+                        self.hpos = 0;
+                        self.rview = payload_len;
+                        continue;
                     },
                     Ok(None) => {}, // 数据不足一帧，继续从 inner 读
                     // 致命帧错误（ATYP 非法 / payload 超限）→ 终止会话；
@@ -248,7 +338,12 @@ impl AsyncRead for TrojanUdpFramedConn {
                     },
                 }
             }
-            // 缓冲不足一帧 → 从 inner 再读
+            // 缓冲不足一帧 → 先压实已消费前缀（至多一次搬移），再从 inner 读
+            if self.rpos > 0 {
+                let rpos = self.rpos;
+                self.rbuf.drain(..rpos);
+                self.rpos = 0;
+            }
             let mut tmp = [0u8; 8192];
             let mut rb = ReadBuf::new(&mut tmp);
             match Pin::new(&mut *self.inner).poll_read(cx, &mut rb)? {
@@ -316,8 +411,71 @@ mod tests {
         assert_eq!(Arc::strong_count(&cfg), 2);
     }
 
-    /// UDP 分帧 roundtrip：duplex 模拟 Trojan 服务器，验证
-    /// write → [addr][len][CRLF][payload] 帧、read → 剥帧还原。
+    /// GH #201：下行读路径用游标而非逐次 front-drain —— 1 字节 ReadBuf + 两帧
+    /// 合并进一次 inner 读，载荷逐字节还原、帧边界与来源地址不串。
+    #[tokio::test]
+    async fn udp_framed_conn_bytewise_reads_keep_frame_boundaries() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (client_side, mut server_side) = tokio::io::duplex(4096);
+        let mut framed = TrojanUdpFramedConn::new(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            Address::from_ipv4_bytes([8, 8, 8, 8]),
+            53,
+        );
+
+        // 两帧一次写入（合帧），且第 2 帧地址与请求头目标不同
+        let first_addr = Address::from_ipv4_bytes([1, 1, 1, 1]);
+        let second_addr = Address::from_ipv4_bytes([2, 2, 2, 2]);
+        let mut wire = Vec::new();
+        crate::protocol::write_udp_packet(&mut wire, &first_addr, 53, b"first-payload").unwrap();
+        crate::protocol::write_udp_packet(&mut wire, &second_addr, 5353, b"second").unwrap();
+        server_side.write_all(&wire).await.unwrap();
+
+        let mut unframer = XudpUnframer::new();
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut targets: Vec<(Address, u16)> = Vec::new();
+        let mut one = [0u8; 1];
+        while payloads.len() < 2 {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), framed.read(&mut one))
+                .await
+                .expect("read timed out")
+                .expect("read failed");
+            assert_eq!(n, 1, "1 字节 ReadBuf 每次只交付 1 字节（0 = 提前 EOF）");
+            unframer
+                .feed(&one, |meta, payload| {
+                    let target = xudp_frame_target(meta).expect("meta").expect("per-frame target");
+                    targets.push((target.address().clone(), target.port().value()));
+                    payloads.push(payload.to_vec());
+                })
+                .expect("合法 XUDP 帧");
+        }
+        assert_eq!(payloads, vec![b"first-payload".to_vec(), b"second".to_vec()]);
+        assert_eq!(targets, vec![(first_addr, 53), (second_addr, 5353)], "帧边界与来源地址不串");
+    }
+
+    /// 构造一帧 XUDP New（link 侧表示；trojan crate 不依赖 xray-xudp，手拼线格式）。
+    fn xudp_frame(payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u16.to_be_bytes()); // session id
+        body.push(1); // status = New
+        body.push(1); // opt = Data
+        body.push(2); // network = UDP
+        body.extend_from_slice(&53u16.to_be_bytes()); // port（PortThenAddress）
+        body.push(1); // atyp = IPv4
+        body.extend_from_slice(&[8, 8, 8, 8]);
+        body.extend_from_slice(&[3u8; 8]); // GlobalID
+        let mut f = Vec::new();
+        f.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        f.extend_from_slice(&body);
+        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// UDP 分帧 roundtrip（bd t0ls1）：duplex 模拟 Trojan 服务器。
+    /// write: link 侧 XUDP 帧 → wire `[addr][len][CRLF][裸载荷]`；
+    /// read: wire 裸载荷 → link 侧 XUDP 帧（载荷逐字节还原）。
     #[tokio::test]
     async fn udp_framed_conn_roundtrip() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -330,8 +488,8 @@ mod tests {
         );
         let mut framed = conn;
 
-        // write 一个 packet → wire 上应是合法 Trojan UDP 帧
-        framed.write_all(b"query-payload").await.unwrap();
+        // write 一个 link 帧 → wire 上应是合法 Trojan UDP 帧（载荷不含 XUDP 帧头）
+        framed.write_all(&xudp_frame(b"query-payload")).await.unwrap();
         framed.flush().await.unwrap();
         let mut wire = vec![0u8; 256];
         let n = server_side.read(&mut wire).await.unwrap();
@@ -339,16 +497,39 @@ mod tests {
         let (addr, port, payload, consumed) = crate::protocol::parse_udp_packet(wire).unwrap();
         assert_eq!(addr, Address::from_ipv4_bytes([8, 8, 8, 8]));
         assert_eq!(port, 53);
-        assert_eq!(payload, b"query-payload");
+        assert_eq!(payload, b"query-payload", "wire 载荷必须是裸载荷");
         assert_eq!(consumed, n, "整帧消费");
 
-        // server 回一帧 → framed.read 剥帧得 payload
+        // server 回一帧裸载荷 → framed.read **分段**交付 XUDP 帧（AsyncRead 契约：
+        // 先交帧头、载荷留到后续 poll），故累积读到整帧再断言（不得为迁就测试改
+        // poll_read 的交付粒度）。
         let mut resp = Vec::new();
         crate::protocol::write_udp_packet(&mut resp, &addr, 53, b"answer-payload").unwrap();
         server_side.write_all(&resp).await.unwrap();
-        let mut out = vec![0u8; 128];
-        let rn = framed.read(&mut out).await.unwrap();
-        assert_eq!(&out[..rn], b"answer-payload");
+
+        async fn read_until(framed: &mut TrojanUdpFramedConn, got: &mut Vec<u8>, need: usize) {
+            while got.len() < need {
+                let mut tmp = [0u8; 512];
+                let n = framed.read(&mut tmp).await.expect("read");
+                assert!(n > 0, "EOF before {need} bytes (got {})", got.len());
+                got.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        let mut got: Vec<u8> = Vec::new();
+        read_until(&mut framed, &mut got, 2).await;
+        let meta_len = u16::from_be_bytes([got[0], got[1]]) as usize;
+        read_until(&mut framed, &mut got, 4 + meta_len).await;
+        let data_len = u16::from_be_bytes([got[2 + meta_len], got[3 + meta_len]]) as usize;
+        read_until(&mut framed, &mut got, 4 + meta_len + data_len).await;
+
+        assert_eq!(got[4], 1, "首个应答帧必须是 New");
+        assert_eq!(data_len, b"answer-payload".len(), "data_len 与实际载荷一致");
+        assert_eq!(
+            &got[4 + meta_len..4 + meta_len + data_len],
+            b"answer-payload",
+            "XUDP 载荷逐字节还原"
+        );
     }
 
     /// 致命帧（ATYP 非法）→ read 返回 Err 终止会话，而非静默吞错挂死
@@ -370,5 +551,46 @@ mod tests {
         let mut out = [0u8; 16];
         let result = framed.read(&mut out).await;
         assert!(result.is_err(), "fatal frame must terminate the session, got {result:?}");
+    }
+
+    /// GH #721：上行 XUDP 流在 End 处收尾——End 之前的帧全部下发，其后的写入不拆帧、
+    /// 不报错（EOF 收尾）。
+    #[tokio::test]
+    async fn udp_framed_conn_uplink_ends_at_end_frame() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
+
+        let (client_side, mut server_side) = tokio::io::duplex(4096);
+        let mut framed = TrojanUdpFramedConn::new(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            Address::from_ipv4_bytes([8, 8, 8, 8]),
+            53,
+        );
+
+        let mut bytes = xudp_frame(b"one");
+        bytes.extend_from_slice(&xudp_frame(b"two"));
+        bytes.extend_from_slice(&[0x00, 0x04, 0x00, 0x00, 0x03, 0x00]);
+        bytes.extend_from_slice(&xudp_frame(b"late"));
+        assert_eq!(framed.write(&bytes).await.unwrap(), bytes.len());
+
+        let after = xudp_frame(b"after");
+        assert_eq!(framed.write(&after).await.unwrap(), after.len());
+
+        // wire 侧：恰两帧 Trojan UDP 包，载荷为 End 之前的两包
+        let mut wire = Vec::new();
+        let mut tmp = [0u8; 512];
+        let idle = std::time::Duration::from_millis(50);
+        while let Ok(Ok(n)) = tokio::time::timeout(idle, server_side.read(&mut tmp)).await {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&tmp[..n]);
+        }
+        let mut payloads = Vec::new();
+        while !wire.is_empty() {
+            let (_, _, payload, consumed) = crate::protocol::parse_udp_packet(&wire).unwrap();
+            payloads.push(payload.to_vec());
+            wire.drain(..consumed);
+        }
+        assert_eq!(payloads, vec![b"one".to_vec(), b"two".to_vec()]);
     }
 }

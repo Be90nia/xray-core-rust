@@ -20,7 +20,7 @@
 //!
 //! # Security
 //!
-//! - AES-128 requires 16-byte keys, AES-256 requires 32-byte keys
+//! - AES-128/192/256 require 16/24/32-byte keys (Go `crypto/aes` parity)
 //! - GCM nonces must be 12 bytes
 //! - CFB/CTR IVs must be 16 bytes
 //! - ChaCha20 keys must be 32 bytes, nonces 8 or 12 bytes
@@ -28,8 +28,10 @@
 //! - XChaCha20-Poly1305 nonces must be 24 bytes
 //! - All public APIs return `Result` instead of panicking
 
+use std::mem::MaybeUninit;
+
 use aes::{
-    Aes128, Aes256,
+    Aes128, Aes192, Aes256,
     cipher::{KeyIvInit, StreamCipher},
 };
 use cfb_mode::{BufDecryptor as CfbDecryptor, BufEncryptor as CfbEncryptor};
@@ -44,8 +46,8 @@ use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 /// Cryptographic operation errors.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
-    /// Invalid key length (expected 16 or 32 bytes).
-    #[error("invalid key length: expected 16 or 32 bytes, got {0}")]
+    /// Invalid key length (expected 16, 24 or 32 bytes).
+    #[error("invalid key length: expected 16, 24 or 32 bytes, got {0}")]
     InvalidKeyLength(usize),
 
     /// Invalid nonce/IV length.
@@ -117,6 +119,46 @@ pub trait AeadCipher {
         Ok(())
     }
 
+    /// Like [`Self::seal`] but encrypts **in place**: `payload` is overwritten
+    /// with its ciphertext (same length) and the authentication tag lands in
+    /// `tag` (which must be exactly [`Self::tag_size`] bytes).
+    ///
+    /// This is the zero-copy seal entry point: with a buffer whose tail carries
+    /// `tag_size` bytes of uninitialized spare (see
+    /// `xray_buf::buffer::Buffer::seal_window`), `[ciphertext][tag]` ends up
+    /// contiguous in one allocation — the wire frame can then be emitted with a
+    /// vectored write, no second copy of the payload.
+    ///
+    /// The default implementation falls back to [`Self::seal`] + split (one
+    /// extra copy of the payload); hot backends override it.
+    ///
+    /// # Invariant
+    ///
+    /// On `Err`, `payload` and `tag` are left byte-for-byte as they were before
+    /// the call — a caller must never be able to ship plaintext where
+    /// ciphertext is expected.
+    ///
+    /// # Errors
+    ///
+    /// - `CryptoError::InvalidNonceLength` if `nonce.len() != nonce_size()`, or `tag.len() !=
+    ///   tag_size()`.
+    /// - `CryptoError::EncryptionError` if sealing fails.
+    fn seal_in_place_with_tag(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &mut [MaybeUninit<u8>],
+    ) -> Result<(), CryptoError> {
+        check_seal_in_place(self.nonce_size(), self.tag_size(), nonce, tag)?;
+        // seal 会复核 nonce 长度；此处已校验，错误面只剩加密失败。
+        let sealed = self.seal(nonce, aad, payload)?;
+        let (ct, t) = sealed.split_at(payload.len());
+        payload.copy_from_slice(ct);
+        write_tag(tag, t);
+        Ok(())
+    }
+
     /// Decrypts and verifies `ciphertext` with `nonce` and `aad`.
     ///
     /// The `ciphertext` must include the authentication tag.
@@ -145,6 +187,53 @@ pub trait AeadCipher {
         let plaintext = self.open(nonce, aad, ciphertext)?;
         ciphertext[..plaintext.len()].copy_from_slice(&plaintext);
         Ok(&mut ciphertext[..plaintext.len()])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 原地 seal 的入参校验
+// ---------------------------------------------------------------------------
+
+/// `seal_in_place_with_tag` 的入参校验：nonce 长度 + tag 区长度。
+///
+/// 返回 `Err` 时**一字节未写**（调用方缓冲保持原样），因此各后端可以把它放在
+/// 真正加密之前当唯一的前置失败面——这也是原地 seal 的「失败不污染」不变量
+/// 能成立的原因（ring `seal_in_place_separate_tag` / rustcrypto
+/// `encrypt_inout_detached` 的其余失败面都在写缓冲之前）。
+fn check_seal_in_place(
+    nonce_size: usize,
+    tag_size: usize,
+    nonce: &[u8],
+    tag: &[MaybeUninit<u8>],
+) -> Result<(), CryptoError> {
+    if nonce.len() != nonce_size {
+        return Err(CryptoError::InvalidNonceLength { expected: nonce_size, actual: nonce.len() });
+    }
+    if tag.len() != tag_size {
+        return Err(CryptoError::InvalidNonceLength { expected: tag_size, actual: tag.len() });
+    }
+    Ok(())
+}
+
+/// 已初始化 `&mut [u8]` → 未初始化视图（恒安全，无需前置条件）。
+///
+/// `MaybeUninit<u8>` 接受任意位模式（含已初始化值），布局与对齐同 `u8`，故该转换
+/// 不需要 `unsafe` 契约——供「tag 区本来就是已初始化内存」（栈数组 / `Vec`）的
+/// 调用方对齐 [`seal_in_place_with_tag`](AeadCipher::seal_in_place_with_tag) 的入参形态。
+#[inline]
+pub fn uninit_mut(buf: &mut [u8]) -> &mut [std::mem::MaybeUninit<u8>] {
+    // SAFETY: 见上——同布局同对齐，目标类型无无效位模式约束。
+    unsafe { &mut *(buf as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) }
+}
+
+/// 把 AEAD tag 写进**未初始化** tag 区（`Buffer::seal_window` 的尾部 headroom）。
+///
+/// 只写不读：逐字节 `MaybeUninit::write`，与 `copy_from_slice` 同样的 store 数，
+/// 零额外分配/拷贝。tag 区越过底层 `len` 时构造 `&mut [u8]` 会违约，故入口形态是
+/// 未初始化视图。
+fn write_tag(tag: &mut [MaybeUninit<u8>], src: &[u8]) {
+    for (dst, byte) in tag.iter_mut().zip(src) {
+        dst.write(*byte);
     }
 }
 
@@ -229,6 +318,24 @@ impl AeadCipher for Aes128Gcm {
     #[inline]
     fn nonce_size(&self) -> usize {
         12
+    }
+
+    fn seal_in_place_with_tag(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &mut [MaybeUninit<u8>],
+    ) -> Result<(), CryptoError> {
+        check_seal_in_place(self.nonce_size(), self.tag_size(), nonce, tag)?;
+        let ring_nonce = Nonce::try_assume_unique_for_key(nonce)
+            .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+        let t = self
+            .key
+            .seal_in_place_separate_tag(ring_nonce, Aad::from(aad), payload)
+            .map_err(|_| CryptoError::EncryptionError("seal failed".into()))?;
+        write_tag(tag, t.as_ref());
+        Ok(())
     }
 
     #[inline]
@@ -373,6 +480,24 @@ impl AeadCipher for Aes256Gcm {
         12
     }
 
+    fn seal_in_place_with_tag(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &mut [MaybeUninit<u8>],
+    ) -> Result<(), CryptoError> {
+        check_seal_in_place(self.nonce_size(), self.tag_size(), nonce, tag)?;
+        let ring_nonce = Nonce::try_assume_unique_for_key(nonce)
+            .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+        let t = self
+            .key
+            .seal_in_place_separate_tag(ring_nonce, Aad::from(aad), payload)
+            .map_err(|_| CryptoError::EncryptionError("seal failed".into()))?;
+        write_tag(tag, t.as_ref());
+        Ok(())
+    }
+
     #[inline]
     fn tag_size(&self) -> usize {
         16
@@ -468,6 +593,171 @@ impl AeadCipher for Aes256Gcm {
 }
 
 // ---------------------------------------------------------------------------
+// AES-192-GCM (RustCrypto backend)
+// ---------------------------------------------------------------------------
+
+/// AES-192-GCM 后端：aes-gcm 只给 128/256 位别名，192 位按泛型实例化。
+type Aes192GcmBackend = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
+
+/// AES-192-GCM 的 12 字节 nonce 视图。
+type Aes192Nonce = aes_gcm::Nonce<aes_gcm::aead::consts::U12>;
+
+/// AES-192-GCM authenticated cipher (RustCrypto backend).
+///
+/// Go `NewAesGcm` accepts 24-byte keys via `crypto/aes.NewCipher`; ring only
+/// ships AES-128/256-GCM, so this variant runs on the `aes-gcm` crate.
+///
+/// # Example
+///
+/// ```
+/// use xray_crypto::aead::{AeadCipher, Aes192Gcm, CryptoError};
+///
+/// let key = [0u8; 24];
+/// let nonce = [0u8; 12];
+/// let cipher = Aes192Gcm::new(&key)?;
+/// let sealed = cipher.seal(&nonce, b"aad", b"secret")?;
+/// assert_eq!(cipher.open(&nonce, b"aad", &sealed)?.as_slice(), b"secret");
+/// # Ok::<(), CryptoError>(())
+/// ```
+pub struct Aes192Gcm {
+    key: Aes192GcmBackend,
+}
+
+impl Aes192Gcm {
+    /// Creates a new AES-192-GCM cipher.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CryptoError::InvalidKeyLength` if key is not 24 bytes.
+    pub fn new(key: &[u8]) -> Result<Self, CryptoError> {
+        if key.len() != 24 {
+            return Err(CryptoError::InvalidKeyLength(key.len()));
+        }
+        let key = Aes192GcmBackend::new_from_slice(key)
+            .map_err(|_| CryptoError::InvalidKeyLength(key.len()))?;
+        Ok(Self { key })
+    }
+}
+
+impl AeadCipher for Aes192Gcm {
+    #[inline]
+    fn nonce_size(&self) -> usize {
+        12
+    }
+
+    fn seal_in_place_with_tag(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &mut [MaybeUninit<u8>],
+    ) -> Result<(), CryptoError> {
+        check_seal_in_place(self.nonce_size(), self.tag_size(), nonce, tag)?;
+        let nonce_arr: Aes192Nonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let t = self
+            .key
+            .encrypt_inout_detached(&nonce_arr, aad, payload.into())
+            .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+        write_tag(tag, t.as_ref());
+        Ok(())
+    }
+
+    #[inline]
+    fn tag_size(&self) -> usize {
+        16
+    }
+
+    #[inline]
+    fn key_size(&self) -> usize {
+        24
+    }
+
+    fn seal(&self, nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: self.nonce_size(),
+                actual: nonce.len(),
+            });
+        }
+        let nonce_arr: Aes192Nonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        self.key
+            .encrypt(&nonce_arr, Payload { msg: plaintext, aad })
+            .map_err(|e| CryptoError::EncryptionError(e.to_string()))
+    }
+
+    fn seal_into(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: self.nonce_size(),
+                actual: nonce.len(),
+            });
+        }
+        let nonce_arr: Aes192Nonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let tag = seal_append_rollback(out, plaintext, |buf| {
+            self.key.encrypt_inout_detached(&nonce_arr, aad, buf.into())
+        })
+        .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    fn open(&self, nonce: &[u8], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: self.nonce_size(),
+                actual: nonce.len(),
+            });
+        }
+        let nonce_arr: Aes192Nonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        self.key
+            .decrypt(&nonce_arr, Payload { msg: ciphertext, aad })
+            .map_err(|_| CryptoError::AuthenticationFailed)
+    }
+
+    fn open_in_place<'a>(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &'a mut [u8],
+    ) -> Result<&'a mut [u8], CryptoError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: self.nonce_size(),
+                actual: nonce.len(),
+            });
+        }
+        let nonce_arr: Aes192Nonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let ct_len = ciphertext
+            .len()
+            .checked_sub(self.tag_size())
+            .ok_or(CryptoError::AuthenticationFailed)?;
+        let (ct, tag) = ciphertext.split_at_mut(ct_len);
+        let tag_arr = aes_gcm::aead::Tag::<Aes192GcmBackend>::try_from(&*tag)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        self.key
+            .decrypt_inout_detached(&nonce_arr, aad, ct.into(), &tag_arr)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        Ok(ct)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AES-CFB (RustCrypto backend)
 // ---------------------------------------------------------------------------
 
@@ -477,7 +767,7 @@ impl AeadCipher for Aes256Gcm {
 /// encryption. Each block's ciphertext feeds into the next
 /// block's encryption.
 ///
-/// Supports both AES-128 (16-byte key) and AES-256 (32-byte key).
+/// Supports AES-128 (16-byte key), AES-192 (24-byte key) and AES-256 (32-byte key).
 ///
 /// # Example
 ///
@@ -497,10 +787,12 @@ impl AeadCipher for Aes256Gcm {
 /// assert_eq!(plaintext.as_slice(), ciphertext.as_slice());
 /// # Ok::<(), CryptoError>(())
 /// ```
-#[allow(clippy::large_enum_variant)] // AES-128/256 各持自家 state，Box 化反增堆分配；尺寸差属算法固有
+#[allow(clippy::large_enum_variant)] // AES-128/192/256 各持自家 state，Box 化反增堆分配；尺寸差属算法固有
 pub enum AesCfbEncryptor {
     /// AES-128-CFB encryptor.
     Aes128(CfbEncryptor<Aes128>),
+    /// AES-192-CFB encryptor.
+    Aes192(CfbEncryptor<Aes192>),
     /// AES-256-CFB encryptor.
     Aes256(CfbEncryptor<Aes256>),
 }
@@ -508,11 +800,11 @@ pub enum AesCfbEncryptor {
 impl AesCfbEncryptor {
     /// Creates a new AES-CFB encryptor.
     ///
-    /// Selects AES-128 or AES-256 based on key length.
+    /// Selects AES-128, AES-192 or AES-256 based on key length.
     ///
     /// # Errors
     ///
-    /// - `CryptoError::InvalidKeyLength` if key is not 16 or 32 bytes.
+    /// - `CryptoError::InvalidKeyLength` if key is not 16, 24 or 32 bytes.
     /// - `CryptoError::InvalidNonceLength` if IV is not 16 bytes.
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptoError> {
         if iv.len() != 16 {
@@ -523,6 +815,11 @@ impl AesCfbEncryptor {
                 let cipher = CfbEncryptor::<Aes128>::new_from_slices(key, iv)
                     .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
                 Ok(Self::Aes128(cipher))
+            },
+            24 => {
+                let cipher = CfbEncryptor::<Aes192>::new_from_slices(key, iv)
+                    .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+                Ok(Self::Aes192(cipher))
             },
             32 => {
                 let cipher = CfbEncryptor::<Aes256>::new_from_slices(key, iv)
@@ -537,6 +834,7 @@ impl AesCfbEncryptor {
     pub fn encrypt(&mut self, data: &mut [u8]) {
         match self {
             Self::Aes128(c) => c.encrypt(data),
+            Self::Aes192(c) => c.encrypt(data),
             Self::Aes256(c) => c.encrypt(data),
         }
     }
@@ -544,7 +842,7 @@ impl AesCfbEncryptor {
 
 /// AES-CFB decryption stream (RustCrypto backend).
 ///
-/// Supports both AES-128 (16-byte key) and AES-256 (32-byte key).
+/// Supports AES-128 (16-byte key), AES-192 (24-byte key) and AES-256 (32-byte key).
 ///
 /// # Example
 ///
@@ -564,10 +862,12 @@ impl AesCfbEncryptor {
 /// assert_eq!(plaintext.as_slice(), ciphertext.as_slice());
 /// # Ok::<(), CryptoError>(())
 /// ```
-#[allow(clippy::large_enum_variant)] // AES-128/256 各持自家 state，Box 化反增堆分配；尺寸差属算法固有
+#[allow(clippy::large_enum_variant)] // AES-128/192/256 各持自家 state，Box 化反增堆分配；尺寸差属算法固有
 pub enum AesCfbDecryptor {
     /// AES-128-CFB decryptor.
     Aes128(CfbDecryptor<Aes128>),
+    /// AES-192-CFB decryptor.
+    Aes192(CfbDecryptor<Aes192>),
     /// AES-256-CFB decryptor.
     Aes256(CfbDecryptor<Aes256>),
 }
@@ -575,11 +875,11 @@ pub enum AesCfbDecryptor {
 impl AesCfbDecryptor {
     /// Creates a new AES-CFB decryptor.
     ///
-    /// Selects AES-128 or AES-256 based on key length.
+    /// Selects AES-128, AES-192 or AES-256 based on key length.
     ///
     /// # Errors
     ///
-    /// - `CryptoError::InvalidKeyLength` if key is not 16 or 32 bytes.
+    /// - `CryptoError::InvalidKeyLength` if key is not 16, 24 or 32 bytes.
     /// - `CryptoError::InvalidNonceLength` if IV is not 16 bytes.
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptoError> {
         if iv.len() != 16 {
@@ -590,6 +890,11 @@ impl AesCfbDecryptor {
                 let cipher = CfbDecryptor::<Aes128>::new_from_slices(key, iv)
                     .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
                 Ok(Self::Aes128(cipher))
+            },
+            24 => {
+                let cipher = CfbDecryptor::<Aes192>::new_from_slices(key, iv)
+                    .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+                Ok(Self::Aes192(cipher))
             },
             32 => {
                 let cipher = CfbDecryptor::<Aes256>::new_from_slices(key, iv)
@@ -604,6 +909,7 @@ impl AesCfbDecryptor {
     pub fn decrypt(&mut self, data: &mut [u8]) {
         match self {
             Self::Aes128(c) => c.decrypt(data),
+            Self::Aes192(c) => c.decrypt(data),
             Self::Aes256(c) => c.decrypt(data),
         }
     }
@@ -618,7 +924,7 @@ impl AesCfbDecryptor {
 /// encrypting successive counter values. Same operation for
 /// encryption and decryption (XOR with keystream).
 ///
-/// Supports both AES-128 (16-byte key) and AES-256 (32-byte key).
+/// Supports AES-128 (16-byte key), AES-192 (24-byte key) and AES-256 (32-byte key).
 ///
 /// # Example
 ///
@@ -639,10 +945,12 @@ impl AesCfbDecryptor {
 /// assert_eq!(plaintext.as_slice(), data.as_slice());
 /// # Ok::<(), CryptoError>(())
 /// ```
-#[allow(clippy::large_enum_variant)] // AES-128/256 各持自家 state，Box 化反增堆分配；尺寸差属算法固有
+#[allow(clippy::large_enum_variant)] // AES-128/192/256 各持自家 state，Box 化反增堆分配；尺寸差属算法固有
 pub enum AesCtrStream {
     /// AES-128-CTR stream cipher.
     Aes128(Ctr128BE<Aes128>),
+    /// AES-192-CTR stream cipher.
+    Aes192(Ctr128BE<Aes192>),
     /// AES-256-CTR stream cipher.
     Aes256(Ctr128BE<Aes256>),
 }
@@ -650,11 +958,11 @@ pub enum AesCtrStream {
 impl AesCtrStream {
     /// Creates a new AES-CTR stream cipher.
     ///
-    /// Selects AES-128 or AES-256 based on key length.
+    /// Selects AES-128, AES-192 or AES-256 based on key length.
     ///
     /// # Errors
     ///
-    /// - `CryptoError::InvalidKeyLength` if key is not 16 or 32 bytes.
+    /// - `CryptoError::InvalidKeyLength` if key is not 16, 24 or 32 bytes.
     /// - `CryptoError::InvalidNonceLength` if IV is not 16 bytes.
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptoError> {
         if iv.len() != 16 {
@@ -665,6 +973,11 @@ impl AesCtrStream {
                 let cipher = Ctr128BE::<Aes128>::new_from_slices(key, iv)
                     .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
                 Ok(Self::Aes128(cipher))
+            },
+            24 => {
+                let cipher = Ctr128BE::<Aes192>::new_from_slices(key, iv)
+                    .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+                Ok(Self::Aes192(cipher))
             },
             32 => {
                 let cipher = Ctr128BE::<Aes256>::new_from_slices(key, iv)
@@ -681,6 +994,7 @@ impl AesCtrStream {
     pub fn apply_keystream(&mut self, data: &mut [u8]) {
         match self {
             Self::Aes128(c) => c.apply_keystream(data),
+            Self::Aes192(c) => c.apply_keystream(data),
             Self::Aes256(c) => c.apply_keystream(data),
         }
     }
@@ -854,6 +1168,25 @@ impl AeadCipher for ChaCha20Poly1305Aead {
         CHACHA20POLY1305_NONCE_SIZE
     }
 
+    fn seal_in_place_with_tag(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &mut [MaybeUninit<u8>],
+    ) -> Result<(), CryptoError> {
+        check_seal_in_place(self.nonce_size(), self.tag_size(), nonce, tag)?;
+        let nonce_arr: chacha20poly1305::Nonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let t = self
+            .inner
+            .encrypt_inout_detached(&nonce_arr, aad, payload.into())
+            .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+        write_tag(tag, t.as_ref());
+        Ok(())
+    }
+
     #[inline]
     fn tag_size(&self) -> usize {
         POLY1305_TAG_SIZE
@@ -891,7 +1224,7 @@ impl AeadCipher for ChaCha20Poly1305Aead {
         })?;
         self.inner
             .decrypt(&nonce_arr, Payload { msg: ciphertext, aad })
-            .map_err(|e| CryptoError::EncryptionError(e.to_string()))
+            .map_err(|_| CryptoError::AuthenticationFailed)
     }
 
     fn seal_into(
@@ -1004,6 +1337,25 @@ impl AeadCipher for XChaCha20Poly1305Aead {
         XCHACHA20POLY1305_NONCE_SIZE
     }
 
+    fn seal_in_place_with_tag(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &mut [MaybeUninit<u8>],
+    ) -> Result<(), CryptoError> {
+        check_seal_in_place(self.nonce_size(), self.tag_size(), nonce, tag)?;
+        let nonce_arr: chacha20poly1305::XNonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let t = self
+            .inner
+            .encrypt_inout_detached(&nonce_arr, aad, payload.into())
+            .map_err(|e| CryptoError::EncryptionError(e.to_string()))?;
+        write_tag(tag, t.as_ref());
+        Ok(())
+    }
+
     #[inline]
     fn tag_size(&self) -> usize {
         POLY1305_TAG_SIZE
@@ -1041,7 +1393,65 @@ impl AeadCipher for XChaCha20Poly1305Aead {
         })?;
         self.inner
             .decrypt(&nonce_arr, Payload { msg: ciphertext, aad })
-            .map_err(|e| CryptoError::EncryptionError(e.to_string()))
+            .map_err(|_| CryptoError::AuthenticationFailed)
+    }
+
+    fn seal_into(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: self.nonce_size(),
+                actual: nonce.len(),
+            });
+        }
+        let nonce_arr: chacha20poly1305::XNonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        match self.inner.encrypt_inout_detached(&nonce_arr, aad, (&mut out[start..]).into()) {
+            Ok(tag) => {
+                out.extend_from_slice(tag.as_ref());
+                Ok(())
+            },
+            Err(e) => {
+                out.truncate(start);
+                Err(CryptoError::EncryptionError(e.to_string()))
+            },
+        }
+    }
+
+    fn open_in_place<'a>(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &'a mut [u8],
+    ) -> Result<&'a mut [u8], CryptoError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: self.nonce_size(),
+                actual: nonce.len(),
+            });
+        }
+        let nonce_arr: chacha20poly1305::XNonce = nonce.try_into().map_err(|_| {
+            CryptoError::InvalidNonceLength { expected: self.nonce_size(), actual: nonce.len() }
+        })?;
+        let ct_len = ciphertext
+            .len()
+            .checked_sub(self.tag_size())
+            .ok_or(CryptoError::AuthenticationFailed)?;
+        let (ct, tag) = ciphertext.split_at_mut(ct_len);
+        let tag_arr = chacha20poly1305::aead::Tag::<XChaCha20Poly1305>::try_from(&*tag)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        self.inner
+            .decrypt_inout_detached(&nonce_arr, aad, ct.into(), &tag_arr)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        Ok(ct)
     }
 }
 
@@ -1088,6 +1498,7 @@ mod tests {
         let aad = b"";
         let ciphers: Vec<Box<dyn AeadCipher>> = vec![
             Box::new(Aes128Gcm::new(&[3u8; 16]).expect("aes128")),
+            Box::new(Aes192Gcm::new(&[3u8; 24]).expect("aes192")),
             Box::new(Aes256Gcm::new(&key).expect("aes256")),
             Box::new(ChaCha20Poly1305Aead::new(&key).expect("chacha")),
             Box::new(XChaCha20Poly1305Aead::new(&key).expect("xchacha")),
@@ -1106,6 +1517,108 @@ mod tests {
             ]
             .concat();
             assert_eq!(out, expected);
+        }
+    }
+
+    /// 默认 impl（seal + split）与 4 个覆盖 impl 都必须与 `seal()` 逐字节等价，
+    /// 且 tag 落在独立 tag 区——原地 seal 是 SS/VMess 写侧零拷贝的地基。
+    #[test]
+    fn seal_in_place_matches_seal_all_backends() {
+        /// 只覆写 seal/open → 走 trait 默认 `seal_in_place_with_tag`（兜底路径）。
+        struct DefaultOnly(Aes128Gcm);
+        impl AeadCipher for DefaultOnly {
+            fn nonce_size(&self) -> usize {
+                self.0.nonce_size()
+            }
+
+            fn tag_size(&self) -> usize {
+                self.0.tag_size()
+            }
+
+            fn key_size(&self) -> usize {
+                self.0.key_size()
+            }
+
+            fn seal(&self, nonce: &[u8], aad: &[u8], p: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                self.0.seal(nonce, aad, p)
+            }
+
+            fn open(&self, nonce: &[u8], aad: &[u8], c: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                self.0.open(nonce, aad, c)
+            }
+        }
+
+        let key = [5u8; 32];
+        let ciphers: Vec<(&str, Box<dyn AeadCipher>)> = vec![
+            ("aes-128-gcm", Box::new(Aes128Gcm::new(&key[..16]).expect("aes128"))),
+            ("aes-192-gcm", Box::new(Aes192Gcm::new(&key[..24]).expect("aes192"))),
+            ("aes-256-gcm", Box::new(Aes256Gcm::new(&key).expect("aes256"))),
+            ("chacha20-poly1305", Box::new(ChaCha20Poly1305Aead::new(&key).expect("chacha"))),
+            ("xchacha20-poly1305", Box::new(XChaCha20Poly1305Aead::new(&key).expect("xchacha"))),
+            (
+                "trait-default-fallback",
+                Box::new(DefaultOnly(Aes128Gcm::new(&key[..16]).expect("aes128"))),
+            ),
+        ];
+        let plaintext: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        for (name, cipher) in ciphers {
+            let nonce = vec![7u8; cipher.nonce_size()];
+            let aad = b"ss-chunk-aad";
+            let expected = cipher.seal(&nonce, aad, &plaintext).expect("seal");
+
+            let mut payload = plaintext.clone();
+            let mut tag = vec![0xEEu8; cipher.tag_size()];
+            cipher
+                .seal_in_place_with_tag(&nonce, aad, &mut payload, uninit_mut(&mut tag))
+                .expect(name);
+
+            assert_eq!(payload, expected[..plaintext.len()], "{name}: 载荷原地成密文");
+            assert_eq!(tag, expected[plaintext.len()..], "{name}: tag 落独立 tag 区");
+            let mut wire = payload;
+            wire.extend_from_slice(&tag);
+            assert_eq!(wire, expected, "{name}: [ciphertext][tag] 与 seal() 逐字节相同");
+
+            // 原地密文自洽：标准 open_in_place 能解回（wire 直接可解）。
+            let mut back = wire;
+            let plain = cipher.open_in_place(&nonce, aad, &mut back).expect(name);
+            assert_eq!(plain, &plaintext[..], "{name}: 原地密文可被标准 open 解回");
+        }
+    }
+
+    /// 原地 seal 的失败面：非法 nonce 长度 / 错 tag 区长度 → Err 且载荷一字节不动
+    /// （否则明文会被当密文发上线）。
+    #[test]
+    fn seal_in_place_error_leaves_payload_untouched() {
+        let key = [6u8; 32];
+        let ciphers: Vec<Box<dyn AeadCipher>> = vec![
+            Box::new(Aes128Gcm::new(&key[..16]).expect("aes128")),
+            Box::new(Aes192Gcm::new(&key[..24]).expect("aes192")),
+            Box::new(Aes256Gcm::new(&key).expect("aes256")),
+            Box::new(ChaCha20Poly1305Aead::new(&key).expect("chacha")),
+            Box::new(XChaCha20Poly1305Aead::new(&key).expect("xchacha")),
+        ];
+        for cipher in ciphers {
+            let before = b"plaintext-must-not-survive-as-ciphertext".to_vec();
+            let nonce = vec![0u8; cipher.nonce_size()];
+            let mut payload = before.clone();
+            let mut tag = vec![0xAAu8; cipher.tag_size()];
+
+            assert!(
+                cipher
+                    .seal_in_place_with_tag(&nonce[..1], b"", &mut payload, uninit_mut(&mut tag))
+                    .is_err()
+            );
+            assert_eq!(payload, before, "错 nonce 长度后载荷必须逐字节不变");
+            assert_eq!(tag, vec![0xAAu8; cipher.tag_size()], "错 nonce 长度后 tag 区不得被写");
+
+            let mut short_tag = vec![0xAAu8; cipher.tag_size() - 1];
+            assert!(
+                cipher
+                    .seal_in_place_with_tag(&nonce, b"", &mut payload, uninit_mut(&mut short_tag))
+                    .is_err()
+            );
+            assert_eq!(payload, before, "错 tag 区长度后载荷必须逐字节不变");
+            assert_eq!(short_tag, vec![0xAAu8; cipher.tag_size() - 1], "短 tag 区保持原样");
         }
     }
 
@@ -1145,6 +1658,7 @@ mod tests {
         let plaintext = b"vmess body chunk payload";
         let ciphers: Vec<Box<dyn AeadCipher>> = vec![
             Box::new(Aes128Gcm::new(&[5u8; 16]).expect("aes128")),
+            Box::new(Aes192Gcm::new(&[5u8; 24]).expect("aes192")),
             Box::new(Aes256Gcm::new(&key).expect("aes256")),
             Box::new(ChaCha20Poly1305Aead::new(&key).expect("chacha")),
         ];
@@ -1371,6 +1885,178 @@ mod tests {
         assert_eq!(full_data.as_slice(), chunked_data.as_slice());
     }
 
+    // === AES Go-parity KAT (16/24/32-byte keys) ===
+
+    /// Go-generated known-answer vectors for AES-CFB/CTR/GCM with 16/24/32-byte keys.
+    ///
+    /// Source: Go 1.25.12 `crypto/aes.NewCipher` + `cipher.NewCFBEncrypter` /
+    /// `cipher.NewCTR` / `cipher.NewGCM`, matching the pinned Go baseline
+    /// (`XTLS/Xray-core@676eaf66/common/crypto/aes.go`). Generator:
+    /// `verify/2026-12-06-aes192-kat/katgen.go`.
+    const KAT_PLAINTEXT: &[u8] = b"The quick brown fox jumps over the lazy dog.";
+    const KAT_IV: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const KAT_NONCE: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const KAT_AAD: &[u8] = b"xray-aes-kat";
+
+    fn kat_key(len: usize) -> Vec<u8> {
+        (0..len).map(|i| i as u8).collect()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn aes_cfb_go_kat_all_key_sizes() {
+        let cases: [(usize, &str); 3] = [
+            (
+                16,
+                "5efc6e95301b99269ae3f62aa924847ad5df2269f7ab86138cf231166f472d89c1ccbffeb781ce0a33487855",
+            ),
+            (
+                24,
+                "5408dade37f622dbb17c9bd470854e8e5629a60ae3b9929eea70140de7fb42c23853bc7c5b7afa1bf62330b6",
+            ),
+            (
+                32,
+                "0e066177798e18f59b0e374f6db4c8b2d56c27018b55045eaa6f7e80c4643e2808a77a38644c843e849f69ff",
+            ),
+        ];
+        for (len, expected_hex) in cases {
+            let key = kat_key(len);
+            let expected = unhex(expected_hex);
+
+            let mut encryptor = AesCfbEncryptor::new(&key, &KAT_IV).expect("cfb encryptor");
+            let mut ciphertext = KAT_PLAINTEXT.to_vec();
+            encryptor.encrypt(&mut ciphertext);
+            assert_eq!(ciphertext, expected, "AES-{len} CFB: Go KAT mismatch");
+
+            // Chunked calls must carry CFB state across block boundaries.
+            let mut chunked = KAT_PLAINTEXT.to_vec();
+            let mut encryptor = AesCfbEncryptor::new(&key, &KAT_IV).expect("cfb encryptor");
+            encryptor.encrypt(&mut chunked[..1]);
+            encryptor.encrypt(&mut chunked[1..17]);
+            encryptor.encrypt(&mut chunked[17..]);
+            assert_eq!(chunked, expected, "AES-{len} CFB: chunked output must equal single-shot");
+
+            let mut decryptor = AesCfbDecryptor::new(&key, &KAT_IV).expect("cfb decryptor");
+            decryptor.decrypt(&mut chunked[..7]);
+            decryptor.decrypt(&mut chunked[7..]);
+            assert_eq!(chunked, KAT_PLAINTEXT, "AES-{len} CFB: decrypt roundtrip");
+        }
+    }
+
+    #[test]
+    fn aes_ctr_go_kat_all_key_sizes() {
+        let cases: [(usize, &str); 3] = [
+            (
+                16,
+                "5efc6e95301b99269ae3f62aa924847a640c94b40c6d1fe6e9fa92792ed62fa87248b4df7066dcd8d9adaf63",
+            ),
+            (
+                24,
+                "5408dade37f622dbb17c9bd470854e8e4f981bc8cb00abcfd674fbff77f665813ba230959d5e85c1ff20ff19",
+            ),
+            (
+                32,
+                "0e066177798e18f59b0e374f6db4c8b2069c68f5a9f0352d26369427179700bb740057375bbfb584df8e6c8b",
+            ),
+        ];
+        for (len, expected_hex) in cases {
+            let key = kat_key(len);
+            let expected = unhex(expected_hex);
+
+            let mut cipher = AesCtrStream::new(&key, &KAT_IV).expect("ctr cipher");
+            let mut ciphertext = KAT_PLAINTEXT.to_vec();
+            cipher.apply_keystream(&mut ciphertext);
+            assert_eq!(ciphertext, expected, "AES-{len} CTR: Go KAT mismatch");
+
+            let mut chunked = KAT_PLAINTEXT.to_vec();
+            let mut cipher = AesCtrStream::new(&key, &KAT_IV).expect("ctr cipher");
+            cipher.apply_keystream(&mut chunked[..1]);
+            cipher.apply_keystream(&mut chunked[1..17]);
+            cipher.apply_keystream(&mut chunked[17..]);
+            assert_eq!(chunked, expected, "AES-{len} CTR: chunked output must equal single-shot");
+
+            let mut cipher = AesCtrStream::new(&key, &KAT_IV).expect("ctr cipher");
+            cipher.apply_keystream(&mut chunked[..7]);
+            cipher.apply_keystream(&mut chunked[7..]);
+            assert_eq!(chunked, KAT_PLAINTEXT, "AES-{len} CTR: decrypt roundtrip");
+        }
+    }
+
+    #[test]
+    fn aes_gcm_go_kat_all_key_sizes() {
+        let cases: [(usize, &str); 3] = [
+            (
+                16,
+                "c704c2ee176e9e3720f203f859d41e28d54962c63998908695019e5b71368218edc1fb9b95facec3249b6ec994a9ede2b7e3af8fb32cdcc3b03fa113",
+            ),
+            (
+                24,
+                "b29147bbe8cca06dbb13bef090deb25068f04b2b52d43bce0c7f044ea8e40128bf11d71d7b26742b97c8764a237666b2f66753afd8d199876ac132d5",
+            ),
+            (
+                32,
+                "136ab33bb490ab78e661f5f9de9e164de5b9ff149a0e320c4b478af3781b20c669758e90cebb6bb810cb18c3a2fc239a8adb18e05b6b6ae7703ef124",
+            ),
+        ];
+        for (len, expected_hex) in cases {
+            let key = kat_key(len);
+            let cipher: Box<dyn AeadCipher> = match len {
+                16 => Box::new(Aes128Gcm::new(&key).expect("aes128")),
+                24 => Box::new(Aes192Gcm::new(&key).expect("aes192")),
+                _ => Box::new(Aes256Gcm::new(&key).expect("aes256")),
+            };
+            let expected = unhex(expected_hex);
+
+            let sealed = cipher.seal(&KAT_NONCE, KAT_AAD, KAT_PLAINTEXT).expect("seal");
+            assert_eq!(sealed, expected, "AES-{len} GCM: Go KAT mismatch");
+
+            let opened = cipher.open(&KAT_NONCE, KAT_AAD, &sealed).expect("open");
+            assert_eq!(opened, KAT_PLAINTEXT, "AES-{len} GCM: decrypt roundtrip");
+
+            let mut tampered = sealed.clone();
+            tampered[0] ^= 0x01;
+            assert!(cipher.open(&KAT_NONCE, KAT_AAD, &tampered).is_err(), "AES-{len} GCM: tamper");
+        }
+    }
+
+    /// Only 16/24/32 are valid AES key lengths (Go `crypto/aes` parity).
+    #[test]
+    fn aes_stream_rejects_unsupported_key_lengths() {
+        for len in [8usize, 20, 23, 25, 31, 33] {
+            let key = vec![0u8; len];
+            assert!(matches!(
+                AesCfbEncryptor::new(&key, &KAT_IV),
+                Err(CryptoError::InvalidKeyLength(n)) if n == len
+            ));
+            assert!(matches!(
+                AesCfbDecryptor::new(&key, &KAT_IV),
+                Err(CryptoError::InvalidKeyLength(n)) if n == len
+            ));
+            assert!(matches!(
+                AesCtrStream::new(&key, &KAT_IV),
+                Err(CryptoError::InvalidKeyLength(n)) if n == len
+            ));
+            assert!(matches!(
+                Aes128Gcm::new(&key),
+                Err(CryptoError::InvalidKeyLength(n)) if n == len
+            ));
+            assert!(matches!(
+                Aes192Gcm::new(&key),
+                Err(CryptoError::InvalidKeyLength(n)) if n == len
+            ));
+            assert!(matches!(
+                Aes256Gcm::new(&key),
+                Err(CryptoError::InvalidKeyLength(n)) if n == len
+            ));
+        }
+    }
+
     // === ChaCha20 Stream Tests ===
 
     #[test]
@@ -1578,5 +2264,42 @@ mod tests {
         assert_eq!(ct.len(), 16); // Tag only
         let pt = cipher.open(&nonce, b"", &ct).expect("empty open");
         assert!(pt.is_empty());
+    }
+
+    /// 篡改 tag 或密文体后 open 必须归类为 AuthenticationFailed（三族 AEAD 统一，
+    /// 对齐 AES-GCM 与 Go 语义），不得泄漏成后端错误的 EncryptionError。
+    #[test]
+    fn open_tamper_returns_authentication_failed_all_aead_families() {
+        let key = [0x5Au8; 32];
+        let ciphers: Vec<(&str, Box<dyn AeadCipher>)> = vec![
+            ("aes-128-gcm", Box::new(Aes128Gcm::new(&key[..16]).expect("aes128"))),
+            ("aes-192-gcm", Box::new(Aes192Gcm::new(&key[..24]).expect("aes192"))),
+            ("aes-256-gcm", Box::new(Aes256Gcm::new(&key).expect("aes256"))),
+            ("chacha20-poly1305", Box::new(ChaCha20Poly1305Aead::new(&key).expect("chacha"))),
+            ("xchacha20-poly1305", Box::new(XChaCha20Poly1305Aead::new(&key).expect("xchacha"))),
+        ];
+        let aad = b"aead-tamper-aad";
+        let plaintext = b"authenticated payload";
+        for (name, cipher) in ciphers {
+            let nonce = vec![0x33u8; cipher.nonce_size()];
+            let sealed = cipher.seal(&nonce, aad, plaintext).expect(name);
+
+            let mut bad_tag = sealed.clone();
+            let last = bad_tag.len() - 1;
+            bad_tag[last] ^= 0x01;
+            assert_eq!(
+                cipher.open(&nonce, aad, &bad_tag),
+                Err(CryptoError::AuthenticationFailed),
+                "{name}: 篡改 tag 必须返回 AuthenticationFailed"
+            );
+
+            let mut bad_body = sealed.clone();
+            bad_body[0] ^= 0x01;
+            assert_eq!(
+                cipher.open(&nonce, aad, &bad_body),
+                Err(CryptoError::AuthenticationFailed),
+                "{name}: 篡改密文体必须返回 AuthenticationFailed"
+            );
+        }
     }
 }

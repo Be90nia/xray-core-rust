@@ -10,12 +10,16 @@ use serde::{Deserialize, Serialize};
 // Log
 // =========================================================================
 
-/// 日志配置，对应 Go `infra/conf.LogConfig`（json 字段：loglevel/access/error/
+/// 日志配置，对应 Go `infra/conf.LogConfig`（json 字段：logLevel/access/error/
 /// dnsLog/maskAddress；`format` 为 Rust 扩展——Go v26.6.1 无此字段）。
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LogConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 日志级别。Go v26.11.9 把 json tag 从 `loglevel` 改为 `logLevel`，但
+    /// encoding/json 字段匹配大小写不敏感 ⇒ 旧 `loglevel` 仍生效；serde 大小写
+    /// 敏感，故两键并列（序列化仍出 `loglevel`，Go 侧不区分）。非法值不报错，
+    /// 落 Go `Build` 的 `default:` 分支（Warning）。
+    #[serde(skip_serializing_if = "Option::is_none", alias = "logLevel")]
     pub loglevel: Option<String>,
     /// Access log：文件路径，`"none"` 关闭，空（未配置）= console。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,15 +58,18 @@ pub struct PolicyLevel {
     #[serde(skip_serializing_if = "Option::is_none", alias = "downlinkOnly")]
     pub downlink: Option<u32>,
     /// Per-connection 缓冲，KB 单位；负值（如 -1）= 无限制。
+    /// Go json `bufferSize`（Rust 方言 `buffer_size` 别名保留）。
     /// Go 语义见 infra/conf/policy.go:42-50（×1024 转字节，负值 → proto -1）。
     #[serde(alias = "buffer_size")]
     pub buffer_size: Option<i32>,
     /// Go json `statsUserUplink`（Rust 方言 `stats_user_uplink` 别名保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_user_uplink")]
     pub stats_user_uplink: Option<bool>,
+    /// Go json `statsUserDownlink`（Rust 方言 `stats_user_downlink` 别名保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_user_downlink")]
     pub stats_user_downlink: Option<bool>,
-    /// 是否启用 per-user 在线 IP 追踪。对应 Go json `statsUserOnline`。
+    /// Go json `statsUserOnline`（Rust 方言 `stats_user_online` 别名保留）。
+    /// 是否启用 per-user 在线 IP 追踪。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_user_online")]
     pub stats_user_online: Option<bool>,
 }
@@ -71,12 +78,16 @@ pub struct PolicyLevel {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PolicySystem {
+    /// Go json `statsInboundUplink`（Rust 方言 `stats_inbound_uplink` 别名保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_inbound_uplink")]
     pub stats_inbound_uplink: Option<bool>,
+    /// Go json `statsInboundDownlink`（Rust 方言 `stats_inbound_downlink` 别名保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_inbound_downlink")]
     pub stats_inbound_downlink: Option<bool>,
+    /// Go json `statsOutboundUplink`（Rust 方言 `stats_outbound_uplink` 别名保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_outbound_uplink")]
     pub stats_outbound_uplink: Option<bool>,
+    /// Go json `statsOutboundDownlink`（Rust 方言 `stats_outbound_downlink` 别名保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "stats_outbound_downlink")]
     pub stats_outbound_downlink: Option<bool>,
 }
@@ -105,6 +116,9 @@ pub struct ObservatoryConfig {
     pub subject_selector: Option<Vec<String>>,
     /// Rust 单值方言（历史遗留）：单 tag 时 `subjectOutbound`/`subject_outbound`
     /// 与 Go 数组键并存，`subject_selector` 优先。
+    /// Go v26.10.17 `infra/conf/observatory.go` **只有 `subjectSelector []string`**，
+    /// 无单值键——本字段为本仓 Rust 自造方言（bd wzya8 #5 登记保留，见
+    /// `reports/audit-2026-11-02/deadcode-go-legacy.md` §1.3）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "subject_outbound")]
     pub subject_outbound: Option<String>,
     /// 并发探测（Go json `enableConcurrency`）。
@@ -131,7 +145,9 @@ pub struct BurstObservatoryConfig {
     /// 只有 SubjectSelector + pingConfig，无 enableConcurrency 字段）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject_selector: Option<Vec<String>>,
-    /// Rust 单值方言（历史遗留），`subject_selector` 优先。
+    /// Rust 单值方言（历史遗留），`subject_selector` 优先。Go v26.10.17
+    /// `infra/conf/observatory.go` 的 BurstObservatoryConfig 只有
+    /// `subjectSelector` + `pingConfig`，无单值键（bd wzya8 #5 登记保留）。
     #[serde(skip_serializing_if = "Option::is_none", alias = "subject_outbound")]
     pub subject_outbound: Option<String>,
     /// ping 探测配置。
@@ -154,7 +170,10 @@ pub struct MetricsConfig {
     /// Prometheus 监听地址（如 `"127.0.0.1:9100"`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
-    /// Rust 扩展：是否在 metrics 中包含 tag 标签。
+    /// Rust 扩展（Go `metrics.Config` 无此键）。
+    ///
+    /// **当前不支持**：本仓 metrics 曝光层没有 per-tag 过滤面，配了也无处生效，
+    /// 故装配期非空即拒启（bd 2bmns G-6，`xray-core::register::metrics_factory`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
 }
@@ -174,10 +193,8 @@ pub struct StatsConfig {}
 /// }
 /// ```
 ///
-/// Rust 端当前为死字段（仅 `Config.version: Option<VersionConfig>` 一处定义，
-/// xray-app-version 已实现但 Instance 装配未注册）——保留形状对齐 Go，等
-/// 后续 batch 接入 `xray_app_version::Version::new` 即可生效（`coreVersion`
-/// 取自 `core.Version_x/y/z`，`min/max` 为运行期约束）。
+/// 生效面：`xray-core::register::version_factory`（`min`/`max` 由
+/// `xray_app_version::Version::new` 在启动期校验，不满足即拒启）。
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VersionConfig {
@@ -211,6 +228,9 @@ pub struct GeodataConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cron: Option<String>,
     /// 用于下载 assets 的 outbound tag。对应 Go `Outbound string`（geodata.go:44）。
+    ///
+    /// **当前不支持**：本仓下载器不接 dispatcher（恒直连），配了会暴露出口 IP 且
+    /// 墙内失败，故装配期非空即拒启（bd 2bmns G-3，`xray-core::register`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
     /// 待加载/定时更新的资源列表。对应 Go `Assets []*GeodataAssetConfig`。
@@ -237,10 +257,14 @@ pub struct ApiConfig {
     /// API handler tag。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    /// gRPC 监听地址（如 `"127.0.0.1:8080"` / `":8080"`）。
+    /// gRPC 监听地址（如 `"127.0.0.1:8080"` / `"/run/xray/api.sock"`）。
     ///
     /// 对应 Go proto `xray.app.commander.Config.Listen`。为空时走 outbound 模式
     /// （通过 OutboundHandler 接收 API 连接，需 transport 全链路）。
+    ///
+    /// **TCP 只许 loopback**（bd tbva2）：该 gRPC 面无鉴权无 TLS，`:8080` / `0.0.0.0:x`
+    /// / 网卡地址一律启动期拒启（控制面全暴露）。远程管理用 SSH 隧道到
+    /// `127.0.0.1:<port>`，或用 Unix socket 路径（权限由文件系统给）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
     /// 启用的 API 服务列表。
@@ -309,6 +333,19 @@ pub use serde_json::Value;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go v26.11.9 的 `logLevel` 与旧 `loglevel` 均解析出同一级别；非法级别
+    /// 不报错（Go `Build` 落 `default:` → Warning，见 infra/conf/log.go:58-64）。
+    #[test]
+    fn log_level_accepts_both_spellings() {
+        let new_key: LogConfig = serde_json::from_str(r#"{"logLevel": "debug"}"#).unwrap();
+        let old_key: LogConfig = serde_json::from_str(r#"{"loglevel": "debug"}"#).unwrap();
+        assert_eq!(new_key.loglevel.as_deref(), Some("debug"));
+        assert_eq!(old_key.loglevel.as_deref(), Some("debug"));
+
+        let bogus: LogConfig = serde_json::from_str(r#"{"logLevel": "verbose"}"#).unwrap();
+        assert_eq!(bogus.loglevel.as_deref(), Some("verbose"));
+    }
 
     /// Go 标准 camelCase 键生效（policy levels/system）。
     #[test]

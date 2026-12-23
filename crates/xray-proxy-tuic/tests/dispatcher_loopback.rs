@@ -12,7 +12,7 @@
 //! ```
 
 #![cfg(test)]
-
+#![cfg_attr(test, allow(clippy::disallowed_macros))] // 测试脚手架：直印进度；spawn 走 xray_common::testing（L3 闸不豁免）
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -37,12 +37,12 @@ use xray_proxy_tuic::{
 async fn start_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-echo-accept-loop", async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            tokio::spawn(async move {
+            xray_common::testing::spawn("tuic-echo-conn", async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match sock.read(&mut buf).await {
@@ -87,7 +87,7 @@ async fn dispatcher_e2e_tuic_loopback_echo() {
     .await
     .expect("mock server bind");
     let server_addr = server.local_addr();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-server", async move {
         let _ = server.run().await;
     });
 
@@ -111,7 +111,13 @@ async fn dispatcher_e2e_tuic_loopback_echo() {
 
     // 4. dispatcher + DialBridge(TuicClient)
     let ohm = SimpleOhm::new();
-    ohm.set_default(Arc::new(DialBridge::new("tuic-out", make_dial_fn(Arc::clone(&client)))));
+    ohm.set_default(Arc::new(DialBridge::new(
+        "tuic-out",
+        make_dial_fn(
+            Arc::clone(&client),
+            std::sync::Arc::new(xray_frame::PluginContext::for_plugin("tuic")),
+        ),
+    )));
     let mut dispatcher = DefaultDispatcher::new();
     dispatcher.ohm = Some(Arc::new(ohm));
 
@@ -128,18 +134,29 @@ async fn dispatcher_e2e_tuic_loopback_echo() {
     let mut w = inbound.writer;
     let mut r = inbound.reader;
 
-    // 6. 写 payload → TUIC → mock server → dial echo → echo 回流
-    let payload = b"hello tuic via dispatcher";
+    // 6. 写 payload → TUIC → mock server → dial echo → echo 回流 （1 MiB：quinn
+    //    流直连后大载荷路径也要逐字节一致）
+    const PAYLOAD: usize = 1024 * 1024;
+    let payload: Vec<u8> = (0..PAYLOAD).map(|i| (i % 251) as u8).collect();
     let mut mb = MultiBuffer::new();
-    mb.merge_bytes(payload);
+    mb.merge_bytes(&payload);
     w.write_multi_buffer(mb).await.unwrap();
 
-    let resp = tokio::time::timeout(Duration::from_secs(30), r.read_multi_buffer())
-        .await
-        .expect("timeout waiting for echo response")
-        .unwrap();
+    let mut got: Vec<u8> = Vec::with_capacity(PAYLOAD);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while got.len() < PAYLOAD {
+            let chunk = r.read_multi_buffer().await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&chunk.to_vec());
+        }
+    })
+    .await
+    .expect("timeout waiting for 1 MiB echo response");
 
-    assert_eq!(resp.to_vec(), payload);
+    assert_eq!(got.len(), PAYLOAD, "1 MiB 必须全部回环");
+    assert_eq!(got, payload, "1 MiB 往返必须逐字节一致");
 
     w.shutdown();
     drop(w);

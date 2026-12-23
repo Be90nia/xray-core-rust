@@ -32,6 +32,12 @@ pub fn skip_dns_servers(servers: &[IpAddr]) {
     *SKIPPED_DNS_SERVERS.write() = servers.iter().map(|ip| unmap(*ip)).collect();
 }
 
+/// 当前 skip 集合快照（GH #185：接管注册前保存/失败恢复与可测面）。
+#[must_use]
+pub fn skipped_dns_servers() -> Vec<IpAddr> {
+    SKIPPED_DNS_SERVERS.read().clone()
+}
+
 /// 拨号目标是否在 skip 集合（Go `IsSkippedDNSServer`，dns_skip.go:25-31）。
 ///
 /// Go 侧 `host:port` 字符串解析（`netip.ParseAddrPort`）由 Rust 类型系统替代：
@@ -80,6 +86,10 @@ pub fn is_skipped_dns_query(addr: SocketAddr) -> bool {
     is_dns_upstream_query() && is_skipped_dns_server(addr)
 }
 
+/// 进程级 skip 集合测试串行锁（system_dialer 的 resolveOnOwn 测试也消费）。
+#[cfg(test)]
+pub(crate) static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -94,8 +104,6 @@ mod tests {
 
     /// 进程级 skip 集合是全局态：涉集合的测试必须持锁串行（DIALER_SLOT_LOCK
     /// 同款先例），否则 cargo test 并行线程互踩（全量跑实测竞态挂）。
-    static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     fn addr(ip: IpAddr, port: u16) -> SocketAddr {
         SocketAddr::new(ip, port)
     }
@@ -176,11 +184,13 @@ mod tests {
         // 并发 task 不串味：带标与不带标两个 task 并行，各自判定互不影响。
         let observed = Arc::new(AtomicU8::new(0));
         let o1 = Arc::clone(&observed);
+        #[allow(clippy::disallowed_methods, reason = "测试：DNS 上游标记 task")]
         let marked = tokio::spawn(scope_dns_upstream_query(async move {
             let marked = is_dns_upstream_query();
             o1.store(u8::from(marked), Ordering::SeqCst);
         }));
         let o2 = Arc::clone(&observed);
+        #[allow(clippy::disallowed_methods, reason = "测试：无标记对照 task")]
         let plain = tokio::spawn(async move {
             assert!(!is_dns_upstream_query());
             o2.fetch_or(2, Ordering::SeqCst);

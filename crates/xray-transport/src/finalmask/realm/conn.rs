@@ -19,11 +19,16 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc};
+use xray_frame::{
+    deadline::Budget,
+    scope::{ComponentScope, ScopeRef},
+};
 
 use crate::finalmask::{
     UDP_SIZE, UdpIo,
     realm::{
         http::{self, Client, ConnectRequest},
+        portmap::{PortMapConfig, PortMapper, PortMapping, port_map_loop},
         punch::{PunchMetadata, PunchPacketType, decode_punch_packet, encode_punch_packet},
         stun::{
             DEFAULT_PUNCH_INTERVAL, DEFAULT_PUNCH_TIMEOUT, DEFAULT_STUN_TIMEOUT, TransactionId,
@@ -42,6 +47,7 @@ const CHANNEL_BUFFER: usize = 64;
 ///
 /// `tls` = [`tls::TlsConfig`]（Go `TlsConfig *tls.Config` → `GetTLSConfig()` 消费
 /// 的字段子集，见 `tls.rs` 对齐表）；`None` = reqwest 默认 rustls 路径。
+/// `port_mapping` = 网关 UDP 端口映射（Go `Config.PortMapping`）；`None` = 不开。
 #[derive(Debug, Clone, Default)]
 pub struct RealmConfig {
     pub scheme: String,
@@ -51,6 +57,7 @@ pub struct RealmConfig {
     pub id: String,
     pub stun_servers: Vec<String>,
     pub tls: Option<tls::TlsConfig>,
+    pub port_mapping: Option<PortMapping>,
 }
 
 /// STUN 反射事件（dispatcher → init task）。
@@ -73,9 +80,27 @@ struct Shared {
     punch_channels: Mutex<HashMap<PunchMetadata, mpsc::Sender<PunchEvent>>>,
     data_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     cancel: Arc<AtomicBool>,
+    /// B6（bd t975）：dispatcher/init/punch/heartbeat 后台任务唯一托管口
+    /// （坑约束 5）。scope 由 Client/Server conn **强持有**，这里只存 `Weak`：
+    /// 任务经 `spawn` 捕获 `Arc<Shared>`，若 Shared 再强持 scope，就成
+    /// 「任务 → Arc<Shared> → Arc<FxScope> → JoinSet(任务)」的环 ⇒ Shared 永不 drop、
+    /// scope 永不 drop、兜底 abort 永不可达、任务与 UDP socket 全泄漏（bd npw6b）。
+    /// Weak 化后 conn drop ⇒ scope drop ⇒ 在飞任务 abort（udf `JoinSet` drop 语义，实现事实）⇒
+    /// 任务释放 Arc<Shared>。 协作停机仍走 `cancel`。
+    fx: ScopeRef,
 }
 
 impl Shared {
+    /// 托管 spawn 唯一口。scope 已随 conn 消失（upgrade 失败）时返回 `None`：
+    /// 此时该 conn 的全部任务已被 abort，没有可以挂靠的生命周期。
+    /// 每次 spawn 前先收割（bd 86i4h 阶段2）：punch 会话数增长不滞留条目。
+    fn spawn<F>(&self, fut: F) -> Option<skeleton_infra::fx::Spawned<()>>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.fx.spawn(fut).ok()
+    }
+
     /// dispatcher 是否应退出。
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
@@ -88,6 +113,9 @@ pub struct RealmConnClient {
     data_rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     peer: Arc<tokio::sync::OnceCell<SocketAddr>>,
     cancel: Arc<AtomicBool>,
+    /// 后台任务托管 scope 的**唯一强引用**（bd npw6b）：本 conn drop ⇒ scope drop
+    /// ⇒ dispatcher/init/punch/portmap 任务 abort。任务侧只看得到 `Weak`。
+    _fx: ComponentScope,
 }
 
 impl RealmConnClient {
@@ -102,25 +130,27 @@ impl RealmConnClient {
         let peer = Arc::new(tokio::sync::OnceCell::new());
         let cancel = Arc::new(AtomicBool::new(false));
 
+        let fx = ComponentScope::new("xray_transport::finalmask::realm");
         let shared = Arc::new(Shared {
             raw: Arc::clone(&raw),
             stun_tx,
             punch_channels: Mutex::new(HashMap::new()),
             data_tx,
             cancel: Arc::clone(&cancel),
+            fx: fx.downgrade(),
         });
 
-        tokio::spawn(dispatcher_loop(Arc::clone(&shared)));
+        shared.spawn(dispatcher_loop(Arc::clone(&shared)));
 
         let shared_init = Arc::clone(&shared);
         let peer_init = Arc::clone(&peer);
         let config_init = config.clone();
-        tokio::spawn(async move {
+        shared.spawn(async move {
             let _ = client_init(shared_init, stun_rx, config_init, peer_init).await;
             // init 失败：peer 保持 None；send_to 后续返回 NotConnected
         });
 
-        Ok(Self { raw, data_rx: Mutex::new(data_rx), peer, cancel })
+        Ok(Self { raw, data_rx: Mutex::new(data_rx), peer, cancel, _fx: fx })
     }
 }
 
@@ -168,6 +198,8 @@ pub struct RealmConnServer {
     raw: Arc<dyn UdpIo>,
     data_rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     cancel: Arc<AtomicBool>,
+    /// 后台任务托管 scope 的**唯一强引用**（bd npw6b，理由同 `RealmConnClient`）。
+    _fx: ComponentScope,
 }
 
 impl RealmConnServer {
@@ -178,24 +210,26 @@ impl RealmConnServer {
         let (stun_tx, stun_rx) = mpsc::channel(CHANNEL_BUFFER);
         let cancel = Arc::new(AtomicBool::new(false));
 
+        let fx = ComponentScope::new("xray_transport::finalmask::realm");
         let shared = Arc::new(Shared {
             raw: Arc::clone(&raw),
             stun_tx,
             punch_channels: Mutex::new(HashMap::new()),
             data_tx,
             cancel: Arc::clone(&cancel),
+            fx: fx.downgrade(),
         });
 
-        tokio::spawn(dispatcher_loop(Arc::clone(&shared)));
+        shared.spawn(dispatcher_loop(Arc::clone(&shared)));
 
         let shared_init = Arc::clone(&shared);
         let config_init = config.clone();
         let cancel_clone = Arc::clone(&cancel);
-        tokio::spawn(async move {
+        shared.spawn(async move {
             server_loop(shared_init, stun_rx, config_init, cancel_clone).await;
         });
 
-        Ok(Self { raw, data_rx: Mutex::new(data_rx), cancel })
+        Ok(Self { raw, data_rx: Mutex::new(data_rx), cancel, _fx: fx })
     }
 }
 
@@ -346,22 +380,35 @@ async fn client_init(
 
     let raw = Arc::clone(&shared.raw);
     let meta_loop = meta.clone();
-    tokio::spawn(client_punch_loop(raw, meta_loop, expanded, punch_rx, peer));
+    shared.spawn(client_punch_loop(
+        Arc::clone(&shared),
+        raw,
+        meta_loop,
+        expanded,
+        punch_rx,
+        peer,
+        config.port_mapping,
+    ));
     Ok(())
 }
 
-/// 客户端 punch 循环：周期性发 Hello，收到任意 punch 包则确定 peer 退出。
+/// 客户端 punch 循环：周期性发 Hello，收到任意 punch 包则确定 peer 退出；
+/// punch 成功后按配置启动网关端口映射续租循环（Go `client.go:123-124` 同序）。
 async fn client_punch_loop(
+    shared: Arc<Shared>,
     raw: Arc<dyn UdpIo>,
     meta: PunchMetadata,
     peers: Vec<SocketAddr>,
     mut punch_rx: mpsc::Receiver<PunchEvent>,
     peer: Arc<tokio::sync::OnceCell<SocketAddr>>,
+    port_mapping: Option<PortMapping>,
 ) {
-    let deadline = tokio::time::Instant::now() + DEFAULT_PUNCH_TIMEOUT;
+    let punch_deadline = Budget::tokio().deadline(DEFAULT_PUNCH_TIMEOUT);
     let mut ticker = tokio::time::interval(DEFAULT_PUNCH_INTERVAL);
+    // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if tokio::time::Instant::now() >= deadline {
+        if punch_deadline.is_expired() {
             break;
         }
         // 发送 Hello 给所有候选 peer
@@ -389,6 +436,54 @@ async fn client_punch_loop(
             }
         }
     }
+    // 会话结束出表（bd ft7jw-c）：只 insert 不 remove 会让长连接上的
+    // `punch_channels` 随 punch 会话数单调增长（dispatcher 每包都要扫这张表）。
+    shared.punch_channels.lock().await.remove(&meta);
+    if peer.get().is_some()
+        && let Some(port_mapping) = port_mapping
+        && port_mapping.enabled
+    {
+        start_port_mapping(&shared, port_mapping);
+    }
+}
+
+/// 网关端口映射：初始化失败只记 warn、不中断连接（Go `client.go:52-54`）；
+/// 成功后进入续租循环，conn cancel 时删映射。
+///
+/// `shortcut:` conn 被 drop（FxScope abort）时不会发删除报文，映射留待网关按
+/// lifetime 到期回收；升级点 = 需要「drop 即回收」时改由显式 shutdown 路径 await close。
+fn start_port_mapping(shared: &Arc<Shared>, port_mapping: PortMapping) {
+    let config =
+        match PortMapConfig::from_secs(port_mapping.timeout_secs, port_mapping.lifetime_secs) {
+            Ok(config) => config,
+            Err(e) => {
+                crate::LOG.warn(format!("[realm] [port mapping] config rejected: {e}"));
+                return;
+            },
+        };
+    let local_port = match shared.raw.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(e) => {
+            crate::LOG.warn(format!("[realm] [port mapping] local addr unavailable: {e}"));
+            return;
+        },
+    };
+    let cancel = Arc::clone(&shared.cancel);
+    shared.spawn(async move {
+        match PortMapper::new(local_port, config).await {
+            Ok(mapper) => {
+                crate::LOG.debug(format!(
+                    "[realm] [port mapping] [{local_port}] gateway {}, external {:?}",
+                    mapper.gateway_type(),
+                    mapper.external_addr()
+                ));
+                port_map_loop(&mapper, &cancel).await;
+            },
+            Err(e) => {
+                crate::LOG.warn(format!("[realm] [port mapping] [{local_port}] init failed: {e}"))
+            },
+        }
+    });
 }
 
 /// 服务端主循环：register → heartbeat/events/punch 并发 → 失败重连。
@@ -446,7 +541,7 @@ async fn server_loop(
         let config_hb = config.clone();
         let sid_hb = session_id.clone();
         let session_cancel_hb = Arc::clone(&session_cancel);
-        tokio::spawn(async move {
+        shared.spawn(async move {
             heartbeat_loop(client_hb, config_hb, sid_hb, ttl, session_cancel_hb).await;
         });
 
@@ -513,6 +608,8 @@ async fn heartbeat_loop(
 ) {
     let interval = Duration::from_secs(ttl_secs.max(1) / 2).max(Duration::from_secs(1));
     let mut ticker = tokio::time::interval(interval);
+    // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         if cancel.load(Ordering::Acquire) {
@@ -578,6 +675,7 @@ mod tests {
             id: "test".into(),
             stun_servers: vec![],
             tls: None,
+            port_mapping: None,
         };
         let raw: Box<dyn UdpIo> =
             Box::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -596,6 +694,62 @@ mod tests {
         let server = RealmConnServer::new(&config, raw).expect("construct");
         // 简单验证：drop 不 panic
         drop(server);
+    }
+
+    /// bd npw6b：conn drop 必须真的把后台任务 abort 掉（FxScope 兜底可达），
+    /// 不能因「任务 → `Arc<Shared>` → `Arc<FxScope>` → JoinSet(任务)」引用环而泄漏
+    /// 任务与 UDP socket。观测口径：mock `UdpIo` 实例数归零（任务释放 `Arc<Shared>`
+    /// 后 Shared 里的 `Arc<dyn UdpIo>` 才会 drop）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_releases_background_tasks() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingUdp {
+            sock: tokio::net::UdpSocket,
+            alive: Arc<AtomicUsize>,
+        }
+
+        impl Drop for CountingUdp {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        #[async_trait]
+        impl UdpIo for CountingUdp {
+            async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+                self.sock.send_to(buf, addr).await
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                self.sock.recv_from(buf).await
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                self.sock.local_addr()
+            }
+        }
+
+        let alive = Arc::new(AtomicUsize::new(1));
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw: Box<dyn UdpIo> = Box::new(CountingUdp { sock, alive: Arc::clone(&alive) });
+        let client = RealmConnClient::new(&RealmConfig::default(), raw).expect("construct");
+        // 让 dispatcher/init 起来并挂住（init 无 STUN server ⇒ 立即失败退出）。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(alive.load(Ordering::Acquire), 1, "构造后任务应仍活（否则本用例无区分力）");
+
+        drop(client);
+        for _ in 0..100 {
+            if alive.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            alive.load(Ordering::Acquire),
+            0,
+            "conn drop 后后台任务仍持连接 ⇒ FxScope 兜底 abort 未生效（引用环复活）"
+        );
     }
 
     #[test]

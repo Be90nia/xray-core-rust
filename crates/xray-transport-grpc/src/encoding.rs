@@ -1,4 +1,4 @@
-//! gRPC wire framing + Hunk proto 编解码 + HunkStream trait 抽象。
+//! gRPC wire framing + Hunk proto 编解码 + HunkRecv/HunkSend trait 抽象。
 //!
 //! 对应 Go `transport/internet/grpc/encoding/hunkconn.go`。
 //!
@@ -7,8 +7,8 @@
 //! Go 端依赖 `google.golang.org/grpc`（HTTP/2 + protobuf framing）完整栈。
 //! Rust 端引入 tonic/h2 会大幅扩张依赖图（>10 传递依赖），与 ponytail
 //! 「stdlib/已装依赖优先」冲突。本模块只实现 wire format 的核心——Hunk
-//! proto 编解码 + gRPC frame framing——并定义 `HunkStream` trait 让调用方
-//! 注入底层传输（h2/hyper/ tonic 后续接入），保持协议层独立可测。
+//! proto 编解码 + gRPC frame framing——并定义 `HunkRecv`/`HunkSend` 独立
+//! 方向 trait 让调用方注入底层传输（h2/hyper/ tonic 后续接入），保持协议层可测。
 //!
 //! ## gRPC wire format（gRPC over HTTP/2）
 //!
@@ -18,7 +18,7 @@
 //! | compressed (1B)| length (4B BE u32)   | protobuf payload |
 //! +----------------+----------------------+------------------+
 //! ```
-//! - `compressed`：0=不压缩，1=compressed（用 message-encoding 头指定算法）
+//! - `compressed`：0=不压缩，1=压缩（算法由 `grpc-encoding` 头指定），其余值拒绝
 //! - `length`：protobuf payload 字节数（大端）
 //! - payload：`Hunk { bytes data = 1; }` 的 protobuf 编码
 //!
@@ -30,10 +30,10 @@
 //! - field 1, wire type 2（length-delimited），tag = `(1<<3)|2 = 0x0a`
 //! - 编码：`tag(0x0a) + varint_len(data) + data`
 
-use std::{future::Future, io::Read as _, pin::Pin, sync::Arc};
+use std::{future::Future, io::Read as _, pin::Pin};
 
+use bytes::Bytes;
 use flate2::read::GzDecoder;
-use tokio::sync::Mutex;
 use xray_buf::{
     io::{Reader, Writer},
     multi::MultiBuffer,
@@ -48,43 +48,40 @@ use crate::error::{GrpcError, Result};
 /// gRPC 压缩算法标识，由 HTTP/2 `grpc-encoding` header 决定。
 ///
 /// 对应 Go `grpc-go/encoding` 包的 `Compressor` 注册机制。
-/// 当前仅支持 gzip（与 Go grpc-go 内置一致）；deflate/snappy/zstd 需第三方注册。
+/// 当前仅支持 gzip；deflate/snappy/zstd 未支持。
+///
+/// 注意（GH #529 实测）：grpc-go 的 gzip 压缩器属于独立包
+/// `google.golang.org/grpc/encoding/gzip`，只有显式 import 才会由 `init()` 注册；
+/// Xray 的 Go 构建（v26.11.9）并未 import 该包，收到 flag=1 +
+/// `grpc-encoding: gzip` 时会报 `Decompressor is not installed`。Rust 侧在此内置
+/// gzip 解压，是与 Go Xray 构建的有意差异（压缩非目标）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionEncoding {
-    /// gzip 压缩（gRPC 默认内置，Go grpc-go `encoding/gzip` 包 `init()` 自动注册）。
+    /// gzip 压缩（Rust 侧内置实现；Go Xray 构建未注册 grpc-go gzip，见类型文档）。
     Gzip,
 }
 
-impl CompressionEncoding {
-    /// 从 `grpc-encoding` header 值解析。
-    ///
-    /// 返回 `None` 表示不识别或不支持（如 "identity"、"snappy"、"deflate"）。
-    pub fn from_header(value: &str) -> Option<Self> {
-        match value {
-            "gzip" => Some(Self::Gzip),
-            _ => None,
-        }
-    }
-
-    /// 返回对应的 `grpc-encoding` header 值。
-    pub fn as_header(self) -> &'static str {
-        match self {
-            Self::Gzip => "gzip",
-        }
-    }
-}
+/// 解压后消息上限（对齐 grpc-go 默认 4 MiB receive-message 限制；含 protobuf 信封）。
+const MAX_DECOMPRESSED_PAYLOAD: usize = 4 * 1024 * 1024;
 
 /// 解压 gRPC frame payload。
 ///
 /// `compressed=1` 时 payload 是压缩后的 protobuf，需先解压再解码 Hunk。
+/// 解压产物有 4 MiB 上限（grpc-go 默认 receive-message 限制）：增量读、超限即停，
+/// 防 gzip bomb 无界分配（上限含 protobuf 信封，不只 Hunk.data）。
 fn decompress_payload(payload: &[u8], encoding: CompressionEncoding) -> Result<Vec<u8>> {
     match encoding {
         CompressionEncoding::Gzip => {
-            let mut decoder = GzDecoder::new(payload);
-            let mut buf = Vec::with_capacity(payload.len());
-            decoder
+            let mut limited = GzDecoder::new(payload).take(MAX_DECOMPRESSED_PAYLOAD as u64 + 1);
+            let mut buf = Vec::with_capacity(payload.len().min(MAX_DECOMPRESSED_PAYLOAD));
+            limited
                 .read_to_end(&mut buf)
                 .map_err(|e| GrpcError::Decompression(format!("gzip: {e}")))?;
+            if buf.len() > MAX_DECOMPRESSED_PAYLOAD {
+                return Err(GrpcError::Decompression(format!(
+                    "gzip: decompressed payload exceeds {MAX_DECOMPRESSED_PAYLOAD} bytes"
+                )));
+            }
             Ok(buf)
         },
     }
@@ -92,6 +89,86 @@ fn decompress_payload(payload: &[u8], encoding: CompressionEncoding) -> Result<V
 
 /// Hunk proto field tag：field_number=1, wire_type=2(length-delimited)。
 const HUNK_TAG: u8 = 0x0a;
+
+/// 读取一个 protobuf 字段 key：`(field_number, wire_type)` 与值起点。
+///
+/// `Ok(None)` = 消息结束。只接受 wire type 0/1/2/5（生成解码器可跳过的标量形态）；
+/// field_number 0、组类型（3/4）及其余 wire type 视为畸形（Go 生成解码器同样拒绝）。
+fn read_field_key(buf: &[u8], pos: usize) -> Result<Option<(u64, u8, usize)>> {
+    if pos >= buf.len() {
+        return Ok(None);
+    }
+    let (key, consumed) = decode_varint(&buf[pos..])
+        .ok_or_else(|| GrpcError::ProtocolError("proto: truncated field key".into()))?;
+    let field = key >> 3;
+    let wire_type = (key & 0x07) as u8;
+    if field == 0 {
+        return Err(GrpcError::ProtocolError("proto: invalid field number 0".into()));
+    }
+    if !matches!(wire_type, 0 | 1 | 2 | 5) {
+        return Err(GrpcError::ProtocolError(format!("proto: invalid wire type {wire_type}")));
+    }
+    Ok(Some((field, wire_type, pos + consumed)))
+}
+
+/// 读取 length-delimited 字段值（`pos` 指向长度 varint）。
+fn read_length_delimited(buf: &[u8], pos: usize) -> Result<(&[u8], usize)> {
+    let (len, consumed) = decode_varint(&buf[pos..])
+        .ok_or_else(|| GrpcError::ProtocolError("proto: truncated length varint".into()))?;
+    let start = pos + consumed;
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| start.checked_add(len))
+        .ok_or_else(|| GrpcError::ProtocolError("proto: length overflow".into()))?;
+    if end > buf.len() {
+        return Err(GrpcError::ProtocolError(format!(
+            "proto: data truncated (need {len} bytes, have {})",
+            buf.len() - start
+        )));
+    }
+    Ok((&buf[start..end], end))
+}
+
+/// 跳过一个未知字段的值（`pos` 指向值起点；wire type 已在 [`read_field_key`] 校验）。
+fn skip_field_value(buf: &[u8], pos: usize, wire_type: u8) -> Result<usize> {
+    match wire_type {
+        0 => {
+            let (_, consumed) = decode_varint(&buf[pos..])
+                .ok_or_else(|| GrpcError::ProtocolError("proto: truncated varint".into()))?;
+            Ok(pos + consumed)
+        },
+        1 => fixed_width_end(buf, pos, 8),
+        2 => read_length_delimited(buf, pos).map(|(_, next)| next),
+        5 => fixed_width_end(buf, pos, 4),
+        other => Err(GrpcError::ProtocolError(format!("proto: invalid wire type {other}"))),
+    }
+}
+
+/// 定长字段边界检查（wire type 1 = 8B / 5 = 4B）。
+fn fixed_width_end(buf: &[u8], pos: usize, width: usize) -> Result<usize> {
+    let end = pos
+        .checked_add(width)
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| GrpcError::ProtocolError("proto: truncated fixed-width field".into()))?;
+    Ok(end)
+}
+
+/// 按 protobuf 语义遍历消息中的 field 1 (`bytes`) 值：未知字段按 wire type 跳过，
+/// 重复出现逐个回调（Hunk 取最后值，MultiHunk 累积）。
+fn for_each_hunk_field<'a>(buf: &'a [u8], mut f: impl FnMut(&'a [u8])) -> Result<()> {
+    let mut pos = 0;
+    while let Some((field, wire_type, next)) = read_field_key(buf, pos)? {
+        pos = next;
+        if field == 1 && wire_type == 2 {
+            let (value, after) = read_length_delimited(buf, pos)?;
+            f(value);
+            pos = after;
+        } else {
+            pos = skip_field_value(buf, pos, wire_type)?;
+        }
+    }
+    Ok(())
+}
 
 /// Hunk proto：`{ bytes data = 1; }` 的纯数据载体。
 ///
@@ -125,34 +202,15 @@ impl Hunk {
     /// 从 protobuf 字节流解码。
     ///
     /// 输入应是从 frame payload 中提取的 Hunk 编码（不含 frame 头）。
+    /// 未知字段按 protobuf 语义跳过；`data` 是 singular `bytes`，重复出现取最后值
+    /// （同 Go 生成解码器）。空消息 = 空 data。
     ///
     /// # Errors
-    /// - 截断（不足 tag + len）
-    /// - tag 不匹配（非 0x0a）
-    /// - len 超过剩余字节数
+    /// - 畸形字段 key / 非法 wire type / 截断的 varint、定长值或长度
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.is_empty() {
-            return Err(GrpcError::InvalidConfig("hunk proto: empty buffer".into()));
-        }
-        if buf[0] != HUNK_TAG {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: tag mismatch (expected 0x{:02x}, got 0x{:02x})",
-                HUNK_TAG, buf[0]
-            )));
-        }
-        let (len, consumed) = decode_varint(&buf[1..])
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: truncated varint".into()))?;
-        let data_start = 1 + consumed;
-        let data_end = data_start
-            .checked_add(len as usize)
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: length overflow".into()))?;
-        if data_end > buf.len() {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: data truncated (need {len} bytes, have {})",
-                buf.len() - data_start
-            )));
-        }
-        Ok(Self { data: buf[data_start..data_end].to_vec() })
+        let mut data = Vec::new();
+        for_each_hunk_field(buf, |value| data = value.to_vec())?;
+        Ok(Self { data })
     }
 }
 
@@ -196,37 +254,13 @@ impl MultiHunk {
     /// 从 protobuf 字节流解码。
     ///
     /// 输入应是从 frame payload 中提取的 MultiHunk 编码（不含 frame 头）。
+    /// 未知字段按 protobuf 语义跳过；`data` 是 repeated `bytes`，按出现顺序累积。
     ///
     /// # Errors
-    /// - 空缓冲区返回空 MultiHunk（合法）
-    /// - tag 不匹配
-    /// - 截断数据
+    /// - 畸形字段 key / 非法 wire type / 截断的 varint、定长值或长度
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut data = Vec::new();
-        let mut pos = 0;
-        while pos < buf.len() {
-            if buf[pos] != HUNK_TAG {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: tag mismatch at offset {pos} (expected 0x{:02x}, got 0x{:02x})",
-                    HUNK_TAG, buf[pos]
-                )));
-            }
-            let (len, consumed) = decode_varint(&buf[pos + 1..]).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: truncated varint".into())
-            })?;
-            let data_start = pos + 1 + consumed;
-            let data_end = data_start.checked_add(len as usize).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: length overflow".into())
-            })?;
-            if data_end > buf.len() {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: data truncated at offset {pos} (need {len} bytes, have {})",
-                    buf.len() - data_start
-                )));
-            }
-            data.push(buf[data_start..data_end].to_vec());
-            pos = data_end;
-        }
+        for_each_hunk_field(buf, |value| data.push(value.to_vec()))?;
         Ok(Self { data })
     }
 }
@@ -259,6 +293,50 @@ pub fn encode_hunk_frame(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 已到齐的 gRPC frame 信封。
+struct FrameEnvelope<'a> {
+    /// 本 frame 在 buf 中的结束偏移（header + payload）。
+    frame_end: usize,
+    /// `compressed` flag 为 1。
+    compressed: bool,
+    /// protobuf payload（不含 5 字节 header）。
+    payload: &'a [u8],
+}
+
+/// 解析 gRPC frame 信封（1B compressed flag + 4B BE length），Hunk / MultiHunk
+/// 解码器共用。
+///
+/// flag 只接受 0（未压缩）/ 1（压缩），与 Go grpc-go `checkRecvPayload` 一致：
+/// 其余值报 `received unexpected payload format`。Go 是读完 payload 才拒，
+/// 这里在等待 payload 之前就拒（长度上限检查先于 flag 检查，同 Go）。
+///
+/// # 返回
+/// - `Ok(None)`：缓冲区不足一个完整 frame，需要继续读
+fn parse_frame_envelope(buf: &[u8]) -> Result<Option<FrameEnvelope<'_>>> {
+    let Some(header) = buf.get(..FRAME_HEADER_LEN) else {
+        return Ok(None);
+    };
+    let payload_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if payload_len > MAX_FRAME_PAYLOAD {
+        return Err(GrpcError::ProtocolError(format!(
+            "grpc frame: payload {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"
+        )));
+    }
+    let flag = header[0];
+    if flag > 1 {
+        return Err(GrpcError::ProtocolError(format!(
+            "grpc frame: unexpected compressed flag {flag} (expected 0 or 1)"
+        )));
+    }
+    let frame_end = FRAME_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| GrpcError::ProtocolError("grpc frame: length overflow".into()))?;
+    let Some(payload) = buf.get(FRAME_HEADER_LEN..frame_end) else {
+        return Ok(None);
+    };
+    Ok(Some(FrameEnvelope { frame_end, compressed: flag == 1, payload }))
+}
+
 /// 解析一个完整的 gRPC frame。
 ///
 /// `encoding` 指定对端声明的压缩算法（来自 HTTP/2 `grpc-encoding` header）。
@@ -267,7 +345,8 @@ pub fn encode_hunk_frame(data: &[u8]) -> Vec<u8> {
 /// # 返回
 /// - `Ok(None)`：缓冲区不足一个完整 frame，需要继续读
 /// - `Ok(Some((consumed, data)))`：成功解析，consumed 是本 frame 在 buf 中占用的字节数
-/// - `Err`：协议错误（截断、长度超限、压缩算法不支持、解压失败、Hunk 解码失败）
+/// - `Err`：协议错误（截断、长度超限、compressed flag 非 0/1、压缩算法不支持、解压失败、Hunk
+///   解码失败）
 pub fn decode_hunk_frame(
     buf: &[u8],
     encoding: Option<CompressionEncoding>,
@@ -312,55 +391,26 @@ pub fn decode_hunk_frame_ref<'a>(
     buf: &'a [u8],
     encoding: Option<CompressionEncoding>,
 ) -> Result<Option<(usize, HunkData<'a>)>> {
-    if buf.len() < FRAME_HEADER_LEN {
+    let Some(env) = parse_frame_envelope(buf)? else {
         return Ok(None);
-    }
-    let compressed = buf[0];
-    let payload_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        return Err(GrpcError::InvalidConfig(format!(
-            "grpc frame: payload {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"
-        )));
-    }
-    let frame_end = FRAME_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or_else(|| GrpcError::InvalidConfig("grpc frame: length overflow".into()))?;
-    if buf.len() < frame_end {
-        return Ok(None);
-    }
-    let raw_payload = &buf[FRAME_HEADER_LEN..frame_end];
-    let data = if compressed != 0 {
+    };
+    let FrameEnvelope { frame_end, compressed, payload: raw_payload } = env;
+    let data = if compressed {
+        // Go grpc-go `checkRecvPayload` 对空/identity `grpc-encoding` 的文案；
+        // 未安装的非 identity 压缩器在 Rust 侧不可表示（`CompressionEncoding`
+        // 只含已内置的 gzip），同样落到 `encoding=None` 这条拒绝路径。
         let enc = encoding.ok_or_else(|| {
             GrpcError::Decompression(
-                "grpc frame: compressed flag set but no grpc-encoding header".into(),
+                "grpc: compressed flag set with identity or empty encoding".into(),
             )
         })?;
         let payload = decompress_payload(raw_payload, enc)?;
         HunkData::Owned(Hunk::decode(&payload)?.data)
     } else {
-        // Hunk::decode 的借用化：tag/varint/range 校验，切片零拷贝
-        if raw_payload.is_empty() {
-            return Err(GrpcError::InvalidConfig("hunk proto: empty buffer".into()));
-        }
-        if raw_payload[0] != HUNK_TAG {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: tag mismatch (expected 0x{:02x}, got 0x{:02x})",
-                HUNK_TAG, raw_payload[0]
-            )));
-        }
-        let (len, consumed) = decode_varint(&raw_payload[1..])
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: truncated varint".into()))?;
-        let data_start = 1 + consumed;
-        let data_end = data_start
-            .checked_add(len as usize)
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: length overflow".into()))?;
-        if data_end > raw_payload.len() {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: data truncated (need {len} bytes, have {})",
-                raw_payload.len() - data_start
-            )));
-        }
-        HunkData::Borrowed(&buf[FRAME_HEADER_LEN + data_start..FRAME_HEADER_LEN + data_end])
+        // Hunk::decode 的借用化：同一 wire 校验（未知字段跳过），切片零拷贝。
+        let mut data: Option<&[u8]> = None;
+        for_each_hunk_field(raw_payload, |value| data = Some(value))?;
+        HunkData::Borrowed(data.unwrap_or(&[]))
     };
     Ok(Some((frame_end, data)))
 }
@@ -409,59 +459,22 @@ pub fn decode_multi_hunk_frame_ref<'a>(
     buf: &'a [u8],
     encoding: Option<CompressionEncoding>,
 ) -> Result<Option<(usize, Vec<HunkData<'a>>)>> {
-    if buf.len() < FRAME_HEADER_LEN {
+    let Some(env) = parse_frame_envelope(buf)? else {
         return Ok(None);
-    }
-    let compressed = buf[0];
-    let payload_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        return Err(GrpcError::InvalidConfig(format!(
-            "grpc frame: payload {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"
-        )));
-    }
-    let frame_end = FRAME_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or_else(|| GrpcError::InvalidConfig("grpc frame: length overflow".into()))?;
-    if buf.len() < frame_end {
-        return Ok(None);
-    }
-    let raw_payload = &buf[FRAME_HEADER_LEN..frame_end];
-    let datas = if compressed != 0 {
+    };
+    let FrameEnvelope { frame_end, compressed, payload: raw_payload } = env;
+    let datas = if compressed {
+        // 同 `decode_hunk_frame_ref`：对齐 Go `checkRecvPayload` 的空/identity 文案。
         let enc = encoding.ok_or_else(|| {
             GrpcError::Decompression(
-                "grpc frame: compressed flag set but no grpc-encoding header".into(),
+                "grpc: compressed flag set with identity or empty encoding".into(),
             )
         })?;
         let payload = decompress_payload(raw_payload, enc)?;
         MultiHunk::decode(&payload)?.data.into_iter().map(HunkData::Owned).collect()
     } else {
         let mut datas = Vec::new();
-        let mut pos = 0;
-        while pos < raw_payload.len() {
-            if raw_payload[pos] != HUNK_TAG {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: tag mismatch at offset {pos} (expected 0x{:02x}, got 0x{:02x})",
-                    HUNK_TAG, raw_payload[pos]
-                )));
-            }
-            let (len, consumed) = decode_varint(&raw_payload[pos + 1..]).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: truncated varint".into())
-            })?;
-            let data_start = pos + 1 + consumed;
-            let data_end = data_start.checked_add(len as usize).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: length overflow".into())
-            })?;
-            if data_end > raw_payload.len() {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: data truncated at offset {pos} (need {len} bytes, have {})",
-                    raw_payload.len() - data_start
-                )));
-            }
-            datas.push(HunkData::Borrowed(
-                &buf[FRAME_HEADER_LEN + data_start..FRAME_HEADER_LEN + data_end],
-            ));
-            pos = data_end;
-        }
+        for_each_hunk_field(raw_payload, |value| datas.push(HunkData::Borrowed(value)))?;
         datas
     };
     Ok(Some((frame_end, datas)))
@@ -509,21 +522,22 @@ fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 }
 
 // ============================================================================
-// HunkStream trait：底层传输抽象（不绑定 h2/tonic）
+// HunkRecv / HunkSend：独立方向传输抽象（不绑定 h2/tonic）
 // ============================================================================
 
-/// gRPC 双向 stream 的传输层抽象。
+/// gRPC stream 接收方向抽象（对应 Go `encoding.HunkConn` 的 Recv 半）。
 ///
-/// 对应 Go `encoding.HunkConn` 接口（Send/Recv/CloseSend）。
-/// 实现者负责把 HTTP/2 stream 适配为 Hunk 收发语义——典型实现是
-/// 把 frame bytes 写到 h2 send stream、从 h2 recv stream 读 frame bytes。
-///
-/// 所有方法都是 `async`（用 `Pin<Box<dyn Future>>` 表达以支持 dyn dispatch）。
-pub trait HunkStream: Send {
-    /// 接收一个 Hunk 的 data 字段（已解 frame + Hunk proto）。
-    fn recv_hunk(&mut self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>>;
+/// 收发拆成两个独立 trait/对象（GH #476）：全双工流量下 receive 阻塞不能占住
+/// send 所需的锁。实现者负责解码 frame 并返回已解 proto 的载荷；返回 `Bytes`
+/// 让下游可用 `slice_ref` 零拷贝切成 `xray_buf::Buffer`。
+pub trait HunkRecv: Send {
+    /// 接收一个 hunk 载荷（已解 frame；Tun 为 Hunk.data，TunMulti 为 MultiHunk 编码）。
+    fn recv_hunk(&mut self) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>>;
+}
 
-    /// 发送一个 Hunk（自动加 frame 头）。
+/// gRPC stream 发送方向抽象（对应 Go `encoding.HunkConn` 的 Send/CloseSend 半）。
+pub trait HunkSend: Send {
+    /// 发送一个 hunk 载荷（实现方补 frame 头）。
     fn send_hunk(&mut self, data: Vec<u8>)
     -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
 
@@ -532,78 +546,65 @@ pub trait HunkStream: Send {
 }
 
 // ============================================================================
-// HunkReaderWriter：把 HunkStream 适配为 Reader/Writer
+// HunkReaderWriter：把收/发半适配为 Reader/Writer
 // ============================================================================
 
-/// 把 `HunkStream` 适配为字节流 `Reader + Writer`。
+/// 把 `HunkRecv` / `HunkSend` 适配为字节流 `Reader + Writer`。
 ///
 /// 对应 Go 的 `encoding.HunkReaderWriter`：
-/// - `Read`：从底层 stream `recv_hunk()` 拿到一个 Hunk，缓存到内部 buf， 后续 `read_multi_buffer`
-///   从 buf 切片返回
+/// - `Read`：从接收半 `recv_hunk()` 拿到一个 hunk，直接转移为 `MultiBuffer`
 /// - `Write`：把 MultiBuffer 拼成单个 Vec 调 `send_hunk()`
 ///
-/// 内部 buf 用 `Arc<Mutex<VecDeque<u8>>>`，让 Reader/Writer 各自持有引用
-/// 而不互相 borrow。Send 标记要求 `S: Send`（HunkStream 已要求）。
-pub struct HunkReaderWriter<S: HunkStream> {
-    stream: Arc<Mutex<S>>,
+/// 收发持有各自独立的对象，无跨方向互斥锁（GH #476）。
+pub struct HunkReaderWriter<R: HunkRecv, W: HunkSend> {
+    reader: R,
+    writer: W,
 }
 
-impl<S: HunkStream + 'static> HunkReaderWriter<S> {
-    /// 构造。`stream` 用 `Arc<Mutex>` 包装以共享给 reader/writer 两端。
+impl<R: HunkRecv + 'static, W: HunkSend + 'static> HunkReaderWriter<R, W> {
+    /// 构造：接收半与发送半各自独立。
     #[must_use]
-    pub fn new(stream: S) -> Self {
-        Self { stream: Arc::new(Mutex::new(stream)) }
+    pub fn new(reader: R, writer: W) -> Self {
+        Self { reader, writer }
     }
 
-    /// 拆出 reader/writer 两个独立句柄（共享底层 stream）。
+    /// 拆出 reader/writer 两个独立句柄。
     #[must_use]
-    pub fn into_parts(self) -> (HunkReader<S>, HunkWriter<S>) {
-        (
-            HunkReader { stream: Arc::clone(&self.stream), buf: Vec::new() },
-            HunkWriter { stream: self.stream },
-        )
+    pub fn into_parts(self) -> (HunkReader<R>, HunkWriter<W>) {
+        (HunkReader { reader: self.reader }, HunkWriter { writer: self.writer })
     }
 }
 
-/// HunkStream 适配的 Reader 端。
-pub struct HunkReader<S: HunkStream> {
-    stream: Arc<Mutex<S>>,
-    buf: Vec<u8>,
+/// HunkRecv 适配的 Reader 端。
+pub struct HunkReader<R: HunkRecv> {
+    reader: R,
 }
 
-/// HunkStream 适配的 Writer 端。
-pub struct HunkWriter<S: HunkStream> {
-    stream: Arc<Mutex<S>>,
+/// HunkSend 适配的 Writer 端。
+pub struct HunkWriter<W: HunkSend> {
+    writer: W,
 }
 
-impl<S: HunkStream + 'static> Reader for HunkReader<S> {
+impl<R: HunkRecv + 'static> Reader for HunkReader<R> {
     fn read_multi_buffer(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
         Box::pin(async move {
-            // ponytail: &mut self 直接 mutate buf，buf 空时从 stream recv 一个 hunk
-            if self.buf.is_empty() {
-                let data = {
-                    let mut stream = self.stream.lock().await;
-                    stream
-                        .recv_hunk()
-                        .await
-                        .map_err(|e| xray_buf::io::Error::ReadError(format!("{e}")))?
-                };
-                self.buf.extend_from_slice(&data);
-            }
-            // 取出所有缓存数据一次性返回（对应 Go ReadMultiBuffer 行为）
-            let data = std::mem::take(&mut self.buf);
+            let data = self
+                .reader
+                .recv_hunk()
+                .await
+                .map_err(|e| xray_buf::io::Error::ReadError(format!("{e}")))?;
             if data.is_empty() {
-                // 兜底：stream 返空 data，构造空 MultiBuffer
                 return Ok(MultiBuffer::new());
             }
-            Ok(MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(data)))
+            // 所有权直接转入 Buffer（无中间拷贝）
+            Ok(MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_bytes_frozen(data)))
         })
     }
 }
 
-impl<S: HunkStream + 'static> Writer for HunkWriter<S> {
+impl<W: HunkSend + 'static> Writer for HunkWriter<W> {
     fn write_multi_buffer(
         &mut self,
         mb: MultiBuffer,
@@ -614,8 +615,7 @@ impl<S: HunkStream + 'static> Writer for HunkWriter<S> {
             for buf in mb.into_buffers() {
                 payload.extend_from_slice(buf.bytes());
             }
-            let mut stream = self.stream.lock().await;
-            stream
+            self.writer
                 .send_hunk(payload)
                 .await
                 .map_err(|e| xray_buf::io::Error::WriteError(format!("{e}")))?;
@@ -625,7 +625,7 @@ impl<S: HunkStream + 'static> Writer for HunkWriter<S> {
 }
 
 // ============================================================================
-// MultiHunkReaderWriter：把 HunkStream 适配为 Reader/Writer（TunMulti 模式）
+// MultiHunkReaderWriter：把收/发半适配为 Reader/Writer（TunMulti 模式）
 // ============================================================================
 
 /// TunMulti 模式的 Reader/Writer 适配器。
@@ -633,95 +633,81 @@ impl<S: HunkStream + 'static> Writer for HunkWriter<S> {
 /// 与 `HunkReaderWriter` 的区别：
 /// - **Writer**：把 MultiBuffer 的每个 Buffer 作为 MultiHunk 的一个 repeated bytes
 ///   元素发送（而非拼成单个 Vec 发单个 Hunk）。Go 端 TunMulti 期望收到 MultiHunk。
-/// - **Reader**：从 stream recv 一个 hunk（内含 MultiHunk 编码），解码出多个 bytes
-///   片段，每个片段构造为独立的 Buffer 放入 MultiBuffer。
-pub struct MultiHunkReaderWriter<S: HunkStream> {
-    stream: Arc<Mutex<S>>,
+/// - **Reader**：从接收半 recv 一个载荷（MultiHunk 编码），以零拷贝 `Bytes::slice_ref` 切出各 bytes
+///   元素并构造为独立 Buffer 放入 MultiBuffer。
+pub struct MultiHunkReaderWriter<R: HunkRecv, W: HunkSend> {
+    reader: R,
+    writer: W,
 }
 
-impl<S: HunkStream + 'static> MultiHunkReaderWriter<S> {
-    /// 构造。
+impl<R: HunkRecv + 'static, W: HunkSend + 'static> MultiHunkReaderWriter<R, W> {
+    /// 构造：接收半与发送半各自独立。
     #[must_use]
-    pub fn new(stream: S) -> Self {
-        Self { stream: Arc::new(Mutex::new(stream)) }
+    pub fn new(reader: R, writer: W) -> Self {
+        Self { reader, writer }
     }
 
     /// 拆出 reader/writer 两个独立句柄。
     #[must_use]
-    pub fn into_parts(self) -> (MultiHunkReader<S>, MultiHunkWriter<S>) {
-        (
-            MultiHunkReader { stream: Arc::clone(&self.stream), pending: Vec::new(), pos: 0 },
-            MultiHunkWriter { stream: self.stream },
-        )
+    pub fn into_parts(self) -> (MultiHunkReader<R>, MultiHunkWriter<W>) {
+        (MultiHunkReader { reader: self.reader }, MultiHunkWriter { writer: self.writer })
     }
 }
 
 /// MultiHunk 适配的 Reader 端。
-pub struct MultiHunkReader<S: HunkStream> {
-    stream: Arc<Mutex<S>>,
-    /// 待消费的 decoded chunks（每个是 MultiHunk 中的一个 bytes 元素）。
-    pending: Vec<Vec<u8>>,
-    /// 当前 pending 中的消费位置。
-    pos: usize,
+pub struct MultiHunkReader<R: HunkRecv> {
+    reader: R,
 }
 
 /// MultiHunk 适配的 Writer 端。
-pub struct MultiHunkWriter<S: HunkStream> {
-    stream: Arc<Mutex<S>>,
+pub struct MultiHunkWriter<W: HunkSend> {
+    writer: W,
 }
 
-impl<S: HunkStream + 'static> Reader for MultiHunkReader<S> {
+impl<R: HunkRecv + 'static> Reader for MultiHunkReader<R> {
     fn read_multi_buffer(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
         Box::pin(async move {
-            // 如果 pending 有未消费的 chunks，先返回它们
-            if self.pos < self.pending.len() {
-                let chunks: Vec<Vec<u8>> = self.pending.drain(self.pos..).collect();
-                self.pos = 0;
-                self.pending.clear();
-                let buffers: Vec<xray_buf::buffer::Buffer> =
-                    chunks.into_iter().map(xray_buf::buffer::Buffer::from_vec).collect();
-                return Ok(MultiBuffer::from_buffers(buffers));
-            }
-            // pending 空，从 stream recv 一个 hunk 并 decode 为 MultiHunk
-            self.pending.clear();
-            self.pos = 0;
-            let raw = {
-                let mut stream = self.stream.lock().await;
-                stream
-                    .recv_hunk()
-                    .await
-                    .map_err(|e| xray_buf::io::Error::ReadError(format!("{e}")))?
-            };
-            // HunkStream.recv_hunk 返回已解 frame + Hunk proto 的 data 字段
-            // 在 TunMulti 模式下，这个 data 实际上是 MultiHunk 的 repeated bytes 编码
-            let mh = MultiHunk::decode(&raw)
-                .map_err(|e| xray_buf::io::Error::ReadError(format!("multi_hunk decode: {e}")))?;
-            if mh.data.is_empty() {
+            let raw = self
+                .reader
+                .recv_hunk()
+                .await
+                .map_err(|e| xray_buf::io::Error::ReadError(format!("{e}")))?;
+            // 在 TunMulti 模式下，recv_hunk 返回的载荷是 MultiHunk 的 repeated bytes 编码；
+            // 直接切出 `Bytes` 子切片转入 Buffer，无 `Vec<Vec<u8>>` 中间层与逐块拷贝。
+            let mut buffers = Vec::new();
+            for_each_hunk_field(&raw, |value| {
+                buffers.push(xray_buf::buffer::Buffer::from_bytes_frozen(raw.slice_ref(value)));
+            })
+            .map_err(|e| xray_buf::io::Error::ReadError(format!("multi_hunk decode: {e}")))?;
+            if buffers.is_empty() {
                 return Ok(MultiBuffer::new());
             }
-            let buffers: Vec<xray_buf::buffer::Buffer> =
-                mh.data.into_iter().map(xray_buf::buffer::Buffer::from_vec).collect();
             Ok(MultiBuffer::from_buffers(buffers))
         })
     }
 }
 
-impl<S: HunkStream + 'static> Writer for MultiHunkWriter<S> {
+impl<W: HunkSend + 'static> Writer for MultiHunkWriter<W> {
     fn write_multi_buffer(
         &mut self,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            // 把 MultiBuffer 的每个 Buffer 作为 MultiHunk 的一个 repeated bytes 元素
-            // send_hunk 发送的是 proto payload（不含 frame 头），HunkStream 实现者加 frame 头
-            let mh = MultiHunk::new(
-                mb.into_buffers().into_iter().map(|b| b.into_bytes().to_vec()).collect(),
-            );
-            let payload = mh.encode_to_vec();
-            let mut stream = self.stream.lock().await;
-            stream
+            // 把 MultiBuffer 的每个 Buffer 作为 MultiHunk 的一个 repeated bytes 元素；
+            // 单次成型直写 payload，免 `into_bytes().to_vec()` + `encode_to_vec()` 双拷贝。
+            let buffers = mb.into_buffers();
+            let payload_len: usize =
+                buffers.iter().map(|b| 1 + varint_len(b.bytes().len()) + b.bytes().len()).sum();
+            let mut payload = Vec::with_capacity(payload_len);
+            for buf in &buffers {
+                let data = buf.bytes();
+                payload.push(HUNK_TAG);
+                encode_varint(&mut payload, data.len() as u64);
+                payload.extend_from_slice(data);
+            }
+            self.writer
                 .send_hunk(payload)
                 .await
                 .map_err(|e| xray_buf::io::Error::WriteError(format!("{e}")))?;
@@ -736,7 +722,7 @@ impl<S: HunkStream + 'static> Writer for MultiHunkWriter<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::{collections::VecDeque, sync::Arc};
 
     use super::*;
 
@@ -780,10 +766,31 @@ mod tests {
     }
 
     #[test]
-    fn hunk_decode_tag_mismatch_errors() {
-        let bad = [0x12, 0x05, b'h', b'e', b'l', b'l', b'o'];
-        let err = Hunk::decode(&bad).unwrap_err();
-        assert!(format!("{err}").contains("tag mismatch"));
+    fn hunk_decode_skips_unknown_fields() {
+        // field 2 varint（前）+ field 1 bytes（中）+ field 3 fixed32 / field 4
+        // fixed64 / field 5 length-delimited（后）——Go 生成解码器全部跳过。
+        let mut buf = vec![0x10, 0x07]; // field 2 wire 0 = 7
+        buf.extend_from_slice(&[HUNK_TAG, 0x02, b'h', b'i']);
+        buf.extend_from_slice(&[0x1d, 1, 2, 3, 4]); // field 3 wire 5
+        buf.extend_from_slice(&[0x21, 1, 2, 3, 4, 5, 6, 7, 8]); // field 4 wire 1
+        buf.extend_from_slice(&[0x2a, 0x03, b'x', b'y', b'z']); // field 5 wire 2
+        assert_eq!(Hunk::decode(&buf).unwrap().data, b"hi");
+    }
+
+    #[test]
+    fn hunk_decode_duplicate_field_one_takes_last() {
+        // singular bytes 语义：后者覆盖前者。
+        let buf = [HUNK_TAG, 0x01, b'a', HUNK_TAG, 0x01, b'b'];
+        assert_eq!(Hunk::decode(&buf).unwrap().data, b"b");
+    }
+
+    #[test]
+    fn multi_hunk_decode_accumulates_repeated_field_one() {
+        // repeated bytes 语义：按出现顺序累积，未知字段跳过。
+        let mut buf = vec![HUNK_TAG, 0x01, b'a'];
+        buf.extend_from_slice(&[0x10, 0x09]); // 未知 field 2 varint
+        buf.extend_from_slice(&[HUNK_TAG, 0x01, b'b']);
+        assert_eq!(MultiHunk::decode(&buf).unwrap().data, vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
     #[test]
@@ -795,9 +802,26 @@ mod tests {
     }
 
     #[test]
-    fn hunk_decode_empty_buffer_errors() {
-        let err = Hunk::decode(&[]).unwrap_err();
-        assert!(format!("{err}").contains("empty"));
+    fn hunk_decode_rejects_malformed_unknown_fields() {
+        // 截断的 key varint / 非法 wire type / field 0 / 截断的定长值 / 截断的未知长度值
+        let cases: &[&[u8]] = &[
+            &[HUNK_TAG, 0x01, b'a', 0x80],
+            &[0x0e],
+            &[0x00],
+            &[0x21, 1, 2, 3],
+            &[0x12, 0x05, b'a'],
+        ];
+        for bad in cases {
+            assert!(Hunk::decode(bad).is_err(), "must reject {bad:?}");
+        }
+        let err = Hunk::decode(&[0x0e]).unwrap_err();
+        assert!(format!("{err}").contains("invalid wire type"));
+    }
+
+    #[test]
+    fn hunk_decode_empty_buffer_is_empty_message() {
+        // 空 protobuf 消息合法（Go 生成解码器返回零值）。
+        assert_eq!(Hunk::decode(&[]).unwrap(), Hunk::default());
     }
 
     // ---- varint 编解码 ----
@@ -911,9 +935,212 @@ mod tests {
         assert_eq!(data, original);
     }
 
-    // ---- Mock HunkStream ----
+    #[test]
+    fn frame_decode_skips_unknown_proto_fields() {
+        // 未压缩 frame 的两条零拷贝路径（Hunk / MultiHunk）同样跳过未知字段。
+        let mut payload = vec![0x10, 0x07]; // 未知 field 2 varint
+        payload.extend_from_slice(&[HUNK_TAG, 0x02, b'h', b'i']);
+        let [hunk, multi] = decode_both(&frame_with_flag(0, &payload), None);
+        assert_eq!(hunk.unwrap().unwrap().1, vec![b"hi".to_vec()]);
+        assert_eq!(multi.unwrap().unwrap().1, vec![b"hi".to_vec()]);
 
-    /// 用 VecDeque 模拟 HunkStream：预填一些 hunk，记录 send 出去的 hunk。
+        // 畸形 wire type 经 frame 路径拒绝
+        for res in decode_both(&frame_with_flag(0, &[0x0e]), None) {
+            assert!(format!("{}", res.unwrap_err()).contains("invalid wire type"));
+        }
+    }
+
+    // ---- decompressed size limit（GH #530）----
+
+    #[test]
+    fn frame_decode_gzip_decompressed_size_limit() {
+        // 解压后恰为上限（4 MiB，含 protobuf 信封：tag 1B + varint 4B）→ 接受。
+        let data_len = MAX_DECOMPRESSED_PAYLOAD - 5;
+        let payload = Hunk::new(vec![b'z'; data_len]).encode_to_vec();
+        assert_eq!(payload.len(), MAX_DECOMPRESSED_PAYLOAD);
+        let frame = frame_with_flag(1, &gzip(&payload));
+        let (_, data) =
+            decode_hunk_frame(&frame, Some(CompressionEncoding::Gzip)).unwrap().unwrap();
+        assert_eq!(data.len(), data_len);
+
+        // 超限 1 字节 → Decompression 错误；Hunk / MultiHunk 两路一致。
+        let payload = Hunk::new(vec![b'z'; data_len + 1]).encode_to_vec();
+        assert_eq!(payload.len(), MAX_DECOMPRESSED_PAYLOAD + 1);
+        let frame = frame_with_flag(1, &gzip(&payload));
+        for res in decode_both(&frame, Some(CompressionEncoding::Gzip)) {
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("exceeds"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frame_decode_gzip_bomb_is_bounded() {
+        // 5 MiB 展开 → 必须在上限处停止（take(limit+1)），不无界分配。
+        let bomb = gzip(&vec![0u8; MAX_DECOMPRESSED_PAYLOAD + 1024 * 1024]);
+        let err = decode_hunk_frame(&frame_with_flag(1, &bomb), Some(CompressionEncoding::Gzip))
+            .unwrap_err();
+        assert!(format!("{err}").contains("exceeds"), "{err}");
+    }
+
+    // ---- frame compressed flag 校验（GH #529）----
+    // Go grpc-go `checkRecvPayload` 只接受 0 / 1，其余值报 Internal
+    // `received unexpected payload format`；Hunk 与 MultiHunk 共用同一信封解析。
+
+    /// 构造指定 compressed flag 的 gRPC frame，`payload` 原样作为 frame payload。
+    fn frame_with_flag(flag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![flag];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// gzip 压缩 `payload`。
+    fn gzip(payload: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+
+        use flate2::write::GzEncoder;
+
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// `(consumed, 载荷列表)` 形态的解码结果。
+    type Decoded = Result<Option<(usize, Vec<Vec<u8>>)>>;
+
+    /// 用两个解码器解同一缓冲，结果统一成 `Decoded`：`[Hunk, MultiHunk]`。
+    fn decode_both(buf: &[u8], encoding: Option<CompressionEncoding>) -> [Decoded; 2] {
+        [
+            decode_hunk_frame(buf, encoding).map(|r| r.map(|(used, d)| (used, vec![d]))),
+            decode_multi_hunk_frame(buf, encoding),
+        ]
+    }
+
+    #[test]
+    fn frame_decode_rejects_compressed_flag_other_than_0_or_1() {
+        // 载荷本身合法（未压缩 proto / gzip 后的 proto），非法 flag 仍必须被拒
+        let plain = Hunk::new(b"plain".to_vec()).encode_to_vec();
+        let gzipped = gzip(&Hunk::new(b"gzipped".to_vec()).encode_to_vec());
+        let cases =
+            [(plain.as_slice(), None), (gzipped.as_slice(), Some(CompressionEncoding::Gzip))];
+        let mut violations = Vec::new();
+        for flag in [2u8, 3, 127, 255] {
+            for (payload, encoding) in cases {
+                for res in decode_both(&frame_with_flag(flag, payload), encoding) {
+                    let msg = match res {
+                        Err(err) => format!("{err}"),
+                        Ok(ok) => format!("ACCEPTED {ok:?}"),
+                    };
+                    if !msg.contains(&format!("unexpected compressed flag {flag}")) {
+                        violations.push(format!("flag={flag}: {msg}"));
+                    }
+                }
+            }
+        }
+        assert!(violations.is_empty(), "\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn frame_decode_rejects_illegal_flag_before_payload_arrives() {
+        // 声明 4 字节 payload 但还没到：合法 flag 继续等（Ok(None)），
+        // 非法 flag 在读取 payload 之前就报错
+        for flag in [0u8, 1] {
+            for res in decode_both(&[flag, 0, 0, 0, 4], None) {
+                assert!(matches!(res, Ok(None)), "flag={flag}: {res:?}");
+            }
+        }
+        for flag in [2u8, 255] {
+            for res in decode_both(&[flag, 0, 0, 0, 4], None) {
+                let err = res.unwrap_err();
+                assert!(
+                    format!("{err}").contains("unexpected compressed flag"),
+                    "flag={flag}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_uncompressed_frame_decodes() {
+        let chunks: Vec<Vec<u8>> = vec![b"first".to_vec(), b"second".to_vec()];
+        let frame = encode_multi_hunk_frame(&[chunks[0].as_slice(), chunks[1].as_slice()]);
+        // 本帧之后跟着别的字节（下一帧的开头）：不属于本帧
+        let mut buf = frame.clone();
+        buf.extend_from_slice(&[0xee; 8]);
+        let (consumed, datas) = decode_multi_hunk_frame(&buf, None).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(datas, chunks);
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_gzip_frame_decodes() {
+        let chunks: Vec<Vec<u8>> = vec![b"first".to_vec(), b"second".to_vec()];
+        let frame = frame_with_flag(1, &gzip(&MultiHunk::new(chunks.clone()).encode_to_vec()));
+        let (consumed, datas) =
+            decode_multi_hunk_frame(&frame, Some(CompressionEncoding::Gzip)).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(datas, chunks);
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_partial_returns_none() {
+        let frame = encode_multi_hunk_frame(&[b"first", b"second"]);
+        // 信封过短（不足 5 字节 header）/ 缺 payload
+        assert!(matches!(decode_multi_hunk_frame(&frame[..4], None), Ok(None)));
+        assert!(matches!(decode_multi_hunk_frame(&frame[..7], None), Ok(None)));
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_payload_too_large_errors() {
+        let oversize = (MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes();
+        let bad = vec![0x00, oversize[0], oversize[1], oversize[2], oversize[3]];
+        let err = decode_multi_hunk_frame(&bad, None).unwrap_err();
+        assert!(format!("{err}").contains("exceeds max"));
+    }
+
+    #[test]
+    fn frame_decode_length_limit_precedes_flag_check() {
+        // 同 Go：长度上限（ResourceExhausted）先于 flag 检查——非法 flag 配超限长度报超限
+        let oversize = (MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes();
+        let bad = [0x02, oversize[0], oversize[1], oversize[2], oversize[3]];
+        for res in decode_both(&bad, None) {
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("exceeds max"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frame_decode_rejects_payload_shorter_than_proto_declares() {
+        // frame 声明 4 字节 payload，proto varint 却要 5 字节数据
+        for res in decode_both(&frame_with_flag(0, &[0x0a, 0x05, b'h', b'i']), None) {
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("truncated"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_compressed_without_encoding_errors() {
+        // compressed=1 但未协商压缩（Go checkRecvPayload：compressed flag set with
+        // identity or empty encoding）
+        let bad = frame_with_flag(1, &[0x0a, 0x00]);
+        let err = decode_multi_hunk_frame(&bad, None).unwrap_err();
+        assert!(format!("{err}").contains("with identity or empty encoding"), "{err}");
+    }
+
+    #[test]
+    fn wire_protocol_errors_use_protocol_variant() {
+        // 线上协议错误（非法 flag / 畸形 protobuf）是 ProtocolError，不是 InvalidConfig。
+        for res in decode_both(&frame_with_flag(2, &[0x0a, 0x00]), None) {
+            assert!(matches!(res.unwrap_err(), GrpcError::ProtocolError(_)));
+        }
+        for res in decode_both(&frame_with_flag(0, &[0x0e]), None) {
+            assert!(matches!(res.unwrap_err(), GrpcError::ProtocolError(_)));
+        }
+    }
+
+    // ---- Mock HunkRecv / HunkSend ----
+
+    /// 用 VecDeque 模拟接收半、记录发送载荷。
     struct MockStream {
         recv_queue: VecDeque<Vec<u8>>,
         sent: Vec<Vec<u8>>,
@@ -930,11 +1157,11 @@ mod tests {
         }
     }
 
-    impl HunkStream for MockStream {
-        fn recv_hunk(&mut self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+    impl HunkRecv for MockStream {
+        fn recv_hunk(&mut self) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
             Box::pin(async move {
                 match self.recv_queue.pop_front() {
-                    Some(data) => Ok(data),
+                    Some(data) => Ok(Bytes::from(data)),
                     None => Err(GrpcError::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "mock stream exhausted",
@@ -942,7 +1169,9 @@ mod tests {
                 }
             })
         }
+    }
 
+    impl HunkSend for MockStream {
         fn send_hunk(
             &mut self,
             data: Vec<u8>,
@@ -967,7 +1196,7 @@ mod tests {
     async fn reader_returns_buffered_hunk_data() {
         let mut mock = MockStream::new();
         mock.enqueue(b"hello world".to_vec());
-        let rw = HunkReaderWriter::new(mock);
+        let rw = HunkReaderWriter::new(mock, MockStream::new());
         let (mut reader, _writer) = rw.into_parts();
         let mb = reader.read_multi_buffer().await.unwrap();
         assert_eq!(mb.len(), b"hello world".len());
@@ -978,7 +1207,7 @@ mod tests {
         let mut mock = MockStream::new();
         mock.enqueue(b"first chunk".to_vec());
         mock.enqueue(b"second chunk".to_vec());
-        let rw = HunkReaderWriter::new(mock);
+        let rw = HunkReaderWriter::new(mock, MockStream::new());
         let (mut reader, _writer) = rw.into_parts();
 
         let mb1 = reader.read_multi_buffer().await.unwrap();
@@ -990,16 +1219,65 @@ mod tests {
 
     #[tokio::test]
     async fn writer_sends_payload_as_single_hunk() {
-        let mock = MockStream::new();
-        let rw = HunkReaderWriter::new(mock);
+        let rw = HunkReaderWriter::new(MockStream::new(), MockStream::new());
         let (_reader, mut writer) = rw.into_parts();
 
         let mb =
             MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(b"data to send".to_vec()));
         writer.write_multi_buffer(mb).await.unwrap();
+    }
 
-        // 验证：通过 into_parts 拿不回 mock（Arc 持有），用 weak 验证留 follow-up
-        // 此处仅验证 write 不报错（ponytail: mock.sent 验证需要 Arc::try_unwrap）
+    /// 捕获发送载荷的 HunkSend 实现。
+    struct CaptureSend(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl HunkSend for CaptureSend {
+        fn send_hunk(
+            &mut self,
+            data: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(data);
+                Ok(())
+            })
+        }
+
+        fn close_send(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_hunk_writer_encodes_same_payload_without_intermediate_vec() {
+        // 单次成型直写 payload：字节应与 MultiHunk::encode_to_vec 完全一致。
+        let chunks: Vec<Vec<u8>> = vec![b"alpha".to_vec(), b"beta".to_vec(), Vec::new()];
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rw = MultiHunkReaderWriter::new(MockStream::new(), CaptureSend(Arc::clone(&sent)));
+        let (_reader, mut writer) = rw.into_parts();
+        let mb = MultiBuffer::from_buffers(
+            chunks.iter().map(|c| xray_buf::buffer::Buffer::from_vec(c.clone())).collect(),
+        );
+        writer.write_multi_buffer(mb).await.unwrap();
+        let expected = MultiHunk::new(chunks).encode_to_vec();
+        assert_eq!(sent.lock().unwrap().as_slice(), &[expected]);
+    }
+
+    #[tokio::test]
+    async fn multi_hunk_reader_decodes_repeated_bytes() {
+        let chunks: Vec<Vec<u8>> = vec![b"first".to_vec(), b"second".to_vec()];
+        let encoded = MultiHunk::new(chunks.clone()).encode_to_vec();
+        let mut mock = MockStream::new();
+        mock.enqueue(encoded);
+        mock.enqueue(Vec::new()); // 空 MultiHunk → 空 MultiBuffer
+        let rw = MultiHunkReaderWriter::new(mock, MockStream::new());
+        let (mut reader, _writer) = rw.into_parts();
+        let mb = reader.read_multi_buffer().await.unwrap();
+        assert_eq!(mb.len(), b"first".len() + b"second".len());
+        let buffers = mb.into_buffers();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(buffers[0].bytes(), b"first");
+        assert_eq!(buffers[1].bytes(), b"second");
+        let mb = reader.read_multi_buffer().await.unwrap();
+        assert_eq!(mb.len(), 0);
     }
 
     #[tokio::test]
@@ -1016,9 +1294,64 @@ mod tests {
     #[tokio::test]
     async fn reader_eof_propagates_as_io_error() {
         let mock = MockStream::new(); // 空队列
-        let rw = HunkReaderWriter::new(mock);
+        let rw = HunkReaderWriter::new(mock, MockStream::new());
         let (mut reader, _writer) = rw.into_parts();
         let err = reader.read_multi_buffer().await.unwrap_err();
         assert!(format!("{err}").contains("EOF") || format!("{err}").contains("exhausted"));
+    }
+
+    /// 接收半阻塞时发送半仍能完成（GH #476：不得被同一把 stream 锁串行化）。
+    #[tokio::test]
+    async fn full_duplex_send_not_blocked_by_blocked_recv() {
+        use std::{sync::Arc, time::Duration};
+
+        use tokio::sync::{Notify, oneshot};
+
+        struct BlockingRecv {
+            started: Option<oneshot::Sender<()>>,
+            gate: Arc<Notify>,
+        }
+        impl HunkRecv for BlockingRecv {
+            fn recv_hunk(&mut self) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+                Box::pin(async move {
+                    if let Some(tx) = self.started.take() {
+                        let _ = tx.send(());
+                    }
+                    self.gate.notified().await;
+                    Ok(Bytes::from_static(b"recv"))
+                })
+            }
+        }
+        struct FastSend;
+        impl HunkSend for FastSend {
+            fn send_hunk(
+                &mut self,
+                _data: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn close_send(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let gate = Arc::new(Notify::new());
+        let rw = HunkReaderWriter::new(
+            BlockingRecv { started: Some(started_tx), gate: gate.clone() },
+            FastSend,
+        );
+        let (mut reader, mut writer) = rw.into_parts();
+        let read = tokio::spawn(async move { reader.read_multi_buffer().await });
+        started_rx.await.expect("recv started");
+        let mb = MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(b"send".to_vec()));
+        tokio::time::timeout(Duration::from_secs(2), writer.write_multi_buffer(mb))
+            .await
+            .expect("send must complete while recv is blocked")
+            .unwrap();
+        gate.notify_one();
+        let got = read.await.unwrap().unwrap();
+        assert_eq!(got.into_buffers()[0].bytes(), b"recv");
     }
 }

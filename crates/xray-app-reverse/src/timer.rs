@@ -20,6 +20,7 @@ use std::{
 
 use parking_lot::RwLock;
 use tokio::sync::Notify;
+use xray_frame::scope::ComponentScope;
 
 struct Inner {
     updated: Notify,
@@ -34,6 +35,12 @@ struct Inner {
 /// 对应 Go `signal.CancelAfterInactivity(ctx, cancel, timeout)`。
 pub struct InactivityTimer {
     inner: Arc<Inner>,
+    /// B6（bd t975）：run 循环唯一托管口（坑约束 5）。置于外层结构（非 Inner）：
+    /// 任务经 `Arc<Inner>` 自持会钉死 scope 永不 drop——放外层则 timer drop 时
+    /// JoinSet 兜底 abort（旧实现孤儿循环要跑满窗口才自灭）。
+    // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点。
+    #[allow(dead_code)]
+    fx: ComponentScope,
 }
 
 impl InactivityTimer {
@@ -48,8 +55,9 @@ impl InactivityTimer {
             on_timeout: Box::new(on_timeout),
         });
 
+        let fx = ComponentScope::new("xray_app_reverse::inactivity-timer");
         let run_inner = Arc::clone(&inner);
-        tokio::spawn(async move {
+        let _ = fx.spawn(async move {
             // sliding window：deadline = 最近一次 update + 当前 timeout
             loop {
                 let timeout = *run_inner.timeout.read();
@@ -68,7 +76,7 @@ impl InactivityTimer {
             }
         });
 
-        Arc::new(Self { inner })
+        Arc::new(Self { inner, fx })
     }
 
     /// 活动信号：重置超时窗口（多次合并为一次，同 Go buffered chan(1)）。

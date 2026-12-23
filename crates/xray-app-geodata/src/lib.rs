@@ -15,7 +15,8 @@
 //!
 //! ## 核心业务
 //!
-//! - [`swap`] 模块：纯文件系统操作（Stage/Swap/Tx/swap_all/clean），可在临时目录完整测试
+//! - [`swap`] 模块：stage/swap/tx/clean 的 geodata 门面——语义唯一实现在 `xray_frame::reload`（B6
+//!   收敛，禁本地第二份）；错误归一回 [`GeodataError`]
 //! - [`downloader::reload_with_update`]：download → swap → reload → commit/rollback 编排
 //! - [`instance::GeodataInstance`]：start/execute/close 生命周期
 
@@ -24,14 +25,20 @@ pub mod downloader;
 pub mod error;
 pub mod feature;
 pub mod instance;
+pub mod loader;
 pub mod scheduler;
 pub mod swap;
-pub use config::{GeodataAsset, GeodataConfig};
+mod timezone;
+pub use config::{ALLOWED_ASSET_EXTENSIONS, GeodataAsset, GeodataConfig, migrate_geodata_url};
 pub use downloader::{
-    AssetDownloader, DefaultAssetDownloader, GeodataReloader, NoopReloader, RealAssetDownloader,
-    download_assets, reload_with_update,
+    AssetDownloader, DefaultAssetDownloader, GeodataDialer, GeodataReloader, MAX_DOWNLOAD_SIZE,
+    NoopReloader, RealAssetDownloader, ReloadListener, ReloadListenerGuard, clear_reload_listeners,
+    download_assets, register_reload_listener, reload_listener_count, reload_with_update,
 };
 pub use error::{GeodataError, at_error, at_warning};
 pub use feature::GeodataFeature;
 pub use instance::{GeodataInstance, NoopScheduler, ScheduleHandle, Scheduler};
+pub use loader::{
+    GeodataLoadPool, LoadKind, LoadRequest, LoadedEntry, SubmitError, download_assets_parallel,
+};
 pub use scheduler::CronScheduler;

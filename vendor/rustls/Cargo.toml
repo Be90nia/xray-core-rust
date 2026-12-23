@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.71"
 name = "rustls"
-version = "0.23.45"
+version = "0.23.46"
 build = "build.rs"
 exclude = [
     "src/testdata",
@@ -167,7 +167,7 @@ default-features = false
 package = "rustls-webpki"
 
 [dependencies.x25519-dalek]
-version = "2"
+version = "3"
 features = ["static_secrets"]
 
 [dependencies.zeroize]

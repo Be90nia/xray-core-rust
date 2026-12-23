@@ -1,6 +1,8 @@
 #![deny(warnings)]
 // 治理红线（bd 75rv ②）：任何 rustc warning 即构建失败；豁免一律显式 allow + 理由
-#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr))] // 测试目标统一豁免（print 宏断言便利），生产禁令不受影响
+#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr))]
+// 测试目标统一豁免（print 断言便利）；spawn 走 xray_common::testing（L3
+// 闸不豁免），生产禁令不受影响
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 // 库代码禁直写控制台（诊断走 tracing）；豁免面见各文件 allow 与 clippy.toml 注释
 //! Loopback 代理协议
@@ -15,17 +17,35 @@
 //! 这些类型在 Rust 端尚未实现。等 `xray-app-dispatcher` 提供等价 Dispatcher trait
 //! 与 `xray-transport` 提供等价 Link 后，在 [`Loopback`] 之上加一层 adapter 即可接入。
 
-use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc};
+use std::{
+    fmt::Debug,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+};
 
 use async_trait::async_trait;
 use thiserror::Error;
 use xray_app_dispatcher::default::{DispatchHandler, SniffingRequest};
-use xray_common::{net::destination::Destination, session::Session};
-use xray_features::{
-    inbound::{InboundError, InboundHandler},
-    outbound::{OutboundError, OutboundHandler},
-};
+use xray_common::net::destination::Destination;
+use xray_features::inbound::{InboundError, InboundListener};
+use xray_frame::LogFacade;
 use xray_proto::xray::proxy::loopback::Config;
+
+// P1-8 插件化（五层强约束第二个全层试点，骨架复用 blackhole 样板）：
+// LoopbackPlugin + LoopbackLifecycle；出/入站 handler 构建权威切到插件工厂
+// （LoopbackPlugin::handler），既有构造入口保留至 P2 ohm 注册路径切换
+// （同 blackhole P1-7 的 make_blackhole_handler 保留）。转发/dial/dispatch
+// 面零改动（LB-1 / 坑约束 12）。
+pub mod plugin;
+
+pub use plugin::{LoopbackLifecycle, LoopbackPlugin};
+
+/// 分发诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "loopback"，target `xray_frame::loopback`
+/// + mask_secrets。只在错误分支发射（非数据面热路径，坑约束⑫不触）。
+static LOOPBACK_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("loopback", vec![]));
 
 /// Loopback 错误。
 #[derive(Debug, Error)]
@@ -98,16 +118,18 @@ pub type LoopbackFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// 切片2 仅定义 trait + 测试 mock；真实实现由 `xray-app-dispatcher` 切片3 提供
 /// （DefaultDispatcher 需要暴露 dispatch_loopback(tag, link) API）。
 pub trait LoopbackSink: Send + Sync + Debug {
-    /// 把 link 重新注入到指定的 inbound tag。
+    /// 把 link 连同重分发 access 上下文交回 dispatcher。
     ///
-    /// 对应 Go `dispatcherInstance.DispatchLink(ctx, destination, link)`。
-    /// 返回 'static future（可被 tokio::spawn）。
+    /// 对应 Go `dispatcherInstance.DispatchLink(ctx, destination, link)`（ctx 内含
+    /// 浅拷贝 Inbound + 全新 Content）。`access` 已由 [`LoopbackHandler`] 按 Go
+    /// `Process` 语义整形（inbound tag 替换 + `SkipDNSResolve=true`），sink 原样
+    /// 下传 dispatch——不再自造 `{inbound_tag, ..Default}` 丢源上下文（GH #435）。
     fn dispatch_loopback(
         &self,
-        inbound_tag: String,
         destination: xray_common::net::destination::Destination,
         sniffing: SniffingRequest,
         link: xray_transport::link::Link,
+        access: xray_app_dispatcher::AccessContext,
     ) -> LoopbackFuture<Result<(), LoopbackError>>;
 }
 
@@ -139,21 +161,12 @@ impl Debug for LoopbackHandler {
 }
 
 impl LoopbackHandler {
-    /// 用配置构造 Loopback handler。
+    /// 以 tag + inbound_tag 构造（唯一构造面）。
     ///
-    /// 对应 Go `Loopback.init(config, dispatcher)`——但 dispatcher 在切片2 留空，
-    /// 由 [`Self::with_sink`] 注入。
-    #[must_use]
-    pub fn new(tag: impl Into<String>, config: Config) -> Self {
-        Self {
-            tag: tag.into(),
-            inbound_tag: config.inbound_tag,
-            sniffing: SniffingRequest::default(),
-            sink: None,
-        }
-    }
-
-    /// 直接以 tag + inbound_tag 构造（测试便利）。
+    /// 对应 Go `Loopback.init(config, dispatcher)` 的 tag 半边：dispatcher（本仓
+    /// [`LoopbackSink`]）后置由 [`Self::with_sink`] 注入，sniffing 由
+    /// [`Self::with_sniffing_request`] 注入（`Config.Sniffing` 的 proto→
+    /// `SniffingRequest` 转换权威在 xray-core wiring；本 crate 不持有 proto 解析）。
     #[must_use]
     pub fn with_inbound_tag(tag: impl Into<String>, inbound_tag: impl Into<String>) -> Self {
         Self {
@@ -195,6 +208,66 @@ impl LoopbackHandler {
     }
 }
 
+impl LoopbackHandler {
+    /// GH #435：Go `(*Loopback).Process`（loopback.go:20-49）语义——
+    /// 1. 目标校验（Go `ob.Target.IsValid()` → TargetNotSpecified）
+    /// 2. inbound 浅拷贝**只换 Tag**（from/email/level/local/vless_route/ raw-splice
+    ///    等全保留——路由的 source-IP/user/策略匹配不再失效）
+    /// 3. Content 全新：`SkipDNSResolve = true` + 本 handler 的 sniffing
+    /// 4. 分发失败可观测：sink Err 时 link 已随 dispatcher 关闭（两端 EOF 即 失败信号）+ error
+    ///    留痕，不再伪装成成功分发。
+    fn process(
+        &self,
+        dest: &xray_common::net::destination::Destination,
+        link: xray_transport::link::Link,
+        origin: xray_app_dispatcher::AccessContext,
+    ) -> LoopbackFuture<()> {
+        let sink = self.sink.clone();
+        let inbound_tag = self.inbound_tag.clone();
+        let sniffing = self.sniffing.clone();
+        let dest = dest.clone();
+        Box::pin(async move {
+            // Go loopback.go:22-24：目标无效先拒（复用既有 validate_target 助手，
+            // GH #435 ⑤；Rust 地址有效性映射见 `target_specified`）。
+            if Loopback::validate_target(target_specified(&dest)).is_err() {
+                LOOPBACK_LOG.error(format!(
+                    "loopback target not specified: dropping connection inbound_tag={inbound_tag}"
+                ));
+                drop(link);
+                return;
+            }
+            let Some(s) = sink else {
+                // 装配缺失（生产 xray-core functions.rs 应注入 DispatcherLoopbackSink）；
+                // 连接无处可去，显式 error 防静默黑洞（票 rdcc）。
+                LOOPBACK_LOG.error(format!(
+                    "loopback outbound dispatched without sink: dropping connection \
+                     (assembly missing DispatcherLoopbackSink) inbound_tag={inbound_tag}"
+                ));
+                drop(link);
+                return;
+            };
+            let access = xray_app_dispatcher::AccessContext {
+                inbound_tag,
+                skip_dns_resolve: true,
+                ..origin
+            };
+            if let Err(e) = s.dispatch_loopback(dest, sniffing, link, access).await {
+                LOOPBACK_LOG.error(format!("loopback dispatch failed, connection dropped: {e}"));
+            }
+        })
+    }
+}
+
+/// `Loopback::process` 的目标有效性判据。
+///
+/// Go 的 `Destination.IsValid()` 只查 `Network != Unknown`；Rust 的 [`Network`]
+/// 无 Unknown 变体 ⇒ 严格映射恒真，guard 等于空转。这里取唯一实际可能的
+/// 「未指定」形态：空域名（Go `TargetNotSpecified` 的意图），非空域/任意 IP
+/// 一律放行。
+fn target_specified(dest: &Destination) -> bool {
+    dest.address().as_domain().is_none_or(|d| !d.is_empty())
+}
+
 impl DispatchHandler for LoopbackHandler {
     fn tag(&self) -> &str {
         &self.tag
@@ -202,103 +275,44 @@ impl DispatchHandler for LoopbackHandler {
 
     /// 接收 outbound 链接，回环到指定的本机 inbound tag。
     ///
-    /// 对应 Go `(*Loopback).Process(ctx, link, _)`：
-    /// 1. 从 session 取 target（Go 端逻辑）
-    /// 2. 构造新的 Content / Inbound session（Go 端逻辑）
-    /// 3. 调 `dispatcherInstance.DispatchLink(ctx, target, link)`
-    ///
-    /// 本方法直接调 sink.dispatch_loopback（sniffing 一并透传，对齐
-    /// Go loopback.go:32-36 content.SniffingRequest 注入重分发）。
-    /// sink 为 None = 生产装配缺失，显式报错丢弃（防静默黑洞，票 rdcc）。
+    /// 对应 Go `(*Loopback).Process(ctx, link, _)` 的 ctx 无 inbound 兜底分支
+    /// （loopback.go:38-43：`originInbound == nil` 时以零值 Inbound 起底，只带
+    /// 新 Tag）。生产路由路径走 [`Self::dispatch_with_access`]。
     fn dispatch(
         &self,
-        _dest: &xray_common::net::destination::Destination,
+        dest: &xray_common::net::destination::Destination,
         link: xray_transport::link::Link,
     ) -> LoopbackFuture<()> {
-        let sink = self.sink.clone();
-        let inbound_tag = self.inbound_tag.clone();
-        let sniffing = self.sniffing.clone();
-        let dest = _dest.clone();
-        Box::pin(async move {
-            match sink {
-                Some(s) => {
-                    if let Err(e) =
-                        s.dispatch_loopback(inbound_tag.clone(), dest, sniffing, link).await
-                    {
-                        tracing::warn!(inbound_tag = %inbound_tag, error = %e, "loopback dispatch failed");
-                    }
-                },
-                None => {
-                    // 装配缺失（生产 xray-core functions.rs 应注入 DispatcherLoopbackSink）；
-                    // 连接无处可去，显式 error 防静默黑洞（票 rdcc）。
-                    tracing::error!(
-                        inbound_tag = %inbound_tag,
-                        "loopback outbound dispatched without sink: dropping connection (assembly missing DispatcherLoopbackSink)"
-                    );
-                    drop(link);
-                },
-            }
-        })
-    }
-}
-
-// ========== OutboundHandler 实现 ==========
-
-/// Loopback 作为出站处理器：把连接回环到指定的本机入站 tag。
-///
-/// 对应 Go `proxy/loopback.Loopback` 实现 `proxy.Outbound` 接口。
-/// `dial` 内部调 [`LoopbackSink::dispatch_loopback`] 完成回环。
-#[async_trait]
-impl OutboundHandler for LoopbackHandler {
-    fn tag(&self) -> &str {
-        &self.tag
+        self.process(dest, link, xray_app_dispatcher::AccessContext::default())
     }
 
-    /// 把出站连接回环到指定的本机入站 tag。
-    ///
-    /// 对应 Go `(*Loopback).Process(ctx, link, dispatcher)`。
-    /// 当前简化：不构造新 session/ctx，直接调 sink.dispatch_loopback。
-    /// sink 为 None 时返回 `OutboundError::ConnectionFailed`。
-    async fn dial(
+    /// 生产路由入口：dispatcher 把原始 access 上下文传到这里（GH #435 ①）——
+    /// 重分发保留全部入站元数据，只换 inbound tag。
+    fn dispatch_with_access(
         &self,
-        _destination: &Destination,
-        _session: &Session,
-    ) -> Result<(), OutboundError> {
-        match &self.sink {
-            Some(s) => {
-                // ponytail: dial 签名无 link 参数，用 pipe 构造空 link；
-                // 真正的 link 由 dispatcher 在上层注入时提供。
-                let (r, _w) = xray_buf::pipe::new();
-                let (_r2, w2) = xray_buf::pipe::new();
-                let link = xray_transport::link::Link::new(Box::new(r), Box::new(w2));
-                s.dispatch_loopback(
-                    self.inbound_tag.clone(),
-                    _destination.clone(),
-                    self.sniffing.clone(),
-                    link,
-                )
-                .await
-                .map_err(|e| OutboundError::ConnectionFailed(e.to_string()))
-            },
-            None => Err(OutboundError::ConnectionFailed("loopback sink not injected".to_string())),
-        }
-    }
-
-    /// Loopback 不关心目标地址，总返回 true。
-    ///
-    /// 回环由 inbound_tag 决定路由，与 destination 无关。
-    fn can_handle(&self, _destination: &Destination) -> bool {
-        true
+        dest: &xray_common::net::destination::Destination,
+        link: xray_transport::link::Link,
+        access: xray_app_dispatcher::AccessContext,
+    ) -> LoopbackFuture<()> {
+        self.process(dest, link, access)
     }
 }
 
-// ========== InboundHandler 实现（占位）==========
+// ========== OutboundDialer 实现已移除（GH #435 ③）==========
+//
+// 旧 `impl OutboundDialer for LoopbackHandler` 在 `dial` 内自造空 Link（两条
+// 新 pipe）再回环——可以报告成功却零载荷，是误导性的不安全备用 API。生产装配
+// 唯一把 Loopback 注册为 `DispatchHandler`（arm_builders::build_loopback_outbound，
+// 原始 link 随 dispatch 进入回环），Go 侧也只有 `Process(ctx, link, _)` 一条
+// 携带 link 的路径，故按票面直接移除而非重新设计签名。
+
+// ========== InboundListener 实现（占位）==========
 
 /// Loopback 是 outbound-only 协议（Go 版没有 inbound），
-/// 但 InboundHandler trait 仍需实现以满足注册要求。
+/// 但 InboundListener trait 仍需实现以满足注册要求。
 /// start/close 为 no-op，port 返回 0。
 #[async_trait]
-impl InboundHandler for LoopbackHandler {
+impl InboundListener for LoopbackHandler {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -392,14 +406,14 @@ mod tests {
     impl LoopbackSink for MockSink {
         fn dispatch_loopback(
             &self,
-            inbound_tag: String,
             _destination: xray_common::net::destination::Destination,
             _sniffing: SniffingRequest,
             _link: xray_transport::link::Link,
+            access: xray_app_dispatcher::AccessContext,
         ) -> LoopbackFuture<std::result::Result<(), LoopbackError>> {
             let calls = self.calls.clone();
             Box::pin(async move {
-                calls.lock().push(inbound_tag);
+                calls.lock().push(access.inbound_tag);
                 Ok(())
             })
         }
@@ -412,17 +426,12 @@ mod tests {
     }
 
     #[test]
-    fn handler_new_from_config_extracts_inbound_tag() {
-        let h = LoopbackHandler::new("loopback-out", cfg("target-in"));
+    fn handler_with_inbound_tag_constructor() {
+        let h = LoopbackHandler::with_inbound_tag("loopback-out", "target-in");
         assert_eq!(h.tag(), "loopback-out");
         assert_eq!(h.inbound_tag(), "target-in");
         assert!(!h.has_sink());
-    }
-
-    #[test]
-    fn handler_with_inbound_tag_constructor() {
-        let h = LoopbackHandler::with_inbound_tag("lb", "inbound-1");
-        assert_eq!(h.inbound_tag(), "inbound-1");
+        assert!(!h.sniffing.enabled, "无 with_sniffing_request → 零值（不嗅探）");
     }
 
     #[test]
@@ -451,10 +460,10 @@ mod tests {
     impl LoopbackSink for SniffCaptureSink {
         fn dispatch_loopback(
             &self,
-            _inbound_tag: String,
             _destination: xray_common::net::destination::Destination,
             sniffing: SniffingRequest,
             _link: xray_transport::link::Link,
+            _access: xray_app_dispatcher::AccessContext,
         ) -> LoopbackFuture<std::result::Result<(), LoopbackError>> {
             let enabled = self.enabled.clone();
             Box::pin(async move {
@@ -492,7 +501,11 @@ mod tests {
         let link = pipe_link();
         h.dispatch(&dummy_dest(), link).await;
         let recorded = calls.lock().clone();
-        assert_eq!(recorded, vec!["target-in".to_string()]);
+        assert_eq!(
+            recorded,
+            vec!["target-in".to_string()],
+            "dispatch 必须恰好打一次 sink 且换到目标 tag"
+        );
     }
 
     #[tokio::test]
@@ -516,35 +529,93 @@ mod tests {
         assert!(s.contains("has_sink: false"));
     }
 
-    // ========== OutboundHandler / InboundHandler 测试 ==========
+    // ========== GH #435：重分发 access 上下文 / 目标校验 / 失败可观测 ==========
 
+    /// 捕获 sink 收到的完整 access（重分发整形结果）。
+    #[derive(Debug, Default)]
+    struct AccessCaptureSink {
+        seen: std::sync::Arc<parking_lot::Mutex<Vec<xray_app_dispatcher::AccessContext>>>,
+    }
+
+    impl LoopbackSink for AccessCaptureSink {
+        fn dispatch_loopback(
+            &self,
+            _destination: xray_common::net::destination::Destination,
+            _sniffing: SniffingRequest,
+            _link: xray_transport::link::Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> LoopbackFuture<std::result::Result<(), LoopbackError>> {
+            let seen = self.seen.clone();
+            Box::pin(async move {
+                seen.lock().push(access);
+                Ok(())
+            })
+        }
+    }
+
+    /// GH #435 ① + ②：生产路由路径（dispatch_with_access）下，重分发 access
+    /// **只换 inbound tag** + `skip_dns_resolve=true`，其余字段（源地址/认证
+    /// 用户/level/local/vless_route/splice 信号）原样保留——Go loopback.go:26-44
+    /// 浅拷贝 Inbound + 全新 Content 的等价形态。
     #[tokio::test]
-    async fn outbound_dial_with_sink_succeeds() {
+    async fn dispatch_with_access_preserves_inbound_metadata() {
+        let sink = AccessCaptureSink::default();
+        let seen = sink.seen.clone();
+        let h = LoopbackHandler::with_inbound_tag("lb", "target-in")
+            .with_sink(std::sync::Arc::new(sink));
+        let origin = xray_app_dispatcher::AccessContext {
+            from: "10.0.0.9:5555".to_string(),
+            email: "user@example.com".to_string(),
+            inbound_tag: "client-in".to_string(),
+            inbound_name: "vless".to_string(),
+            level: 3,
+            local: "1.1.1.1:443".to_string(),
+            vless_route: 0xBEEF,
+            skip_dns_resolve: false,
+            can_splice_copy: 1,
+            ..Default::default()
+        };
+        h.dispatch_with_access(&dummy_dest(), pipe_link(), origin).await;
+        let snapshot = seen.lock();
+        assert_eq!(snapshot.len(), 1, "恰好一次重分发");
+        let a = &snapshot[0];
+        assert_eq!(a.inbound_tag, "target-in", "inbound tag 必须替换为回环目标");
+        assert!(a.skip_dns_resolve, "Go content.SkipDNSResolve=true 必须置位");
+        assert_eq!(a.from, "10.0.0.9:5555", "源地址必须保留");
+        assert_eq!(a.email, "user@example.com", "认证用户必须保留");
+        assert_eq!(a.level, 3, "per-user policy level 必须保留");
+        assert_eq!(a.inbound_name, "vless", "入站协议名必须保留");
+        assert_eq!(a.local, "1.1.1.1:443", "入站本地地址必须保留");
+        assert_eq!(a.vless_route, 0xBEEF, "vless 路由元数据必须保留");
+        assert_eq!(a.can_splice_copy, 1, "splice 信号必须保留");
+    }
+
+    /// `dispatch()`（无 access 上下文）对应 Go `originInbound == nil` 兜底：
+    /// 零值 Inbound 起底、只带新 Tag，但 SkipDNSResolve 仍置位。
+    #[tokio::test]
+    async fn dispatch_without_access_still_sets_skip_dns_and_tag() {
+        let sink = AccessCaptureSink::default();
+        let seen = sink.seen.clone();
+        let h = LoopbackHandler::with_inbound_tag("lb", "target-in")
+            .with_sink(std::sync::Arc::new(sink));
+        h.dispatch(&dummy_dest(), pipe_link()).await;
+        let snapshot = seen.lock();
+        let a = &snapshot[0];
+        assert_eq!(a.inbound_tag, "target-in");
+        assert!(a.skip_dns_resolve);
+    }
+
+    /// GH #435 ⑤：目标未指定（空域名）必须在分发前拒绝——sink 不被调用，
+    /// link 关闭（Go loopback.go:22-24 `TargetNotSpecified`）。
+    #[tokio::test]
+    async fn dispatch_rejects_unspecified_target_without_sink_call() {
         let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let sink = std::sync::Arc::new(MockSink { calls: calls.clone() });
         let h = LoopbackHandler::with_inbound_tag("lb", "target-in").with_sink(sink);
-        let dest = dummy_dest();
-        let session = Session::new();
-        assert!(h.dial(&dest, &session).await.is_ok());
-        let recorded = calls.lock().clone();
-        assert_eq!(recorded, vec!["target-in".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn outbound_dial_without_sink_fails() {
-        let h = LoopbackHandler::with_inbound_tag("lb", "target-in");
-        let dest = dummy_dest();
-        let session = Session::new();
-        let result = h.dial(&dest, &session).await;
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("loopback sink not injected"));
-    }
-
-    #[test]
-    fn outbound_can_handle_always_true() {
-        let h = LoopbackHandler::with_inbound_tag("lb", "in");
-        assert!(h.can_handle(&dummy_dest()));
+        let bad = Destination::new(XrayAddress::new_domain(""), Port::new(0), Network::TCP);
+        h.dispatch_with_access(&bad, pipe_link(), xray_app_dispatcher::AccessContext::default())
+            .await;
+        assert!(calls.lock().is_empty(), "目标未指定时不得触达 sink（Go TargetNotSpecified）");
     }
 
     #[test]

@@ -158,11 +158,17 @@ impl<S: Connection> Connection for RealityTlsStream<S> {
     }
 }
 
-/// REALITY session_id 明文里的协议版本（watfaq 语义 `[1, 8, 1]`，
-/// 与服务端 [`crate::server`] 解码兼容）。
+/// REALITY session_id 明文里的协议版本。
+///
+/// `[x, y, z]` 取自 [`xray_common::version`]（与 `xray_core::VERSION_*` 同一字面量
+/// 来源），对应 Go `core.Version_x/y/z`（`reality.go:168-170`）。
 // REALITY session_id 明文头 3 字节 = 客户端 Xray 版本 (major,minor,patch)。
 // 服务端 (v26.3.27+) 拒绝过低版本客户端 → 必须声明 ≥26.3.27。
-const REALITY_VERSION: [u8; 3] = [26, 7, 28];
+const REALITY_VERSION: [u8; 3] = [
+    xray_common::version::VERSION_X,
+    xray_common::version::VERSION_Y,
+    xray_common::version::VERSION_Z,
+];
 
 /// btls REALITY 钩子：session_id 注入 + 证书 HMAC 验证。
 ///
@@ -204,6 +210,10 @@ impl RealityHooks for BtlsRealityHooks {
     ///
     /// 对应 Go `reality.go:141-175`（`hello.SessionId` 构造 + AEAD Seal +
     /// `copy(hello.Raw[39:], hello.SessionId)`）。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "REALITY session_id 的 timestamp 是握手 wire 值（服务端 ±30s 重放窗校验），必须真实挂钟；本回调在 BoringSSL 拦截层，拿不到 ctx.clock()，compat::clock 亦未覆盖 handshake 面 → 待 reality 时钟注入面落地后迁"
+    )]
     fn rewrite_client_hello(&self, ssl: &SslRef, record: &mut [u8]) -> io::Result<()> {
         let mut off = 0usize;
         while off + 5 <= record.len() {
@@ -269,6 +279,10 @@ impl RealityHooks for BtlsRealityHooks {
     ///
     /// `msg` = 完整 handshake message（type(1)+len(3)+body，无 record 头），
     /// 字段偏移与 record body 相同：random=6..38、sid_len=38、sid=39..71。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "同 rewrite_client_hello：session_id timestamp 是握手 wire 值（服务端 ±30s 重放窗），BoringSSL transcript 回调内无 ctx.clock() 且 compat::clock 未覆盖 handshake 面 → 待 reality 时钟注入面落地后迁"
+    )]
     fn rewrite_client_hello_msg(
         &self,
         ssl_ptr: xray_tls::btls_reality::RealitySslPtr,
@@ -700,7 +714,7 @@ mod tests {
         let mk_state = |public_key: Vec<u8>, mldsa65_verify: Vec<u8>| {
             let mut cfg = make_valid_config();
             // `unsafe` 是唯一 get_fingerprint 认识但 btls 清单外的预设
-            // （connector_for_fingerprint → Some(Err)）→ u_client 走 fallback 分支
+            // （connector_for_fingerprint → Err）→ u_client 走 watfaq fallback
             cfg.fingerprint = "unsafe".into();
             cfg.public_key = public_key;
             cfg.mldsa65_verify = mldsa65_verify;

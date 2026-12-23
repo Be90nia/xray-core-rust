@@ -233,11 +233,23 @@ pub mod addr_type {
 }
 
 /// 把地址 + 端口写入 `out`（2B BE port + 1B type + data）。
+///
+/// # Errors
+///
+/// 域名超过 1 字节线长上限（>255 字节）时返回
+/// [`crate::error::VmessError::DomainTooLong`] 且不写任何字节——对齐 Go
+/// `WriteAddressPort` 的 `isDomainTooLong` 拒绝（GH #535）。旧行为静默截断，
+/// 会把流量发往被截断的错误主机。
 pub fn write_address_port(
     out: &mut Vec<u8>,
     address: &xray_common::net::address::Address,
     port: u16,
-) {
+) -> Result<(), crate::error::VmessError> {
+    if let xray_common::net::address::Address::Domain(domain) = address {
+        if domain.len() > u8::MAX as usize {
+            return Err(crate::error::VmessError::DomainTooLong(domain.len()));
+        }
+    }
     out.extend_from_slice(&port.to_be_bytes());
     match address {
         xray_common::net::address::Address::IPv4(v4) => {
@@ -247,15 +259,16 @@ pub fn write_address_port(
         xray_common::net::address::Address::Domain(domain) => {
             out.push(addr_type::DOMAIN);
             let bytes = domain.as_bytes();
-            let len = u8::try_from(bytes.len()).unwrap_or(255);
-            out.push(len);
-            out.extend_from_slice(&bytes[..len as usize]);
+            // 长度已前置校验 ≤255，此处必可转换。
+            out.push(u8::try_from(bytes.len()).expect("domain length pre-checked"));
+            out.extend_from_slice(bytes);
         },
         xray_common::net::address::Address::IPv6(v6) => {
             out.push(addr_type::IPV6);
             out.extend_from_slice(&v6.octets());
         },
     }
+    Ok(())
 }
 
 /// 从字节切片读取地址 + 端口（同步，对应 Go `addrParser.ReadAddressPort`）。
@@ -424,7 +437,7 @@ mod tests {
     fn write_address_port_ipv4() {
         let mut out = Vec::new();
         let addr = xray_common::net::address::Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4));
-        write_address_port(&mut out, &addr, 8080);
+        write_address_port(&mut out, &addr, 8080).expect("ipv4 encodes");
         assert_eq!(out.len(), 7);
         assert_eq!(&out[..2], &8080u16.to_be_bytes());
         assert_eq!(out[2], addr_type::IPV4);
@@ -435,17 +448,34 @@ mod tests {
     fn write_address_port_domain() {
         let mut out = Vec::new();
         let addr = xray_common::net::address::Address::Domain("example.com".to_string());
-        write_address_port(&mut out, &addr, 443);
+        write_address_port(&mut out, &addr, 443).expect("domain encodes");
         assert_eq!(out.len(), 2 + 1 + 1 + 11);
         assert_eq!(out[2], addr_type::DOMAIN);
         assert_eq!(out[3], 11);
+    }
+
+    /// GH #535：>255 字节域名写侧必须拒绝（Go `isDomainTooLong` 同语义），
+    /// 不得静默截断成错误主机；255 字节是合法上限。
+    #[test]
+    fn write_address_port_rejects_domain_over_255() {
+        let mut out = Vec::new();
+        let too_long = xray_common::net::address::Address::Domain("a".repeat(256));
+        let err = write_address_port(&mut out, &too_long, 443).unwrap_err();
+        assert!(matches!(err, crate::error::VmessError::DomainTooLong(256)));
+        assert!(out.is_empty(), "rejection must not write any byte");
+
+        let mut out = Vec::new();
+        let ok = xray_common::net::address::Address::Domain("a".repeat(255));
+        write_address_port(&mut out, &ok, 443).expect("255-byte domain is legal");
+        assert_eq!(out.len(), 2 + 1 + 1 + 255);
+        assert_eq!(out[3], 255);
     }
 
     #[test]
     fn read_address_port_ipv4_roundtrip() {
         let mut buf = Vec::new();
         let addr = xray_common::net::address::Address::IPv4(std::net::Ipv4Addr::new(8, 8, 8, 8));
-        write_address_port(&mut buf, &addr, 53);
+        write_address_port(&mut buf, &addr, 53).expect("ipv4 encodes");
         let (parsed_addr, parsed_port, consumed) = read_address_port(&buf).expect("ok");
         assert_eq!(parsed_port, 53);
         assert_eq!(consumed, buf.len());
@@ -459,7 +489,7 @@ mod tests {
     fn read_address_port_domain_roundtrip() {
         let mut buf = Vec::new();
         let addr = xray_common::net::address::Address::Domain("test.org".to_string());
-        write_address_port(&mut buf, &addr, 443);
+        write_address_port(&mut buf, &addr, 443).expect("domain encodes");
         let (parsed_addr, parsed_port, _) = read_address_port(&buf).expect("ok");
         assert_eq!(parsed_port, 443);
         match parsed_addr {

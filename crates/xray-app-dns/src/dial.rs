@@ -4,8 +4,9 @@
 //! TCP/DoH/UDP-classic 查询经 `dispatcher.Dispatch` 完整路由出站（可被规则代理，
 //! 防污染拓扑下经代理转发）。Rust 侧 xray-app-dns 不能反向依赖 xray-core/dispatcher，
 //! 比照 fakedns 共享槽（bd 9vu4）与 observatory ProbeExecutor（f23r）先例：
-//! 本 crate 定义 [`QueryDialer`] trait + 进程级共享槽，装配层（xray-core
-//! functions.rs）在 dispatcher init 完成后注入。
+//! 本 crate 定义 [`QueryDialer`] trait：拥有实例的 `DnsService` 将 dialer 绑定
+//! 到自己的 clients（query 作用域内为权威，多实例互不覆盖）；进程级槽仅作
+//! scope 外直连调用/测试的兼容入口。
 //!
 //! - 未注入（直连兜底）：nameserver 行为与既往一致（IP 直连；域名走 [`HostResolver`]
 //!   每查询现解析——弃启动期钉死 IP）。
@@ -19,7 +20,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -49,54 +53,165 @@ pub trait HostResolver: Send + Sync {
 /// 票内"域名 NS 运行期解析"：上游 IP 变更后新查询自然用新 IP，
 /// 无启动期钉死缓存。bd ypsl：曾用 hickory TokioResolver，其对部分域名
 /// A 响应空返回且 v6-only 让直连撞本机 v6 不可达——见 resolve 内注释。
+/// bd lh4az B2：并发解析有上限 + 在途记账（libc getaddrinfo 不可取消）。
 pub struct SystemHostResolver;
+
+/// 系统解析并发上限（bd lh4az B2）。
+///
+/// getaddrinfo 在 libc 内阻塞且**不可取消**：调用方超时只能弃置等待，线程继续
+/// 占着 blocking 池槽直到 libc 自然返回。无上限时上游 DNS 全挂会让每个查询各钉
+/// 一条池线程，连锁饿死 mKCP 收包循环 / observatory 等其余 spawn_blocking。
+/// 64 覆盖正常并发（单次解析毫秒级），到顶即拒（fail-visible），不排队堆积。
+const MAX_CONCURRENT_SYSTEM_RESOLVES: usize = 64;
+
+/// 单次系统解析等待上限（超时后线程不可取消，只弃置）。
+const SYSTEM_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 在途系统解析计数：**含已弃置但 libc 未返回的线程**（它们仍占池槽，必须计入）。
+struct SystemResolverState {
+    in_flight: AtomicUsize,
+}
+
+impl SystemResolverState {
+    const fn new() -> Self {
+        Self { in_flight: AtomicUsize::new(0) }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// 占一个解析名额；到顶返回 `None`（调用方拒单，禁再 spawn 一条不可取消的线程）。
+    ///
+    /// CAS 循环而非 load+add：并发查询不得一起越过上限。
+    fn try_take(&'static self, cap: usize) -> Option<ResolveSlot> {
+        let mut current = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if current >= cap {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ResolveSlot(self)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// 名额句柄：**由 libc 线程自己持有**——超时弃置后名额不回收，直到线程自然返回，
+/// 故堆积恒 ≤ 上限（这正是「弃置不回收槽」语义）。
+struct ResolveSlot(&'static SystemResolverState);
+
+impl Drop for ResolveSlot {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 生产用全局在途态。
+static SYSTEM_RESOLVER: SystemResolverState = SystemResolverState::new();
+
+/// 系统 getaddrinfo 解析（受并发上限约束）。
+///
+/// `state`/`cap` 由调用方给出以便测试隔离（生产传 `&SYSTEM_RESOLVER` + 上限常量）。
+async fn resolve_system(
+    state: &'static SystemResolverState,
+    host: &str,
+    cap: usize,
+) -> io::Result<Vec<IpAddr>> {
+    let Some(slot) = state.try_take(cap) else {
+        let in_flight = state.in_flight();
+        tracing::warn!(
+            target: "xray.dns.system",
+            host,
+            in_flight,
+            cap,
+            "system resolver at concurrency cap; refusing lookup (libc getaddrinfo is uncancellable)"
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "resolve {host}: {in_flight}/{cap} concurrent getaddrinfo in flight \
+                 (uncancellable, refusing new lookup)"
+            ),
+        ));
+    };
+    let host_owned = host.to_string();
+    let resolve_fut = tokio::task::spawn_blocking(move || {
+        // 名额随本线程释放（含调用方已弃置的情形）——见 ResolveSlot 文档。
+        let _slot = slot;
+        use std::net::ToSocketAddrs as _;
+        let mut ips: Vec<IpAddr> = (host_owned.as_str(), 0)
+            .to_socket_addrs()
+            .map_err(|e| io::Error::other(format!("getaddrinfo: {e}")))?
+            .map(|sa| sa.ip())
+            .collect::<Vec<IpAddr>>();
+        // v4 优先（稳定排序保持族内相对序）：v6 不可达场景常见，先试 v4。
+        ips.sort_by_key(|ip| !matches!(ip, IpAddr::V4(_)));
+        Ok::<Vec<IpAddr>, io::Error>(ips)
+    });
+    let ips = match tokio::time::timeout(SYSTEM_RESOLVE_TIMEOUT, resolve_fut).await {
+        Ok(joined) => joined.map_err(|e| io::Error::other(format!("getaddrinfo join: {e}")))??,
+        Err(_) => {
+            let in_flight = state.in_flight();
+            tracing::warn!(
+                target: "xray.dns.system",
+                host,
+                in_flight,
+                "system resolve timed out; getaddrinfo thread abandoned (slot held until libc returns)"
+            );
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("resolve {host} timeout")));
+        },
+    };
+    if ips.is_empty() {
+        return Err(io::Error::other(format!("resolve {host}: getaddrinfo returned no address")));
+    }
+    Ok(ips)
+}
 
 impl HostResolver for SystemHostResolver {
     fn resolve(
         &self,
         host: String,
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>> {
+        // bd ypsl：曾用 hickory TokioResolver——实测对部分域名的 A 响应空
+        // 返回（上游 114/223.5.5.5/8.8.8.8 手工 wire 查询均正常，纯 hickory
+        // 层问题），v6-only 结果又让直连撞本机 v6 不可达（os error 10051）
+        // → DoH 必挂。改用系统 getaddrinfo（OS 解析栈，python/curl/nslookup
+        // 同路径三方验证可用），双栈结果 v4 优先。
         Box::pin(async move {
-            // bd ypsl：曾用 hickory TokioResolver——实测对部分域名的 A 响应空
-            // 返回（上游 114/223.5.5.5/8.8.8.8 手工 wire 查询均正常，纯 hickory
-            // 层问题），v6-only 结果又让直连撞本机 v6 不可达（os error 10051）
-            // → DoH 必挂。改用系统 getaddrinfo（OS 解析栈，python/curl/nslookup
-            // 同路径三方验证可用），双栈结果 v4 优先。
-            let host2 = host.clone();
-            let resolve_fut = tokio::task::spawn_blocking(move || {
-                use std::net::ToSocketAddrs as _;
-                let mut ips: Vec<IpAddr> = (host2.as_str(), 0)
-                    .to_socket_addrs()
-                    .map_err(|e| io::Error::other(format!("getaddrinfo: {e}")))?
-                    .map(|sa| sa.ip())
-                    .collect::<Vec<IpAddr>>();
-                // v4 优先（稳定排序保持族内相对序）：v6 不可达场景常见，先试 v4。
-                ips.sort_by_key(|ip| !matches!(ip, IpAddr::V4(_)));
-                Ok::<Vec<IpAddr>, io::Error>(ips)
-            });
-            let ips = tokio::time::timeout(Duration::from_secs(4), resolve_fut)
+            // resolveOnOwn（GH #190）：WFP system-DNS 防泄漏 + TUN 接管时，系统
+            // getaddrinfo 会被 WFP/系统解析器送回 TUN；改走 Xray 自己的解析器
+            // （controller 绑物理出口 + TUN-only skip）。
+            if xray_transport::system_dialer::resolve_on_own_active() {
+                return tokio::time::timeout(
+                    SYSTEM_RESOLVE_TIMEOUT,
+                    xray_transport::system_dialer::resolve_system_own(&host),
+                )
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, format!("resolve {host} timeout"))
-                })?
-                .map_err(|e| io::Error::other(format!("getaddrinfo join: {e}")))??;
-            if ips.is_empty() {
-                return Err(io::Error::other(format!(
-                    "resolve {host}: getaddrinfo returned no address"
-                )));
+                })?;
             }
-            Ok(ips)
+            resolve_system(&SYSTEM_RESOLVER, &host, MAX_CONCURRENT_SYSTEM_RESOLVES).await
         })
     }
 }
 
 /// UDP 数据报会话（Go nameserver_udp.go:134 `udpServer.Dispatch` 包粒度语义）。
 pub trait UdpPacketSession: Send {
-    fn send_packet(
-        &mut self,
-        dest: &Destination,
-        payload: &[u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
+    /// dest/payload 借用生命周期与返回 future 统一（`'s`），实现方可零拷贝
+    /// 流转发包——免 async move 所有权要求的 `to_vec`/`clone`（NF-7）。
+    fn send_packet<'s>(
+        &'s mut self,
+        dest: &'s Destination,
+        payload: &'s [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 's>>;
 
     /// `Ok(None)` = 会话已关闭。
     fn recv_packet(&mut self) -> UdpRecvFuture<'_>;
@@ -135,9 +250,56 @@ pub fn set_shared_dialer(dialer: Option<Arc<dyn QueryDialer>>) {
 #[cfg(test)]
 pub(crate) static DIALER_SLOT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// 惰性取用（DNS app 可能先于 dispatcher 构建）。
+tokio::task_local! {
+    /// 拥有本次查询的 DnsService 的 dialer（GH #286/#198）。
+    ///
+    /// 与 `DNS_CLIENT_TAG` 同款任务本地作用域：作用域内
+    /// **Some/None 都是权威**（None = 本实例未注入 → 直连兜底，不得回退进程级
+    /// 槽借到别的实例的 dispatcher）。作用域外才退回 `SHARED_DIALER`。
+    static QUERY_DIALER: Option<Arc<dyn QueryDialer>>;
+}
+
+/// 在绑定实例 dialer 的作用域内执行查询（`None` 同样权威）。
+pub fn scope_query_dialer<F: Future>(
+    dialer: Option<Arc<dyn QueryDialer>>,
+    f: F,
+) -> impl Future<Output = F::Output> {
+    QUERY_DIALER.scope(dialer, f)
+}
+
+/// 取本次查询的 dialer：作用域内以实例绑定值为准（含 `None`），作用域外退回
+/// 进程级兼容槽（直连调用/测试）。
 pub fn shared_dialer() -> Option<Arc<dyn QueryDialer>> {
-    SHARED_DIALER.read().clone()
+    match QUERY_DIALER.try_with(Clone::clone) {
+        Ok(scoped) => scoped,
+        Err(_) => SHARED_DIALER.read().clone(),
+    }
+}
+
+// ========== 查询所属 client tag（Go ctx 的 `session.Inbound`） ==========
+
+tokio::task_local! {
+    /// 当前 DNS 上游查询属于哪个 nameserver client。Go 侧是 ctx 里的
+    /// `session.Inbound`（`app/dns/nameserver.go:184` `session.ContextWithInbound(
+    /// ctx, &session.Inbound{Tag: c.tag})`），消费点 `proxy/dns/dns.go:242` 的
+    /// `isOwnLink(ctx)`——命中即「本服务自己的上游查询」，原样转发防环。
+    ///
+    /// task-local 形态而非参数：`QueryDialer` 是静态共享槽（一个 dialer 服务全部
+    /// client），且 dialer 实现在装配层（xray-core），拿不到 client。
+    /// 生产消费者见 `DispatcherDnsDialer`（把值写进 `AccessContext.inbound_tag`）。
+    static DNS_CLIENT_TAG: String;
+}
+
+/// 在「属于 client `tag`」的标记内执行 `f`。设置点 =
+/// [`crate::nameserver::Client::query_ip`]（Go 同一位置）。
+pub async fn scope_client_tag<F: Future>(tag: String, f: F) -> F::Output {
+    DNS_CLIENT_TAG.scope(tag, f).await
+}
+
+/// 当前查询的 client tag；无标记（直连调用/测试）时 `None`。
+#[must_use]
+pub fn current_client_tag() -> Option<String> {
+    DNS_CLIENT_TAG.try_with(Clone::clone).ok()
 }
 
 // ========== Link 流适配 ==========
@@ -320,7 +482,7 @@ pub(crate) async fn connect_stream(
         }
     }
     let addrs = resolve_dest_addrs(dest, resolver).await.map_err(|e| {
-        tracing::debug!(target: "xray.dns.doh", what = %what, error = %e, "doh: resolve failed");
+        tracing::warn!(target: "xray.dns.doh", what = %what, error = %e, "doh: resolve failed");
         crate::error::DnsError::WireFormat(format!("{what} resolve: {e}"))
     })?;
     // 多地址顺序尝试（bd ypsl：解析 v6 优先而本机 v6 不可达时回退后续地址；
@@ -335,7 +497,13 @@ pub(crate) async fn connect_stream(
             last_err = Some(io::Error::other(format!("skipped DNS server {sock_addr}")));
             continue;
         }
-        match tokio::time::timeout(query_timeout, tokio::net::TcpStream::connect(sock_addr)).await {
+        // 物理出口控制：走 dial_tcp_dns_server（controllers + skip），而非裸
+        // TcpStream::connect——resolveOnOwn / autoOutboundsInterface 下 DNS 上游
+        // 直连同样必须绑物理接口，不能绕回 TUN。
+        let dial = xray_transport::system_dialer::with_resolve_on_own_policy(
+            xray_transport::system_dialer::dial_tcp_controlled(*sock_addr, None, query_timeout),
+        );
+        match tokio::time::timeout(query_timeout, dial).await {
             Ok(Ok(tcp)) => {
                 return Ok(Box::new(xray_transport::connection::TcpConnection::new(tcp)));
             },
@@ -360,6 +528,10 @@ pub(crate) async fn connect_stream(
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "713x6：测试计时不得改语义（契约）——测试取时/等待窗口保持原语义，时钟禁令只约束生产路径"
+    )]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -435,6 +607,33 @@ mod tests {
         set_shared_dialer(None);
     }
 
+    /// GH #286/#198：作用域内 dialer 是权威值，并发两查询各见自己的 dialer；
+    /// `None` 作用域不得回退进程级槽（别的实例的 dispatcher）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 测试全局槽位锁刻意跨 await 串行化（无争用场景）
+    async fn scoped_query_dialer_isolates_concurrent_queries() {
+        let _slot = DIALER_SLOT_LOCK.lock();
+        let a: Arc<dyn QueryDialer> = Arc::new(MarkingDialer { calls: AtomicUsize::new(0) });
+        let b: Arc<dyn QueryDialer> = Arc::new(MarkingDialer { calls: AtomicUsize::new(0) });
+        let global: Arc<dyn QueryDialer> = Arc::new(MarkingDialer { calls: AtomicUsize::new(0) });
+        set_shared_dialer(Some(global));
+
+        let (is_a, is_b, is_none) = tokio::join!(
+            scope_query_dialer(Some(Arc::clone(&a)), async {
+                shared_dialer().is_some_and(|d| Arc::ptr_eq(&d, &a))
+            }),
+            scope_query_dialer(Some(Arc::clone(&b)), async {
+                shared_dialer().is_some_and(|d| Arc::ptr_eq(&d, &b))
+            }),
+            scope_query_dialer(None, async { shared_dialer().is_none() }),
+        );
+        assert!(is_a, "A 查询必须见 A 的 dialer");
+        assert!(is_b, "B 查询必须见 B 的 dialer");
+        assert!(is_none, "作用域内 None 为权威：不得回退进程级兼容槽");
+        assert!(shared_dialer().is_some(), "离开作用域后应恢复作用域外视图（兼容槽）");
+        set_shared_dialer(None);
+    }
+
     /// duplex 管道 → Link → LinkStream 字节 roundtrip。
     #[tokio::test]
     #[allow(clippy::let_unit_value)] // 存量清零批次：let_unit_value
@@ -497,7 +696,7 @@ mod tests {
         let mut stream = LinkStream::new(reader, writer);
 
         let payload = vec![0xA5u8; 100_000];
-        let writer_task = tokio::spawn(async move {
+        let writer_task = xray_common::testing::spawn("link-stream-large-payload", async move {
             dn_w.write_all(&payload).await.unwrap();
             drop(dn_w);
         });
@@ -520,12 +719,15 @@ mod tests {
         let mut stream = LinkStream::new(Box::new(dn_r), Box::new(up_w));
 
         // 下行数据稍后到达（模拟 dispatcher 管线回包）
-        let writer_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut mb = MultiBuffer::new();
-            mb.write_from(b"hello");
-            dn_w.write_multi_buffer(mb).await.unwrap();
-        });
+        let writer_task = xray_common::testing::spawn(
+            "link-stream-pipe-read-woken-by-downlink-data",
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut mb = MultiBuffer::new();
+                mb.write_from(b"hello");
+                dn_w.write_multi_buffer(mb).await.unwrap();
+            },
+        );
 
         let mut buf = [0u8; 5];
         // 超时给足（3s）：tokio `Timeout` 先 poll inner 再查 deadline，丢唤醒时
@@ -564,28 +766,34 @@ mod tests {
         let expected = payload.clone();
 
         let (_rd, mut wr) = tokio::io::split(stream);
-        let w_task = tokio::spawn(async move {
-            // 8KB 分块：第 2 块起管道已满（>4KB limit），必须走 Pending 重试路径。
-            for chunk in payload.chunks(8 * 1024) {
-                wr.write_all(chunk).await.unwrap();
-            }
-            AsyncWriteExt::shutdown(&mut wr).await.unwrap();
-        });
-        let r_task = tokio::spawn(async move {
-            let mut received = Vec::new();
-            loop {
-                match up_r.read_multi_buffer().await {
-                    Ok(mut mb) => {
-                        let mut tmp = vec![0u8; mb.len()];
-                        let n = mb.read_to(&mut tmp);
-                        received.extend_from_slice(&tmp[..n]);
-                    },
-                    Err(xray_buf::io::Error::Eof) => break,
-                    Err(e) => panic!("uplink read error: {e:?}"),
+        let w_task = xray_common::testing::spawn(
+            "link-stream-full-pipe-write-delivers-every-byte",
+            async move {
+                // 8KB 分块：第 2 块起管道已满（>4KB limit），必须走 Pending 重试路径。
+                for chunk in payload.chunks(8 * 1024) {
+                    wr.write_all(chunk).await.unwrap();
                 }
-            }
-            received
-        });
+                AsyncWriteExt::shutdown(&mut wr).await.unwrap();
+            },
+        );
+        let r_task = xray_common::testing::spawn(
+            "link-stream-full-pipe-write-delivers-every-byte",
+            async move {
+                let mut received = Vec::new();
+                loop {
+                    match up_r.read_multi_buffer().await {
+                        Ok(mut mb) => {
+                            let mut tmp = vec![0u8; mb.len()];
+                            let n = mb.read_to(&mut tmp);
+                            received.extend_from_slice(&tmp[..n]);
+                        },
+                        Err(xray_buf::io::Error::Eof) => break,
+                        Err(e) => panic!("uplink read error: {e:?}"),
+                    }
+                }
+                received
+            },
+        );
 
         let (w_res, r_res) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(10), w_task),
@@ -655,18 +863,87 @@ mod tests {
             move || Destination::tcp(Address::from(server.ip()), Port::new(server.port()));
         xray_transport::dns_skip::skip_dns_servers(&[server.ip()]);
 
-        let marked = tokio::spawn(xray_transport::dns_skip::scope_dns_upstream_query(async move {
-            connect_stream(&make_dest(), &SystemHostResolver, Duration::from_secs(2), "tcp", true)
+        let marked = xray_common::testing::spawn(
+            "dns-skip-scope-isolation-across-tasks",
+            xray_transport::dns_skip::scope_dns_upstream_query(async move {
+                connect_stream(
+                    &make_dest(),
+                    &SystemHostResolver,
+                    Duration::from_secs(2),
+                    "tcp",
+                    true,
+                )
                 .await
                 .is_err()
-        }));
-        let plain = tokio::spawn(async move {
-            connect_stream(&make_dest(), &SystemHostResolver, Duration::from_secs(2), "tcp", true)
+            }),
+        );
+        let plain =
+            xray_common::testing::spawn("dns-skip-scope-isolation-across-tasks", async move {
+                connect_stream(
+                    &make_dest(),
+                    &SystemHostResolver,
+                    Duration::from_secs(2),
+                    "tcp",
+                    true,
+                )
                 .await
                 .is_ok()
-        });
+            });
         let (marked, plain) = tokio::join!(marked, plain);
         assert!(marked.unwrap(), "带标记 task 应拒拨被 skip 服务器");
         assert!(plain.unwrap(), "不带标记 task 不受影响，应正常连接");
+    }
+
+    // ===== bd lh4az B2：系统解析并发上限（不可取消线程堆积有界）=====
+
+    /// 到顶即拒（fail-visible）：名额上限 0 ⇒ 立刻 WouldBlock，不 spawn、不留名额。
+    #[tokio::test]
+    async fn system_resolve_refuses_at_concurrency_cap() {
+        static STATE: SystemResolverState = SystemResolverState::new();
+        let err = resolve_system(&STATE, "localhost", 0).await.expect_err("上限 0 必须拒单");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            err.to_string().contains("uncancellable"),
+            "错误文案须点明不可取消（运维据此调参）：{err}"
+        );
+        assert_eq!(STATE.in_flight(), 0, "拒单路径不得留下在途名额");
+    }
+
+    /// 解析成功名额归还（不泄漏池槽）。
+    #[tokio::test]
+    async fn system_resolve_releases_slot_on_success() {
+        static STATE: SystemResolverState = SystemResolverState::new();
+        let ips = resolve_system(&STATE, "localhost", MAX_CONCURRENT_SYSTEM_RESOLVES)
+            .await
+            .expect("localhost 解析应成功");
+        assert!(!ips.is_empty());
+        assert_eq!(STATE.in_flight(), 0, "解析完成后在途名额必须归还");
+    }
+
+    /// 解析失败（RFC 6761 保留 TLD）同样归还名额——释放由线程 Drop 兜底。
+    #[tokio::test]
+    async fn system_resolve_releases_slot_on_failure() {
+        static STATE: SystemResolverState = SystemResolverState::new();
+        let err = resolve_system(&STATE, "nonexistent.invalid", MAX_CONCURRENT_SYSTEM_RESOLVES)
+            .await
+            .expect_err("保留 TLD 必须解析失败");
+        assert!(!matches!(err.kind(), io::ErrorKind::WouldBlock), "不是拒单：{err}");
+        assert_eq!(STATE.in_flight(), 0, "失败路径同样不得漏名额");
+    }
+
+    /// 名额占用期间第二次查询在 cap=1 下被拒——证明上限真的挡住并发堆积。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn system_resolve_second_lookup_refused_while_slot_held() {
+        static STATE: SystemResolverState = SystemResolverState::new();
+        let held = STATE.try_take(1).expect("首名额应拿到");
+        let err = resolve_system(&STATE, "localhost", 1).await.expect_err("名额被占时应拒单");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(STATE.in_flight(), 1);
+        drop(held);
+        assert_eq!(STATE.in_flight(), 0, "名额归还后可再解析");
+        assert!(
+            resolve_system(&STATE, "localhost", 1).await.is_ok(),
+            "名额归还后同一上限应恢复放行"
+        );
     }
 }

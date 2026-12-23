@@ -135,7 +135,7 @@ pub async fn bind_tcp_listener<A: tokio::net::ToSocketAddrs>(
 use crate::filelocker::FileLocker;
 use crate::{
     connection::{Connection, TcpConnection},
-    sockopt::{SocketOptions, apply_inbound_socket_options},
+    sockopt::{SocketOptions, apply_inbound_socket_options, check_explicit_receive_buffer_size},
 };
 
 /// fd 级监听控制器。对应 Go `func(network, address string, c syscall.RawConn) error`。
@@ -156,6 +156,14 @@ pub trait SystemListener: Send + Sync {
     fn local_addr(&self) -> io::Result<SocketAddr>;
 }
 
+/// PROXY 头读取超时累计（tfq5x 节流 warn 分母；进程级，跨连接累计）。
+static PROXY_HEADER_TIMEOUT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// PROXY 头超时 warn 节流间隔（对齐 `handshake_gate` 节流纪律：逐条 debug +
+/// 每 256 条一条 warn 汇总——生产探测流量不能刷屏，但必须有可见失败证据）。
+const PROXY_TIMEOUT_LOG_EVERY: u64 = 256;
+
 /// 默认系统监听器。对应 Go `DefaultListener`。
 ///
 /// 持有 TCP listener + sockopt 配置 + 注册的 fd 控制器列表。
@@ -174,6 +182,11 @@ impl DefaultListener {
     /// 对应 Go `DefaultListener.Listen(ctx, addr, sockopt)` 的 TCP 分支。
     /// sockopt 在 `accept` 时应用到每个入站连接（与 Go 一致）。
     pub async fn bind(addr: SocketAddr, sockopt: SocketOptions) -> io::Result<Self> {
+        // bd gm0n3：入站预算闸 fail-closed——显式 `receiveBufferSize` 超限在 bind 期
+        // 硬拒（监听器起不来 = 配置错误启动即报），不再 DEBUG 放行半配置 socket
+        // 继续服役；与出站 `dial_system` 每连接 Err（bd o91s4）语义对称。accept 期
+        // 其余 setsockopt 失败只 WARN（socket 仍可用，见 [`SystemListener::accept`]）。
+        check_explicit_receive_buffer_size(&sockopt)?;
         let inner = if sockopt.tcp_mptcp {
             Self::bind_mptcp(addr, &sockopt).await?
         } else if Self::needs_prelisten_sockopt(&sockopt) {
@@ -318,7 +331,7 @@ impl DefaultListener {
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         // TCP_MPTCP 必须在 listen 前设置；失败（如内核未编译 MPTCP）静默回退普通 TCP。
         if let Err(e) = crate::sockopt::try_set_mptcp(&socket) {
-            tracing::debug!(error = %e, "MPTCP unavailable, falling back to TCP");
+            crate::LOG.debug(format!("error={e} MPTCP unavailable, falling back to TCP"));
         }
         // 顺路复用 prelisten 路径处理 TFO/REUSEPORT。
         if sockopt.reuse_port {
@@ -380,9 +393,13 @@ impl SystemListener for DefaultListener {
             let std_stream = stream.into_std()?;
             let socket = socket2::Socket::from(std_stream);
 
-            // 应用 inbound sockopt（TCP_NODELAY + keepalive）。
+            // 应用 inbound sockopt（TCP_NODELAY + keepalive）。分级语义（bd gm0n3）：
+            // 预算闸超限已在 bind 期硬拒，这里不可能再见到；能到这里的失败全部是
+            // set-option 类（系统态失败，socket 本身可用，缺的只是优化项）⇒ WARN
+            // 可见后继续服役（Go system_listener 同为 Log 后不拒连；DEBUG 会把
+            // 配置错误埋进默认不可见的级别，故升 WARN）。
             if let Err(e) = apply_inbound_socket_options(&socket, &self.sockopt) {
-                tracing::debug!(error = %e, "failed to apply inbound socket options");
+                crate::LOG.warn(format!("error={e} failed to apply inbound socket options"));
             }
 
             // 应用 fd 控制器。
@@ -394,7 +411,7 @@ impl SystemListener for DefaultListener {
                 .unwrap_or_default();
             for ctl in &self.controllers {
                 if let Err(e) = ctl("tcp", &local_addr, &socket) {
-                    tracing::debug!(error = %e, "listener controller failed");
+                    crate::LOG.debug(format!("error={e} listener controller failed"));
                 }
             }
 
@@ -403,16 +420,48 @@ impl SystemListener for DefaultListener {
             // PROXY protocol：启用时先读取 PROXY header 提取真实源地址。
             let conn: Box<dyn Connection> = if self.accept_proxy_protocol {
                 let mut stream = tcp_stream;
-                match crate::proxy_protocol::read_proxy_protocol(&mut stream).await {
-                    Ok(Some(real_peer)) => {
-                        tracing::debug!(proxy_peer = %real_peer, tcp_peer = %peer, "PROXY protocol resolved");
+                // tfq5x：解析器是裸 read_exact（无自带超时），accept 循环内 await
+                // 时「连了不发头」的连接可无限期堵住 accept（Go proxyproto.Listener
+                // 同款共有 DoS 面，非 Rust↔Go 差异）。套首字节窗同级限时：超时丢弃
+                // 该连接并返回单连接级 TimedOut（hub `classify` = Connection →
+                // debug + 继续监听，accept 循环不退出，对齐 443 铁律）。
+                match tokio::time::timeout(
+                    crate::handshake_gate::FIRST_BYTE_TIMEOUT,
+                    crate::proxy_protocol::read_proxy_protocol(&mut stream),
+                )
+                .await
+                {
+                    Ok(Ok(Some(real_peer))) => {
+                        crate::LOG.debug(format!(
+                            "proxy_peer={real_peer} tcp_peer={peer} PROXY protocol resolved"
+                        ));
                         Box::new(ProxiedConnection::new(TcpConnection::new(stream), real_peer))
                     },
-                    Ok(None) => {
-                        tracing::debug!(tcp_peer = %peer, "PROXY protocol UNKNOWN");
+                    Ok(Ok(None)) => {
+                        crate::LOG.debug(format!("tcp_peer={peer} PROXY protocol UNKNOWN"));
                         Box::new(TcpConnection::new(stream))
                     },
-                    Err(e) => return Err(e),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        let n = PROXY_HEADER_TIMEOUT_COUNT
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        crate::LOG.debug(format!(
+                            "tcp_peer={peer} PROXY protocol header timeout ({}s window), connection dropped",
+                            crate::handshake_gate::FIRST_BYTE_TIMEOUT.as_secs()
+                        ));
+                        if n % PROXY_TIMEOUT_LOG_EVERY == 1 {
+                            crate::LOG.warn(format!(
+                                "tag=tcp PROXY protocol: 累计 {n} 条连接未在 {}s 内发送 PROXY 头，已超时丢弃（单连接级，监听继续）",
+                                crate::handshake_gate::FIRST_BYTE_TIMEOUT.as_secs()
+                            ));
+                        }
+                        // 连接随 stream drop 关闭（对端见 FIN/RST），不再交付。
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "proxy protocol header timeout",
+                        ));
+                    },
                 }
             } else {
                 let _ = peer;
@@ -540,6 +589,9 @@ impl InboundTcpListener {
     /// # Errors
     /// bind 失败时返回 `io::Error`。
     pub async fn bind(addr: &str, sockopt: SocketOptions) -> io::Result<Self> {
+        // bd gm0n3：入站预算闸 fail-closed——同 [`DefaultListener::bind`]，超限配置
+        // 在 bind 期硬拒（裸 TCP 路径 serve 层同样「配置错启动即报」）。
+        check_explicit_receive_buffer_size(&sockopt)?;
         // bd hjtt：统一走 backlog=1024 helper（tokio 缺省 128 生产 listen overflow）。
         Ok(Self {
             inner: bind_tcp_listener(addr, effective_listen_backlog()).await?,
@@ -601,18 +653,21 @@ impl InboundTcpListener {
 
     /// accept 一个连接并应用 inbound sockopt（TCP_NODELAY / keepalive 等）。
     ///
-    /// sockopt 应用失败仅 debug log 不拒绝连接（与 [`DefaultListener::accept`]
-    /// 及 Go Log 级处理一致）。
+    /// 分级语义（bd gm0n3）：预算闸超限在 [`Self::bind`] 期硬拒（启动即报）；
+    /// accept 期 sockopt 应用失败只 WARN 不拒绝连接（set-option 类，socket 仍
+    /// 可用；与 [`DefaultListener`] 的 accept 及 Go Log 级处理一致）。
     ///
     /// # Errors
     /// accept 或 fd 往返转换失败时返回 `io::Error`。
     pub async fn accept(&self) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
         let (stream, peer) = self.inner.accept().await?;
         // tokio TcpStream → std → socket2 应用 sockopt（DefaultListener 同款转换）。
+        // 分级语义（bd gm0n3）：预算闸超限已在 bind 期硬拒；accept 期失败 = set-option
+        // 类（socket 仍可用）⇒ WARN 后继续服役，不再 DEBUG 埋没。
         let std_stream = stream.into_std()?;
         let socket = Socket::from(std_stream);
         if let Err(e) = apply_inbound_socket_options(&socket, &self.sockopt) {
-            tracing::debug!(error = %e, "failed to apply inbound socket options");
+            crate::LOG.warn(format!("error={e} failed to apply inbound socket options"));
         }
         Ok((tokio::net::TcpStream::from_std(socket.into())?, peer))
     }
@@ -631,7 +686,13 @@ impl InboundTcpListener {
     ) -> io::Result<(crate::finalmask::MaybeTcpMaskConn<tokio::net::TcpStream>, SocketAddr)> {
         let (stream, peer) = self.accept().await?;
         match self.tcpmask.as_deref() {
-            Some(mgr) => Ok((crate::finalmask::maybe_mask_server(mgr, stream)?, peer)),
+            Some(mgr) => {
+                let addrs = crate::finalmask::ConnAddrs {
+                    local: stream.local_addr().ok(),
+                    remote: Some(peer),
+                };
+                Ok((crate::finalmask::maybe_mask_server(mgr, stream, addrs)?, peer))
+            },
             None => Ok((crate::finalmask::MaybeTcpMaskConn::Plain(stream), peer)),
         }
     }
@@ -717,19 +778,117 @@ pub struct UnixListener {
     _locker: Option<FileLocker>,
 }
 
+/// UDS socket 文件缺省权限（bd c4qff 安全收口）：0700 owner-only，与 umask 无关。
+/// libc 缺省 = `0777 & ~umask`（umask 0 时裸 0777，本地任意用户可连）；需要跨
+/// 用户共享时显式 `/path,0755` 覆盖。
+#[cfg(unix)]
+const DEFAULT_UNIX_SOCKET_MODE: u32 = 0o700;
+
+/// bind 前的陈旧 socket 判定（bd 45t3k）。
+///
+/// Go 语义 = bind 撞现存文件报错、仅 Close 时 unlink、从不预删；本仓保留预删是
+/// 崩溃残留的运维补偿，但只在「确认无人监听的 socket 文件」时删：
+/// - 可连接 → 有活监听（无论谁起的）→ 禁删，报 `AddrInUse`；
+/// - `ConnectionRefused` → 监听已死；**但 Linux 对「路径存在而非 socket」同样回
+///   ECONNREFUSED**（af_unix unix_find_other），删除前必须 `S_ISSOCK` 复核， 普通文件/symlink
+///   一律拒绝；
+/// - `NotFound` → 本就无文件；
+/// - 其余（EACCES=他人 0700 socket、backlog 满=WoulBlock 等）→ 状态未知不删、 原样上抛。
+///
+/// 残余窗口：探测→删除→bind 之间有 TOCTOU，本仓多实例由 `.lock` flock 串行化，
+/// 非本仓进程的竞态不在本收口范围。
+#[cfg(unix)]
+fn ensure_stale_or_absent(socket_path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::os::unix::net::UnixStream::connect(socket_path) {
+        Ok(_probe) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "unix socket {} is live (connectable); refusing to replace a listening socket",
+                socket_path.display()
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            // symlink_metadata 不跟随 symlink：symlink 占位 ≠ 我们的 socket 文件。
+            match std::fs::symlink_metadata(socket_path) {
+                Ok(md) if md.file_type().is_socket() => {
+                    std::fs::remove_file(socket_path)?;
+                    Ok(())
+                },
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} exists and is not a socket file; refusing to remove it",
+                        socket_path.display()
+                    ),
+                )),
+                // 探测期间文件自行消失（无害竞态）→ 直接走后续 bind
+                Err(e2) if e2.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e2) => Err(e2),
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 记录 UDS 对端凭据（bd c4qff）。Linux/Android 经 SO_PEERCRED 拿 peer
+/// uid/pid/gid 记 debug 日志；其余平台无对应接口，显式日志说明不可用。
+#[cfg(unix)]
+fn log_peer_credentials(stream: &UnixStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: cred/len 是有效可写缓冲，getsockopt 以 len 为上界写入。
+        let ret = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if ret == 0 {
+            crate::LOG.debug(format!(
+                "pid={} uid={} gid={} uds peer credentials (SO_PEERCRED)",
+                cred.pid, cred.uid, cred.gid
+            ));
+        } else {
+            crate::LOG.debug(format!(
+                "error={} uds peer credentials unavailable: SO_PEERCRED getsockopt failed",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = stream;
+        crate::LOG
+            .debug("uds peer credentials unavailable: SO_PEERCRED not supported on this platform");
+    }
+}
+
 #[cfg(unix)]
 impl UnixListener {
     /// 绑定 Unix domain socket。对应 Go `DefaultListener.Listen` 的 Unix 分支。
     ///
     /// 地址格式：
-    /// - `/path/to/socket` — 普通路径（FileLocker + 残留文件清理）
-    /// - `/path/to/socket,0755` — 路径 + 八进制权限（bind 后 chmod）
-    /// - `@name` — Linux abstract socket（无 FileLocker，Go system_listener.go:119）
+    /// - `/path/to/socket` — 普通路径（FileLocker + 陈旧 socket 清理 + 权限）
+    /// - `/path/to/socket,0755` — 路径 + 八进制权限（bind 后 chmod）。**缺省 0700 owner-only**（bd
+    ///   c4qff，与 umask 无关；Go 缺省 `0777 & ~umask` 在 umask 0 时裸
+    ///   0777）。**本地多用户风险**：显式放宽（如 `,0755`）即允许其他本地 用户连接此
+    ///   socket，需自行评估
+    /// - `@name` — Linux abstract socket（无 FileLocker、**无文件权限位**，任何
+    ///   本地进程知道名字即可连接，Go system_listener.go:119）
     /// - `@@name` — abstract socket + haproxy padding（名字零填充到 108 字节， Go
     ///   system_listener.go:121-126）
     ///
     /// # Errors
-    /// FileLocker 获取失败 / bind 失败 / 权限设置失败 / abstract 名超长时返回 `io::Error`。
+    /// FileLocker 获取失败 / bind 失败 / 权限设置失败 / abstract 名超长 / 路径被
+    /// 活动监听或非 socket 文件占用（bd 45t3k，不偷换）时返回 `io::Error`。
     pub async fn bind(addr: &str, sockopt: SocketOptions) -> io::Result<Self> {
         match parse_unix_addr(addr)? {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -752,15 +911,31 @@ impl UnixListener {
                 let mut lk = FileLocker::new(format!("{}.lock", socket_path.display()));
                 lk.acquire()?;
 
-                // 删除可能残留的旧 socket 文件（Go 标准库 net.ListenUnix 也这样做）
-                let _ = std::fs::remove_file(&socket_path);
+                // bd 45t3k：不再无条件预删（旧注释「Go net.ListenUnix 也这样做」
+                // 不实——Go 是 bind 撞活文件报 EADDRINUSE、仅在 Close 时 unlink）。
+                // 预删作为崩溃残留的运维补偿保留，但收紧为只清「确认无人监听的
+                // 陈旧 socket」；活动监听报 AddrInUse，普通文件绝不删。
+                ensure_stale_or_absent(&socket_path)?;
                 let inner = TokioUnixListener::bind(&socket_path)?;
 
-                // bind 后设置权限
-                if let Some(mode) = perm {
+                // bd c4qff：bind 后固定权限（与 umask 无关）。缺省 0700
+                // owner-only；显式 `,mode` 覆盖。abstract socket 无文件权限位，
+                // 该面风险已在 bind 文档声明。
+                let mode = perm.unwrap_or(DEFAULT_UNIX_SOCKET_MODE);
+                {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(mode))
                         .map_err(|e| io::Error::other(format!("failed to set permission: {e}")))?;
+                }
+                if perm.is_none() {
+                    let mode_str = format!("{mode:o}");
+                    crate::LOG.info(format!(
+                        "path={} mode={} uds socket permission defaulted to owner-only (Go default \
+                         0777&~umask is too permissive); append ',mode' (e.g. \
+                         /path,0755) to allow other local users, at your own risk",
+                        socket_path.display(),
+                        mode_str
+                    ));
                 }
 
                 Ok(Self { inner, sockopt, controllers: Vec::new(), _locker: Some(lk) })
@@ -781,6 +956,7 @@ impl SystemListener for UnixListener {
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Connection>>> + Send + 'a>> {
         Box::pin(async move {
             let (stream, _) = self.inner.accept().await?;
+            log_peer_credentials(&stream);
             Ok(Box::new(UnixConnection::new(stream)) as Box<dyn Connection>)
         })
     }
@@ -992,6 +1168,7 @@ mod tests {
                 .expect("bind 失败");
         let addr = listener.local_addr().expect("local_addr 失败");
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.expect("accept 失败");
             conn.write_all(b"hello").await.expect("write 失败");
@@ -1003,6 +1180,33 @@ mod tests {
         assert_eq!(&buf, b"hello");
 
         server.await.unwrap();
+    }
+
+    /// bd gm0n3：入站预算闸 fail-closed——显式 `receiveBufferSize` 超限 ⇒ bind 期
+    /// 硬拒（Err，监听器起不来 = 配置错误启动即报），不再 DEBUG 放行半配置
+    /// socket 继续服役；与出站 `dial_system` 每连接 Err（bd o91s4 fail-closed）
+    /// 语义对称。两个生产构造入口（[`DefaultListener`] / [`InboundTcpListener`]）
+    /// 都要拒。
+    /// **反向自检锚点**：撤掉两处 bind 的 `check_explicit_receive_buffer_size`，
+    /// 本测试必红（bind 会成功返回 listener）。
+    #[tokio::test]
+    async fn bind_rejects_over_budget_receive_buffer() {
+        let over = SocketOptions { receive_buffer_size: 16 * 1024 * 1024, ..Default::default() };
+        // 手动 match 取 Err（listener 类型未实现 Debug，unwrap_err 用不了）。
+        let err = match DefaultListener::bind("127.0.0.1:0".parse().unwrap(), over.clone()).await {
+            Ok(_) => panic!("DefaultListener 对超限 receiveBufferSize 必须拒 bind（gm0n3）"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("XRAY_ALLOW_LARGE_RCVBUF"),
+            "bind 失败须点名确认开关（fail-visible）：{err}"
+        );
+        let err = match InboundTcpListener::bind("127.0.0.1:0", over).await {
+            Ok(_) => panic!("InboundTcpListener 对超限 receiveBufferSize 必须拒 bind（gm0n3）"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
@@ -1024,6 +1228,7 @@ mod tests {
             InboundTcpListener::bind("127.0.0.1:0", SocketOptions::default()).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let (stream, _peer) = listener.accept().await.expect("accept 失败");
             stream
@@ -1042,6 +1247,7 @@ mod tests {
             .expect("listen_system 失败");
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.unwrap();
             conn.write_all(b"ok").await.unwrap();
@@ -1055,9 +1261,62 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// tfq5x：开 acceptProxyProtocol 后「连了不发头」不堵 accept——静默连接以
+    /// 单连接级 TimedOut 被丢弃（hub `classify`=Connection → 监听继续），后续
+    /// 连接立即被 accept 且 PROXY 源正常解析。无修复形态 = 第一次 accept 无界
+    /// 挂起（10s 保险伞把「修复失效」转成红而非挂死）。
+    #[tokio::test]
+    async fn accept_proxy_silent_conn_does_not_block_accept_loop() {
+        use std::time::{Duration, Instant};
+
+        use crate::proxy_protocol::build_proxy_header;
+
+        let fake_src: SocketAddr = "198.51.100.17:47213".parse().unwrap();
+        let sockopt = SocketOptions { accept_proxy_protocol: true, ..SocketOptions::default() };
+        let listener =
+            DefaultListener::bind("127.0.0.1:0".parse().unwrap(), sockopt).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 坏连接 A：连上不发任何字节，且保持打开（forget = 不发 FIN——EOF 会立即
+        // 解除读阻塞，测不出「无界等头」）。
+        let silent = TcpStream::connect(addr).await.unwrap();
+        std::mem::forget(silent);
+
+        // 好连接 B：完整 PROXY v2 头（A 之后排队）。
+        let mut good = TcpStream::connect(addr).await.unwrap();
+        good.write_all(&build_proxy_header(2, fake_src, addr)).await.unwrap();
+
+        // 第一次 accept = A：必须在首字节窗内以 TimedOut 被丢弃。
+        let started = Instant::now();
+        let first = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+        let elapsed = started.elapsed();
+        assert!(first.is_ok(), "accept 被静默连接无限期堵住（PROXY 头读无超时，10s 保险伞触发）");
+        let err = match first.unwrap() {
+            Err(e) => e,
+            Ok(_) => panic!("静默连接必须以错误被丢弃"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= crate::handshake_gate::FIRST_BYTE_TIMEOUT,
+            "超时窗未生效即返回: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "超时窗过长: {elapsed:?}");
+
+        // 第二次 accept = B：循环未被堵，立即返回且 PROXY 源生效。
+        let started2 = Instant::now();
+        let conn = listener.accept().await.expect("后续连接必须被正常 accept");
+        assert!(
+            started2.elapsed() < Duration::from_secs(1),
+            "accept 循环被堵: {:?}",
+            started2.elapsed()
+        );
+        assert_eq!(conn.remote_addr().unwrap().unwrap(), fake_src);
+    }
+
     /// sockopt.acceptProxyProtocol → DefaultListener 开关端到端（Go
     /// system_listener.go:169-172）：开启时 accept 读掉 PROXY v1 header，
     /// remote_addr 覆盖为声明源地址，应用流从 header 之后开始。
+    /// tfq5x 验收对照：正常 PROXY 头仍被正确解析（保持绿）。
     #[tokio::test]
     async fn sockopt_accept_proxy_protocol_switch_on() {
         use crate::proxy_protocol::build_proxy_header;
@@ -1067,6 +1326,7 @@ mod tests {
             DefaultListener::bind("127.0.0.1:0".parse().unwrap(), sockopt).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.expect("accept 失败");
             // remote_addr 被 PROXY header 声明源覆盖。
@@ -1096,6 +1356,7 @@ mod tests {
                 .unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.expect("accept 失败");
             // remote_addr 是真实 TCP peer（loopback），不是 PROXY 声明源。
@@ -1127,6 +1388,7 @@ mod tests {
             listen_system("127.0.0.1:0".parse().unwrap(), SocketOptions::default()).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1146,6 +1408,7 @@ mod tests {
         );
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.unwrap();
             conn.write_all(b"trait").await.unwrap();
@@ -1168,6 +1431,7 @@ mod tests {
         );
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.unwrap();
             conn.write_all(b"sys").await.unwrap();
@@ -1189,6 +1453,7 @@ mod tests {
                 .unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             for i in 0u8..3 {
                 let mut conn = listener.accept().await.unwrap();
@@ -1218,6 +1483,7 @@ mod tests {
             .await
             .expect("bind 失败");
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.expect("accept 失败");
             conn.write_all(b"hello").await.expect("write 失败");
@@ -1334,6 +1600,7 @@ mod tests {
             .expect("tcp_mptcp=true 时 bind 失败（应回退普通 TCP）");
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.expect("accept 失败");
             conn.write_all(b"mptcp").await.expect("write 失败");
@@ -1369,6 +1636,7 @@ mod tests {
         }));
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1398,6 +1666,7 @@ mod tests {
         }));
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1405,6 +1674,123 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(*ka_state.lock(), Some(false), "未配置时不应启用 keepalive");
+    }
+
+    // ===== bd c4qff / bd 45t3k：UDS 缺省权限 + 预删策略（unix 真跑，WSL 验收）=====
+
+    /// 缺省（无 `,perm`）→ socket 文件 0700 owner-only，与 umask 无关。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_default_mode_is_owner_only() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("xray_test_uds_mode_{}.sock", std::process::id()));
+        let lock = format!("{}.lock", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock);
+
+        let listener = UnixListener::bind(path.to_str().unwrap(), SocketOptions::default())
+            .await
+            .expect("bind 失败");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).expect("stat socket").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "缺省必须 0700 owner-only（bd c4qff）");
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 显式 `,perm` 覆盖仍生效（放宽路径是文档化逃生门，兼容不破坏）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_explicit_perm_still_applies() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("xray_test_uds_perm_{}.sock", std::process::id()));
+        let lock = format!("{}.lock", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock);
+
+        let listener =
+            UnixListener::bind(&format!("{},0755", path.display()), SocketOptions::default())
+                .await
+                .expect("bind 失败");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).expect("stat socket").permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "显式 ,0755 必须生效");
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 活动监听占位 → 拒绝（AddrInUse），socket 文件原样保留、原监听不被偷换。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_bind_refuses_live_listener() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("xray_test_uds_live_{}.sock", std::process::id()));
+        let lock = format!("{}.lock", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock);
+
+        // 真实存活的第三方监听（std，不持我们的 .lock）。
+        let live = std::os::unix::net::UnixListener::bind(&path).expect("std bind");
+
+        // UnixListener 未实现 Debug，不能用 expect_err。
+        let err = match UnixListener::bind(path.to_str().unwrap(), SocketOptions::default()).await {
+            Ok(_) => panic!("活监听必须拒绝（bd 45t3k）"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(path.exists(), "活动 socket 文件不得被删除");
+        assert!(
+            std::os::unix::net::UnixStream::connect(&path).is_ok(),
+            "原监听必须仍可连接（未被偷换）"
+        );
+
+        drop(live);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 崩溃残留（文件在、监听已死）→ 自动清走并成功绑定（运维补偿保留）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_bind_removes_stale_socket() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("xray_test_uds_stale_{}.sock", std::process::id()));
+        let lock = format!("{}.lock", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock);
+
+        // 制造残留：std bind 后直接 drop（std 不 unlink，文件留下、监听已死）。
+        {
+            let _dead = std::os::unix::net::UnixListener::bind(&path).expect("std bind");
+        }
+        assert!(path.exists(), "前置：残留文件应存在");
+
+        let listener = UnixListener::bind(path.to_str().unwrap(), SocketOptions::default())
+            .await
+            .expect("陈旧残留应被清理并成功绑定");
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 普通文件占位（非 socket）→ 拒绝且内容原样保留（绝不删非 socket 文件；
+    /// Linux 对非 socket 文件 connect 也回 ECONNREFUSED，必须 S_ISSOCK 复核）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_bind_refuses_regular_file_placeholder() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("xray_test_uds_reg_{}.sock", std::process::id()));
+        let lock = format!("{}.lock", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock);
+        std::fs::write(&path, b"user-data").expect("写占位文件");
+
+        let result = UnixListener::bind(path.to_str().unwrap(), SocketOptions::default()).await;
+        assert!(result.is_err(), "普通文件占位必须拒绝");
+        assert_eq!(
+            std::fs::read(&path).expect("读回").as_slice(),
+            b"user-data",
+            "占位文件不得被删/截断（bd 45t3k 安全收口）"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -1460,6 +1846,7 @@ mod tcpmask_tests {
 
         let data = payload(131_072);
         let expect = data.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let (mut conn, _peer) = listener.accept_masked().await.expect("accept_masked");
             assert!(conn.plain().is_none(), "配了 finalmask 必须走 Masked");
@@ -1472,8 +1859,12 @@ mod tcpmask_tests {
 
         // 客户端侧同一 mask 链（xray-transport-tcp dialer 同款 client 包装）。
         let raw = TcpStream::connect(addr).await.expect("connect");
+        let addrs = crate::finalmask::ConnAddrs {
+            local: raw.local_addr().ok(),
+            remote: raw.peer_addr().ok(),
+        };
         let raw: Box<dyn AsyncIo> = Box::new(raw);
-        let mut client = mask.wrap_conn_client(raw).expect("client mask");
+        let mut client = mask.wrap_conn_client(raw, addrs).expect("client mask");
         client.write_all(&data).await.expect("client write");
         let mut got = vec![0u8; data.len()];
         client.read_exact(&mut got).await.expect("client read");
@@ -1502,6 +1893,7 @@ mod tcpmask_tests {
         assert!(listener.tcpmask_manager().is_none());
         let addr = listener.local_addr().expect("local_addr");
 
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let (mut conn, _peer) = listener.accept_masked().await.expect("accept_masked");
             assert!(conn.plain().is_some(), "未配 finalmask 必须走 Plain");
@@ -1528,6 +1920,7 @@ mod tcpmask_tests {
         let plaintext = b"vless-header!!".to_vec();
         let expect_len = plaintext.len();
         let expect = plaintext.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
         let server = tokio::spawn(async move {
             let (mut conn, _peer) = listener.accept_masked().await.expect("accept_masked");
             assert!(conn.plain().is_none());
@@ -1544,5 +1937,45 @@ mod tcpmask_tests {
         client.write_all(&plaintext).await.expect("client write");
         let _ = client.shutdown().await;
         server.await.expect("server task");
+    }
+
+    /// `filter` 掩码走真实监听路径（`accept_masked` → `apply_tcpmasks`，`addrs.remote`
+    /// 必须是真实 peer）：白名单命中放行、未命中拒（服务端读到 EOF）。来源恒为本机
+    /// 127.0.0.1（客户端不绑地址）。
+    #[tokio::test]
+    async fn filter_source_policy_applied_on_accept_path() {
+        async fn accepted_reads(settings: serde_json::Value) -> std::io::Result<Vec<u8>> {
+            let mask =
+                manager(serde_json::json!({"tcp": [{"type": "filter", "settings": settings}]}));
+            let listener = InboundTcpListener::bind("127.0.0.1:0", SocketOptions::default())
+                .await
+                .expect("bind")
+                .with_tcpmask_manager(Some(mask));
+            let addr = listener.local_addr().expect("local_addr");
+            #[allow(clippy::disallowed_methods, reason = "测试：listener server 任务")]
+            let server = tokio::spawn(async move {
+                let (mut conn, _peer) = listener.accept_masked().await.expect("accept_masked");
+                let mut buf = [0u8; 2];
+                conn.read_exact(&mut buf).await.map(|_| buf.to_vec())
+            });
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            // 被拒时服务端包装期已 close 底层连接：对端写可能 EPIPE，判定只看服务端读到什么。
+            let _ = client.write_all(b"hi").await;
+            server.await.expect("server task")
+        }
+
+        // ① 白名单含本机来源（裸 IP 形态）⇒ 放行且数据送达。
+        let settings = serde_json::json!({"allowedSourceIPs": ["127.0.0.1"]});
+        assert_eq!(accepted_reads(settings).await.expect("allowlisted"), b"hi");
+        // ② 白名单不含本机来源 ⇒ 拒。
+        let settings = serde_json::json!({"allowedSourceIPs": ["192.0.2.0/24"]});
+        let err = accepted_reads(settings).await.expect_err("not allowlisted");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        // ③ 黑名单命中本机来源 ⇒ 拒。
+        let settings = serde_json::json!({"blockedSourceIPs": ["127.0.0.0/8"]});
+        let err = accepted_reads(settings).await.expect_err("blocked");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        // ④ 两表皆空 ⇒ 恒放行（不包装）。
+        assert_eq!(accepted_reads(serde_json::json!({})).await.expect("empty policy"), b"hi");
     }
 }

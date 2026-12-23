@@ -20,16 +20,21 @@
 //! - Rvs：`inbound.go:625-630` → `Reverse.NewMux`（本批次仅注册表查找 + 转发，完整 worker 在其他
 //!   issue）
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpStream,
 };
 use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
-use xray_buf::io::{new_coalescing_writer, new_reader, new_writer};
+use xray_buf::io::{new_coalescing_writer, new_reader, new_reader_with_capacity, new_writer};
 use xray_common::net::{destination::Destination, network::Network, port::Port};
-use xray_transport::{link::Link, system_listener::InboundTcpListener};
+use xray_frame::{LogFacade, deadline::Budget};
+use xray_transport::{
+    link::Link,
+    system_listener::InboundTcpListener,
+    tls_handshake_gate::{TLS_HANDSHAKE_TIMEOUT, accept_stream_with_timeout},
+};
 
 use crate::{
     encoding::{
@@ -39,6 +44,21 @@ use crate::{
     encryption::vision_conn::VisionConn,
     validator::Validator,
 };
+
+/// 入站诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "vless"，target `xray_frame::vless` +
+/// mask_secrets。只在 accept/握手/fallback/Reverse 控制面事件发射（连接级，
+/// 非逐包热路径；vision splice 数据面 raw tracing 另行红线登记于
+/// encryption/vision_conn.rs）。
+static INBOUND_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("vless", vec![]));
+
+// （bd 9tots 的「arm scope 闸关拒发观测」文件级 meter 已删，R3：拒发分流
+// （预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数统一收口在
+// xray-frame `ArmScope::spawn` 的共享分流件——accept 环 / udp uplink 不再各自
+// 记账，容量拒绝不再被折成「scope closed / lifecycle anomaly」的错误诊断；
+// 计数读口 = `ArmScope::rejected_spawns()` / `rejected_capacity()`。）
+
 /// VLESS inbound 协议族接入选项（feature flags）。
 /// 对应 Go `proxy/vless/inbound/inbound.go::Handler` 的可选特性：
 /// - `enable_reverse`：是否由本 inbound 接管 `command=Rvs`（Portal 反向代理）。 `false` 时维持
@@ -63,8 +83,8 @@ pub struct VlessInboundOptions {
     /// Sessions/replay 防护状态。
     pub decryption: Option<Arc<crate::encryption::ServerInstance>>,
     /// 握手限时（sm80④：装配层传 `policy_for_level(level).timeout.handshake`，
-    /// 对齐 Go inbound.go:281-284 SetReadDeadline(policy)）。None = 既有兜底
-    /// （产品 SessionDefault 60s；cfg(test) 100ms）。
+    /// 对齐 Go v26.11.9 `inbound.go:280` SetReadDeadline(policy)）。None = 兜底
+    /// `DEFAULT_HANDSHAKE_TIMEOUT`（SessionDefault 60s，测试构建同值）。
     pub handshake_timeout: Option<std::time::Duration>,
     /// 入站会话允许的网络（Go proxyman inbound.go:177-179：splithttp 传输
     /// 入站注入 `AllowedNetwork=UDP`）。None = 不限制。
@@ -73,6 +93,10 @@ pub struct VlessInboundOptions {
     /// 跑在直连 TLS1.3/REALITY 上，transport 解包流或 TLS1.2 拒绝）。装配层注入：
     /// serve_vless TLS 分支查 rustls 协商版本，REALITY Verified 恒 true，其余 false。
     pub outer_tls13: bool,
+    /// 入站 TLS 读批窗口（bd 2bw8f）：serve_vless 的 TLS 分支按
+    /// `InboundTlsStream::readbuf_size` 逐连接覆写（rustls 64KiB / btls 16KiB）。
+    /// 缺省 0 = 保持池化 8KiB（裸 TCP / transport 已终结 TLS 的路径）。
+    pub tls_readbuf_size: usize,
 }
 /// VLESS inbound 服务入口。
 ///
@@ -97,19 +121,21 @@ pub async fn serve_vless(
     listener: InboundTcpListener,
     ohm: Arc<SimpleOhm>,
     validator: Arc<dyn Validator>,
-    tls: Option<Arc<xray_transport::TlsAcceptor>>,
+    tls: Option<Arc<xray_tls::inbound_acceptor::InboundTlsAcceptor>>,
     fallbacks: Option<Arc<crate::inbound::handler::FallbackPolicy>>,
     options: Option<VlessInboundOptions>,
+    // §3.5.6 ①类托管：连接任务 spawn 归本 inbound 的 arm ctx（停机随 scope 取消）。
+    plugin_ctx: Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<()> {
     let handler = ohm
         .get_default_handler()
         .ok_or_else(|| std::io::Error::other("no default outbound handler registered"))?;
 
-    tracing::info!(
-        addr = %listener.local_addr()?,
-        reverse = options.as_ref().map(|o| o.enable_reverse).unwrap_or(false),
-        "vless inbound listening"
-    );
+    INBOUND_LOG.info(format!(
+        "vless inbound listening addr={} reverse={}",
+        listener.local_addr()?,
+        options.as_ref().map(|o| o.enable_reverse).unwrap_or(false),
+    ));
 
     // tcpSettings.header 伪装头（Go hub.go:85-95 authConfig；TLS 解包后应用）。
     let header = listener.header_auth().cloned();
@@ -119,10 +145,14 @@ pub async fn serve_vless(
         let (stream, peer) = match listener.accept_masked().await {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(error = %e, "vless accept failed");
+                INBOUND_LOG.warn(format!("vless accept failed error={e}"));
                 continue;
             },
         };
+
+        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
+        // 归 ArmScope::spawn（xray-frame R3 共享件）；闸关/容量拒发即丢本连接
+        // （连接随迭代收尾 drop 关闭）。
 
         let handler = Arc::clone(&handler);
         let validator = Arc::clone(&validator);
@@ -131,34 +161,43 @@ pub async fn serve_vless(
         let options = options.clone();
         let header = header.clone();
         let local = listener.local_addr()?;
-        tokio::spawn(async move {
+        let plugin_ctx = Arc::clone(&plugin_ctx);
+        // spawn 面与任务体各持一份，避免 borrow-then-move 冲突。
+        let task_ctx = Arc::clone(&plugin_ctx);
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可；拒发 typed 由 ConnScope 分流件留痕，连接随闭包 drop。
+        let _ = plugin_ctx.spawn_conn(async move {
             let result = if let Some(acc) = tls {
                 // vision splice：TLS accept 消费 socket 前 dup 裸 TCP 克隆，
                 // END/DIRECT 帧后读写直通（Go UnwrapRawConn 等价路径）。
                 // mask 生效时 wire 字节非明文，裸 socket 克隆不可直接 splice → None
                 // （splice 关闭，走常规 TLS 读；未配 finalmask 时与原路径逐字节一致）。
                 let raw_tcp = stream.plain().and_then(xray_transport::connection::dup_tcp_stream);
-                // 记录对齐读（bd jeu9/e0ni）：rustls deframer 贪婪 recv 会把
+                // 记录对齐读（bd jeu9/e0ni）：TLS 库的 deframer 贪婪 recv 会把
                 // 「DIRECT 帧 + 其后端到端裸流」一并拉进 TLS 层（DecryptError
                 // 或半记录滞留，字节不可恢复 → Linux CI 确定性挂）。framer 按
                 // 记录边界限长读，裸尾留在内核缓冲，raw_tcp 克隆（dup 共享
                 // 内核缓冲游标）切 DIRECT 后天然读到完整裸流。
-                match acc
-                    .accept_with(xray_transport::record_framer::RecordFramer::new(stream), |_| ())
-                    .await
+                // 两个后端都要过 framer（btls/BoringSSL 的 BIO 同样会预读）。
+                match accept_stream_with_timeout(
+                    acc.accept(xray_transport::record_framer::RecordFramer::new(stream)),
+                    TLS_HANDSHAKE_TIMEOUT,
+                )
+                .await
                 {
                     Ok(tls_stream) => {
-                        let conn = tls_stream.get_ref().1;
-                        let name = conn.server_name().unwrap_or("").to_string();
-                        let alpn = conn
+                        let name = tls_stream.server_name().unwrap_or("").to_string();
+                        let alpn = tls_stream
                             .alpn_protocol()
                             .map(|p| String::from_utf8_lossy(p).into_owned())
                             .unwrap_or_default();
                         // lwep（Go inbound.go:571-574）：XRV 校验需要外层 TLS 版本。
+                        // bd 2bw8f：入站读批窗口随 TLS 后端（rustls 64K / btls 16K），
+                        // 缺省 8K 会把每个 16K record 劈两次读。
                         let mut options = options;
                         if let Some(o) = options.as_mut() {
-                            o.outer_tls13 = conn.protocol_version()
-                                == Some(xray_transport::rustls::ProtocolVersion::TLSv1_3);
+                            o.outer_tls13 = tls_stream.is_tls13();
+                            o.tls_readbuf_size = tls_stream.readbuf_size();
                         }
                         // Go hub.go:106-113：TLS 解包后 authConfig.Server（伪装在 TLS 隧道内）。
                         let io = xray_transport::headers::conn::maybe_wrap_server(
@@ -167,12 +206,21 @@ pub async fn serve_vless(
                         );
                         handle_connection_with_fallback(
                             io, &handler, &validator, fallbacks, peer, local, name, alpn, options,
-                            raw_tcp,
+                            raw_tcp, &task_ctx,
                         )
                         .await
                     },
+                    // 半开连接（连了不发 ClientHello）在窗尾被清：预期丢弃走 debug，
+                    // 不刷 warn 洪水（R-1，audit 2026-11-15）。
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        INBOUND_LOG.debug(format!(
+                            "vless TLS handshake timeout after {TLS_HANDSHAKE_TIMEOUT:?}, \
+                             closing silent connection peer={peer}"
+                        ));
+                        return;
+                    },
                     Err(e) => {
-                        tracing::warn!(error = %e, "vless TLS accept failed");
+                        INBOUND_LOG.warn(format!("vless TLS accept failed error={e}"));
                         return;
                     },
                 }
@@ -191,12 +239,14 @@ pub async fn serve_vless(
                     String::new(),
                     options,
                     None,
+                    &task_ctx,
                 )
                 .await
             };
             if let Err(e) = result {
                 // Go vless inbound.go:522：拒绝 AtInfo + RemoteAddr。
-                tracing::info!(peer = %peer, error = %e, "vless connection ended with error");
+                INBOUND_LOG
+                    .info(format!("vless connection ended with error peer={peer} error={e}"));
             }
         });
     }
@@ -237,32 +287,24 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InitialedReader<R
     }
 }
 
-/// 握手限时来源（Go SessionDefault 60s）。独立成函数仅为可测性：cfg(test)
-/// 下收短到 100ms，让"静默客户端 → 超时断开"行为测试无需真实等待 60s；
-/// 产品路径（非 test）恒为 SessionDefault 真值。
-#[cfg(not(test))]
+/// 握手限时兜底值（Go SessionDefault 60s）。测试构建不缩水：本预算从 ENC 握手
+/// 完成后起计，上限必须盖过 clientHello 分片间的随机 gap（默认 padding 配置下
+/// 单侧 ≤110ms；自定义 padding 与服务端自身 serverHello 的段间 gap 另计）加客户端
+/// 收尾；`cfg(test)` 缩到 100ms 曾致 vision+ENC e2e 偶发被握手超时拆除
+/// （bd 29wt2）。需要短限时的用例经
+/// `VlessInboundOptions.handshake_timeout` 显式注入。
 fn handshake_timeout() -> std::time::Duration {
     xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT
 }
 
-#[cfg(test)]
-fn handshake_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(100)
-}
-
-/// UDP relay 滑动空闲限时（Go `inbound.go:416` ActivityTimer，policy
-/// `Timeouts.ConnectionIdle`）。独立成函数仅为可测性：cfg(test) 收短到
-/// 500ms，让「静默会话 → idle 拆除」行为测试无需真实等待 300s；产品路径
-/// 恒为 SessionDefault 真值。
-#[cfg(not(test))]
+/// UDP relay 滑动空闲限时（Go v26.11.9 `inbound.go:414`
+/// `signal.CancelAfterInactivity`，policy
+/// `Timeouts.ConnectionIdle`）。测试构建同值不缩水（同 handshake_timeout）；
+/// 需要短窗口的用例经 `handle_udp_relay` 的 `idle_timeout` 参数显式传入。
 fn udp_idle_timeout() -> std::time::Duration {
     xray_features::policy::DEFAULT_CONN_IDLE_TIMEOUT
 }
 
-#[cfg(test)]
-fn udp_idle_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(500)
-}
 /// 带 fallback 的连接处理（Go `vless/inbound/inbound.go::Process` 语义）：
 ///
 /// 1. 预读 first buffer（最多 1024 字节）
@@ -281,6 +323,8 @@ pub async fn handle_connection_with_fallback<S>(
     tls_alpn: String,
     options: Option<VlessInboundOptions>,
     raw_tcp: Option<TcpStream>,
+    // §3.5.6 ①类托管：UDP uplink 拆分任务的 spawn 归 arm ctx。
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -296,12 +340,24 @@ where
     // 连接先跑 ML-KEM-768/X25519 握手（1-RTT 或 0-RTT ticket）再进 VLESS 编码层。
     // decryption 与 fallbacks 在 Go conf 层互斥（vless.go:157-159），故握手置于
     // fallback 预读之前。
+    // DIRECT 之后的明文透传指令（bd tgf3v）：ENC 组合才建。装到 ENC 层（停止帧化）+
+    // vision 层（既有 DIRECT 点翻转）。对称于客户端 dispatcher 的同款接线。
+    let splice_directives = options
+        .as_ref()
+        .is_some_and(|o| o.decryption.is_some())
+        .then(|| std::sync::Arc::new(crate::encryption::SpliceDirectives::default()));
     let stream: std::pin::Pin<Box<dyn ErasedConn>> =
         match options.as_ref().and_then(|o| o.decryption.clone()) {
-            Some(dec) => Box::pin(dec.handshake(stream).await.map_err(|e| {
-                tracing::info!(error = %e, "vless enc handshake failed");
-                std::io::Error::other(format!("vless enc handshake: {e}"))
-            })?),
+            Some(dec) => {
+                let mut enc = dec.handshake(stream).await.map_err(|e| {
+                    INBOUND_LOG.info(format!("vless enc handshake failed error={e}"));
+                    std::io::Error::other(format!("vless enc handshake: {e}"))
+                })?;
+                if let Some(directives) = splice_directives.as_ref() {
+                    enc.set_splice_directives(std::sync::Arc::clone(directives));
+                }
+                Box::pin(enc)
+            },
             None => Box::pin(stream),
         };
 
@@ -309,13 +365,30 @@ where
     // 60s) 在 ENC 握手之后、首包读之前设置；deadline 覆盖首包预读 + decode 总
     // 时长，decode 成功或 fallback 时解除）。sm80④：优先用装配层注入的 policy
     // 握手超时；未注入时维持 crate 兜底（同 handshake_timeout_for 无 policy 分支）。
-    let handshake_deadline = tokio::time::Instant::now()
-        + options.as_ref().and_then(|o| o.handshake_timeout).unwrap_or_else(handshake_timeout);
-
+    // 面 3 步 3：预算入口统一走 xray-frame deadline（Tokio 源，虚拟钟语义不变；
+    // 713x6「禁换 std/Clock」仍成立——未换时钟实现，只换入口）。
+    //
+    // 形态取构造式 `deadline::timeout(fut, remaining())` 而非
+    // `BudgetDeadline::timeout` 的 async-fn 形态：本 fn 是巨型 future，async-fn
+    // 包装逐站点撑大栈足迹（同款形态在 vmess `handle_connection` 上实测把单测
+    // 线程 2MiB 栈打爆）；构造式返回具名 `Timeout<F>`，与裸
+    // `tokio::time::timeout` 同体积，绝对截止点由 `remaining()` 每次现算承接。
+    let handshake_deadline = Budget::tokio().deadline(
+        options.as_ref().and_then(|o| o.handshake_timeout).unwrap_or_else(handshake_timeout),
+    );
     // 无 fallback 策略：维持原直连路径（不做 first 预读；deadline 由
     // handle_connection 内部建立，语义同上）
     let Some(policy) = fallbacks else {
-        return handle_connection(stream, handler, validator, options, raw_tcp).await;
+        return handle_connection_inner(
+            stream,
+            handler,
+            validator,
+            options,
+            raw_tcp,
+            splice_directives,
+            plugin_ctx,
+        )
+        .await;
     };
 
     let (mut read_half, write_half) = tokio::io::split(stream);
@@ -324,9 +397,9 @@ where
     let mut first = vec![0u8; 1024];
     let mut n = 0;
     while n == 0 {
-        let read = match tokio::time::timeout_at(
-            handshake_deadline,
+        let read = match xray_frame::deadline::timeout(
             read_half.read(&mut first[n..]),
+            handshake_deadline.remaining(),
         )
         .await
         {
@@ -351,26 +424,27 @@ where
         let mut fb_first: Option<Vec<u8>> = None;
         let decode_fut =
             decode_request_header(false, &mut fb_first, &mut reader, validator.as_ref());
-        let decoded = match tokio::time::timeout_at(handshake_deadline, decode_fut).await {
-            Ok(Ok(decoded)) => decoded,
-            // decode 失败/超时（含握手限时到期）→ fallback（Go inbound.go:314-318
-            // isfb 时清 read deadline 走 fallback；timeout_at 中断未破坏底层流，
-            // 已读字节经 into_parts 不重放，语义同下）
-            _ => {
-                let (_, read_half_back) = reader.into_parts();
-                return do_fallback(
-                    read_half_back,
-                    write_half,
-                    &first,
-                    &policy,
-                    peer,
-                    local,
-                    &tls_name,
-                    &tls_alpn,
-                )
-                .await;
-            },
-        };
+        let decoded =
+            match xray_frame::deadline::timeout(decode_fut, handshake_deadline.remaining()).await {
+                Ok(Ok(decoded)) => decoded,
+                // decode 失败/超时（含握手限时到期）→ fallback（Go inbound.go:314-318
+                // isfb 时清 read deadline 走 fallback；timeout_at 中断未破坏底层流，
+                // 已读字节经 into_parts 不重放，语义同下）
+                _ => {
+                    let (_, read_half_back) = reader.into_parts();
+                    return do_fallback(
+                        read_half_back,
+                        write_half,
+                        &first,
+                        &policy,
+                        peer,
+                        local,
+                        &tls_name,
+                        &tls_alpn,
+                    )
+                    .await;
+                },
+            };
         // per-user stats 上下文（Go inbound.go Process 认证后 ctx 带 user）：
         // from=客户端源地址，email/level=认证用户。local=入站本地地址
         // （Go session.Inbound.Local；txno④ reverse mux portal 写侧随 New
@@ -383,7 +457,15 @@ where
             ..Default::default()
         };
         return finish_vless_dispatch(
-            reader, write_half, decoded, handler, options, raw_tcp, access,
+            reader,
+            write_half,
+            decoded,
+            handler,
+            options,
+            raw_tcp,
+            access,
+            splice_directives,
+            plugin_ctx,
         )
         .await;
     }
@@ -412,13 +494,21 @@ where
     let Some(fb) = policy.find_with_fallback(tls_name, tls_alpn, path) else {
         return Err(std::io::Error::other("vless decode failed and no fallback matched"));
     };
-    tracing::debug!(dest = %fb.dest, xver = fb.xver, name = tls_name, alpn = tls_alpn, path, "vless fallback");
+    INBOUND_LOG.debug(format!(
+        "vless fallback dest={} xver={} name={tls_name} alpn={tls_alpn} path={path}",
+        fb.dest, fb.xver
+    ));
     let mut conn = tokio::io::join(read_half, write_half);
-    let _ = xray_transport::fallback::fallback_to_dest(
-        &mut conn, first, &fb.dest, peer, local, fb.xver,
-    )
-    .await;
-    Ok(())
+    // Go inbound.go:447-521：fallback 的拨号 / PROXY header / 双向拷贝失败全部上抛
+    // （`errors.New("fallback ends").Base(err)`），由连接处理者记录——吞错会让失败
+    // fallback 与正常完成在日志/指标上不可区分（GH #32）。错误种类原样保留；
+    // dest 只进 debug 留痕（拨号失败已由 fallback_to_dest 按窗 warn 记录）。
+    xray_transport::fallback::fallback_to_dest(&mut conn, first, &fb.dest, peer, local, fb.xver)
+        .await
+        .map_err(|e| {
+            INBOUND_LOG.debug(format!("vless fallback dest={} failed error={e}", fb.dest));
+            e
+        })
 }
 
 /// 组合流 marker trait：`dyn AsyncRead + AsyncWrite` 不能有两个主 trait，
@@ -460,8 +550,8 @@ fn validate_flow(
         }
     } else if flow.is_empty() {
         // Go inbound.go:591-595：空 flow + XRV 账号 + TCP 拒（TLS-in-TLS 特征暴露）。
-        // ponytail: Go 的 isMuxAndNotXUDP mux 分支未实现——仅覆盖 command==TCP，
-        // mux 维持放行防误伤 XUDP-mux 合法流；mux 首帧解析落地时补齐。
+        // mux 臂（`isMuxAndNotXUDP`）需要连接首字节，落在
+        // [`finish_vless_dispatch`] 的 0b 探测闸（Go inbound.go:178-190）。
         if account_flow == crate::FLOW_XRV && command == crate::encoding::VlessCommand::Tcp {
             return Err(std::io::Error::other(
                 "account is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.",
@@ -496,7 +586,100 @@ fn vision_uuid_bytes(
 /// - Mux：响应头 → [`handle_mux_relay`] 按请求目的地 dispatch（mux carrier 拦截在 dispatcher
 ///   装饰器）
 /// - Rvs：响应头 → [`handle_reverse_relay`] 反向代理派发
+#[allow(clippy::too_many_arguments)] // 装配层单入口直译（同 handle_connection_with_fallback）；plugin_ctx 为 §3.5.6 托管面
 async fn finish_vless_dispatch<R, W>(
+    mut reader: R,
+    write_half: W,
+    decoded: crate::encoding::server::DecodedRequest,
+    handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
+    options: Option<VlessInboundOptions>,
+    raw_tcp: Option<TcpStream>,
+    access: xray_app_dispatcher::AccessContext,
+    splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    use crate::encoding::VlessCommand;
+
+    // 0a. Go inbound.go:540-542：reverse（portal）账号只许发 Rvs 命令。否则持
+    // portal UUID 者可直接把它当任意出网的正向代理（Go 原文 "for safety reasons"）。
+    if let Some(user) = decoded.user.as_ref() {
+        if user.account.reverse.is_some() && decoded.command != VlessCommand::Rvs {
+            return Err(std::io::Error::other(format!(
+                "for safety reasons, user {} is not allowed to use forward proxy",
+                user.account.id.uuid(),
+            )));
+        }
+    }
+
+    // 0b. Go inbound.go:178-190 `isMuxAndNotXUDP`：XRV 账号 + 空 flow 的 Mux
+    // 命令只放过 XUDP 形态（首帧 sessionID 高/低字节 = 0、network = UDP），其余
+    // 与 TCP 同为 TLS-in-TLS 特征 → 拒（Go inbound.go:584）。判据要连接首字节，
+    // 故此处探测后**原样放回**再交分派（拒绝仍发生在响应头之前）。
+    let probe_mux = decoded.command == VlessCommand::Mux
+        && decoded.addons.flow.is_empty()
+        && decoded.user.as_ref().is_some_and(|u| u.account.flow == crate::FLOW_XRV);
+    if probe_mux {
+        let mut first = [0u8; 7];
+        // Go 的判据来自「与请求头同批到达的首块」（`first.ReadFrom` 单次读，解码
+        // 消耗掉头后剩下的才是 mux 帧）。Rust 在解码后读，客户端若只发头再等
+        // 响应头就会互等 ⇒ 加 1s 探测窗：超时按「首块不足 7B」处理，与 Go 对
+        // 「头后无帧」一律拒的结论一致（`read` 是 cancel-safe，超时不吞字节）。
+        let n =
+            match tokio::time::timeout(std::time::Duration::from_secs(1), reader.read(&mut first))
+                .await
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => 0, // 探测窗内无后续字节 ⇒ 非 XUDP
+            };
+        // mux 帧布局：len(2) session(2) status(1) opt(1) network(1) —— 与 Go 的
+        // `firstBytes[2]/[3]/[6]` 同偏移。
+        let is_xudp = n >= 7 && first[2] == 0 && first[3] == 0 && first[6] == 2;
+        if !is_xudp {
+            return Err(std::io::Error::other(
+                "account is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.",
+            ));
+        }
+        let restored = AsyncReadExt::chain(std::io::Cursor::new(first[..n].to_vec()), reader);
+        return finish_vless_command(
+            restored,
+            write_half,
+            decoded,
+            handler,
+            options,
+            raw_tcp,
+            access,
+            splice_directives,
+            plugin_ctx,
+        )
+        .await;
+    }
+
+    finish_vless_command(
+        reader,
+        write_half,
+        decoded,
+        handler,
+        options,
+        raw_tcp,
+        access,
+        splice_directives,
+        plugin_ctx,
+    )
+    .await
+}
+
+/// [`finish_vless_dispatch`] 的后半段：flow 五臂校验 → 响应头 → 按 command 分派。
+///
+/// 单独成函数只因 mux 探测路径要先读连接首字节再放回，reader 变成
+/// `Chain<Cursor<..>, R>`，与常规路径不是同一类型实例。
+#[allow(clippy::too_many_arguments)] // 命令分派入口直译；plugin_ctx 为 §3.5.6 托管面
+async fn finish_vless_command<R, W>(
     reader: R,
     mut write_half: W,
     decoded: crate::encoding::server::DecodedRequest,
@@ -504,6 +687,8 @@ async fn finish_vless_dispatch<R, W>(
     options: Option<VlessInboundOptions>,
     raw_tcp: Option<TcpStream>,
     access: xray_app_dispatcher::AccessContext,
+    splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -536,13 +721,25 @@ where
         access.allowed_network = Some(Network::UDP);
     }
 
-    // 3. 按 command 分派
+    // 3. 按 command 分派（ENC 在场 ⇔ 透传指令已建，见 handle_connection_with_fallback）
     match decoded.command {
         VlessCommand::Tcp => {
-            finish_tcp_dispatch(reader, write_half, &decoded, handler, raw_tcp, &access).await
+            finish_tcp_dispatch(
+                reader,
+                write_half,
+                &decoded,
+                handler,
+                raw_tcp,
+                &access,
+                splice_directives,
+                // bd 2bw8f：入站 TLS 读批窗口（TLS 分支逐连接填，缺省 0 = 8KiB）。
+                options.as_ref().map_or(0, |o| o.tls_readbuf_size),
+            )
+            .await
         },
         VlessCommand::Udp => {
-            handle_udp_relay(reader, write_half, &decoded, handler, udp_idle_timeout()).await
+            handle_udp_relay(reader, write_half, &decoded, handler, udp_idle_timeout(), plugin_ctx)
+                .await
         },
         VlessCommand::Mux => handle_mux_relay(reader, write_half, &decoded, handler, &access).await,
         VlessCommand::Rvs => {
@@ -552,6 +749,7 @@ where
 }
 
 /// TCP 命令分派：vision 包装（可选） → split → dispatch。
+#[allow(clippy::too_many_arguments)] // 分派入口直译；readbuf 为 bd 2bw8f 读批窗口
 async fn finish_tcp_dispatch<R, W>(
     reader: R,
     write_half: W,
@@ -559,6 +757,9 @@ async fn finish_tcp_dispatch<R, W>(
     handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
     raw_tcp: Option<TcpStream>,
     access: &xray_app_dispatcher::AccessContext,
+    splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
+    // 入站 TLS 读批窗口（bd 2bw8f）：16KiB record 一批交付；0 = 池化 8KiB。
+    readbuf: usize,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -578,26 +779,58 @@ where
     // → 重新 split；非 vision 同样 join+split（零开销适配器，统一类型）。
     // testseed：服务端用**本端账号**的 padding 参数（对应 Go EncodeBodyAddons →
     // NewVisionWriter(account.Testseed)——下行 seed 取服务端账户配置，不上 wire）。
+    //
+    // bd 32u7q：**非 vision 路径去掉 join + 二次 split**。
+    // 上游 `tokio::io::split` 已是 `Arc<std::sync::Mutex<S>>`（tokio 1.54 split.rs:38-40）
+    // ⇒ 再 join 再 split 会叠**第二把锁**（`Arc<Mutex<Join<R,W>>>`）：每次 poll_read/
+    // poll_write 先锁外层再锁内层（两层 OS 互斥），且内外层**读写共用同一把**（上行读与
+    // 下行写互相串行）。非 vision 无 VisionConn 状态机 ⇒ 不需要把两半合成单对象：
+    // 直接把上游两半交给 Link 即可（字节序/背压语义不变——仍是同一把 `Mutex<S>`，
+    // 上行读与下行写的互斥关系与 Go `net.Conn` 的读写并发不同但**与改前完全一致**：
+    // 改前也是 `Mutex<S>` 串行读写，改后仍是 `Mutex<S>` 串行读写，只是少一次加锁）。
+    // vision 路径保留 join+split：VisionConn 是带内部状态（padding / splice / 上下行
+    // pending）的单对象，读写两半必须共享它 ⇒ 需要 VisionConn 自身的一层互斥。
     let seed: &[u32] = decoded.user.as_ref().map_or(&[][..], |u| u.account.testseed.as_slice());
-    let is_vision = vision_uuid.is_some();
-    let stream: Box<dyn VlessStream> = match (vision_uuid, raw_tcp) {
-        (Some(uuid), Some(raw)) => Box::new(
-            VisionConn::new_server(tokio::io::join(reader, write_half), uuid, raw)
-                .with_padding_seed(seed),
+    // ENC 在场时不给 vision splice 裸通道（bd ci3uy）：本仓 splice 只有「裸 TCP」形态，
+    // 而 Go `UnwrapRawConn` 在 ENC 下返回的是**ENC 之上**的 TLS 连接——拿裸 TCP 切直通
+    // 会把 payload 写到外层 TLS 之下，对端外层 TLS 直接 BAD_DECRYPT（HTTPS 载荷实测）。
+    // 无 raw 通道时 DIRECT 退化为「只关 padding」，payload 继续走 CommonConn 帧化。
+    let enc = splice_directives.is_some();
+    let link = match (vision_uuid, raw_tcp, enc) {
+        (Some(uuid), Some(raw), false) => {
+            let stream: Box<dyn VlessStream> = Box::new(
+                VisionConn::new_server(tokio::io::join(reader, write_half), uuid, raw)
+                    .with_padding_seed(seed),
+            );
+            let (rh, wh) = tokio::io::split(stream);
+            Link::new(new_reader(rh), new_writer(wh))
+        },
+        (Some(uuid), Some(_), true) => {
+            let stream: Box<dyn VlessStream> = Box::new(
+                VisionConn::new_server_no_splice(tokio::io::join(reader, write_half), uuid)
+                    .with_padding_seed(seed)
+                    .with_splice_directives(
+                        splice_directives.expect("enc arm implies directives present"),
+                    ),
+            );
+            let (rh, wh) = tokio::io::split(stream);
+            Link::new(new_reader(rh), new_writer(wh))
+        },
+        (Some(uuid), None, _) => {
+            let stream: Box<dyn VlessStream> = Box::new(
+                VisionConn::new(tokio::io::join(reader, write_half), uuid).with_padding_seed(seed),
+            );
+            let (rh, wh) = tokio::io::split(stream);
+            Link::new(new_reader(rh), new_writer(wh))
+        },
+        // F2 服务端写聚合：仅 flow=""（非 vision）TCP 分派启用——vision 帧写批
+        // 边界（IsCompleteRecord 语义）逐批原样；UDP/Mux/Rvs 分派不经此处。
+        // 聚合边界 = 单次 write_multi_buffer 调用（wire 写缓冲拼接，非应用帧）。
+        (None, _, _) => Link::new(
+            // bd 2bw8f：按入站 TLS 报告容量建读器（0 = 池化 8KiB 不变）。
+            new_reader_with_capacity(reader, readbuf),
+            new_coalescing_writer(write_half),
         ),
-        (Some(uuid), None) => Box::new(
-            VisionConn::new(tokio::io::join(reader, write_half), uuid).with_padding_seed(seed),
-        ),
-        (None, _) => Box::new(tokio::io::join(reader, write_half)),
-    };
-    let (rh, wh) = tokio::io::split(stream);
-    // F2 服务端写聚合：仅 flow=""（非 vision）TCP 分派启用——vision 帧写批
-    // 边界（IsCompleteRecord 语义）逐批原样；UDP/Mux/Rvs 分派不经此处。
-    // 聚合边界 = 单次 write_multi_buffer 调用（wire 写缓冲拼接，非应用帧）。
-    let link = if is_vision {
-        Link::new(new_reader(rh), new_writer(wh))
-    } else {
-        Link::new(new_reader(rh), new_coalescing_writer(wh))
     };
     let _ = handler.dispatch_with_access(&dest, link, access.clone()).await;
     Ok(())
@@ -621,6 +854,7 @@ async fn handle_udp_relay<R, W>(
     decoded: &crate::encoding::server::DecodedRequest,
     handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
     idle_timeout: std::time::Duration,
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -641,20 +875,33 @@ where
     // cancel-safe，不能直接进 select!（对齐 vmess pump 的 up/relay 拆分）。
     // 读到包交 channel；EOF/Err 即退出（客户端方向结束，tx drop 唤醒 relay）。
     let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-    let uplink = tokio::spawn(async move {
-        // while let：Ok 继续、Err（EOF/IO）即退出（clippy while_let_loop 同构改写）
-        while let Ok(pkt) = read_length_packet(&mut reader).await {
-            if up_tx.send(pkt).await.is_err() {
-                break; // relay 已退出
+    // §3.5.6 ①类：uplink 拆分任务归本 inbound 的 arm scope，停机随 scope 取消；
+    // 闸关即不拆。拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
+    // 与计数归 ArmScope::spawn（xray-frame R3 共享件）；Err 即 future 连同
+    // up_tx 一起析构 ⇒ up_rx EOF，会话收尾与 spawn 拒发路径一致。
+    let uplink = plugin_ctx
+        .spawn_conn(async move {
+            // while let：Ok 继续、Err（EOF/IO）即退出（clippy while_let_loop 同构改写）
+            while let Ok(pkt) = read_length_packet(&mut reader).await {
+                if up_tx.send(pkt).await.is_err() {
+                    break; // relay 已退出
+                }
             }
-        }
-    });
+        })
+        .ok();
 
     // 双方向并发泵 + 滑动 idle deadline：每轮循环重建 sleep_until，任一方向
     // 来包即重置；到期拆除会话（Go ActivityTimer 同源）。`send_packet` 在
     // select 分支体内 await（select 已定，不会被取消）；`recv_packet` 可取消
     // （半帧累积在 session 内部，见 udp_session.rs）。
     let result = loop {
+        // 面 3 步 3 例外：`sleep_until` 只收 `tokio::time::Instant`，而
+        // `xray_frame::deadline::Budget` 刻意不外露绝对时刻 → 本站留原形态，
+        // 待 Budget 补 timer-arm 面再收。
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "面 3 步 3 例外：Budget 无绝对时刻面，sleep_until 只能收 tokio Instant（待 Budget 补 timer-arm 面）"
+        )]
         let deadline = tokio::time::Instant::now() + idle_timeout;
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break Ok(()), // 空闲到期拆除
@@ -680,7 +927,9 @@ where
     };
     // 会话已结束：abort uplink 释放客户端读半（否则其阻塞的 read 永久持有
     // socket，idle 拆除场景下反向泄漏）。
-    uplink.abort();
+    if let Some(uplink) = uplink {
+        uplink.abort();
+    }
     result
 }
 
@@ -709,8 +958,26 @@ where
         .ok_or_else(|| std::io::Error::other("vless decode: missing address for Mux command"))?;
     let dest = Destination::new(address, Port::new(decoded.port.unwrap_or(0)), Network::TCP);
     let stream = tokio::io::join(reader, writer);
-    let (rh, wh) = tokio::io::split(stream);
-    let link = Link::new(new_reader(rh), new_writer(wh));
+    // flow=xtls-rprx-vision 的 Mux 命令同样要过 Vision 层：Go `inbound.go:552-598`
+    // 对 XRV **无条件**套 `NewVisionReader/Writer`（Mux 只是 CanSpliceCopy=3 的臂，
+    // 关的是 splice 而不是 padding）。本仓此前只在 TCP 臂包装 → 客户端按 Go 语义
+    // 发的 vision 块会被 mux 帧解析器当垃圾（`meta_len too large`，bd tkhd6 实测）。
+    // Mux 臂恒不可 splice（Go :565）⇒ 用 no_splice 构造，且**不**接 splice 透传
+    // 指令（保持 bd tgf3v 定稿面不动）。
+    let link = match vision_uuid_bytes(decoded)? {
+        Some(uuid) => {
+            let seed: &[u32] =
+                decoded.user.as_ref().map_or(&[][..], |u| u.account.testseed.as_slice());
+            let stream: Box<dyn VlessStream> =
+                Box::new(VisionConn::new_server_no_splice(stream, uuid).with_padding_seed(seed));
+            let (rh, wh) = tokio::io::split(stream);
+            Link::new(new_reader(rh), new_writer(wh))
+        },
+        None => {
+            let (rh, wh) = tokio::io::split(stream);
+            Link::new(new_reader(rh), new_writer(wh))
+        },
+    };
     let _ = handler.dispatch_with_access(&dest, link, access.clone()).await;
     Ok(())
 }
@@ -736,10 +1003,10 @@ where
     let opts = options;
     let enabled = opts.map(|o| o.enable_reverse).unwrap_or(false);
     if !enabled {
-        tracing::warn!(
-            command = ?decoded.command,
-            "vless Reverse command received but enable_reverse=false, closing"
-        );
+        INBOUND_LOG.warn(format!(
+            "vless Reverse command received but enable_reverse=false, closing command={:?}",
+            decoded.command
+        ));
         return Ok(());
     }
 
@@ -784,11 +1051,11 @@ where
         Network::TCP,
     );
     let link = Link::new(new_reader(reader), new_writer(writer));
-    tracing::debug!(
-        user = decoded.user.as_ref().map(|u| u.email.as_str()).unwrap_or("?"),
-        portal_tag = %portal_cfg.tag,
-        "vless Reverse: dispatch to PortalOutbound via ohm"
-    );
+    INBOUND_LOG.debug(format!(
+        "vless Reverse: dispatch to PortalOutbound via ohm user={} portal_tag={}",
+        decoded.user.as_ref().map(|u| u.email.as_str()).unwrap_or("?"),
+        portal_cfg.tag
+    ));
     let _ = portal_handler.dispatch(&dest, link).await;
     Ok(())
 }
@@ -799,19 +1066,41 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     validator: &Arc<dyn Validator>,
     options: Option<VlessInboundOptions>,
     raw_tcp: Option<TcpStream>,
+    // §3.5.6 ①类托管：UDP uplink 拆分任务的 spawn 归 arm ctx。
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
+) -> std::io::Result<()> {
+    // 公开入口（xray-core REALITY 路直调）：ENC 握手不在此处发生，故不建 DIRECT
+    // 透传指令（该路 ENC 握手缺口见 bd tgf3v 报告残留）。生产 tcp/tls 路经
+    // `handle_connection_with_fallback` → `handle_connection_inner` 注入。
+    handle_connection_inner(stream, handler, validator, options, raw_tcp, None, plugin_ctx).await
+}
+
+#[allow(clippy::too_many_arguments)] // 内层在公开入口基础上多一个 ENC 透传指令
+async fn handle_connection_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
+    validator: &Arc<dyn Validator>,
+    options: Option<VlessInboundOptions>,
+    raw_tcp: Option<TcpStream>,
+    splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
+    // §3.5.6 ①类托管：UDP uplink 拆分任务的 spawn 归 arm ctx。
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<()> {
     let mut stream = stream;
 
     // 握手限时（Go inbound.go:281-284：decode 前 SetReadDeadline(policy 或
     // SessionDefault 60s)，覆盖整个 decode 阶段；sm80④ 起装配层可注入）。
-    let handshake_deadline = tokio::time::Instant::now()
-        + options.as_ref().and_then(|o| o.handshake_timeout).unwrap_or_else(handshake_timeout);
+    // 面 3 步 3：预算入口统一走 xray-frame deadline（形态与上游 fallback 探测处
+    // 一致：构造式，避免 async-fn 包装撑大本巨型 future 的栈足迹）。
+    let handshake_deadline = Budget::tokio().deadline(
+        options.as_ref().and_then(|o| o.handshake_timeout).unwrap_or_else(handshake_timeout),
+    );
 
     // 1. decode VLESS request header（isfb=false，全部从 stream 读）
     let mut first: Option<Vec<u8>> = None;
-    let decoded = tokio::time::timeout_at(
-        handshake_deadline,
+    let decoded = xray_frame::deadline::timeout(
         decode_request_header(false, &mut first, &mut stream, validator.as_ref()),
+        handshake_deadline.remaining(),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "vless handshake read timeout"))?
@@ -827,7 +1116,18 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         ..Default::default()
     };
     let (read_half, write_half) = tokio::io::split(stream);
-    finish_vless_dispatch(read_half, write_half, decoded, handler, options, raw_tcp, access).await
+    finish_vless_dispatch(
+        read_half,
+        write_half,
+        decoded,
+        handler,
+        options,
+        raw_tcp,
+        access,
+        splice_directives,
+        plugin_ctx,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -856,6 +1156,12 @@ mod tests {
         make_validator_with_user_flow("", &[])
     }
 
+    /// §3.5.6 ①类接线：serve_vless/handle_udp_relay 的托管 spawn 口测试 ctx
+    /// （自持 scope，Drop 兜底 abort —— 测试体结束即回收）。
+    fn test_plugin_ctx() -> Arc<xray_frame::PluginContext> {
+        Arc::new(xray_frame::PluginContext::for_plugin("vless"))
+    }
+
     /// 同上，但账号 `flow` 可指定（lwep 五臂校验测试需要 XRV 账号）。
     fn make_validator_with_user_flow(flow: &str, testseed: &[u32]) -> (UUID, Arc<dyn Validator>) {
         let uuid = UUID::new();
@@ -875,13 +1181,35 @@ mod tests {
         (uuid, Arc::new(v))
     }
 
+    /// 带 reverse（portal）配置的用户 validator：`account.reverse` 非空 ⇒
+    /// Go inbound.go:540-542 只许 Rvs 命令（9mpov 反例测试用）。
+    fn make_validator_with_reverse_user() -> (UUID, Arc<dyn Validator>) {
+        let uuid = UUID::new();
+        let user = MemoryUser {
+            level: 0,
+            email: "portal@example.com".to_string(),
+            account: MemoryAccount::from_proto_account(&xray_proto::xray::proxy::vless::Account {
+                id: uuid.to_string(),
+                reverse: Some(xray_proto::xray::proxy::vless::Reverse {
+                    tag: "portal-tag".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        };
+        let v = MemoryValidator::new();
+        v.add(user).unwrap();
+        (uuid, Arc::new(v))
+    }
+
     /// 端到端：VLESS client → VLESS inbound → freedom outbound → echo server。
     #[tokio::test]
     async fn vless_inbound_to_freedom_outbound_e2e() {
         // 1. echo server
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("vless-inbound-to-freedom-outbound-e2e-accept", async move {
             let (mut sock, _) = echo_listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             loop {
@@ -914,8 +1242,17 @@ mod tests {
         let vless_addr = vless_listener.local_addr().unwrap();
         let ohm_clone = Arc::clone(&ohm);
         let validator_clone = Arc::clone(&validator);
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm_clone, validator_clone, None, None, None).await;
+        xray_common::testing::spawn("vless-inbound-to-freedom-outbound-e2e-echo", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
         });
 
         // 4. VLESS client：connect → encode request → decode response → echo round-trip
@@ -945,6 +1282,95 @@ mod tests {
         assert_eq!(&got, payload, "should receive echo through vless proxy");
     }
 
+    /// bd 32u7q：非 vision 路径去 join+二次 split 后，**流语义与背压行为不变**。
+    ///
+    /// 本用例钉两件事：
+    /// 1. **字节序/完整性**：大载荷（> 单次读窗，强制多次 poll）逐字节回显一致 ⇒ 去掉外层 split
+    ///    后上行读/下行写没有错序或截断。
+    /// 2. **背压**：载荷大于 socket 发送缓冲（默认 ~2MB Windows / 数 MB Linux）⇒ `write_all`
+    ///    必须**阻塞**而非丢弃；写完仍能完整读回 ⇒ 无丢字节。
+    #[tokio::test]
+    async fn vless_inbound_nonvision_large_transfer_preserves_bytes_and_backpressure() {
+        // echo server：读到多少回多少（不做分片假设，验证字节流完整）。
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("vless-large-transfer-echo", async move {
+            let (mut sock, _) = echo_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let dial_fn = make_freedom_dial_fn();
+        ohm.set_default(Arc::new(DialBridge::new("freedom", dial_fn))
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+
+        let (uuid, validator) = make_validator_with_user();
+        let vless_listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        let ohm_clone = Arc::clone(&ohm);
+        let validator_clone = Arc::clone(&validator);
+        xray_common::testing::spawn("vless-large-transfer-serve", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+        let addons = empty_addons();
+        let dest_addr = Address::from_ipv4_bytes([127, 0, 0, 1]);
+        encode_request_header(
+            &mut client,
+            VERSION,
+            &uuid,
+            VlessCommand::Tcp,
+            Some(&dest_addr),
+            Some(echo_port),
+            &addons,
+        )
+        .await
+        .unwrap();
+        let _resp_addons = decode_response_header(&mut client, VERSION).await.unwrap();
+
+        // 载荷 > socket 发送缓冲 ⇒ 写侧必然经历背压（write_all 挂起等待对端读）。
+        const LEN: usize = 6 * 1024 * 1024;
+        let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+
+        // 收发并行：单线程顺序写 6MB 会自锁（写缓冲满 → 等对端读；对端回声又等我们读）。
+        let payload_for_read = payload.clone();
+        let (mut cr, mut cw) = client.into_split();
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; payload_for_read.len()];
+            cr.read_exact(&mut got).await.unwrap();
+            got
+        });
+        cw.write_all(&payload).await.unwrap();
+        let got = reader.await.unwrap();
+        assert_eq!(got.len(), LEN, "回显长度必须一致（无截断）");
+        assert!(got == payload, "回显字节必须逐字节一致（无错序/损坏）");
+    }
+
     /// 无效用户（validator 中不存在）→ 连接被关闭，client 收到 EOF 或 decode 错误。
     #[tokio::test]
     async fn vless_inbound_rejects_unknown_user() {
@@ -964,8 +1390,17 @@ mod tests {
         let vless_addr = vless_listener.local_addr().unwrap();
         let ohm_clone = Arc::clone(&ohm);
         let validator_clone = Arc::clone(&validator);
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm_clone, validator_clone, None, None, None).await;
+        xray_common::testing::spawn("vless-inbound-rejects-unknown-user", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
         });
 
         // client 用一个随机的（未注册的）UUID
@@ -1004,24 +1439,30 @@ mod tests {
         // echo server（accept 循环：两个合法连接各回显一次）
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = echo_listener.accept().await else { break };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    loop {
-                        match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if sock.write_all(&buf[..n]).await.is_err() {
-                                    break;
+        xray_common::testing::spawn(
+            "vless-inbound-authenticates-two-email-less-clients-accept",
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = echo_listener.accept().await else { break };
+                    xray_common::testing::spawn(
+                        "vless-inbound-authenticates-two-email-less-clients",
+                        async move {
+                            let mut buf = [0u8; 1024];
+                            loop {
+                                match sock.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if sock.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    },
                                 }
-                            },
-                        }
-                    }
-                });
-            }
-        });
+                            }
+                        },
+                    );
+                }
+            },
+        );
 
         // 2 个无 email 用户（模拟生产 settings.clients 无 email 字段）
         let ids = ["b831381d-6324-4d53-ad4f-8cda48b30811", "66ad4540-b58c-4ad2-9926-ea63445a9b57"];
@@ -1053,9 +1494,21 @@ mod tests {
         .await
         .unwrap();
         let vless_addr = vless_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm, validator, None, None, None).await;
-        });
+        xray_common::testing::spawn(
+            "vless-inbound-authenticates-two-email-less-clients-echo",
+            async move {
+                let _ = serve_vless(
+                    vless_listener,
+                    ohm,
+                    validator,
+                    None,
+                    None,
+                    None,
+                    test_plugin_ctx(),
+                )
+                .await;
+            },
+        );
 
         // 两个合法 UUID：握手（响应头）+ echo 回环均通过
         for id in ids {
@@ -1111,9 +1564,19 @@ mod tests {
         account_flow: &str,
         server_seed: &[u32],
     ) -> (std::net::SocketAddr, u16, UUID) {
+        spawn_vless_proxy_with_echo_enc(outer_tls13, account_flow, server_seed, None).await
+    }
+
+    /// 同上，可注入 VLESS ENC 服务端 decryption（bd ci3uy：ENC+vision 组合需要）。
+    async fn spawn_vless_proxy_with_echo_enc(
+        outer_tls13: bool,
+        account_flow: &str,
+        server_seed: &[u32],
+        decryption: Option<Arc<crate::encryption::ServerInstance>>,
+    ) -> (std::net::SocketAddr, u16, UUID) {
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("spawn-vless-proxy-with-echo-accept", async move {
             let (mut sock, _) = echo_listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             loop {
@@ -1139,14 +1602,15 @@ mod tests {
         .await
         .unwrap();
         let vless_addr = vless_listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("spawn-vless-proxy-with-echo", async move {
             let _ = serve_vless(
                 vless_listener,
                 ohm,
                 validator,
                 None,
                 None,
-                Some(VlessInboundOptions { outer_tls13, ..Default::default() }),
+                Some(VlessInboundOptions { outer_tls13, decryption, ..Default::default() }),
+                test_plugin_ctx(),
             )
             .await;
         });
@@ -1180,8 +1644,22 @@ mod tests {
         .unwrap();
         decode_response_header(&mut client, VERSION).await.unwrap();
 
-        // 裸发 ping（inbound 对非 Vision 块是透传语义，无需客户端 padding）
-        client.write_all(b"ping").await.unwrap();
+        // 上行发合法 XRV 首块：Vision padding 帧（uuid 打头）。GH #36 起
+        // 半截 uuid 前缀不再当明文透传（真实客户端总是发合法帧），裸 "ping"
+        // 会被按未决前缀暂存等待后续字节。
+        use rand::SeedableRng;
+
+        let mut padded = Vec::new();
+        crate::encryption::vision::xtls_padding(
+            Some(b"ping"),
+            COMMAND_PADDING_CONTINUE,
+            &mut Some(uuid.as_bytes().to_vec()),
+            false,
+            &crate::encryption::vision::DEFAULT_PADDING_SEED,
+            &mut rand::rngs::StdRng::from_os_rng(),
+            &mut padded,
+        );
+        client.write_all(&padded).await.unwrap();
         client.flush().await.unwrap();
 
         // 裸读下行：uuid(16)+command(1)+content_len(2)+padding_len(2)+"ping"(4) = 25
@@ -1194,6 +1672,36 @@ mod tests {
         assert_eq!(wire[16], COMMAND_PADDING_CONTINUE, "data frame command");
         assert_eq!(&wire[17..19], &[0, 4], "content_len BE");
         assert_eq!(&wire[21..25], b"ping");
+    }
+
+    /// link 侧 XUDP 帧（`[meta][2B BE len][payload]`，bd t0ls1）：UDP 会话在
+    /// `VlessUdpFramedConn` 的 AsyncRead/AsyncWrite 面上就是帧，不是裸载荷。
+    fn xudp_frame(dest: &Destination, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        xray_xudp::packet::FrameMetadata::new_udp(dest.address().clone(), dest.port(), [7u8; 8])
+            .write_to(&mut frame)
+            .unwrap();
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// 从 link 读一帧 XUDP：按帧内长度逐段 read_exact（帧不可分，不越读）。
+    /// 返回 (帧状态, 载荷)——状态用于断言 New→Keep 的会话复用。
+    async fn read_xudp_payload(
+        conn: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> (xray_xudp::packet::FrameStatus, Vec<u8>) {
+        let mut meta_len = [0u8; 2];
+        conn.read_exact(&mut meta_len).await.expect("xudp meta len");
+        let mut meta = vec![0u8; u16::from_be_bytes(meta_len) as usize];
+        conn.read_exact(&mut meta).await.expect("xudp meta");
+        let mut data_len = [0u8; 2];
+        conn.read_exact(&mut data_len).await.expect("xudp data len");
+        let mut payload = vec![0u8; u16::from_be_bytes(data_len) as usize];
+        conn.read_exact(&mut payload).await.expect("xudp payload");
+        // meta = [session_id(2B)][status(1B)][opt(1B)]…
+        let status = xray_xudp::packet::FrameStatus::from_byte(meta[2]).expect("xudp frame status");
+        (status, payload)
     }
 
     /// e2e（bd 1wq8）：vless 出站 UDP（make_dial_fn + UDP dest → VlessCommand::Udp +
@@ -1209,7 +1717,7 @@ mod tests {
         // 1. UDP echo
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("vless-outbound-udp-roundtrip-e2e-echo", async move {
             let mut buf = [0u8; 2048];
             while let Ok((n, from)) = echo.recv_from(&mut buf).await {
                 let _ = echo.send_to(&buf[..n], from).await;
@@ -1219,10 +1727,10 @@ mod tests {
         // 2. serve_vless（freedom UDP 腿 FreedomDispatchBridge，与生产 wiring 一致）
         let ohm = Arc::new(SimpleOhm::new());
         let tcp_bridge = Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()));
-        ohm.set_default(
-            Arc::new(xray_proxy_freedom::FreedomDispatchBridge::from_bridge(tcp_bridge))
-                as Arc<dyn xray_app_dispatcher::DispatchHandler>,
-        );
+        ohm.set_default(Arc::new(xray_proxy_freedom::FreedomDispatchBridge::from_bridge(
+            std::sync::Arc::new(xray_frame::PluginContext::for_plugin("freedom")),
+            tcp_bridge,
+        )) as Arc<dyn xray_app_dispatcher::DispatchHandler>);
         let (uuid, validator) = make_validator_with_user_flow("", &[]);
         let vless_listener = InboundTcpListener::bind(
             "127.0.0.1:0",
@@ -1231,7 +1739,7 @@ mod tests {
         .await
         .unwrap();
         let vless_addr = vless_listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("vless-outbound-udp-roundtrip-e2e", async move {
             let _ = serve_vless(
                 vless_listener,
                 ohm,
@@ -1239,6 +1747,7 @@ mod tests {
                 None,
                 None,
                 Some(VlessInboundOptions::default()),
+                test_plugin_ctx(),
             )
             .await;
         });
@@ -1260,17 +1769,17 @@ mod tests {
             .expect("dial timeout")
             .expect("udp dial");
 
-        // 4. 往返（两包不同尺寸）
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for payload in [&b"ping"[..], &[9u8; 600][..]] {
-            conn.write_all(payload).await.unwrap();
+        // 4. 往返（两包不同尺寸）：上下行都是 XUDP 帧（上行剥帧、下行裹帧）
+        use xray_xudp::packet::FrameStatus;
+        for (idx, payload) in [&b"ping"[..], &[9u8; 600][..]].into_iter().enumerate() {
+            conn.write_all(&xudp_frame(&dest, payload)).await.unwrap();
             conn.flush().await.unwrap();
-            let mut buf = vec![0u8; payload.len()];
-            timeout(Duration::from_secs(10), conn.read_exact(&mut buf))
+            let (status, got) = timeout(Duration::from_secs(10), read_xudp_payload(&mut conn))
                 .await
-                .expect("roundtrip timeout")
-                .expect("read");
-            assert_eq!(&buf, payload);
+                .expect("roundtrip timeout");
+            // 首帧 New / 次帧 Keep：同一 UDP 会话复用，帧序与发送序一致
+            assert_eq!(status, [FrameStatus::New, FrameStatus::Keep][idx], "下行帧状态");
+            assert_eq!(got, payload);
         }
     }
 
@@ -1305,6 +1814,91 @@ mod tests {
             .expect("echo through vision-wrapped vless path")
             .unwrap();
         assert_eq!(&got, payload);
+    }
+
+    /// bd ci3uy：flow=XRV **与** VLESS ENC 同时启用时客户端同样必须包 VisionConn
+    /// （Go outbound.go:379-380 对 XRV 无条件 NewVisionReader，与 encryption 无关）。
+    /// 曾只对 `encryption == "none"` 包装 ⇒ 服务端照旧 padding 而客户端不解包，
+    /// 下行 vision 块头（uuid16+cmd+content_len+padding_len）泄漏进应用层。
+    #[tokio::test]
+    async fn vless_vision_enc_e2e_client_and_server_roundtrip() {
+        use base64::Engine as _;
+        use ml_kem::KeyExport as _;
+        use rand::RngCore as _;
+        use tokio::time::{Duration, timeout};
+
+        use crate::{
+            dispatcher::{VlessOutboundConfig, make_dial_fn},
+            encryption::{ClientEncParams, ServerInstance},
+        };
+
+        // ENC 密钥对（X25519 + ML-KEM-768）；构造同 encryption::tests。
+        let mut rng = rand::rng();
+        let mut x_priv = [0u8; 32];
+        rng.fill_bytes(&mut x_priv);
+        let x_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(x_priv)).to_bytes();
+        let mut seed = [0u8; 64];
+        rng.fill_bytes(&mut seed);
+        let ek = ml_kem::DecapsulationKey768::from_seed(ml_kem::Seed::from(seed))
+            .encapsulation_key()
+            .to_bytes();
+
+        let mut server = ServerInstance::new();
+        server
+            .init(vec![x_priv.to_vec(), seed.to_vec()], 0, 600, 600, "", test_plugin_ctx())
+            .unwrap();
+        let (vless_addr, echo_port, uuid) =
+            spawn_vless_proxy_with_echo_enc(true, crate::FLOW_XRV, &[], Some(Arc::new(server)))
+                .await;
+
+        let cfg = Arc::new(
+            VlessOutboundConfig::new(
+                uuid,
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(vless_addr.port()),
+            )
+            .with_flow(crate::FLOW_XRV)
+            // `encryption` 字符串是配置面元数据（真实开关是 `enc_params`，后者才触发握手）；
+            // 生产由 plugin 同时设两者，测试必须照此还原——否则回退成「只按 encryption 字符串
+            // 决定是否包 vision」时本用例会假绿（bd ci3uy 反向对照实测）。
+            .with_encryption(format!(
+                "mlkem768x25519plus.native.0rtt.{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x_pub)
+            ))
+            .with_encryption_params(Some(ClientEncParams {
+                keys: vec![x_pub.to_vec(), ek.to_vec()],
+                xor_mode: 0,
+                seconds: 1,
+                padding: String::new(),
+            })),
+        );
+        let dial = make_dial_fn(cfg);
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(echo_port));
+        // 客户端 ephemeral X25519 pub 最高位 ~50% 被服务端拒（Go server.go:150 语义，
+        // 生产靠重连兜底）⇒ 重试 16 次（失败概率 2^-16）。
+        let mut dialed = None;
+        for _ in 0..16 {
+            match dial(&dest).await {
+                Ok(c) => {
+                    dialed = Some(c);
+                    break;
+                },
+                Err(e) if e.contains("highest bit") => continue,
+                Err(e) => panic!("dial: {e}"),
+            }
+        }
+        let mut conn = dialed.expect("dial after 16 ENC attempts");
+
+        let payload = b"vision+enc e2e roundtrip payload";
+        conn.write_all(payload).await.unwrap();
+        conn.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        timeout(Duration::from_secs(10), conn.read_exact(&mut got))
+            .await
+            .expect("echo through vision+enc vless path")
+            .unwrap();
+        assert_eq!(&got, payload, "下行首字节起必须是应用数据（vision 块头已剥）");
     }
 
     /// 8i4c：testseed 有无 × 双端组合 e2e。testseed 是**本地 padding 参数**
@@ -1360,9 +1954,9 @@ mod tests {
         // 多连接 echo（testpre worker 会预拨 + 补货，单 accept 不够）。
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("vless-testpre-preconnect-e2e-roundtrip-accept", async move {
             while let Ok((mut sock, _)) = echo_listener.accept().await {
-                tokio::spawn(async move {
+                xray_common::testing::spawn("vless-testpre-preconnect-e2e-roundtrip", async move {
                     let mut buf = [0u8; 1024];
                     loop {
                         match sock.read(&mut buf).await {
@@ -1390,8 +1984,10 @@ mod tests {
         .await
         .unwrap();
         let vless_addr = vless_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm, validator, None, None, None).await;
+        xray_common::testing::spawn("vless-testpre-preconnect-e2e-roundtrip", async move {
+            let _ =
+                serve_vless(vless_listener, ohm, validator, None, None, None, test_plugin_ctx())
+                    .await;
         });
 
         let cfg = Arc::new(
@@ -1541,8 +2137,17 @@ mod tests {
         let vless_addr = vless_listener.local_addr().unwrap();
         let ohm_clone = Arc::clone(&ohm);
         let validator_clone = Arc::clone(&validator);
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm_clone, validator_clone, None, None, None).await;
+        xray_common::testing::spawn("vless-inbound-udp-relay-e2e", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
         });
 
         // 3. VLESS client：connect → encode UDP request → decode response → 发送 1 个长度前缀 UDP
@@ -1627,7 +2232,8 @@ mod tests {
 
     /// 握手限时（Go inbound.go:281-284 SetReadDeadline(SessionDefault 60s)）：
     /// 客户端连上后保持静默 → 超时到期 → 服务端以 TimedOut 退出、连接关闭、
-    /// dispatch 不被调用。cfg(test) 下限时收短为 100ms（见 handshake_timeout）。
+    /// dispatch 不被调用。限时经 `VlessInboundOptions.handshake_timeout` 显式注入
+    /// 100ms（默认值测试构建与生产同为 60s，见 handshake_timeout）。
     #[tokio::test]
     async fn vless_handshake_timeout_closes_silent_connection() {
         let capture = std::sync::Arc::new(CaptureDispatchHandler::new());
@@ -1636,15 +2242,27 @@ mod tests {
         let validator: Arc<dyn Validator> = validator;
 
         let (mut client, server_stream) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn({
-            let handler_for_task = handler.clone();
-            let validator = validator.clone();
-            async move {
-                handle_connection(server_stream, &handler_for_task, &validator, None, None).await
-            }
-        });
+        let server =
+            xray_common::testing::spawn("vless-handshake-timeout-closes-silent-connection", {
+                let handler_for_task = handler.clone();
+                let validator = validator.clone();
+                async move {
+                    handle_connection(
+                        server_stream,
+                        &handler_for_task,
+                        &validator,
+                        Some(VlessInboundOptions {
+                            handshake_timeout: Some(std::time::Duration::from_millis(100)),
+                            ..Default::default()
+                        }),
+                        None,
+                        &test_plugin_ctx(),
+                    )
+                    .await
+                }
+            });
 
-        // 静默不发任何字节：跳过握手限时（cfg(test) 下为 100ms）。
+        // 静默不发任何字节：等注入的握手限时（100ms）到期。
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         // 服务端以超时错误退出
@@ -1661,6 +2279,93 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = client.read(&mut buf).await.unwrap_or(0);
         assert_eq!(n, 0, "connection should be closed after handshake timeout");
+    }
+
+    /// 防回潮：默认握手限时在测试构建下不得缩水（理由见 handshake_timeout）。
+    #[test]
+    fn handshake_timeout_default_is_not_shrunk_in_test_build() {
+        assert_eq!(handshake_timeout(), xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT);
+    }
+
+    /// GH #50：fallback 按 Go 语义用 SNI 最长子串选配置名。走真实 fallback
+    /// 分支（非 VLESS 首字节）验证：SNI `www.example.com` 命中最长配置名
+    /// `example.com` 的 dest（更短的 `ample.com` 指向必然拒绝的端口，选错即收
+    /// 不到字节）。
+    #[tokio::test]
+    async fn fallback_selects_longest_sni_substring_end_to_end() {
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        xray_common::testing::spawn("vless-fallback-sni-substring-dest", async move {
+            let (mut sock, _) = fb_listener.accept().await.unwrap();
+            let mut five = [0u8; 5];
+            let got =
+                tokio::time::timeout(std::time::Duration::from_secs(5), sock.read_exact(&mut five))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "fallback dest read timeout",
+                        ))
+                    })
+                    .map(|_| five);
+            let _ = tx.send(got);
+        });
+
+        let mut policy = crate::inbound::handler::FallbackPolicy::new();
+        policy.add(
+            "example.com",
+            "",
+            "",
+            crate::inbound::handler::FallbackDest::new(fb_addr.to_string(), 0),
+        );
+        policy.add(
+            "ample.com",
+            "",
+            "",
+            crate::inbound::handler::FallbackDest::new("127.0.0.1:1", 0),
+        );
+
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_addr = inbound.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(inbound_addr).await.unwrap();
+        let (server_stream, peer) = inbound.accept().await.unwrap();
+        let local = server_stream.local_addr().unwrap();
+        let capture = std::sync::Arc::new(CaptureDispatchHandler::new());
+        let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = capture;
+        let (_, validator) = make_validator_with_user();
+        let task = xray_common::testing::spawn("vless-fallback-sni-substring", {
+            let handler = handler.clone();
+            let validator = validator.clone();
+            async move {
+                handle_connection_with_fallback(
+                    server_stream,
+                    &handler,
+                    &validator,
+                    Some(Arc::new(policy)),
+                    peer,
+                    local,
+                    "www.example.com".to_string(),
+                    "h2".to_string(),
+                    None,
+                    None,
+                    &test_plugin_ctx(),
+                )
+                .await
+            }
+        });
+
+        // 非 VLESS 首字节（'G' != VERSION）⇒ 直进 fallback
+        client.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("fallback dest must receive replayed bytes")
+            .expect("dest task dropped")
+            .expect("dest read");
+        assert_eq!(&got, b"GET /");
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
     }
 
     /// 捕获 Mux dispatch 的 FrameCapture：dest + 透传字节。
@@ -1745,9 +2450,21 @@ mod tests {
         let vless_addr = vless_listener.local_addr().unwrap();
         let ohm_clone = Arc::clone(&ohm);
         let validator_clone = Arc::clone(&validator);
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm_clone, validator_clone, None, None, None).await;
-        });
+        xray_common::testing::spawn(
+            "vless-inbound-mux-command-dispatches-real-new-frame",
+            async move {
+                let _ = serve_vless(
+                    vless_listener,
+                    ohm_clone,
+                    validator_clone,
+                    None,
+                    None,
+                    None,
+                    test_plugin_ctx(),
+                )
+                .await;
+            },
+        );
 
         // 真实 mux New 帧：new session 1 → TCP 127.0.0.1:8080
         let new_frame: &[u8] = &[
@@ -1800,6 +2517,105 @@ mod tests {
         assert_eq!(&*payload.lock(), new_frame, "New frame bytes must pass through verbatim");
     }
 
+    /// bd 0bygf：Go inbound.go:178-190 `isMuxAndNotXUDP` —— XRV 账号 + **空 flow**
+    /// 的 Mux 命令只放过 XUDP 形态（首帧 sessionID = 0/0 且 network = UDP）；其余
+    /// 形态与 TCP 命令同为 TLS-in-TLS 特征 ⇒ 拒（Go inbound.go:584）。
+    #[tokio::test]
+    async fn vless_inbound_xrv_account_mux_requires_xudp() {
+        /// 起一个 XRV 账号（客户端 flow=""）的 serve_vless；返回 (地址, uuid, 捕获)。
+        #[allow(clippy::type_complexity, reason = "测试局部helper返回夹具元组")]
+        async fn spawn_xrv_mux(
+            tag: &'static str,
+        ) -> (
+            std::net::SocketAddr,
+            UUID,
+            Arc<parking_lot::Mutex<Vec<u8>>>,
+            Arc<parking_lot::Mutex<u32>>,
+        ) {
+            let capture = FrameCapture::new();
+            let payload = std::sync::Arc::clone(&capture.payload);
+            let called = std::sync::Arc::clone(&capture.called);
+            let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = capture;
+            let ohm = Arc::new(SimpleOhm::new());
+            ohm.set_default(handler);
+            let (uuid, validator) = make_validator_with_user_flow(crate::FLOW_XRV, &[]);
+            let listener = InboundTcpListener::bind(
+                "127.0.0.1:0",
+                xray_transport::sockopt::SocketOptions::default(),
+            )
+            .await
+            .unwrap();
+            let addr = listener.local_addr().unwrap();
+            xray_common::testing::spawn(tag, async move {
+                let _ = serve_vless(listener, ohm, validator, None, None, None, test_plugin_ctx())
+                    .await;
+            });
+            (addr, uuid, payload, called)
+        }
+
+        // ① 非 XUDP（network = TCP）⇒ 拒绝，且不发响应头
+        let (addr, uuid, _payload, called) = spawn_xrv_mux("vless-xrv-mux-non-xudp").await;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        encode_request_header(
+            &mut client,
+            VERSION,
+            &uuid,
+            VlessCommand::Mux,
+            None,
+            None,
+            &empty_addons(),
+        )
+        .await
+        .unwrap();
+        client.write_all(&[0x00, 0x0C, 0x00, 0x01, 0x01, 0x00, 0x01]).await.unwrap();
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut probe))
+            .await
+            .expect("server must close promptly for mux under XRV account without XUDP")
+        {
+            Ok(0) => {},
+            Ok(n) => {
+                panic!("server sent {n} bytes before closing: response header must not be sent")
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {},
+            Err(e) => panic!("unexpected io error: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*called.lock(), 0, "非 XUDP 的 mux 不得触达 dispatch");
+
+        // ② XUDP 形态（session = 0/0 + network = UDP）⇒ 放行，探测字节原样回填
+        let (addr, uuid, payload, called) = spawn_xrv_mux("vless-xrv-mux-xudp").await;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        encode_request_header(
+            &mut client,
+            VERSION,
+            &uuid,
+            VlessCommand::Mux,
+            None,
+            None,
+            &empty_addons(),
+        )
+        .await
+        .unwrap();
+        // 首块与请求头同批写出（真实 mux client 形态；Go 的 `first` 也来自同一批）
+        let xudp_frame: &[u8] = &[0x00, 0x20, 0x00, 0x00, 0x01, 0x00, 0x02];
+        client.write_all(xudp_frame).await.unwrap();
+        let _resp = decode_response_header(&mut client, VERSION).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while payload.lock().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("XUDP mux 帧应在 3s 内到达 dispatch");
+        assert_eq!(&*payload.lock(), xudp_frame, "探测读出的首字节必须原样放回");
+        assert_eq!(*called.lock(), 1, "XUDP mux 必须正常 dispatch");
+    }
+
     /// VLESS Rvs command + enable_reverse=false：维持原 warn+close 行为，
     /// dispatch 不应被调用。
     #[tokio::test]
@@ -1828,10 +2644,19 @@ mod tests {
             outer_tls13: false,
             handshake_timeout: None,
             allowed_network: None,
+            tls_readbuf_size: 0,
         };
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm_clone, validator_clone, None, None, Some(opts))
-                .await;
+        xray_common::testing::spawn("vless-inbound-rvs-disabled-warns-and-skips", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                None,
+                Some(opts),
+                test_plugin_ctx(),
+            )
+            .await;
         });
 
         let mut client = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
@@ -1894,11 +2719,23 @@ mod tests {
             handshake_timeout: None,
             outer_tls13: false,
             allowed_network: None,
+            tls_readbuf_size: 0,
         };
-        tokio::spawn(async move {
-            let _ = serve_vless(vless_listener, ohm_clone, validator_clone, None, None, Some(opts))
+        xray_common::testing::spawn(
+            "vless-inbound-rvs-enabled-with-registry-uses-registr",
+            async move {
+                let _ = serve_vless(
+                    vless_listener,
+                    ohm_clone,
+                    validator_clone,
+                    None,
+                    None,
+                    Some(opts),
+                    test_plugin_ctx(),
+                )
                 .await;
-        });
+            },
+        );
 
         let mut client = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
         encode_request_header(
@@ -2030,6 +2867,62 @@ mod tests {
         assert_flow_rejected(crate::FLOW_XRV, VlessCommand::Tcp, false, crate::FLOW_XRV).await;
     }
 
+    /// 越权闸门（Go inbound.go:540-542，9mpov）：持 portal 反向账号 UUID 者
+    /// 发正向 TCP 请求必拒，且拒绝发生在响应头之前、不触达 dispatch。
+    #[tokio::test]
+    async fn vless_inbound_rejects_forward_proxy_from_reverse_account() {
+        let (uuid, validator) = make_validator_with_reverse_user();
+        let capture = FrameCapture::new();
+        let called = std::sync::Arc::clone(&capture.called);
+        let ohm = Arc::new(SimpleOhm::new());
+        let capture_handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = capture.clone();
+        ohm.set_default(capture_handler);
+        let vless_listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        xray_common::testing::spawn("vless-reverse-forward-proxy-rejected", async move {
+            let _ =
+                serve_vless(vless_listener, ohm, validator, None, None, None, test_plugin_ctx())
+                    .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+        encode_request_header(
+            &mut client,
+            VERSION,
+            &uuid,
+            VlessCommand::Tcp,
+            Some(&Address::from_ipv4_bytes([127, 0, 0, 1])),
+            Some(80),
+            &empty_addons(),
+        )
+        .await
+        .unwrap();
+
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut probe))
+            .await
+            .expect("server must close promptly for forward proxy from reverse account")
+        {
+            Ok(0) => {},
+            Ok(n) => {
+                panic!("server sent {n} bytes before closing: response header must not be sent")
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {},
+            Err(e) => panic!("unexpected io error: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*called.lock(), 0, "reverse account must not reach dispatch");
+    }
+
     // ------------------------------------------------------------------
     // WSLEAK 回归：handle_udp_relay 并发泵 + idle deadline（WSLEAK.md
     // regression_tests 1-3；修复前串行实现在 recv_packet 上永久挂起）。
@@ -2140,6 +3033,16 @@ mod tests {
         (client_out, server_read, server_write, client_in, decoded)
     }
 
+    /// UDP relay 测试用 idle 窗口：默认值（生产 300s）不随测试构建缩水，需要
+    /// 短窗口的用例经 `handle_udp_relay` 的 `idle_timeout` 参数显式传入。
+    const UDP_IDLE_TEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// 防回潮：默认 UDP idle 限时在测试构建下不得缩水（同上）。
+    #[test]
+    fn udp_idle_timeout_default_is_not_shrunk_in_test_build() {
+        assert_eq!(udp_idle_timeout(), xray_features::policy::DEFAULT_CONN_IDLE_TIMEOUT);
+    }
+
     /// 回归 1：客户端发 1 包后 FIN，outbound 永不回包 → 会话必须随客户端 EOF
     /// 提前结束（修复前挂在 recv_packet 上，2s 守卫必超时 = WSLEAK 复现）。
     #[tokio::test]
@@ -2155,7 +3058,14 @@ mod tests {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            handle_udp_relay(server_read, server_write, &decoded, &handler, udp_idle_timeout()),
+            handle_udp_relay(
+                server_read,
+                server_write,
+                &decoded,
+                &handler,
+                UDP_IDLE_TEST_WINDOW,
+                &test_plugin_ctx(),
+            ),
         )
         .await
         .expect("session must end on client EOF (hang = WSLEAK regression)");
@@ -2168,7 +3078,7 @@ mod tests {
         );
     }
 
-    /// 回归 2：客户端静默 + outbound 静默 → idle deadline（cfg(test) 500ms）
+    /// 回归 2：客户端静默 + outbound 静默 → idle deadline（注入 500ms）
     /// 到期拆除会话（计时器兜底；修复前永久挂起）。
     #[tokio::test]
     async fn udp_relay_idle_deadline_fires() {
@@ -2179,14 +3089,21 @@ mod tests {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            handle_udp_relay(server_read, server_write, &decoded, &handler, udp_idle_timeout()),
+            handle_udp_relay(
+                server_read,
+                server_write,
+                &decoded,
+                &handler,
+                UDP_IDLE_TEST_WINDOW,
+                &test_plugin_ctx(),
+            ),
         )
         .await
         .expect("idle deadline must fire (hang = WSLEAK regression)");
         assert!(result.is_ok(), "idle teardown must be clean: {result:?}");
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= udp_idle_timeout(),
+            elapsed >= UDP_IDLE_TEST_WINDOW,
             "deadline must not fire before the idle window: {elapsed:?}"
         );
     }
@@ -2206,13 +3123,14 @@ mod tests {
         let handler_for_task = Arc::clone(&handler);
         let decoded_for_task = decoded.clone();
 
-        let relay = tokio::spawn(async move {
+        let relay = xray_common::testing::spawn("udp-relay-no-head-of-line-block", async move {
             handle_udp_relay(
                 server_read,
                 server_write,
                 &decoded_for_task,
                 &handler_for_task,
-                udp_idle_timeout(),
+                UDP_IDLE_TEST_WINDOW,
+                &test_plugin_ctx(),
             )
             .await
         });
@@ -2240,5 +3158,323 @@ mod tests {
             .expect("relay task must end on client EOF")
             .expect("join relay task");
         assert!(result.is_ok(), "EOF teardown must be clean: {result:?}");
+    }
+
+    // ── bd 9tots：闸关拒发的档位与计数（R3：计数读口 = 持有件
+    // `ArmScope::rejected_spawns()`，每用例独立 ctx ⇒ 无跨用例互染）。──
+
+    /// accept 环闸关拒发（bd 9tots）：连接被立即拒（对端 EOF）且计数。
+    #[tokio::test]
+    async fn serve_vless_closed_scope_rejects_connection_and_counts() {
+        let ctx = test_plugin_ctx();
+        ctx.arm_scope().cancel();
+        assert!(ctx.arm_scope().is_closed(), "前置：scope 必须已关闸");
+
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()))
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let (_uuid, validator) = make_validator_with_user();
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        // ctx 克隆进服务任务（下方计数断言持原句柄）。
+        let served_ctx = std::sync::Arc::clone(&ctx);
+        xray_common::testing::spawn("vless-closed-scope-reject", async move {
+            let _ = serve_vless(listener, ohm, validator, None, None, None, served_ctx).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut probe = [0u8; 1];
+        // 服务端 record 先于 conn drop（同一 task 顺序执行）⇒ EOF 到达前必已计数
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut probe))
+            .await
+            .expect("闸关连接必须立即被拒（读不得超时）")
+            .expect("read");
+        assert_eq!(n, 0, "闸关连接必须 drop（对端读 EOF）");
+        // 每连接任务归 conn 域：父 arm 已关 ⇒ ConnScope::child_of 立即关闭 ⇒
+        // spawn_conn 拒发（typed Closed，已由 ConnScope 分流件留痕），连接 drop。
+        // 分账口径（bd 9ka5w 聚合锚）：`Closed` 拒发由 ConnScope::spawn 镜像回
+        // 父 arm ——短命子 scope 的计数随 drop 消失，arm 侧必须保住
+        // 「停机期间拒了 N 条连接」这条常驻观测；conn 本地分账照记（域语义）。
+        assert_eq!(
+            ctx.arm_scope().rejected_spawns(),
+            1,
+            "闸关拒发必须镜像到 arm 聚合分账（conn 子 scope 短命，计数不随 drop 丢）"
+        );
+    }
+
+    /// udp relay 闸关拒发（bd 9tots）：uplink 不拆（future 连同 up_tx 一起析构
+    /// ⇒ EOF），会话早于 idle deadline 收尾且计数。
+    #[tokio::test]
+    async fn udp_relay_closed_scope_ends_session_and_counts() {
+        let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = Arc::new(SilentUdpHandler);
+        let (_client_out, server_read, server_write, _client_in, decoded) = udp_relay_fixture();
+        let ctx = test_plugin_ctx();
+        ctx.arm_scope().cancel();
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_udp_relay(
+                server_read,
+                server_write,
+                &decoded,
+                &handler,
+                UDP_IDLE_TEST_WINDOW,
+                &ctx,
+            ),
+        )
+        .await
+        .expect("闸关会话必须立即收尾（挂起 = up_tx 未随早检 drop）");
+        assert!(result.is_ok(), "闸关收尾必须干净: {result:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "闸关路径必须早于 idle deadline 收尾，took {elapsed:?}"
+        );
+        // 分账口径同上（bd 9ka5w 聚合锚）：uplink 任务的 `Closed` 拒发镜像回 arm。
+        assert_eq!(
+            ctx.arm_scope().rejected_spawns(),
+            1,
+            "闸关拒发必须镜像到 arm 聚合分账（conn 子 scope 短命，计数不随 drop 丢）"
+        );
+    }
+
+    /// R-1 回归（audit 2026-11-15）：半开连接（TCP 建连后不发 ClientHello）在
+    /// `TLS_HANDSHAKE_TIMEOUT` 窗尾被清——改前 `acc.accept` 裸等，该任务 + fd
+    /// 永久占用（accept 环仍活，故只能靠对端 EOF 判定）。
+    #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
+    #[tokio::test]
+    async fn vless_tls_handshake_half_open_peer_is_closed_within_window() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = Arc::new(xray_tls::inbound_acceptor::InboundTlsAcceptor::Rustls(
+            Arc::new(server_config).into(),
+        ));
+
+        let (_, validator) = make_validator_with_user();
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()))
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        xray_common::testing::spawn("vless-tls-half-open-serve", async move {
+            let _ = serve_vless(
+                listener,
+                ohm,
+                validator,
+                Some(acceptor),
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut probe = [0u8; 1];
+        let read = tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT + std::time::Duration::from_secs(5),
+            async { client.read(&mut probe).await },
+        )
+        .await
+        .expect("半开连接必须在窗尾被清（改前 = 无界等待）");
+        let elapsed = started.elapsed();
+        assert!(matches!(read, Ok(0) | Err(_)), "窗尾必须关闭连接: {read:?}");
+        assert!(
+            elapsed >= TLS_HANDSHAKE_TIMEOUT - std::time::Duration::from_millis(500),
+            "窗未生效（清得太早，改前无界等待形态）: {elapsed:?}"
+        );
+    }
+
+    /// bd 2bw8f：入站泵按 TLS 层报告的读批窗口建读器——16KiB record 一批交付；
+    /// 缺省 0 仍是池化 8KiB（同一 record 劈两批）。
+    ///
+    /// 负向对照：把 `finish_tcp_dispatch` 的 `readbuf` 传 0（= 改回 `new_reader`）
+    /// 第一条断言必红（8192 ≠ 16384）；删掉容量接线同理。
+    #[tokio::test]
+    async fn inbound_tls_readbuf_size_sets_first_batch() {
+        /// 单次 `poll_read` 至多交付 16KiB 的源（btls `SSL_read` 不跨 record 语义）。
+        struct RecordSource {
+            remaining: usize,
+        }
+
+        impl tokio::io::AsyncRead for RecordSource {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let n = self.remaining.min(16 * 1024).min(buf.remaining());
+                buf.initialize_unfilled_to(n).fill(0x5A);
+                buf.advance(n);
+                self.remaining -= n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        /// 记录下发给 outbound 的**首批**字节数（一批 = 一次 poll_read 的产物）。
+        #[derive(Debug)]
+        struct FirstBatch(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl xray_app_dispatcher::DispatchHandler for FirstBatch {
+            fn tag(&self) -> &str {
+                "first-batch"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                mut link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                let slot = Arc::clone(&self.0);
+                Box::pin(async move {
+                    let mb = link.reader.read_multi_buffer().await.expect("读首批");
+                    slot.store(mb.len(), std::sync::atomic::Ordering::SeqCst);
+                })
+            }
+        }
+
+        async fn first_batch(readbuf: usize) -> usize {
+            let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
+                Arc::new(FirstBatch(Arc::clone(&slot)));
+            let decoded = crate::encoding::server::DecodedRequest {
+                address: Some(Address::from_ipv4_bytes([127, 0, 0, 1])),
+                port: Some(443),
+                ..Default::default()
+            };
+            let access = xray_app_dispatcher::AccessContext::default();
+            finish_tcp_dispatch(
+                RecordSource { remaining: 16 * 1024 + 512 },
+                tokio::io::sink(),
+                &decoded,
+                &handler,
+                None,
+                &access,
+                None,
+                readbuf,
+            )
+            .await
+            .expect("dispatch");
+            slot.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        assert_eq!(
+            first_batch(64 * 1024).await,
+            16 * 1024,
+            "64KiB 窗口下 16KiB record 必须一批交付（回退 8KiB 则 8192）"
+        );
+        assert_eq!(first_batch(0).await, 8 * 1024, "缺省 0 必须保持池化 8KiB 批粒度");
+    }
+
+    /// GH #32：fallback 目标不可达 ⇒ `do_fallback` 必须上抛 `fallback_to_dest`
+    /// 的错误（Go `inbound.go` fallback 闭包 `return err` 语义），不得静默报成功。
+    #[tokio::test]
+    async fn do_fallback_propagates_dial_failure() {
+        // 先监听再丢弃 ⇒ 该端口无人监听（should_retry 不重试 ⇒ 快速失败）
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut policy = crate::inbound::handler::FallbackPolicy::new();
+        policy.add("", "", "", crate::inbound::handler::FallbackDest::new(dead.to_string(), 0));
+        let (stream, _client) = tokio::io::duplex(1024);
+        let (rh, wh) = tokio::io::split(stream);
+        let err = do_fallback(
+            rh,
+            wh,
+            b"GET / HTTP/1.1\r\n\r\n",
+            &Arc::new(policy),
+            "127.0.0.1:51000".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            "",
+            "",
+        )
+        .await
+        .expect_err("unreachable fallback dest must surface as Err");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "error kind must be preserved: {err}"
+        );
+    }
+
+    /// GH #32 对照面：可达 dest 的 fallback 正常收场才返回 `Ok(())`（不得把
+    /// 中途失败的拷贝当成功）。
+    #[tokio::test]
+    async fn do_fallback_ok_after_clean_transfer() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = echo.local_addr().unwrap();
+        let echo_task = xray_common::testing::spawn("vless-fallback-echo", async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let mut policy = crate::inbound::handler::FallbackPolicy::new();
+        policy.add("", "", "", crate::inbound::handler::FallbackDest::new(dest.to_string(), 0));
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let (rh, wh) = tokio::io::split(stream);
+        let task = xray_common::testing::spawn("vless-fallback-do-fallback", async move {
+            do_fallback(
+                rh,
+                wh,
+                b"PING",
+                &Arc::new(policy),
+                "127.0.0.1:51001".parse().unwrap(),
+                "127.0.0.1:443".parse().unwrap(),
+                "",
+                "",
+            )
+            .await
+        });
+
+        // first buffer 回放 + 后续双向数据都要回显
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"PING");
+        client.write_all(b"TAIL").await.unwrap();
+        let mut tail = [0u8; 4];
+        client.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"TAIL");
+
+        drop(client);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("fallback must end once the client closes")
+            .unwrap();
+        assert!(res.is_ok(), "clean fallback transfer must return Ok: {res:?}");
+        echo_task.abort();
     }
 }

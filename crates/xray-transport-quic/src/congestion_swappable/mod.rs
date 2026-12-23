@@ -16,11 +16,14 @@ pub mod bbr;
 pub mod brutal;
 pub mod error;
 pub mod pacer;
+pub mod quic_params;
 pub mod quinn_bridge;
+mod timer_resolution;
 pub mod types;
 pub mod utils;
 
 pub use brutal::{BrutalSender, parse_bandwidth_bps};
 pub use error::{CongestionError, Result};
 pub use pacer::Pacer;
+pub use quic_params::{CcSemantics, apply_quic_params_cc};
 pub use quinn_bridge::{HysteriaCCSlot, apply_bbr, apply_brutal, install_swappable_cc};

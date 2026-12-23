@@ -19,13 +19,8 @@
 //!    body 交付）
 //! 7. 构造 SSStream 继续读写 body（下行首写自动发 sing writeResponse 响应头）
 
-use std::{
-    io,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{io, sync::Arc, time::UNIX_EPOCH};
 
-use parking_lot::Mutex;
 use tokio::{io::AsyncReadExt, net::TcpStream};
 use xray_common::net::address::Address;
 use xray_crypto::aead::{AeadCipher, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305Aead};
@@ -35,9 +30,10 @@ use crate::{
     protocol::addr_type,
     ss2022::{
         key::{
-            CipherKind2022, decrypt_identity_header, derive_psk, derive_session_subkey,
+            CipherKind2022, decrypt_identity_header, derive_psk, derive_session_subkey, ecb_block,
             psk_from_base64, psk_identity,
         },
+        packet::TIMESTAMP_TOLERANCE_SECS,
         replay::{REPLAY_WINDOW, SaltReplayFilter},
     },
     stream::SSStream,
@@ -60,6 +56,9 @@ pub struct InboundResult<C = TcpStream> {
     pub stream: SSStream<C>,
     /// 匹配的用户标识（email），单用户模式为配置的 email。
     pub user_email: String,
+    /// 匹配用户的策略层级（Go `ForLevel(User.Level)` 的入参；单用户模式为
+    /// 配置顶层 `level`）。会话建立后由装配层放进 `AccessContext.level`。
+    pub level: u32,
 }
 
 /// SS-2022 用户条目（PSK + email）。
@@ -84,7 +83,12 @@ pub struct Ss2022Inbound {
     psk: Vec<u8>,
     kind: CipherKind2022,
     email: String,
-    /// 时间戳容忍窗口（秒），默认 30。
+    /// 用户策略层级（Go `ServerConfig.Level`；经 `ForLevel` 驱动会话 policy）。
+    level: u32,
+    /// 时间戳容忍窗口（秒）——唯一来源 [`TIMESTAMP_TOLERANCE_SECS`]（30）。
+    ///
+    /// Go `stream.go:257/:434` 与 `packet.go:157` 同为硬编码 `diff > 30`，Go 侧
+    /// **没有任何配置项**（bd p45qd：对齐默认值，不自造配置面）。
     timestamp_tolerance: u64,
     /// 明文 salt 重放过滤器（sing `replay.NewSimple(60s)` 语义，check 即注册）。
     replay: SaltReplayFilter,
@@ -104,9 +108,18 @@ impl Ss2022Inbound {
             psk,
             kind,
             email: email.into(),
-            timestamp_tolerance: 30,
+            level: 0,
+            timestamp_tolerance: TIMESTAMP_TOLERANCE_SECS as u64,
             replay: SaltReplayFilter::new(REPLAY_WINDOW),
         })
+    }
+
+    /// 设置用户策略层级（builder 风格；Go `ServerConfig.Level`，
+    /// `inbound.go:145 ForLevel(uint32(i.user.Level))`）。
+    #[must_use]
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
     }
 
     /// 处理入站 TCP 连接：读 salt → 派生 subkey → 解密 header → 解析目标。
@@ -128,6 +141,7 @@ impl Ss2022Inbound {
             port: result.1,
             stream: result.2,
             user_email: self.email.clone(),
+            level: self.level,
         })
     }
 
@@ -142,6 +156,18 @@ impl Ss2022Inbound {
     pub fn psk(&self) -> &[u8] {
         &self.psk
     }
+
+    /// 返回用户策略层级（装配层构造时设置，握手结果会带进 `AccessContext`）。
+    #[must_use]
+    pub fn level(&self) -> u32 {
+        self.level
+    }
+
+    /// 返回配置的用户 email（UDP relay 会话 identity 用，GH #524）。
+    #[must_use]
+    pub fn email(&self) -> &str {
+        &self.email
+    }
 }
 
 // ============================================================================
@@ -153,7 +179,10 @@ impl Ss2022Inbound {
 /// 对应 Go `MultiUserInbound` struct（`proxy/shadowsocks_2022/inbound_multi.go`）。
 ///
 /// 多用户表共享句柄：(user, psk_identity(user.psk)) 预计算 identity。
-type UserTable = Arc<Mutex<Vec<(Ss2022User, [u8; 16])>>>;
+///
+/// 写时复制快照：读侧只 `Arc::clone`（O(1)，bd x1ldn），写侧（gRPC 增删用户，
+/// 罕见）`Arc::make_mut` 重建整表。
+type UserTable = Arc<parking_lot::RwLock<Arc<Vec<(Ss2022User, [u8; 16])>>>>;
 
 /// TCP 多用户识别：EIH（identity header）= AES-ECB(identitySubkey(iPSK, salt))，
 /// 解密得 `psk_identity(uPSK)` 查用户表；session key 由命中的 uPSK 派生。
@@ -161,7 +190,7 @@ pub struct MultiUserInbound {
     /// 服务端主 PSK。
     psk: Vec<u8>,
     kind: CipherKind2022,
-    /// 用户列表（`Arc<Mutex>` 支持动态增删）。
+    /// 用户列表（写时复制快照，`Arc<RwLock<Arc<Vec<..>>>>` 支持动态增删）。
     ///
     /// 每项 = (user, psk_identity(user.psk))：identity 在用户装载/添加时
     /// 预计算一次（blake3），EIH 匹配退化为 16B memcmp，消除每连接 ×
@@ -194,8 +223,8 @@ impl MultiUserInbound {
         Ok(Self {
             psk,
             kind,
-            users: Arc::new(Mutex::new(users)),
-            timestamp_tolerance: 30,
+            users: Arc::new(parking_lot::RwLock::new(Arc::new(users))),
+            timestamp_tolerance: TIMESTAMP_TOLERANCE_SECS as u64,
             replay: SaltReplayFilter::new(REPLAY_WINDOW),
         })
     }
@@ -211,12 +240,15 @@ impl MultiUserInbound {
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        let users = self.users.lock().clone();
+        // bd x1ldn：只取 Arc 快照（O(1)）。旧实现 `lock().clone()` 每连接深拷贝
+        // 整张用户表（含各用户 PSK），且发生在读 salt/EIH **之前**的未认证路径
+        // ⇒ N 用户节点上未认证流量即可驱动 N 倍分配放大。
+        let users = Arc::clone(&self.users.read());
         read_ss2022_request_multi(
             conn,
             &self.psk,
             self.kind,
-            &users,
+            users.as_slice(),
             self.timestamp_tolerance,
             &self.replay,
         )
@@ -235,7 +267,8 @@ impl MultiUserInbound {
         }
         let psk = derive_psk(&user.psk, self.kind)?;
         let identity = psk_identity(&psk);
-        let mut users = self.users.lock();
+        let mut table = self.users.write();
+        let users = Arc::make_mut(&mut *table);
         if users.iter().any(|(u, _)| u.email == user.email) {
             return Err(SsError::UserNotFoundByEmail(format!(
                 "User {} already exists",
@@ -251,7 +284,8 @@ impl MultiUserInbound {
     /// # Errors
     /// - [`SsError::UserNotFoundByEmail`]：email 不存在。
     pub fn remove_user(&self, email: &str) -> Result<()> {
-        let mut users = self.users.lock();
+        let mut table = self.users.write();
+        let users = Arc::make_mut(&mut *table);
         let len_before = users.len();
         users.retain(|(u, _)| u.email != email);
         if users.len() == len_before {
@@ -272,16 +306,28 @@ impl MultiUserInbound {
         &self.psk
     }
 
-    /// 返回用户 (identity, psk) 表快照（UDP relay 的 EIH 用户识别）。
+    /// 返回用户 (identity, psk, email, level) 表快照（UDP relay 的 EIH 用户
+    /// 识别 + 会话 identity：Go `sessionItem.User`，GH #524）。
     #[must_use]
-    pub fn udp_user_table(&self) -> Vec<([u8; 16], Vec<u8>)> {
-        self.users.lock().iter().map(|(u, identity)| (*identity, u.psk.clone())).collect()
+    pub fn udp_user_table(&self) -> Vec<([u8; 16], Vec<u8>, String, u32)> {
+        self.users
+            .read()
+            .iter()
+            .map(|(u, identity)| (*identity, u.psk.clone(), u.email.clone(), u.level))
+            .collect()
     }
 
     /// 当前用户数。
     #[must_use]
     pub fn users_count(&self) -> usize {
-        self.users.lock().len()
+        self.users.read().len()
+    }
+
+    /// 用户 (email, level) 快照（GetInboundUsers 的列表面，Go `GetUsers` 同语义；
+    /// PSK 不回吐——凭据不经管理面外泄）。
+    #[must_use]
+    pub fn user_emails(&self) -> Vec<(String, u32)> {
+        self.users.read().iter().map(|(u, _)| (u.email.clone(), u.level)).collect()
     }
 }
 
@@ -331,7 +377,7 @@ impl RelayInbound {
     pub fn new(
         cipher: &str,
         server_psk_b64: &str,
-        destinations: Vec<RelayDestination>,
+        mut destinations: Vec<RelayDestination>,
     ) -> Result<Self> {
         let kind = CipherKind2022::from_name(cipher)?;
         // 中继模式规范仅支持 AES（SIP022）
@@ -339,7 +385,12 @@ impl RelayInbound {
             return Err(SsError::Ss2022UnsupportedMethod(cipher.to_string()));
         }
         let psk = derive_psk(&psk_from_base64(server_psk_b64)?, kind)?;
-        Ok(Self { psk, kind, destinations, timestamp_tolerance: 30 })
+        // 目标 PSK 归一到 key_size：UDP 的 EIH 解密与下一跳重加密直接拿它作
+        // ECB key（Go `ParseKey(d.Key, KeySaltLength)` 对齐；短于 key_size 显式报错）。
+        for d in &mut destinations {
+            d.key = derive_psk(&d.key, kind)?;
+        }
+        Ok(Self { psk, kind, destinations, timestamp_tolerance: TIMESTAMP_TOLERANCE_SECS as u64 })
     }
 
     /// 处理中继入站 TCP 连接（SIP022 relay，对齐 sing-shadowsocks relay.go）：
@@ -349,13 +400,19 @@ impl RelayInbound {
     /// - identitySubkey = blake3::derive_key("shadowsocks 2022 identity subkey", serverPSK||salt)
     ///
     /// 匹配 destination 后**剥掉 16B identity_header**，返回
-    /// `(dest地址, dest端口, salt前缀, 剩余连接)`——转发字节 = `[salt] ++ 剩余原始字节`，
-    /// 内层是端到端 EISS 加密，中继不解不改（回程同样原样）。
+    /// `(dest地址, dest端口, salt前缀, dest email, dest 策略层级, 剩余连接)`——转发字节 =
+    /// `[salt] ++ 剩余原始字节`，内层是端到端 EISS 加密，中继不解不改（回程同样原样）。
+    /// email/层级随结果回传：Go `inbound_relay.go:171-174` 把 `{Email, Level}` 挂上
+    /// `session.Inbound.User`（access log / stats / policy 消费同一身份，GH #524/#525），
+    /// `:202 ForLevel(targetDest.level)` 决定会话 policy，中继自己不解代码也就读不到 level。
     ///
     /// # Errors
     /// - [`SsError::Ss2022NoUserMatched`]：无 destination 身份匹配。
     /// - 透传 IO 错误。
-    pub async fn handle_conn_relay<C>(&self, mut conn: C) -> io::Result<(Address, u16, Vec<u8>, C)>
+    pub async fn handle_conn_relay<C>(
+        &self,
+        mut conn: C,
+    ) -> io::Result<(Address, u16, Vec<u8>, String, u32, C)>
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
@@ -376,7 +433,65 @@ impl RelayInbound {
             .iter()
             .find(|d| crate::ss2022::key::psk_identity(&d.key) == decrypted[..])
             .ok_or_else(|| io::Error::other(SsError::Ss2022NoUserMatched.to_string()))?;
-        Ok((dest.address.clone(), dest.port, salt, conn))
+        Ok((dest.address.clone(), dest.port, salt, dest.email.clone(), dest.level, conn))
+    }
+
+    /// 中继入站 UDP 帧改写（Go `RelayInbound.processUDP`）。
+    ///
+    /// wire 进：`[ECB(relayPSK, hdr)][ECB(relayPSK, identity(destPSK) ^ hdr)][body]`
+    /// wire 出（写入 `out`）：`[ECB(destPSK, hdr)][body]`——剥掉 relay 层，body 的
+    /// 端到端 AEAD 原样透传；下一跳用自己 PSK 正常解。
+    ///
+    /// 回程不需要改写：下一跳以 destPSK 加密回包，而客户端链尾 PSK 就是 destPSK，
+    /// 中继原样回送即可（Go `EnsureLink(..., nil)` 的 nil 编码器语义）。
+    ///
+    /// 返回 (client sessionId, 下一跳地址, 端口, 命中 destination email, 策略层级)。
+    /// email/层级供会话 identity（Go `sessionItem.User = {Email, Level}`，
+    /// inbound_relay.go:249-252，GH #524/#525）。
+    ///
+    /// # Errors
+    /// - [`SsError::InsufficientData`]：包不足两个 AES 块。
+    /// - [`SsError::Ss2022NoUserMatched`]：destinations 表无匹配身份。
+    pub fn relay_udp_packet(
+        &self,
+        pkt: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(u64, Address, u16, String, u32)> {
+        const BLOCK: usize = crate::ss2022::key::IDENTITY_HEADER_LEN;
+        if pkt.len() < 2 * BLOCK {
+            return Err(SsError::InsufficientData(pkt.len()));
+        }
+        let hdr = ecb_block(
+            self.kind,
+            &self.psk,
+            pkt[..BLOCK].try_into().expect("pkt.len() >= 2 * BLOCK checked above"),
+            false,
+        )?;
+        let eih = ecb_block(
+            self.kind,
+            &self.psk,
+            pkt[BLOCK..2 * BLOCK].try_into().expect("pkt.len() >= 2 * BLOCK checked above"),
+            false,
+        )?;
+        let ident = {
+            let mut id = eih;
+            for (b, h) in id.iter_mut().zip(hdr.iter()) {
+                *b ^= h;
+            }
+            id
+        };
+        let dest = self
+            .destinations
+            .iter()
+            .find(|d| psk_identity(&d.key) == ident)
+            .ok_or(SsError::Ss2022NoUserMatched)?;
+        let reenc = ecb_block(self.kind, &dest.key, &hdr, true)?;
+        out.clear();
+        out.extend_from_slice(&reenc);
+        out.extend_from_slice(&pkt[2 * BLOCK..]);
+        let session_id =
+            u64::from_be_bytes(hdr[..8].try_into().expect("hdr is the 16B ecb_block output"));
+        Ok((session_id, dest.address.clone(), dest.port, dest.email.clone(), dest.level))
     }
 
     /// 目标数量。
@@ -622,12 +737,13 @@ where
     // 下行首写时发 sing writeResponse 响应头（新 salt + echo request salt）
     stream.mark_server_response_2022(user.psk.clone(), kind, salt);
 
-    Ok(InboundResult { address, port, stream, user_email: user.email.clone() })
+    Ok(InboundResult { address, port, stream, user_email: user.email.clone(), level: user.level })
 }
 
 /// 验证时间戳：与当前时间差在 tolerance 内。
 fn check_timestamp(timestamp: u64, tolerance: u64) -> Result<()> {
-    let now = SystemTime::now()
+    let now = xray_frame::compat::clock()
+        .now_system()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| SsError::Ss2022TimestampCheck(e.to_string()))?
         .as_secs();
@@ -718,7 +834,8 @@ mod tests {
         use crate::ss2022::key::encrypt_identity_header;
         let subkey = derive_session_subkey(upsk, salt, kind);
         let aead = build_aead(kind, &subkey).unwrap();
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let timestamp =
+            xray_frame::compat::clock().now_system().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let padding_len: u16 = 16;
         let addr_port_len = 1 + 1 + 11 + 2; // ATYP + len + "example.com" + port
         let variable_len = addr_port_len + 2 + padding_len as usize + first_payload.len();
@@ -779,16 +896,17 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for (email, fill) in [("alice", 0x77u8), ("bob", 0x88u8)] {
-                let (conn, _) = listener.accept().await.unwrap();
-                let mut result = inbound.handle_conn(conn).await.unwrap();
-                assert_eq!(result.user_email, email, "EIH must identify the right user");
-                let payload = vec![fill; 64];
-                let got = result.stream.read_chunk().await.unwrap().expect("body chunk");
-                assert_eq!(got, payload, "{email} body must decrypt with its own PSK context");
-            }
-        });
+        let server =
+            xray_common::testing::spawn("multi-user-two-clients-roundtrip-accept", async move {
+                for (email, fill) in [("alice", 0x77u8), ("bob", 0x88u8)] {
+                    let (conn, _) = listener.accept().await.unwrap();
+                    let mut result = inbound.handle_conn(conn).await.unwrap();
+                    assert_eq!(result.user_email, email, "EIH must identify the right user");
+                    let payload = vec![fill; 64];
+                    let got = result.stream.read_chunk().await.unwrap().expect("body chunk");
+                    assert_eq!(got, payload, "{email} body must decrypt with its own PSK context");
+                }
+            });
 
         for (psk, fill) in [(&alice_psk, 0x77u8), (&bob_psk, 0x88u8)] {
             let client = Client2022::new(
@@ -809,6 +927,57 @@ mod tests {
             .unwrap();
     }
 
+    /// bd g3dat：多用户模式把命中用户的 `level` 带进握手结果（会话 policy 层级
+    /// 来源，Go `inbound_multi.go:271 ForLevel(user.Level)`）。
+    /// 变异 = `InboundResult.level` 恒 0（不读 `user.level`）→ 断言失败。
+    #[tokio::test]
+    async fn multi_user_handle_conn_reports_matched_user_level() {
+        use base64::Engine as _;
+
+        use crate::ss2022::client::Client2022;
+
+        let server_psk = [0x11u8; 32];
+        let alice_psk = [0x22u8; 32];
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+
+        let inbound = std::sync::Arc::new(
+            MultiUserInbound::new(
+                "2022-blake3-aes-256-gcm",
+                &b64(&server_psk),
+                vec![Ss2022User { email: "alice".into(), level: 5, psk: alice_psk.to_vec() }],
+            )
+            .unwrap(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = xray_common::testing::spawn("ss2022-level-accept", async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let result = inbound.handle_conn(conn).await.unwrap();
+            (result.user_email, result.level)
+        });
+
+        let client = Client2022::new(
+            "2022-blake3-aes-256-gcm",
+            &[b64(&server_psk), b64(&alice_psk)],
+            "127.0.0.1",
+            addr.port(),
+        )
+        .unwrap();
+        let mut stream = client.dial_target("example.com", 443).await.unwrap();
+        // SS-2022 请求头与首段 body 合并单次写出（`dial_target` 只登记待发态）
+        // ⇒ 不写首段 body 服务端读不到请求头，握手不会完成。
+        stream.write_chunk(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+
+        let (email, level) = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("level probe timed out")
+            .unwrap();
+        assert_eq!(email, "alice");
+        assert_eq!(level, 5, "命中用户的 level 必须随握手结果回传");
+    }
+
     /// TCP salt 重放防护（对齐 Go sing `replay.NewSimple(60s)`，解密前 Check）：
     /// 单用户 inbound 同 salt 二次握手必须拒绝，异 salt 连接不受影响。
     #[tokio::test]
@@ -826,12 +995,13 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ib = std::sync::Arc::clone(&inbound);
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (conn, _) = listener.accept().await.unwrap();
-                let _ = tx.send(ib.handle_conn(conn).await);
-            }
-        });
+        let server =
+            xray_common::testing::spawn("salt-replay-rejected-single-user-accept", async move {
+                for _ in 0..2 {
+                    let (conn, _) = listener.accept().await.unwrap();
+                    let _ = tx.send(ib.handle_conn(conn).await);
+                }
+            });
 
         let wire = build_request_wire(CipherKind2022::Aes256Gcm, &[0xAAu8; 32], None, &psk, &[]);
         let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -872,12 +1042,13 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ib = std::sync::Arc::clone(&inbound);
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (conn, _) = listener.accept().await.unwrap();
-                let _ = tx.send(ib.handle_conn(conn).await);
-            }
-        });
+        let server =
+            xray_common::testing::spawn("salt-replay-rejected-multi-user-accept", async move {
+                for _ in 0..2 {
+                    let (conn, _) = listener.accept().await.unwrap();
+                    let _ = tx.send(ib.handle_conn(conn).await);
+                }
+            });
 
         let wire = build_request_wire(
             CipherKind2022::Aes256Gcm,
@@ -921,7 +1092,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = xray_common::testing::spawn("multi-user-eih-roundtrip-accept", async move {
             let (conn, _) = listener.accept().await.unwrap();
             inbound.handle_conn(conn).await
         });
@@ -965,10 +1136,11 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (conn, _) = listener.accept().await.unwrap();
-            inbound.handle_conn(conn).await
-        });
+        let server =
+            xray_common::testing::spawn("multi-user-eih-rejects-unknown-user-accept", async move {
+                let (conn, _) = listener.accept().await.unwrap();
+                inbound.handle_conn(conn).await
+            });
 
         let client = Client2022::new(
             "2022-blake3-aes-256-gcm",
@@ -996,10 +1168,10 @@ mod tests {
         // 0. 真实 echo 目标
         let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("relay-tunnel-roundtrip-accept", async move {
             loop {
                 let Ok((mut c, _)) = echo_listener.accept().await else { break };
-                tokio::spawn(async move {
+                xray_common::testing::spawn("relay-tunnel-roundtrip-echo", async move {
                     let (mut r, mut w) = c.split();
                     let _ = tokio::io::copy(&mut r, &mut w).await;
                 });
@@ -1014,11 +1186,11 @@ mod tests {
         );
         let dest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dest_port = dest_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("relay-tunnel-roundtrip-accept", async move {
             loop {
                 let Ok((conn, _)) = dest_listener.accept().await else { break };
                 let ib = std::sync::Arc::clone(&dest_inbound);
-                tokio::spawn(async move {
+                xray_common::testing::spawn("relay-tunnel-roundtrip", async move {
                     let Ok(result) = ib.handle_conn(conn).await else { return };
                     // 读一个 body chunk（请求 AEAD 续接 header nonce 序列，
                     // continue_read_nonce 后 body 首帧在 [2,0..] 解）。
@@ -1031,7 +1203,8 @@ mod tests {
                     let kind = CipherKind2022::from_name("2022-blake3-aes-256-gcm").unwrap();
                     let resp_subkey = derive_session_subkey(&dest_psk, &[0u8; 32], kind);
                     let resp_aead = build_aead(kind, &resp_subkey).unwrap();
-                    let epoch = std::time::SystemTime::now()
+                    let epoch = xray_frame::compat::clock()
+                        .now_system()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs();
@@ -1073,12 +1246,13 @@ mod tests {
         );
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_port = relay_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("test-task-accept", async move {
             loop {
                 let Ok((conn, _)) = relay_listener.accept().await else { break };
                 let relay = std::sync::Arc::clone(&relay);
-                tokio::spawn(async move {
-                    let Ok((_addr, _port, salt, client)) = relay.handle_conn_relay(conn).await
+                xray_common::testing::spawn("test-task", async move {
+                    let Ok((_addr, _port, salt, _email, _level, client)) =
+                        relay.handle_conn_relay(conn).await
                     else {
                         return;
                     };
@@ -1118,12 +1292,12 @@ mod tests {
             stream.flush().await.unwrap();
             // SS-2022 响应必须走 try_open_chunk（read_chunk 是 legacy 路径，
             // 不跑 drive_2022_rekey 响应头状态机）
-            let mut pending: Vec<u8> = Vec::new();
+            let mut pending = bytes::BytesMut::new();
             let mut down_buf = vec![0u8; 16 * 1024];
             loop {
                 match stream.try_open_chunk(&mut pending) {
                     Ok(crate::stream::ChunkOut::Message(p)) => {
-                        assert_eq!(p, payload, "relay e2e roundtrip");
+                        assert_eq!(p.as_ref(), payload, "relay e2e roundtrip");
                         return;
                     },
                     Ok(crate::stream::ChunkOut::End) => {
@@ -1141,6 +1315,165 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), roundtrip)
             .await
             .expect("relay roundtrip timed out (wire mismatch)");
+    }
+
+    /// 建一个只含一个下一跳的 relay（aes-128，PSK 固定便于断言）。
+    fn relay_for_test(relay_psk: &[u8], dest_psk: &[u8], port: u16) -> RelayInbound {
+        use base64::Engine as _;
+        let b64 = |p: &[u8]| base64::engine::general_purpose::STANDARD.encode(p);
+        RelayInbound::new(
+            "2022-blake3-aes-128-gcm",
+            &b64(relay_psk),
+            vec![RelayDestination {
+                key: dest_psk.to_vec(),
+                address: Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+                email: "dest@relay".into(),
+                level: 0,
+            }],
+        )
+        .expect("relay inbound")
+    }
+
+    /// SS-2022 relay UDP 两跳链路（对齐 Go `relay_test.go`
+    /// `TestRelayUDPSessionStabilityAndDispatch` 的字节口径）：
+    /// client([relayPSK,destPSK]) 编码 → `relay_udp_packet` 剥层重加密 →
+    /// 下一跳用 dest PSK 解出原文 → 回包（dest PSK 加密）→ client 解回原文。
+    #[test]
+    fn relay_udp_chain_roundtrip() {
+        use crate::ss2022::packet::{
+            ClientUdpSession2022, ServerUdpSession2022, server_decode_header,
+        };
+
+        let kind = CipherKind2022::Aes128Gcm;
+        let relay_psk = [0x11u8; 16];
+        let dest_psk = [0x22u8; 16];
+        let relay = relay_for_test(&relay_psk, &dest_psk, 8388);
+
+        let client = ClientUdpSession2022::new(kind, vec![relay_psk.to_vec(), dest_psk.to_vec()])
+            .expect("client udp session");
+        let target = Address::Domain("echo.example".into());
+        let payload = b"relay-udp-payload";
+        let pkt = client.encode(&target, 443, payload).expect("client encode");
+
+        // 1. relay 剥 relay 层，换成下一跳可见的 [ECB(destPSK,hdr)][body]
+        let mut fwd = Vec::new();
+        let (sid, address, port, email, level) =
+            relay.relay_udp_packet(&pkt, &mut fwd).expect("relay rewrite");
+        assert_eq!(sid, client.session_id());
+        assert_eq!(address, Address::IPv4(std::net::Ipv4Addr::LOCALHOST));
+        assert_eq!(port, 8388);
+        // 命中 destination 的 identity 随包回传（GH #524/#525：会话 identity 源）
+        assert_eq!((email.as_str(), level), ("dest@relay", 0));
+        // 剥掉 relay 的 EIH 块（Go `b.Advance(AESBlockSize)`）：长度 -16，
+        // 剩余 = [ECB(destPSK,hdr)][端到端 AEAD body]
+        assert_eq!(fwd.len(), pkt.len() - 16, "relay 剥掉一个 16B 身份块");
+        assert_ne!(fwd[..16], pkt[16..32], "包头已用 dest PSK 重加密");
+        assert_eq!(fwd[16..], pkt[32..], "body 原样透传");
+
+        // 2. 下一跳按单用户（无 EIH）解：目标与原文一致
+        let hdr = server_decode_header(kind, &dest_psk, &[], &fwd).expect("dest decode header");
+        assert_eq!(hdr.eih_len, 0);
+        assert_eq!(hdr.session_id, client.session_id());
+        let session = ServerUdpSession2022::new(kind, dest_psk.to_vec(), hdr.session_id)
+            .expect("dest session");
+        let (got_addr, got_port, got) =
+            session.decode_body(&hdr.hdr, hdr.packet_id, &fwd[16..]).expect("dest decode body");
+        assert_eq!((got_addr, got_port), (target.clone(), 443));
+        assert_eq!(got, payload);
+
+        // 3. 回包不经 relay 改写：dest PSK 加密 → client 直接解
+        let resp = session.encode(&target, 443, payload).expect("dest encode");
+        let (_, _, back) = client.decode(&resp).expect("client decode response");
+        assert_eq!(back, payload);
+    }
+
+    /// relay 层 PSK 不匹配：身份乱码 → 显式错误（Go 静默丢包，但 API 面必须报错）。
+    #[test]
+    fn relay_udp_wrong_relay_key_rejected() {
+        use crate::ss2022::packet::ClientUdpSession2022;
+        let kind = CipherKind2022::Aes128Gcm;
+        let relay_psk = [0x11u8; 16];
+        let dest_psk = [0x22u8; 16];
+        let wrong_relay = [0x33u8; 16];
+        let relay = relay_for_test(&relay_psk, &dest_psk, 8388);
+
+        let client = ClientUdpSession2022::new(kind, vec![wrong_relay.to_vec(), dest_psk.to_vec()])
+            .expect("client udp session");
+        let pkt = client
+            .encode(&Address::Domain("echo.example".into()), 443, b"x")
+            .expect("client encode");
+
+        let mut fwd = Vec::new();
+        let err = relay.relay_udp_packet(&pkt, &mut fwd).expect_err("wrong relay key must fail");
+        assert!(matches!(err, SsError::Ss2022NoUserMatched), "got {err:?}");
+    }
+
+    /// destinations 表里没有该身份：显式报错，不静默放行。
+    #[test]
+    fn relay_udp_unknown_destination_rejected() {
+        use crate::ss2022::packet::ClientUdpSession2022;
+        let kind = CipherKind2022::Aes128Gcm;
+        let relay_psk = [0x11u8; 16];
+        let dest_psk = [0x22u8; 16];
+        let other_dest = [0x44u8; 16];
+        let relay = relay_for_test(&relay_psk, &dest_psk, 8388);
+
+        let client = ClientUdpSession2022::new(kind, vec![relay_psk.to_vec(), other_dest.to_vec()])
+            .expect("client udp session");
+        let pkt = client
+            .encode(&Address::Domain("echo.example".into()), 443, b"x")
+            .expect("client encode");
+
+        let mut fwd = Vec::new();
+        let err = relay.relay_udp_packet(&pkt, &mut fwd).expect_err("unknown dest must fail");
+        assert!(matches!(err, SsError::Ss2022NoUserMatched), "got {err:?}");
+    }
+
+    /// relay 层 PSK 不匹配（TCP）：EIH 解出的身份对不上 destinations → 显式错误。
+    #[tokio::test]
+    async fn relay_tcp_wrong_key_rejected() {
+        use tokio::io::AsyncWriteExt;
+
+        use crate::ss2022::key::encrypt_identity_header;
+
+        let kind = CipherKind2022::Aes128Gcm;
+        let relay_psk = [0x11u8; 16];
+        let dest_psk = [0x22u8; 16];
+        let wrong_relay = [0x33u8; 16];
+        let relay = relay_for_test(&relay_psk, &dest_psk, 8388);
+
+        let salt = [0x55u8; 16];
+        let eih = encrypt_identity_header(&wrong_relay, &dest_psk, &salt, kind).expect("eih");
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(&salt).await.unwrap();
+        tx.write_all(&eih).await.unwrap();
+
+        let err = relay.handle_conn_relay(rx).await.expect_err("wrong relay key must fail");
+        assert!(err.to_string().contains("no user matched"), "got: {err}");
+    }
+
+    /// destinations 表里没有该身份（TCP）：显式错误。
+    #[tokio::test]
+    async fn relay_tcp_unknown_destination_rejected() {
+        use tokio::io::AsyncWriteExt;
+
+        use crate::ss2022::key::encrypt_identity_header;
+
+        let kind = CipherKind2022::Aes128Gcm;
+        let relay_psk = [0x11u8; 16];
+        let dest_psk = [0x22u8; 16];
+        let other_dest = [0x44u8; 16];
+        let relay = relay_for_test(&relay_psk, &dest_psk, 8388);
+
+        let salt = [0x66u8; 16];
+        let eih = encrypt_identity_header(&relay_psk, &other_dest, &salt, kind).expect("eih");
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(&salt).await.unwrap();
+        tx.write_all(&eih).await.unwrap();
+
+        let err = relay.handle_conn_relay(rx).await.expect_err("unknown dest must fail");
+        assert!(err.to_string().contains("no user matched"), "got: {err}");
     }
 
     #[test]
@@ -1189,19 +1522,22 @@ mod tests {
             std::sync::Arc::new(Ss2022Inbound::new("2022-blake3-aes-128-gcm", &b64, "u1").unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (conn, _) = listener.accept().await.unwrap();
-            let mut r = inbound.handle_conn(conn).await.unwrap();
-            assert_eq!(r.address, Address::Domain("example.com".to_string()));
-            // ① 首段 payload 先于 body chunk 交付
-            let first = r.stream.read_chunk().await.unwrap().expect("first payload");
-            assert_eq!(first, b"GET / one".to_vec(), "variable chunk 尾部首段 payload");
-            let second = r.stream.read_chunk().await.unwrap().expect("body chunk");
-            assert_eq!(second, b"BODY".to_vec(), "后续 body chunk nonce 续接");
-            // ② 下行首写触发 writeResponse 响应头
-            r.stream.write_chunk(b"RESP").await.unwrap();
-            r.stream.flush().await.unwrap();
-        });
+        let server = xray_common::testing::spawn(
+            "sing-semantics-first-payload-and-response-header-accept",
+            async move {
+                let (conn, _) = listener.accept().await.unwrap();
+                let mut r = inbound.handle_conn(conn).await.unwrap();
+                assert_eq!(r.address, Address::Domain("example.com".to_string()));
+                // ① 首段 payload 先于 body chunk 交付
+                let first = r.stream.read_chunk().await.unwrap().expect("first payload");
+                assert_eq!(first, b"GET / one".to_vec(), "variable chunk 尾部首段 payload");
+                let second = r.stream.read_chunk().await.unwrap().expect("body chunk");
+                assert_eq!(second, b"BODY".to_vec(), "后续 body chunk nonce 续接");
+                // ② 下行首写触发 writeResponse 响应头
+                r.stream.write_chunk(b"RESP").await.unwrap();
+                r.stream.flush().await.unwrap();
+            },
+        );
 
         let wire = build_request_wire(CipherKind2022::Aes128Gcm, &salt, None, &psk, b"GET / one");
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1233,8 +1569,11 @@ mod tests {
         assert_eq!(fixed.len(), 1 + 8 + 16 + 2, "响应 fixed chunk 明文长度");
         assert_eq!(fixed[0], 1, "HeaderTypeServer");
         let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-        let now =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let now = xray_frame::compat::clock()
+            .now_system()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         assert!(now.abs_diff(epoch) <= 30, "epoch within ±30s");
         assert_eq!(&fixed[9..25], &salt, "echo 必须回显请求 salt");
         let payload_len = u16::from_be_bytes([fixed[25], fixed[26]]) as usize;

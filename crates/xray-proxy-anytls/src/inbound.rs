@@ -1,33 +1,42 @@
 //! AnyTLS 入站处理器。
 //!
-//! 包装 [`AnytlsMockServer`]，实现 [`InboundHandler`] trait。
+//! 包装 [`AnytlsMockServer`]，实现 [`InboundListener`] trait。
 //!
 //! ## 流程
 //!
-//! 1. `InboundHandler::start` 被调用
-//! 2. 启动 TCP listener + TLS acceptor（[`tokio_rustls::TlsAcceptor`]）
+//! 1. `InboundListener::start` 被调用
+//! 2. 启动 TCP listener + TLS acceptor（[`xray_tls::inbound_acceptor::InboundTlsAcceptor`]： rustls
+//!    / btls 后端由装配期选路，`echServerKeys` 走 btls——bd ozgh9）
 //! 3. 每个新 TLS conn 经 anytls server session 处理：读 SOCKS5 target → `dispatch = Some` 走
 //!    [`xray_app_dispatcher::DispatchHandler::dispatch`]， `dispatch = None` 保留 mock
 //!    直连（loopback 测试）
-//! 4. `close` 时停止 listener 并清理资源
+//! 4. `close` 时停 listener，取消并排空连接/session 任务（超时 fail-visible）
 //!
 //! 见 bd Xray-core-rust-dax。
 
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU16, Ordering},
     },
 };
 
 use async_trait::async_trait;
-use tokio::{sync::Mutex, task::JoinHandle};
-use tracing::info;
+use skeleton_infra::fx::Spawned;
+use tokio::sync::Mutex;
 use xray_app_dispatcher::DispatchHandler;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
+use xray_frame::{LogFacade, scope::ComponentScope};
+use xray_tls::inbound_acceptor::InboundTlsAcceptor;
 
 use crate::server::AnytlsMockServer;
+
+/// 入站诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "anytls"，target `xray_frame::anytls` +
+/// mask_secrets。只在 listener 启停事件发射（连接级，非逐包热路径）。
+static INBOUND_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("anytls", vec![]));
 
 /// AnyTLS 入站 Handler。
 ///
@@ -35,7 +44,7 @@ use crate::server::AnytlsMockServer;
 pub struct AnytlsInboundHandler {
     tag: String,
     bind_addr: SocketAddr,
-    tls_acceptor: tokio_rustls::TlsAcceptor,
+    tls_acceptor: Arc<InboundTlsAcceptor>,
     /// 出站 dispatch（Some 时 session 流量经 router 分发；None 直连目标——mock）。
     dispatch: Option<Arc<dyn DispatchHandler>>,
     /// 认证密码（anytls protocol Authentication：Some 时校验客户端 auth 帧的
@@ -45,13 +54,15 @@ pub struct AnytlsInboundHandler {
     local_port: AtomicU16,
     /// server 句柄 + accept 任务，close 时 stop。
     slot: Mutex<Option<InboundSlot>>,
+    /// 组件自有账本（component 域，bd 34nb2）；keep-alive 任务经此托管。
+    fx: ComponentScope,
 }
 
 struct InboundSlot {
     /// MockServer 句柄（保持存活；stop 时消费）。
     server: AnytlsMockServer,
     /// accept 循环任务句柄（close 时 abort 兜底）。
-    _accept_task: JoinHandle<()>,
+    _accept_task: Spawned<()>,
 }
 
 impl AnytlsInboundHandler {
@@ -59,7 +70,7 @@ impl AnytlsInboundHandler {
     pub fn new(
         tag: impl Into<String>,
         bind_addr: SocketAddr,
-        tls_acceptor: tokio_rustls::TlsAcceptor,
+        tls_acceptor: Arc<InboundTlsAcceptor>,
     ) -> Self {
         Self {
             tag: tag.into(),
@@ -69,6 +80,7 @@ impl AnytlsInboundHandler {
             password: None,
             local_port: AtomicU16::new(0),
             slot: Mutex::new(None),
+            fx: ComponentScope::new("anytls-inbound"),
         }
     }
 
@@ -94,12 +106,23 @@ impl AnytlsInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for AnytlsInboundHandler {
+impl InboundListener for AnytlsInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }
 
     async fn start(&self) -> std::result::Result<(), InboundError> {
+        // bz800：无口令 = 完全不校验认证帧 = 零认证开放代理（anytls 是 Rust 独有
+        // 协议，无 Go 可对照；装配期 fail-visible，不接受"缺口令就放行"）。
+        match self.password.as_deref() {
+            Some(p) if !p.is_empty() => {},
+            _ => {
+                return Err(InboundError::ListenError(
+                    "anytls inbound requires settings.password (empty/absent means no authentication)"
+                        .to_string(),
+                ));
+            },
+        }
         let mut slot = self.slot.lock().await;
         if slot.is_some() {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
@@ -119,13 +142,20 @@ impl InboundHandler for AnytlsInboundHandler {
         let tag = self.tag.clone();
 
         // spawn 一个 keep-alive 任务，持有 server 句柄直到 close 被调用
-        let accept_task = tokio::spawn(async move {
+        let Ok(accept_task) = self.fx.spawn(async move {
             // 该任务仅保持存活，实际 serve 逻辑在 MockServer 内部
             // close 时通过 stop_tx 触发退出
-            info!(tag = %tag, addr = %local_addr, "anytls inbound listener started");
+            INBOUND_LOG
+                .info(format!("anytls inbound listener started tag={tag} addr={local_addr}"));
             // 永远等待，直到 task 被 abort
             std::future::pending::<()>().await;
-        });
+        }) else {
+            self.local_port.store(0, Ordering::SeqCst);
+            let _ = server.stop().await;
+            return Err(InboundError::ListenError(
+                "anytls keepalive task spawn rejected".to_string(),
+            ));
+        };
 
         *slot = Some(InboundSlot { server, _accept_task: accept_task });
         Ok(())
@@ -135,9 +165,17 @@ impl InboundHandler for AnytlsInboundHandler {
         let slot = self.slot.lock().await.take();
         if let Some(s) = slot {
             s._accept_task.abort();
-            s.server.stop().await;
+            // server.stop 关闸 + abort 在途连接/会话任务并等净（票 GH #601）。
+            let report = s.server.stop().await;
             self.local_port.store(0, Ordering::SeqCst);
-            info!(tag = %self.tag, "anytls inbound closed");
+            if report.timed_out > 0 {
+                // 超时 ≠ 已终止：不得当作成功关闭（残留任务仍可能持有 fd）。
+                return Err(InboundError::Closed(format!(
+                    "{}: {} anytls connection/session task(s) unfinished after drain",
+                    self.tag, report.timed_out
+                )));
+            }
+            INBOUND_LOG.info(format!("anytls inbound closed tag={}", self.tag));
         }
         Ok(())
     }
@@ -150,6 +188,9 @@ impl InboundHandler for AnytlsInboundHandler {
 
 #[cfg(test)]
 mod tests {
+    fn test_ctx() -> std::sync::Arc<xray_frame::PluginContext> {
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls"))
+    }
     use std::sync::{Arc, Once};
 
     use rcgen::{CertificateParams, KeyPair};
@@ -167,12 +208,12 @@ mod tests {
         });
     }
 
-    fn make_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    fn make_tls_acceptor() -> std::sync::Arc<InboundTlsAcceptor> {
         make_tls_acceptor_with_cert().0
     }
 
     /// 自签证书 acceptor + 证书 DER（供 client root store 信任）。
-    fn make_tls_acceptor_with_cert() -> (tokio_rustls::TlsAcceptor, Vec<u8>) {
+    fn make_tls_acceptor_with_cert() -> (std::sync::Arc<InboundTlsAcceptor>, Vec<u8>) {
         init_crypto();
         let key_pair = KeyPair::generate().unwrap();
         let params = CertificateParams::new(vec!["localhost".into()]).unwrap();
@@ -186,11 +227,13 @@ mod tests {
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
 
-        (tokio_rustls::TlsAcceptor::from(Arc::new(config)), cert_der.to_vec())
+        (Arc::new(InboundTlsAcceptor::Rustls(Arc::new(config).into())), cert_der.to_vec())
     }
 
     fn make_handler() -> AnytlsInboundHandler {
+        // bz800：handler 无口令即拒启，故测试基准 handler 必须带口令。
         AnytlsInboundHandler::new("test", "127.0.0.1:0".parse().unwrap(), make_tls_acceptor())
+            .with_password(Some("test-pw".into()))
     }
 
     #[test]
@@ -228,10 +271,10 @@ mod tests {
     async fn start_echo_server() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("start-echo-server-accept", async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
-                tokio::spawn(async move {
+                xray_common::testing::spawn("start-echo-server", async move {
                     let mut buf = vec![0u8; 4096];
                     loop {
                         match sock.read(&mut buf).await {
@@ -260,7 +303,10 @@ mod tests {
                 .with_root_certificates(root_store)
                 .with_no_client_auth(),
         );
-        AnytlsClient::new(ClientConfig::new(server_addr.to_string(), "localhost", password, tls))
+        AnytlsClient::new(
+            ClientConfig::new(server_addr.to_string(), "localhost", password, tls),
+            test_ctx(),
+        )
     }
 
     /// bd 1zko8：handler 层密码接线——with_password 后 start 走
@@ -314,9 +360,34 @@ mod tests {
         handler.close().await.unwrap();
     }
 
-    /// 未配密码（None）时保持旧语义：任意/无校验连接可用。
+    /// bz800：未配密码（None/空串）→ **拒启**（旧语义"任意连接可用"是零认证
+    /// 开放代理，已被本票反转；期望原文改动见票面）。
     #[tokio::test]
-    async fn handler_without_password_allows_connection() {
+    async fn handler_without_password_rejects_start() {
+        let (acceptor, _cert_der) = make_tls_acceptor_with_cert();
+        let handler =
+            AnytlsInboundHandler::new("anytls-nopw", "127.0.0.1:0".parse().unwrap(), acceptor);
+        let err =
+            handler.start().await.expect_err("no-password anytls inbound must refuse to start");
+        assert!(
+            err.to_string().contains("settings.password"),
+            "error should name the missing credential, got: {err}"
+        );
+        assert_eq!(handler.port(), 0, "refused start must not bind a port");
+
+        // 空串口令与缺失同义：同样拒启。
+        let (acceptor2, _) = make_tls_acceptor_with_cert();
+        let empty =
+            AnytlsInboundHandler::new("anytls-emptypw", "127.0.0.1:0".parse().unwrap(), acceptor2)
+                .with_password(Some(String::new()));
+        assert!(empty.start().await.is_err(), "empty password must also refuse to start");
+    }
+
+    /// GH #601：close 必须取消并排空活跃 session/连接任务。已建立的会话在
+    /// close 后终止（读 EOF/错误），且同一 handler 可重启——新一代监听不被
+    /// 上一代残留任务/闸关状态挡住。
+    #[tokio::test]
+    async fn close_cancels_active_session_and_allows_restart() {
         use std::time::Duration;
 
         use crate::socks::SocksAddr;
@@ -324,21 +395,47 @@ mod tests {
         let echo = start_echo_server().await;
         let (acceptor, cert_der) = make_tls_acceptor_with_cert();
         let handler =
-            AnytlsInboundHandler::new("anytls-nopw", "127.0.0.1:0".parse().unwrap(), acceptor);
+            AnytlsInboundHandler::new("anytls-stop", "127.0.0.1:0".parse().unwrap(), acceptor)
+                .with_password(Some("pw".into()));
         handler.start().await.unwrap();
-        let server_addr = SocketAddr::from(([127, 0, 0, 1], handler.port()));
-
-        let client = make_client(server_addr, "whatever", &cert_der);
-        let mut conn =
-            client.dial(&SocksAddr::from_socket(echo)).await.expect("dial without server password");
-        conn.write_all(b"hi").await.expect("write");
-        let mut buf = [0u8; 2];
+        let addr = SocketAddr::from(([127, 0, 0, 1], handler.port()));
+        let client = make_client(addr, "pw", &cert_der);
+        let mut conn = client.dial(&SocksAddr::from_socket(echo)).await.expect("dial");
+        conn.write_all(b"ping").await.expect("write");
+        let mut buf = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
             .await
-            .expect("read within timeout")
+            .expect("echo timeout")
             .expect("echo read");
-        assert_eq!(&buf, b"hi");
+        assert_eq!(&buf, b"ping");
+
+        tokio::time::timeout(Duration::from_secs(5), handler.close())
+            .await
+            .expect("close must not hang")
+            .expect("close must drain without timeout");
+        assert_eq!(handler.port(), 0, "closed handler must report no port");
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("active session stayed open after close")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "active session must terminate on close");
+
+        // 重启：上一代账本已关，新代必须能起并服务。
+        handler.start().await.unwrap();
+        let addr2 = SocketAddr::from(([127, 0, 0, 1], handler.port()));
+        let client2 = make_client(addr2, "pw", &cert_der);
+        let mut conn2 =
+            client2.dial(&SocksAddr::from_socket(echo)).await.expect("dial after restart");
+        conn2.write_all(b"pong").await.expect("write after restart");
+        let mut buf2 = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), conn2.read_exact(&mut buf2))
+            .await
+            .expect("echo timeout after restart")
+            .expect("echo read after restart");
+        assert_eq!(&buf2, b"pong");
+
         client.close().await.ok();
+        client2.close().await.ok();
         handler.close().await.unwrap();
     }
 }

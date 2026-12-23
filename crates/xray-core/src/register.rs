@@ -3,15 +3,21 @@
 //! Go 用 `init()` 自注册（每个协议/应用在 init 中调用 `common.RegisterConfig`）。
 //! Rust 没有 init，需要程序入口显式调用 [`register_all_features`]。
 //!
-//! 当前阶段：各 `xray-app-*` crate 尚未实现 `Feature` trait，因此注册 stub factory
-//! （返回 `FeatureError::StartFailed` 提示 "not yet implemented"）。
-//! 待各 crate 切片完成后，替换为真实 factory。
+//! 当前状态：App kind（log/routing/dns/policy/api/metrics/stats/fakeDns/
+//! observatory/burstObservatory/version/geodata/reverse）全部是**真实 factory**；
+//! 仅 proxy inbound/outbound kind 仍是 stub factory（返回
+//! `FeatureError::StartFailed`）——proxy 的真实构建走 `arm_builders` 构造表，
+//! 不经本 registry。`Instance` 对 stub 的 `StartFailed` 已拒启（bd 16uis：
+//! 静默跳过会让节点无感消失）。
 
 use std::{path::PathBuf, sync::Arc};
 
 use xray_features::{Feature, FeatureError, FeatureFactory, registry};
 
-/// 注册所有已知 kind 的 FeatureFactory（stub 版本）。
+/// 注册所有已知 kind 的 FeatureFactory。
+///
+/// App kind = 真实 factory；proxy in/outbound kind = stub（返回 `StartFailed`，
+/// 真实构建走 `arm_builders`，不经 registry——见模块头）。
 ///
 /// 必须在 `Instance::new_from_built` 之前调用，否则所有 kind 查找返回 `NotFound`。
 ///
@@ -29,39 +35,73 @@ use xray_features::{Feature, FeatureError, FeatureFactory, registry};
 /// *tun 全平台注册（bd b8i，对齐 Go 无条件 init 注册）；支持平台
 /// （Linux/Android/FreeBSD）真实构建在 inbound/outbound 构建层，
 /// 不支持平台 factory/构建层明确拒绝。
+///
+/// 幂等：进程内只真正注册一次（对齐 Go `init()`），重复调用为 no-op。
 pub fn register_all_features() {
+    // `register_feature` 严格拒绝重复注册（Go `RegisterConfig` 语义），而本函数
+    // 会被进程内多次启动/装配（`start_full` / `start_from_built` / 测试）重复调用
+    // ——用 Once 把「内建 kind 注册」钉成一次，重复调用不得把内建 kind 报成冲突。
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(register_all_features_inner);
+}
+
+fn register_all_features_inner() {
+    // 注册失败聚合口（bd u0pe2 ③）：失败按 kind 收集，末尾一条汇总 warn；正常
+    // 路径零日志。失败只剩两种来源：外部先占了同名 kind（`AlreadyRegistered`，
+    // 带冲突名）或注册表满（`RegistryFull`）——静默覆盖已被 registry 拒绝。
+    let mut failed: Vec<&'static str> = Vec::new();
+    fn reg(failed: &mut Vec<&'static str>, kind: &'static str, factory: FeatureFactory) {
+        if registry::register_feature(kind, factory).is_err() {
+            failed.push(kind);
+        }
+    }
+
     // --- App kinds ---
     // Real factories (construct actual Feature implementations)
-    let _ = registry::register_feature("log", log_factory());
-    let _ = registry::register_feature("dns", dns_factory());
-    let _ = registry::register_feature("routing", default_feature_factory("routing"));
-    let _ = registry::register_feature("policy", policy_factory());
-    let _ = registry::register_feature("observatory", observatory_factory());
-    let _ = registry::register_feature("metrics", metrics_factory());
-    let _ = registry::register_feature("stats", default_feature_factory("stats"));
-    let _ = registry::register_feature("api", commander_factory());
-    let _ = registry::register_feature("fakeDns", fake_dns_factory());
+    reg(&mut failed, "log", log_factory());
+    reg(&mut failed, "dns", dns_factory());
+    reg(&mut failed, "routing", default_feature_factory("routing"));
+    reg(&mut failed, "policy", policy_factory());
+    reg(&mut failed, "observatory", observatory_factory());
+    reg(&mut failed, "metrics", metrics_factory());
+    reg(&mut failed, "stats", default_feature_factory("stats"));
+    reg(&mut failed, "api", commander_factory());
+    reg(&mut failed, "fakeDns", fake_dns_factory());
 
-    let _ = registry::register_feature("burstObservatory", burst_observatory_factory());
-    let _ = registry::register_feature("version", version_factory());
-    let _ = registry::register_feature("geodata", geodata_factory());
+    reg(&mut failed, "burstObservatory", burst_observatory_factory());
+    reg(&mut failed, "version", version_factory());
+    reg(&mut failed, "geodata", geodata_factory());
     // Reverse：proto Config 程序化构造（Go v26 已移除 JSON 配置路径，见 reverse_factory）
-    let _ = registry::register_feature("reverse", reverse_factory());
+    reg(&mut failed, "reverse", reverse_factory());
 
     // --- Proxy inbound kinds ---
     for &kind in PROXY_INBOUND_KINDS {
-        let _ = registry::register_feature(kind, stub_factory(kind));
+        reg(&mut failed, kind, stub_factory(kind));
     }
 
     // --- Proxy outbound kinds ---
     for &kind in PROXY_OUTBOUND_KINDS {
-        let _ = registry::register_feature(kind, stub_factory(kind));
+        // 入站/出站共用的 kind（socks/http/vmess/...）两边是同一 stub 工厂，入站
+        // 循环已注册——跨表复用不算重复注册。表内自身重复仍会撞 `register_feature`
+        // 的重复拒绝并进 failed（fail-visible）。
+        if PROXY_INBOUND_KINDS.contains(&kind) {
+            continue;
+        }
+        reg(&mut failed, kind, stub_factory(kind));
     }
 
     // TUN（入站/出站同 kind "tun"）——全平台注册，平台差异在
-    // factory/构建层拒绝（bd b8i，对齐 Go handler.go:186 无条件注册）。
+    // （支持/不支持由 factory 构造层裁决，见 tun_factory 与注释）
     for &kind in TUN_KINDS {
-        let _ = registry::register_feature(kind, tun_factory(kind));
+        reg(&mut failed, kind, tun_factory(kind));
+    }
+
+    if !failed.is_empty() {
+        tracing::warn!(
+            "feature registration: {} kind(s) FAILED (already registered or registry full): {}",
+            failed.len(),
+            failed.join(", ")
+        );
     }
 }
 
@@ -69,29 +109,60 @@ pub fn register_all_features() {
 ///
 /// 必须在 `register_outbounds` / `spawn_inbounds` 之前调用，
 /// 否则传输注册表为空——除裸 TCP 外所有 dial/listen 返回 NotFound。
+///
+/// **注册错误聚合 warn**（bd ccar4）：正常路径唯一失败是
+/// `io::ErrorKind::AlreadyExists`（同名重复注册保护，见 `xray-transport/src/
+/// dialer.rs` / `listener_registry.rs`）——重复调用幂等，静默略过。其它失败
+/// （表满、内部构造失败、feature 缺失）逐个收集、末尾一条汇总 warn：旧实现的
+/// 全量 `let _ =` 会把该契约假设之外的失败吞掉，让传输在拨号期才报 NotFound。
 pub fn register_all_transports() {
+    // 聚合口：同 `register_all_features` 形态（正常路径零日志）。
+    let mut failed: Vec<String> = Vec::new();
+    fn reg(failed: &mut Vec<String>, name: &str, r: std::io::Result<()>) {
+        match r {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+
     // TCP（系统传输）
-    let _ = xray_transport::tcp::register_tcp_transport();
+    reg(&mut failed, "tcp", xray_transport::tcp::register_tcp_transport());
 
     // TCP dialer（出站 + security 包装：tls/reality）——独立 crate，
     // 因 xray-transport 核心不能依赖 xray-tls（循环依赖）。
-    let _ = xray_transport_tcp::register::register_dialer();
+    reg(&mut failed, "tcp dialer", xray_transport_tcp::register::register_dialer());
 
     // WebSocket
-    let _ = xray_transport_websocket::register::register_dialer();
-    let _ = xray_transport_websocket::register::register_listener();
+    reg(&mut failed, "ws dialer", xray_transport_websocket::register::register_dialer());
+    reg(&mut failed, "ws listener", xray_transport_websocket::register::register_listener());
 
     // HTTPUpgrade
-    let _ = xray_transport_httpupgrade::register::register_dialer();
-    let _ = xray_transport_httpupgrade::register::register_listener();
+    reg(&mut failed, "httpupgrade dialer", xray_transport_httpupgrade::register::register_dialer());
+    reg(
+        &mut failed,
+        "httpupgrade listener",
+        xray_transport_httpupgrade::register::register_listener(),
+    );
 
     // gRPC
-    let _ = xray_transport_grpc::register::register_dialer();
-    let _ = xray_transport_grpc::register::register_listener();
+    reg(&mut failed, "grpc dialer", xray_transport_grpc::register::register_dialer());
+    reg(&mut failed, "grpc listener", xray_transport_grpc::register::register_listener());
 
     // SplitHTTP / XHTTP
-    let _ = xray_transport_splithttp::register::register_dialer();
-    let _ = xray_transport_splithttp::register::register_listener();
+    reg(&mut failed, "splithttp dialer", xray_transport_splithttp::register::register_dialer());
+    reg(&mut failed, "splithttp listener", xray_transport_splithttp::register::register_listener());
+
+    // xdrive（对象存储承载传输；bd hjtlk B1）
+    reg(&mut failed, "xdrive dialer", xray_transport_xdrive::register::register_dialer());
+    reg(&mut failed, "xdrive listener", xray_transport_xdrive::register::register_listener());
+
+    // MASQUE（RFC 9484 CONNECT-IP；bd 55yh7 B4）：dialer = 隧道拨号 + 裸流适配
+    //（通用 transport 管线面；proxy 层直调 crate 取强类型会话）。listener =
+    // hub 装配 + 缺省 gate 恒拒（无 users 面 fail-closed；生产装配入口 =
+    // arm_builders inbound:masque 提供 users gate）。
+    reg(&mut failed, "masque dialer", xray_transport_masque::register::register_dialer());
+    reg(&mut failed, "masque listener", xray_transport_masque::register::register_listener());
 
     // mKCP
     //
@@ -102,20 +173,56 @@ pub fn register_all_transports() {
     // `UdpmaskManager.WrapPacketConnClient/Server`（mkcp 算子对称、无握手，
     // 双端共用同一编解码）。接线见 `xray-transport-kcp/src/register.rs`
     // （`MaskedUdpHub` / `MaskedPacketInput`）。
-    let _ = xray_transport_kcp::register::register_dialer();
-    let _ = xray_transport_kcp::register::register_listener();
+    reg(&mut failed, "kcp dialer", xray_transport_kcp::register::register_dialer());
+    reg(&mut failed, "kcp listener", xray_transport_kcp::register::register_listener());
 
     // Hysteria transport
-    let _ = xray_transport_hysteria::register::register_dialer();
-    let _ = xray_transport_hysteria::register::register_listener();
+    reg(&mut failed, "hysteria dialer", xray_transport_hysteria::register::register_dialer());
+    reg(&mut failed, "hysteria listener", xray_transport_hysteria::register::register_listener());
 
     // QUIC
-    let _ = xray_transport_quic::register::register_dialer();
-    let _ = xray_transport_quic::register::register_listener();
+    reg(&mut failed, "quic dialer", xray_transport_quic::register::register_dialer());
+    reg(&mut failed, "quic listener", xray_transport_quic::register::register_listener());
 
     // REALITY
-    let _ = xray_reality::register::register_dialer();
+    reg(&mut failed, "reality dialer", xray_reality::register::register_dialer());
 
+    // transport 级 Unix socket 监听（Go system_listener.go UnixAddr 分支）。
+    // 与 TCP listener 平行的一张注册表（`register_transport_unix_listener`）：
+    // 不注册则 unix 路径 listen 查表即 NotFound——e2e 测试若自注册会掩盖此缺口，
+    // 故此处必须显式注册（审计 finding F2 / bd yubhp）。
+    #[cfg(unix)]
+    {
+        reg(&mut failed, "tcp unix", xray_transport::tcp::register_tcp_unix_transport());
+        reg(
+            &mut failed,
+            "ws unix listener",
+            xray_transport_websocket::register::register_unix_listener(),
+        );
+        reg(
+            &mut failed,
+            "httpupgrade unix listener",
+            xray_transport_httpupgrade::register::register_unix_listener(),
+        );
+        reg(
+            &mut failed,
+            "splithttp unix listener",
+            xray_transport_splithttp::register::register_unix_listener(),
+        );
+        reg(
+            &mut failed,
+            "grpc unix listener",
+            xray_transport_grpc::register::register_unix_listener(),
+        );
+    }
+
+    if !failed.is_empty() {
+        tracing::warn!(
+            "transport registration: {} entry(ies) FAILED: {}",
+            failed.len(),
+            failed.join(", ")
+        );
+    }
     tracing::info!("all transport dialers + listeners registered");
 }
 
@@ -188,8 +295,9 @@ const PROXY_OUTBOUND_KINDS: &[&str] = &[
 ///
 /// - Linux/Android/FreeBSD：stub factory（"not yet implemented"）——真实 inbound/outbound 构建不经
 ///   registry（`spawn_one_inbound` / `try_build_handler` 直连 `xray-proxy-tun`）。
-/// - 其他平台（Windows/macOS 等）：明确 platform 错误。registry 消费方 （instance.rs）对
-///   StartFailed 是 warn+跳过，非致命。
+/// - 其他平台（Windows/macOS 等）：明确 platform 错误。registry 消费方（instance.rs） 对
+///   StartFailed 现已**拒启**（bd 16uis）；tun 只出现在 in/outbound 表、不进
+///   `built.apps`，该路径实际不可达。
 fn tun_factory(kind: &'static str) -> FeatureFactory {
     if cfg!(any(
         target_os = "linux",
@@ -380,13 +488,31 @@ fn observatory_factory() -> FeatureFactory {
                 .or_else(|| json_cfg.subject_outbound.clone().map(|s| vec![s]))
                 .unwrap_or_default(),
             probe_url: json_cfg.probe_url.unwrap_or_default(),
-            probe_interval: json_cfg
-                .probe_interval
-                .as_deref()
-                .and_then(parse_go_duration_ms)
-                .unwrap_or(0),
+            probe_interval: match json_cfg.probe_interval.as_deref() {
+                // GH #512：Go `duration.Duration`（cfgcommon/duration.go）只收
+                // 字符串并走 `time.ParseDuration`，解析失败 = JSON 解码硬错
+                // → 配置拒启；此前 `unwrap_or(0)` 把非法输入静默换成 10s 默认。
+                // 单位 = 纳秒（Go proto `Config.probe_interval` 即 ns；
+                // `int64(o.ProbeInterval)` 原样透传）。0（含 `"0"`）→ 10s
+                // 默认的语义保留在调度边界（observer.rs）。
+                Some(s) => xray_common::go_duration::parse_duration_ns(s).ok_or_else(|| {
+                    FeatureError::ConfigInvalid {
+                        name: "observatory",
+                        message: format!(
+                            "invalid probeInterval {s:?}: expect a Go duration string like \"30s\""
+                        ),
+                    }
+                })?,
+                None => 0,
+            },
             enable_concurrency: json_cfg.enable_concurrency.unwrap_or(false),
         };
+        // GH #463：负 probeInterval（如 "-1s" → 负 ns）在配置阶段拒收——
+        // 此前会经调度边界 `as u64` cast 成巨型 sleep，健康检查被无限期停摆。
+        config.validated_probe_interval_nanos().map_err(|e| FeatureError::ConfigInvalid {
+            name: "observatory",
+            message: e.to_string(),
+        })?;
 
         let feature = xray_app_observatory::ObservatoryFeature::new(config);
         Ok(Arc::new(feature) as Arc<dyn Feature>)
@@ -419,10 +545,25 @@ fn burst_observatory_factory() -> FeatureFactory {
         let ping_config = json_cfg.ping_config.as_ref();
 
         let feature =
-            xray_app_observatory::BurstObservatoryFeature::new(subject_selector, ping_config);
+            xray_app_observatory::BurstObservatoryFeature::new(subject_selector, ping_config)
+                .map_err(|e| FeatureError::ConfigInvalid {
+                    name: "burstObservatory",
+                    message: e.to_string(),
+                })?;
         Ok(Arc::new(feature) as Arc<dyn Feature>)
     })
 }
+
+/// Go `infra/conf/metrics.go:19-21`：`tag` 为空时补 `"Metrics"`。
+///
+/// 调用点已先用 [`xray_app_metrics::MetricsConfig::validate`] 拒掉「tag 与 listen
+/// 双空」，故 tag 空必伴 listen 非空。缺了这条缺省，路由规则 `outboundTag:"Metrics"`
+/// 的抓取面在配置层就不存在（`listen` 直抓不受影响）——按 Go 语义写的路由静默
+/// 不生效（bd ix8xd D-2）。
+fn default_metrics_tag(tag: &str) -> String {
+    if tag.is_empty() { "Metrics".to_string() } else { tag.to_string() }
+}
+
 /// Metrics app 真实 factory：解析 JSON → proto Config →
 /// [`xray_app_metrics::MetricsConfig`] → [`MetricsFeature`](xray_app_metrics::MetricsFeature)。
 ///
@@ -438,6 +579,19 @@ fn metrics_factory() -> FeatureFactory {
                 message: format!("invalid metrics config: {e}"),
             })?;
 
+        // bd 2bmns G-6：`tags` 是 Rust 扩展（Go `metrics.Config` 只有 tag/listen），
+        // 但曝光层（`MetricsConfig` → `format_prometheus`）没有 per-tag 过滤面，
+        // 配了也无处生效。此前解析后直接丢弃——改为显式拒启（不静默吞）。
+        if json_cfg.tags.as_ref().is_some_and(|t| !t.is_empty()) {
+            return Err(FeatureError::ConfigInvalid {
+                name: "metrics",
+                message: "metrics.tags is not supported in this build (the Prometheus \
+                          exposition has no per-tag filtering); remove the key and use \
+                          \"tag\"/\"listen\""
+                    .into(),
+            });
+        }
+
         // hfwq：Go metrics.go:8-11 tag 字段接线（listen 兼容形态；inbound
         // handler 供路由暴露属架构接线，与 4qjw 同类设计先行票，此处只保字段不丢）。
         let proto = xray_proto::xray::app::metrics::Config {
@@ -445,7 +599,7 @@ fn metrics_factory() -> FeatureFactory {
             listen: json_cfg.listen.clone().unwrap_or_default(),
         };
 
-        let config = xray_app_metrics::MetricsConfig::from_proto(&proto);
+        let mut config = xray_app_metrics::MetricsConfig::from_proto(&proto);
         // c1mg：tag 与 listen 至少一项非空——两者皆空 metrics 永远不可达，配置错误。
         // Go metrics.go:15 Build 硬错（bd onx4：ConfigInvalid 致命）。
         if let Err(e) = config.validate() {
@@ -455,6 +609,9 @@ fn metrics_factory() -> FeatureFactory {
                 message: format!("{e}"),
             });
         }
+        // bd ix8xd D-2（Go metrics.go:19-21）：缺省 tag = "Metrics"，供路由
+        // `outboundTag:"Metrics"` 抓取。顺序必须在 validate 之后（双空先前已拒）。
+        config.tag = default_metrics_tag(&config.tag);
         let feature = xray_app_metrics::MetricsFeature::new(config);
         Ok(Arc::new(feature) as Arc<dyn Feature>)
     })
@@ -509,31 +666,8 @@ fn policy_system_to_proto(
             outbound_uplink: sys.stats_outbound_uplink.unwrap_or(false),
             outbound_downlink: sys.stats_outbound_downlink.unwrap_or(false),
         }),
-        // Rust JSON `PolicySystem` 未暴露 buffer 字段（Go side 同样）；保留 None 走
-        // xray_app_policy 默认 512 KiB（policy.go:108-112 `defaultBufferPolicy`）。
-        buffer: None,
     }
 }
-/// 解析 Go duration 字符串（如 `"1m"`, `"30s"`, `"500ms"`）为毫秒。
-/// 不支持复合形式（如 `"1m30s"`）；解析失败返回 `None`。
-fn parse_go_duration_ms(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let split_pos = s.bytes().rposition(|b| !b.is_ascii_alphabetic())?;
-    let (num_part, unit) = (&s[..=split_pos], &s[split_pos + 1..]);
-    let num: f64 = num_part.parse().ok()?;
-    let ms = match unit {
-        "ms" => num,
-        "s" => num * 1_000.0,
-        "m" => num * 60_000.0,
-        "h" => num * 3_600_000.0,
-        _ => return None,
-    };
-    Some(ms as i64)
-}
-
 /// 为 routing/stats 创建 Default*Feature 工厂。
 ///
 /// routing 是 xray-features 占位实现（路由由 dispatcher 直接匹配）；
@@ -552,8 +686,11 @@ fn default_feature_factory(kind: &'static str) -> FeatureFactory {
 
 /// 真实 stats Feature：包装 `xray_app_stats::Manager`（对应 Go `app/stats.Instance`）。
 ///
-/// 替代 `DefaultStatsFeature`（NoopManager）——counter/online_map/channel 可真实注册与计数，
+/// counter/online_map/channel 可真实注册与计数，
 /// api/其它 feature 经 [`xray_features::stats::Manager`] trait 消费。
+///
+/// 生命周期：`start`/`close` 委托底层 Manager；close 幂等，close 后再次 start
+/// 复用同一 Manager（channels/online_maps 已清空，counters 按 Go Close 语义保留）。
 pub struct AppStatsFeature {
     manager: std::sync::Arc<xray_app_stats::Manager>,
 }
@@ -561,7 +698,7 @@ pub struct AppStatsFeature {
 impl AppStatsFeature {
     #[must_use]
     pub fn new() -> Self {
-        Self { manager: std::sync::Arc::new(xray_app_stats::Manager::new_running()) }
+        Self { manager: std::sync::Arc::new(xray_app_stats::Manager::new()) }
     }
 
     /// 内部真实 Manager（供 commander/stats service 消费）。
@@ -605,6 +742,21 @@ impl xray_features::Feature for AppStatsFeature {
     fn feature_name(&self) -> &'static str {
         "stats"
     }
+
+    /// 启动底层 Manager（对应 Go `Manager.Start`）：置运行态并启动已注册 channels。
+    fn start(&self) -> xray_features::Result<()> {
+        self.manager
+            .start()
+            .map_err(|e| FeatureError::StartFailed { name: "stats", message: e.to_string() })
+    }
+
+    /// 关闭底层 Manager（对应 Go `Manager.Close`）：停止并移除 channels、
+    /// 清空 online_maps；同步 join worker 后返回。重复 close 幂等。
+    fn close(&self) -> xray_features::Result<()> {
+        self.manager
+            .close()
+            .map_err(|e| FeatureError::CloseFailed { name: "stats", message: e.to_string() })
+    }
 }
 
 impl xray_features::stats::Manager for AppStatsFeature {
@@ -618,6 +770,16 @@ impl xray_features::stats::Manager for AppStatsFeature {
 
     fn unregister_counter(&self, name: &str) {
         self.manager.unregister_counter(name)
+    }
+
+    /// 转发到内层真实 Manager 的原子取舍（gh #359）：trait 默认实现是
+    /// 「先读后写」，不转发会让生产入口退回非原子路径。
+    fn get_or_register_counter(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<dyn xray_features::stats::Counter>, xray_features::stats::ManagerError>
+    {
+        self.manager.get_or_register_counter(name)
     }
 
     fn get_counter(&self, name: &str) -> Option<std::sync::Arc<dyn xray_features::stats::Counter>> {
@@ -640,6 +802,16 @@ impl xray_features::stats::Manager for AppStatsFeature {
 
     fn unregister_online_map(&self, name: &str) {
         self.manager.unregister_online_map(name)
+    }
+
+    fn get_or_register_online_map(
+        &self,
+        name: &str,
+    ) -> Result<
+        std::sync::Arc<dyn xray_features::stats::OnlineMap>,
+        xray_features::stats::ManagerError,
+    > {
+        self.manager.get_or_register_online_map(name)
     }
 
     fn get_online_map(
@@ -668,6 +840,14 @@ impl xray_features::stats::Manager for AppStatsFeature {
         self.manager.unregister_channel(name)
     }
 
+    fn get_or_register_channel(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<dyn xray_features::stats::Channel>, xray_features::stats::ManagerError>
+    {
+        self.manager.get_or_register_channel(name)
+    }
+
     fn get_channel(&self, name: &str) -> Option<std::sync::Arc<dyn xray_features::stats::Channel>> {
         self.manager.get_channel(name)
     }
@@ -692,11 +872,22 @@ impl xray_app_metrics::StatsCollector for AppStatsFeature {
                 return true; // Go len(nameSplit) < 4 跳过
             }
             let value = counter.value();
+            // GH #387：标准三类之外的自定义命名空间进 `other`（Go
+            // `MetricsHandler.stats` 对任意 typeName 都建 map 发布）——
+            // 扩展/插件计数不再被静默丢弃。
+            if parts[0] != "inbound" && parts[0] != "outbound" && parts[0] != "user" {
+                snap.other
+                    .entry(parts[0].to_string())
+                    .or_default()
+                    .entry(parts[1].to_string())
+                    .or_default()
+                    .insert(parts[3].to_string(), value);
+                return true;
+            }
             let entry = match parts[0] {
                 "inbound" => snap.inbound.entry(parts[1].to_string()).or_default(),
                 "outbound" => snap.outbound.entry(parts[1].to_string()).or_default(),
-                "user" => snap.user.entry(parts[1].to_string()).or_default(),
-                _ => return true,
+                _ => snap.user.entry(parts[1].to_string()).or_default(),
             };
             match parts[3] {
                 "uplink" => entry.uplink = value,
@@ -789,11 +980,10 @@ fn fake_dns_factory() -> FeatureFactory {
                 message: format!("parse FakeDnsConfig: {e}"),
             })?;
         let holder = build_fake_dns_holder(&cfg)?;
-        // bd 9vu4：DNS 侧 fakedns nameserver 与 dispatcher 嗅探共享同一引擎
-        // （Go nameserver.go:70-79 RequireFeatures 全局唯一 FakeDNSEngine）。
-        // xray-app-dns 不能反向依赖 xray-core，经 crate 级共享槽传递，
-        // DNS 侧查询时惰性取用（dns app 可能先于本 feature 构建）。
-        xray_app_dns::fakedns::set_shared_multi(Some(holder.clone()));
+        // GH #267：引擎不再写进程级共享槽——`Instance::new_from_built` 在全部
+        // feature 创建后校验 DNS 的 fakedns 依赖，并把本 feature 持有的同一
+        // `Arc<HolderMulti>` 绑进该实例的 `FakeDnsEngineSlot`（与 dispatcher 桥
+        // 同一引擎）。多实例互不改写。
         Ok(Arc::new(FakeDnsFeature { holder }) as Arc<dyn Feature>)
     })
 }
@@ -870,9 +1060,13 @@ impl std::fmt::Debug for FakeDnsEngineBridge {
 
 impl xray_app_dispatcher::fakednssniffer::FakeDnsEngine for FakeDnsEngineBridge {
     fn get_domain_from_fake_dns(&self, addr: &std::net::IpAddr) -> String {
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_app_dns::nameserver::fakedns::FakeDnsEngine as _;
         self.0.get_domain_from_fake_dns(*addr).unwrap_or_default()
+    }
+
+    /// GH #268：池成员判定必须穿透桥接（Go `FakeDNSEngineRev0.IsIPInIPPool`）。
+    /// 默认 false 会让 `fakedns+others` 兜底（映射被 LRU 淘汰但 IP 仍属池）永久失效。
+    fn is_ip_in_ip_pool(&self, addr: &std::net::IpAddr) -> bool {
+        self.0.is_ip_in_pool(*addr)
     }
 }
 
@@ -921,37 +1115,65 @@ fn geodata_factory() -> FeatureFactory {
     })
 }
 
-/// JSON 字段映射进运行时 [`xray_app_geodata::GeodataConfig`]，并按 Go
-/// `infra/conf/geodata.go:48-71` Build() 语义校验：cron 非法 / asset url
-/// 非 https / asset file 本地缺失 → `ConfigInvalid` 硬错（bd onx4：启动期致命）。
-/// cron 为空则原样放行（start 时不调度，与 Go `if config.Cron == ""` 等价）。
+/// JSON 字段映射进运行时 [`xray_app_geodata::GeodataConfig`]，并按 Go 分层语义校验：
+///
+/// - `infra/conf/geodata.go:48-57`：cron 非法 → 硬错；`validateHTTPS`（:33-40） **恒跑**（与 cron
+///   是否为空无关）。
+/// - `infra/conf/geodata.go:22-31` `migrateGeodataURL`：rules-dat 仓的裸 `.dat` → `.dat.gz`（bd
+///   ix8xd D-4；下载器按 gzip magic 解压，落盘内容不变）。
+/// - `app/geodata/geodata.go:29-31`：`cron == ""` **提前 return** ⇒ 扩展名（`.dat`）
+///   与文件存在性**不校验**、也不下载（bd ix8xd D-9）。start 侧同口径（cron 空不
+///   调度），故此处跳过是等价的，仍保留下载期 `validate_extension` 兜底。
+///
+/// `geodata.outbound` 原样保留（GH #409）：装配期由 `GeodataFeature::
+/// install_geodata_dialer` 交给下载器——空 = Dispatcher 正常路由，非空 = forced-tag
+/// （`SkipDNSResolve=true`，防递归；Go `tagged.Dialer` 语义）。
 fn map_geodata_config(
     json_cfg: xray_conf::app_config::GeodataConfig,
 ) -> Result<xray_app_geodata::GeodataConfig, FeatureError> {
+    // GH #409：`geodata.outbound` 经 Instance Dispatcher 的 forced-tag 拨号
+    // （空 = 正常路由）。装配期 `install_geodata_dialer` 把它交给下载器。
+    let outbound = json_cfg.outbound.unwrap_or_default();
+    let cron = json_cfg.cron.unwrap_or_default();
     let mut assets = Vec::new();
     for a in json_cfg.assets.unwrap_or_default() {
-        let url = a.url.unwrap_or_default();
-        let file = a.file.unwrap_or_default();
-        let host = url.strip_prefix("https://").unwrap_or("");
-        if host.is_empty() || host.starts_with('/') {
-            return Err(FeatureError::ConfigInvalid {
-                name: "geodata",
-                message: format!("invalid geodata asset url: {url}"),
-            });
+        let mut asset = xray_app_geodata::GeodataAsset {
+            url: a.url.unwrap_or_default(),
+            file: a.file.unwrap_or_default(),
+        };
+        // Go `infra/conf/geodata.go:33-40` `validateHTTPS`（https + host 非空 + 无
+        // fragment）：conf 层恒跑，与 cron 无关。URL 已在 `InvalidAssetUrl` 内脱敏。
+        asset
+            .validate_url()
+            .map_err(|e| FeatureError::ConfigInvalid { name: "geodata", message: e.to_string() })?;
+        let migrated = xray_app_geodata::migrate_geodata_url(&asset.url);
+        if migrated != asset.url {
+            // Go `errors.PrintDeprecatedFeatureWarning(url, url+".gz")`。
+            tracing::warn!(
+                url = %asset.url,
+                "geodata asset url is deprecated: downloading the .gz form instead",
+            );
+            asset.url = migrated;
         }
-        if file.is_empty() || !default_asset_dir().join(&file).exists() {
-            return Err(FeatureError::ConfigInvalid {
+        // Go `app/geodata/geodata.go:29-31`：cron 空 ⇒ assets 不下载、不校验（bd ix8xd
+        // D-9）。扩展名仍由下载期 `GeodataAsset::validate_extension` 兜底。
+        if !cron.is_empty() {
+            // Go `:36-41`：扩展名必须 `.dat`（大小写不敏感）+ 文件须本机存在。
+            asset.validate_extension().map_err(|e| FeatureError::ConfigInvalid {
                 name: "geodata",
-                message: format!("invalid geodata asset file: {file}"),
-            });
+                message: e.to_string(),
+            })?;
+            let file = &asset.file;
+            if file.is_empty() || !default_asset_dir().join(file).exists() {
+                return Err(FeatureError::ConfigInvalid {
+                    name: "geodata",
+                    message: format!("invalid geodata asset file: {file}"),
+                });
+            }
         }
-        assets.push(xray_app_geodata::GeodataAsset { url, file });
+        assets.push(asset);
     }
-    let config = xray_app_geodata::GeodataConfig {
-        cron: json_cfg.cron.unwrap_or_default(),
-        outbound: json_cfg.outbound.unwrap_or_default(),
-        assets,
-    };
+    let config = xray_app_geodata::GeodataConfig { cron, outbound, assets };
     if !config.cron.is_empty() {
         xray_app_geodata::CronScheduler::validate(&config.cron).map_err(|e| {
             FeatureError::ConfigInvalid {
@@ -963,14 +1185,21 @@ fn map_geodata_config(
     Ok(config)
 }
 
-/// 默认 asset 目录：`XRAY_LOCATION_ASSET` 或 std::env::temp_dir() + "xray-geodata"。
+/// 默认 geodata asset 目录：与 geodata/规则加载同一探测链
+/// （`xray.location.asset`/exe 目录 → `/usr/local/share/xray` → `/usr/share/xray`
+/// → `/opt/share/xray`，Windows 另含 exe 父目录），见
+/// [`xray_common::platform::get_asset_dir`]。
+///
+/// 旧实现取 `get_resource_path()`（只有 env/exe 目录）⇒ 非 Windows 上
+/// `/usr/local/share/xray` 里的 `.dat` 被判缺失（GH #418）。
 fn default_asset_dir() -> PathBuf {
-    xray_common::platform::get_resource_path()
+    xray_common::platform::get_asset_dir()
 }
+
 /// Version app 真实 factory：解析 `VersionConfig` JSON → [`xray_app_version::Config`]
 /// → [`xray_app_version::Version`] → [`VersionFeature`](xray_app_version::VersionFeature)。
 ///
-/// 在 build 时从 `crate::VERSION_X/Y/Z` 拼成（与 Go `core.Version_x/y/z` 同构）。
+/// 核心版本取 [`crate::version()`]——与 `xray version` 展示同源（GH #567）。
 /// `Version::new` 在版本不满足时直接返回 `Err`，factory 透传为
 /// `FeatureError::ConfigInvalid`（Go version.go:24,33 Build 硬错，bd onx4 致命）。
 fn version_factory() -> FeatureFactory {
@@ -981,8 +1210,7 @@ fn version_factory() -> FeatureFactory {
                 name: "version",
                 message: format!("invalid version config: {e}"),
             })?;
-        let core_version =
-            format!("{}.{}.{}", crate::VERSION_X, crate::VERSION_Y, crate::VERSION_Z);
+        let core_version = crate::version();
         let feature = xray_app_version::version::VersionFeature::new(
             core_version,
             json_cfg.min,
@@ -996,31 +1224,47 @@ fn version_factory() -> FeatureFactory {
     })
 }
 
-#[allow(dead_code)] // noop factory 备件：给将来想挂 noop 的 kind 留（历史 stub 同款）
-/// 极简 no-op Feature；`feature_name()` 返回 `"simple"`。
-/// 给将来想挂 noop factory 的 kind 留个备件（与历史 stub 同款语义）。
-struct SimpleFeature {
-    name: String,
-}
-
-impl xray_features::Feature for SimpleFeature {
-    fn feature_name(&self) -> &'static str {
-        "simple"
-    }
-}
-
-#[allow(dead_code)] // 同上 noop factory 备件（api/metrics 挂载点）
-/// 为 api/metrics
-/// 创建 SimpleFeature 工厂（实现 Feature trait 的最简 no-op）。
-fn simple_feature_factory(kind: &'static str) -> FeatureFactory {
-    let kind = kind.to_string();
-    Arc::new(move |_data: &[u8]| {
-        Ok(Arc::new(SimpleFeature { name: kind.clone() }) as Arc<dyn Feature>)
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    /// `XRAY_LOCATION_ASSET` 是进程全局：本模块内读它的用例持同一把锁串行执行。
+    static ASSET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 回归钉子（审计 F2 / bd yubhp）：`register_all_transports` 之后，
+    /// 五个 transport 的 unix 监听必须在注册表里可查——生产路径不得依赖
+    /// e2e 测试的自注册。Windows 无 unix 监听面，跳过。
+    #[cfg(unix)]
+    #[test]
+    fn register_all_transports_registers_unix_listeners() {
+        super::register_all_transports();
+        for proto in ["tcp", "ws", "httpupgrade", "splithttp", "grpc"] {
+            assert!(
+                xray_transport::listener_registry::get_transport_unix_listener(proto).is_some(),
+                "unix listener for {proto:?} not registered by register_all_transports"
+            );
+        }
+    }
+
+    /// xdrive 接线证明（bd hjtlk 门 B1 验收②）：生产注册面
+    /// `register_all_transports` 之后，dialer/listener 注册表必须可见 xdrive，
+    /// 且入站分派白名单必须放行 `xdrive`（不加则 xdrive 入站静默落裸 TCP 分支）。
+    #[test]
+    fn xdrive_transports_registered_and_whitelisted() {
+        super::register_all_transports();
+        assert!(
+            xray_transport::dialer::get_transport_dialer("xdrive").is_some(),
+            "xdrive dialer not registered by register_all_transports"
+        );
+        assert!(
+            xray_transport::listener_registry::get_transport_listener("xdrive").is_some(),
+            "xdrive listener not registered by register_all_transports"
+        );
+        assert!(
+            crate::inbound::is_transport_listener_protocol("xdrive"),
+            "is_transport_listener_protocol must accept \"xdrive\""
+        );
+        assert!(!crate::inbound::is_transport_listener_protocol("xdive"));
+    }
+
     use super::*;
 
     /// uasr①：policy levels 非数字键 / 损坏 JSON 拒启（Go policy.go:73
@@ -1039,6 +1283,34 @@ mod tests {
         assert!(factory(br#"{"levels":{"0":{"handshake":5}}}"#).is_ok(), "valid levels must pass");
         // 空配置（缺省）通过。
         assert!(factory(b"").is_ok());
+    }
+
+    /// GH #567：version gate 的核心版本必须与展示版本 (`version()`) 同源。
+    ///
+    /// 旧实现（或版本常量漂移时）会用过期核心版本判 min/max——本测试钉住
+    /// `min == version()` 必过、`min == 下一修订` 必拒、`max == version()` 必过。
+    #[test]
+    fn version_factory_gate_matches_displayed_version() {
+        let factory = version_factory();
+        let shown = crate::version();
+        let min_ok = format!(r#"{{"min":"{shown}"}}"#);
+        let feature = factory(min_ok.as_bytes())
+            .unwrap_or_else(|e| panic!("min == displayed version ({shown}) must pass: {e:?}"));
+        assert_eq!(feature.feature_name(), "version");
+
+        let next = format!("{}.{}.{}", crate::VERSION_X, crate::VERSION_Y, crate::VERSION_Z + 1);
+        let min_fail = format!(r#"{{"min":"{next}"}}"#);
+        let err = match factory(min_fail.as_bytes()) {
+            Err(e) => e,
+            Ok(_) => panic!("min above displayed version ({next}) must fail"),
+        };
+        assert!(
+            matches!(err, FeatureError::ConfigInvalid { name, .. } if name == "version"),
+            "unexpected error: {err:?}"
+        );
+
+        let max_ok = format!(r#"{{"max":"{shown}"}}"#);
+        assert!(factory(max_ok.as_bytes()).is_ok(), "max == displayed version must pass");
     }
 
     /// 从 factory 结果提取 ConfigInvalid 消息（非 ConfigInvalid 时 panic）。
@@ -1154,25 +1426,64 @@ mod tests {
     /// 真正映射进运行时配置（此前解析后弃用 `_json_cfg`，恒 default 空值，
     /// 自动更新静默永不发生）。
     #[test]
-    fn geodata_mapping_captures_cron_outbound_assets() {
+    fn geodata_mapping_captures_cron_and_assets() {
+        let _env = ASSET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = default_asset_dir();
         std::fs::create_dir_all(&dir).expect("asset dir should create");
         let asset_file = dir.join("xei2-test-geo.dat");
         std::fs::write(&asset_file, b"test").expect("asset file should write");
 
         let json: xray_conf::app_config::GeodataConfig = serde_json::from_str(
-            r#"{"cron":"0 0 11 9 *","outbound":"worker",
+            r#"{"cron":"0 0 11 9 *",
                 "assets":[{"url":"https://example.com/geoip.dat","file":"xei2-test-geo.dat"}]}"#,
         )
         .expect("json should parse");
         let cfg = map_geodata_config(json).expect("valid config should map");
         assert_eq!(cfg.cron, "0 0 11 9 *");
-        assert_eq!(cfg.outbound, "worker");
+        assert!(cfg.outbound.is_empty(), "outbound 无接线 → 恒空（bd 3nt18）");
         assert_eq!(cfg.assets.len(), 1);
         assert_eq!(cfg.assets[0].url, "https://example.com/geoip.dat");
         assert_eq!(cfg.assets[0].file, "xei2-test-geo.dat");
 
         let _ = std::fs::remove_file(&asset_file);
+    }
+
+    /// GH #418：`default_asset_dir` 走 `get_asset_dir` 的完整回退链（旧实现只取
+    /// env/exe 目录 ⇒ 回退目录里的 `.dat` 被判缺失）。fixture：env 目录为空、
+    /// 其**父目录**有 `geoip.dat`，只有回退探测能命中。
+    ///
+    /// 仅 Windows：非 Windows 的回退链（`/usr/local/share/xray` 等）无法在测试里
+    /// 建目录，由 `xray_common::platform` 的回退链用例覆盖。
+    #[cfg(windows)]
+    #[test]
+    fn default_asset_dir_hits_geodata_fallback_dir() {
+        let _env = ASSET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("xray-gh418-{}", std::process::id()));
+        let env_dir = root.join("bin");
+        std::fs::create_dir_all(&env_dir).expect("create env dir");
+        std::fs::write(root.join("geoip.dat"), b"probe").expect("write geodata probe");
+        let prev = std::env::var_os("XRAY_LOCATION_ASSET");
+        // SAFETY: 本模块内读该变量的用例都持 ASSET_ENV_LOCK ⇒ 无并发读写。
+        unsafe { std::env::set_var("XRAY_LOCATION_ASSET", &env_dir) };
+        let dir = super::default_asset_dir();
+        let hit = dir.join("geoip.dat").is_file();
+        match prev {
+            Some(p) => unsafe { std::env::set_var("XRAY_LOCATION_ASSET", p) },
+            None => unsafe { std::env::remove_var("XRAY_LOCATION_ASSET") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(dir, root, "env 目录无 .dat ⇒ 必须回退到父目录");
+        assert!(hit, "回退目录里的 geoip.dat 必须被认作存在（GH #418）");
+    }
+
+    /// GH #409：`geodata.outbound` 必须原样进运行时配置（装配期交给 Dispatcher
+    /// 拨号器），不再"读进来扔掉"，也不再拒启。
+    #[test]
+    fn geodata_mapping_keeps_outbound() {
+        let json: xray_conf::app_config::GeodataConfig =
+            serde_json::from_str(r#"{"outbound":"worker"}"#).expect("json should parse");
+        let cfg = map_geodata_config(json).expect("outbound must map");
+        assert_eq!(cfg.outbound, "worker");
     }
 
     /// cron 非法 → Build 期硬错，对齐 Go infra/conf `invalid geodata cron`。
@@ -1184,8 +1495,9 @@ mod tests {
         assert!(err.to_string().contains("invalid geodata cron"), "unexpected error: {err}");
     }
 
-    /// 资产校验对齐 Go GeodataAssetConfig.Build()：url 必须 https+host，
-    /// file 必须本地存在（StatAsset 语义）。
+    /// 资产校验对齐 Go 的分层（bd ix8xd D-9）：`infra/conf/geodata.go` `validateHTTPS`
+    /// 恒跑；`app/geodata.New` 的扩展名/存在性校验只在 `cron` 非空时跑（`geodata.go:29-31`
+    /// 在 `cron == ""` 时提前 return，assets 完全惰性）。
     #[test]
     fn geodata_mapping_rejects_bad_assets() {
         let http_url: xray_conf::app_config::GeodataConfig = serde_json::from_str(
@@ -1196,11 +1508,20 @@ mod tests {
         assert!(err.to_string().contains("invalid geodata asset url"));
 
         let missing_file: xray_conf::app_config::GeodataConfig = serde_json::from_str(
-            r#"{"assets":[{"url":"https://example.com/geoip.dat","file":"no-such-xei2.dat"}]}"#,
+            r#"{"cron":"*/5 * * * *",
+                "assets":[{"url":"https://example.com/geoip.dat","file":"no-such-xei2.dat"}]}"#,
         )
         .expect("json should parse");
         let err = map_geodata_config(missing_file).expect_err("missing file must fail");
         assert!(err.to_string().contains("invalid geodata asset file"));
+
+        // cron 空 ⇒ Go `New()` 提前 return：扩展名/存在性都不校验（assets 惰性）。
+        let missing_file_no_cron: xray_conf::app_config::GeodataConfig = serde_json::from_str(
+            r#"{"assets":[{"url":"https://example.com/geoip.dat","file":"no-such-xei2.dat"}]}"#,
+        )
+        .expect("json should parse");
+        map_geodata_config(missing_file_no_cron)
+            .expect("cron 空时不校验资产存在性（Go app/geodata.New 提前 return）");
     }
 
     /// 工厂接线：合法配置建出真实 feature；非法 cron 在 create_feature 层硬错
@@ -1220,6 +1541,31 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("invalid geodata cron"));
+    }
+
+    /// bd ix8xd D-2：Go `metrics.go:19-21` 空 tag 补 `"Metrics"`（路由 `outboundTag`
+    /// 抓取面）。双空在补缺省前已由 `MetricsConfig::validate` 拒（用例见
+    /// `metrics_factory_returns_real_metrics_feature`）。
+    #[test]
+    fn metrics_default_tag_matches_go() {
+        assert_eq!(super::default_metrics_tag(""), "Metrics");
+        assert_eq!(super::default_metrics_tag("Metrics"), "Metrics", "重复应用幂等");
+        assert_eq!(super::default_metrics_tag("my-metrics"), "my-metrics");
+    }
+
+    /// bd ix8xd D-9 接线证明：`create_feature("geodata", …)`（生产入口）在 cron 空时放行
+    /// 惰性 assets —— Go `app/geodata/geodata.go:29-31` 提前 return。校验口径本身（含 cron
+    /// 非空时扩展名/存在性/URL 的负向面）见 `geodata_mapping_rejects_bad_assets`。
+    #[test]
+    fn geodata_assets_without_cron_are_inert_like_go() {
+        register_all_features();
+        // 非 .dat 扩展名 + 不存在的文件 + 合法 https URL：cron 空 ⇒ Go 接受。
+        let json =
+            br#"{"assets":[{"url":"https://github.com/xtls/xray-rules-dat/raw/main/geoip.dat",
+            "file":"missing-asset.lua"}]}"#;
+        let feat = registry::create_feature("geodata", json)
+            .unwrap_or_else(|e| panic!("cron 空时 assets 必须惰性放行（Go 提前 return）: {e}"));
+        assert_eq!(feat.feature_name(), "geodata");
     }
 
     #[test]
@@ -1251,6 +1597,43 @@ mod tests {
         // unregister 后查询为空。
         mgr.unregister_counter(name);
         assert!(mgr.get_counter(name).is_none());
+    }
+
+    /// GH #724：Feature 生命周期必须把 start/close 委托给底层 Manager——
+    /// close 停止 channel worker、清空 channel 注册与 online_map，重复 close 幂等，
+    /// close 后可重新 start（counter 按 Go Close 语义保留）。
+    #[test]
+    fn app_stats_feature_close_delegates_to_manager_and_is_idempotent() {
+        use xray_features::stats::{ChannelError, Manager as _};
+
+        let mgr = AppStatsFeature::new();
+        mgr.start().expect("start");
+        let ch = mgr.register_channel("ch").expect("register channel");
+        let _sub = ch.subscribe().expect("subscribe");
+        let om = mgr.register_online_map("user>>>u").expect("register online map");
+        om.add_ip("10.0.0.1");
+        mgr.register_counter("kept").expect("register counter").add(7);
+        assert!(ch.running(), "channel starts while feature is running");
+
+        mgr.close().expect("close");
+        assert_eq!(
+            mgr.get_counter("kept").map(|c| c.value()),
+            Some(7),
+            "counters retained per Go Close semantics"
+        );
+        assert!(!ch.running(), "close must stop channel worker");
+        assert!(mgr.get_channel("ch").is_none(), "channel registration must be cleared");
+        assert!(mgr.get_online_map("user>>>u").is_none(), "online map must be cleared");
+        assert!(
+            matches!(ch.publish(std::sync::Arc::new(1_u32)), Err(ChannelError::Closed)),
+            "closed channel must reject publish"
+        );
+        mgr.close().expect("repeated close is idempotent");
+
+        mgr.start().expect("restart after close");
+        let ch2 = mgr.register_channel("ch2").expect("register channel after restart");
+        assert!(ch2.running(), "restarted manager auto-starts new channel");
+        assert_eq!(mgr.get_counter("kept").map(|c| c.value()), Some(7));
     }
 
     /// bd 3xmjx：AppStatsFeature 作为 metrics StatsCollector——`>>>` 命名
@@ -1295,8 +1678,6 @@ mod tests {
         // 直接验证引擎可做域名↔Fake IP 双向映射。
         let cfg: xray_conf::app_config::FakeDnsConfig = serde_json::from_slice(json).unwrap();
         let engine = build_fake_dns_holder(&cfg).expect("holder should initialize");
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_app_dns::nameserver::fakedns::FakeDnsEngine as _;
         let ips = engine.get_fake_ip_for_domain("example.com");
         assert!(!ips.is_empty(), "engine should allocate fake IPs");
         let ip = ips[0];
@@ -1304,29 +1685,30 @@ mod tests {
         assert_eq!(engine.get_domain_from_fake_dns(ip).as_deref(), Some("example.com"));
     }
 
-    /// bd 9vu4 验收：fakeDns factory 把引擎注册进共享槽，DNS 侧
-    /// `new_server_with_config("fakedns")` 与 dispatcher 侧（同一 `HolderMulti`
-    /// 的桥）互通——DNS 发的 fake IP 能被 dispatcher 引擎反查命中。
+    /// GH #267：fakeDns factory 产出的引擎绑定到 DNS 侧 fakedns 槽后，DNS 发的
+    /// fake IP 来自该引擎的池且能被 dispatcher 同引擎桥反查；引擎身份同一。
     #[test]
     fn fake_dns_factory_shares_engine_with_dns_side() {
         register_all_features();
 
         let json = br#"{"ipPool":"198.18.0.0/15","poolSize":1024}"#;
-        let _slot_guard = FAKEDNS_SLOT_LOCK.lock();
         let feat = registry::create_feature("fakeDns", json).expect("fakeDns config should build");
-
-        // factory 必须把引擎写入共享槽。
-        let shared = xray_app_dns::fakedns::shared_multi().expect("factory must set shared slot");
+        let any: Arc<dyn std::any::Any + Send + Sync> = feat;
+        let typed =
+            any.downcast::<FakeDnsFeature>().expect("feature should downcast to FakeDnsFeature");
+        let shared = typed.engine();
 
         // dispatcher 侧桥（functions.rs 同路径）。
         let bridge = fake_dns_engine_bridge(shared.clone());
 
-        // DNS 侧 server：发的 fake IP 必须落在共享池 198.18.0.0/15。
+        // DNS 侧 server：槽显式绑定 feature 的同一引擎。
         let (server, _) = xray_app_dns::nameserver::new_server_with_config(
             "fakedns",
             xray_app_dns::nameserver::NameServerConfig::default(),
         )
         .expect("fakedns server should build");
+        let slot = server.fake_dns_slot().expect("production fakedns server exposes slot");
+        assert!(slot.bind(shared.clone()).is_ok(), "first bind must succeed");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (ips, _) = rt.block_on(async {
             server
@@ -1336,7 +1718,7 @@ mod tests {
         });
         assert!(
             shared.is_ip_in_pool(ips[0]),
-            "DNS-side fake IP must come from the shared pool, got {ips:?}"
+            "DNS-side fake IP must come from the bound pool, got {ips:?}"
         );
 
         // dispatcher 侧反查命中（嗅探闭环）。
@@ -1346,21 +1728,16 @@ mod tests {
             "dispatcher bridge must reverse-resolve the DNS-side fake IP"
         );
 
-        // 引擎身份一致：共享槽里的就是 feature 持有的那个。
-        let any: Arc<dyn std::any::Any + Send + Sync> = feat;
-        let typed =
-            any.downcast::<FakeDnsFeature>().expect("feature should downcast to FakeDnsFeature");
-        assert!(Arc::ptr_eq(&typed.engine(), &shared), "engine identity must match");
-
-        xray_app_dns::fakedns::set_shared_multi(None);
+        // 引擎身份一致：槽里绑定的就是 feature 持有的那个。
+        let bound = slot.get().expect("slot bound");
+        let shared_dyn: Arc<dyn xray_app_dns::nameserver::fakedns::FakeDnsEngine> = shared;
+        assert!(Arc::ptr_eq(&bound, &shared_dyn), "engine identity must match");
     }
 
     #[test]
     fn fake_dns_factory_uses_default_pool_when_config_empty() {
         let cfg: xray_conf::app_config::FakeDnsConfig = serde_json::from_slice(b"{}").unwrap();
         let engine = build_fake_dns_holder(&cfg).expect("default pool should initialize");
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_app_dns::nameserver::fakedns::FakeDnsEngine as _;
         let ips = engine.get_fake_ip_for_domain("x.com");
         assert!(!ips.is_empty());
         // 缺省池 240.0.0.0/4——分配的 IP 必须落在池内。
@@ -1371,8 +1748,6 @@ mod tests {
     /// （fake_ip → 域名反查；dispatcher 侧签名 &IpAddr -> String）。
     #[test]
     fn fake_dns_engine_bridge_recovers_domain_from_fake_ip() {
-        #[allow(unused_imports)] // 存量清零批次
-        use xray_app_dns::nameserver::fakedns::FakeDnsEngine as _;
         let cfg: xray_conf::app_config::FakeDnsConfig =
             serde_json::from_slice(br#"{"ipPool":"198.18.0.0/15"}"#).unwrap();
         let feature = FakeDnsFeature { holder: build_fake_dns_holder(&cfg).unwrap() };
@@ -1389,6 +1764,51 @@ mod tests {
             bridged.get_domain_from_fake_dns(&std::net::IpAddr::from([8, 8, 8, 8])),
             "",
             "non-fake IP yields empty string"
+        );
+    }
+
+    /// GH #268：生产桥接必须转发池成员判定（Go `FakeDNSEngineRev0.IsIPInIPPool`），
+    /// 否则映射被淘汰但 IP 仍在 fake 池时 `fakedns+others` 兜底永久失效。
+    #[test]
+    fn fake_dns_engine_bridge_forwards_pool_membership() {
+        let cfg: xray_conf::app_config::FakeDnsConfig =
+            serde_json::from_slice(br#"{"ipPool":"198.18.0.0/15"}"#).unwrap();
+        let feature = FakeDnsFeature { holder: build_fake_dns_holder(&cfg).unwrap() };
+        let engine = feature.engine();
+        let ip = engine.get_fake_ip_for_domain("pool.example.com")[0];
+
+        let bridged = fake_dns_engine_bridge(engine);
+        assert!(
+            bridged.is_ip_in_ip_pool(&ip),
+            "in-pool fake IP must report true through the production bridge"
+        );
+        assert!(
+            !bridged.is_ip_in_ip_pool(&std::net::IpAddr::from([8, 8, 8, 8])),
+            "out-of-pool address must report false"
+        );
+    }
+
+    /// GH #268 验收：池内但映射已丢失（LRU 淘汰）的 fake IP 仍能被内容嗅探的
+    /// `fakedns+others` 兜底改写——桥接转发是这条 Go 恢复路径的前提。
+    #[test]
+    fn fake_dns_engine_bridge_reports_pool_membership_without_mapping() {
+        let cfg: xray_conf::app_config::FakeDnsConfig =
+            serde_json::from_slice(br#"{"ipPool":"198.18.0.0/15","poolSize":1}"#).unwrap();
+        let feature = FakeDnsFeature { holder: build_fake_dns_holder(&cfg).unwrap() };
+        let engine = feature.engine();
+        let evicted = engine.get_fake_ip_for_domain("evicted.example.com")[0];
+        // poolSize=1：再分配一次必然把上一条映射挤出 LRU（fake_ip 分配仍落在同池）。
+        let _ = engine.get_fake_ip_for_domain("replacement.example.com");
+
+        let bridged = fake_dns_engine_bridge(engine);
+        assert_eq!(
+            bridged.get_domain_from_fake_dns(&evicted),
+            "",
+            "evicted mapping must be gone (precondition of the fakedns+others path)"
+        );
+        assert!(
+            bridged.is_ip_in_ip_pool(&evicted),
+            "evicted fake IP must still be recognized as pool membership"
         );
     }
 
@@ -1452,6 +1872,23 @@ mod tests {
             registry::create_feature("observatory", json).expect("observatory config should build");
         assert_eq!(feat.feature_name(), "observatory");
     }
+    /// GH #463：负 probeInterval（如 "-1s" → 负 ns）在 factory 配置阶段拒收
+    /// （ConfigInvalid 点名字段与值），不再经 `as u64` cast 成巨型 sleep。
+    #[test]
+    fn observatory_factory_rejects_negative_probe_interval() {
+        register_all_features();
+        let json = br#"{
+            "subject_outbound": "proxy1",
+            "probe_interval": "-1s"
+        }"#;
+        let err = match registry::create_feature("observatory", json) {
+            Ok(_) => panic!("negative probe_interval must be rejected"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:?}");
+        assert!(msg.contains("probe_interval"), "must name the field: {msg}");
+        assert!(msg.contains("-1000000000"), "must name the value: {msg}");
+    }
 
     /// bd z9ma：Go 标准键 `subjectSelector`（数组）+ `enableConcurrency` 经
     /// factory 落进 ObservatoryConfig；单值方言 `subjectOutbound` 兜底。
@@ -1472,7 +1909,8 @@ mod tests {
         let cfg = f.observer().config();
         assert_eq!(cfg.subject_selector, vec!["proxy".to_string(), "warp".to_string()]);
         assert!(cfg.enable_concurrency);
-        assert_eq!(cfg.probe_interval, 30_000);
+        // GH #512：probe_interval 单位 = 纳秒（Go proto int64 ns）。
+        assert_eq!(cfg.probe_interval, 30_000_000_000);
 
         // 单值方言兜底：Go 数组键缺失时取 subjectOutbound 单值。
         let feat2 = registry::create_feature("observatory", br#"{"subjectOutbound": "p1"}"#)
@@ -1509,6 +1947,22 @@ mod tests {
         );
     }
 
+    /// bd bqb28：`pingConfig` 缺失 = Go `BurstObservatoryConfig.Build` 硬错 →
+    /// factory 建 Feature 即失败（拒启），错误含缺失字段名。
+    #[test]
+    fn burst_factory_rejects_missing_ping_config() {
+        register_all_features();
+        let json = br#"{"subjectSelector": ["a", "b"]}"#;
+        let err = match registry::create_feature("burstObservatory", json) {
+            Ok(_) => panic!("missing pingConfig must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err:?}").contains("pingConfig"),
+            "error must name the missing field, got: {err:?}"
+        );
+    }
+
     /// bd f23r：factory 阶段不注入 IO——`init_dependencies` 接到
     /// `DepBag` 后才注入；subject_selector 非空时 start 会 fail-fast（返
     /// StartFailed）直到 IO 就绪。
@@ -1527,12 +1981,14 @@ mod tests {
         );
     }
 
-    /// bd f23r：Instance 装配路径——factory 创建的 ObservatoryFeature 经
-    /// `init_dependencies(DepBag)` 注入 IO 后 start 成功。
+    /// bd f23r + GH #497：Instance 装配路径——`init_dependencies(DepBag)` 只注入
+    /// selector（不再偷偷造直连 executor），start 必须 StartFailed 点名缺
+    /// tag-aware executor；显式 `set_io(selector, executor)` 后 start 成功。
     #[tokio::test]
-    async fn observatory_init_dependencies_wires_io_then_start_succeeds() {
-        use std::sync::Arc;
+    async fn observatory_init_dependencies_wires_selector_and_requires_tag_aware_executor() {
+        use std::{any::Any, sync::Arc as StdArc};
 
+        use xray_app_observatory::{NoopOutboundSelector, ProbeExecutor, ProbeResult};
         use xray_features::{DepBag, OutboundTagSelector};
 
         register_all_features();
@@ -1549,10 +2005,29 @@ mod tests {
             }
         }
         let bag = DepBag::new()
-            .with_outbound_selector(Arc::new(EchoBackend) as Arc<dyn OutboundTagSelector>);
-        feat.init_dependencies(&bag);
-        // 注入后 start 不再 fail-fast（即使探测失败，start 本身 OK）。
-        feat.start().expect("start should succeed after IO injected");
+            .with_outbound_selector(StdArc::new(EchoBackend) as StdArc<dyn OutboundTagSelector>);
+        feat.init_dependencies(&bag).expect("dependency injection should succeed");
+        // GH #497：只注 selector 时 start 必须 fail-fast，不得回退直连探测。
+        let err = feat.start().expect_err("start must fail without tag-aware executor");
+        assert!(
+            matches!(err, xray_features::FeatureError::StartFailed { name: "observatory", .. }),
+            "expected StartFailed, got: {err:?}"
+        );
+
+        struct DummyExecutor;
+        impl ProbeExecutor for DummyExecutor {
+            fn probe(&self, _tag: &str) -> ProbeResult {
+                ProbeResult { alive: true, delay: 1, last_error_reason: String::new() }
+            }
+        }
+        let any_arc: StdArc<dyn Any + Send + Sync> = feat;
+        let f = StdArc::downcast::<xray_app_observatory::ObservatoryFeature>(any_arc)
+            .expect("feature is ObservatoryFeature");
+        f.set_io(
+            StdArc::new(NoopOutboundSelector::new(vec!["node1".to_string()])),
+            StdArc::new(DummyExecutor),
+        );
+        f.start().expect("start should succeed after explicit set_io executor");
     }
 
     #[test]
@@ -1574,14 +2049,75 @@ mod tests {
         assert_eq!(feat.feature_name(), "metrics");
     }
 
+    /// bd 2bmns G-6：`metrics.tags` 是 Rust 扩展，但曝光层没有 per-tag 过滤面 →
+    /// 配了即拒启（此前解析后静默丢弃）。
     #[test]
-    fn parse_go_duration_ms_handles_common_units() {
-        assert_eq!(parse_go_duration_ms("30s"), Some(30_000));
-        assert_eq!(parse_go_duration_ms("1m"), Some(60_000));
-        assert_eq!(parse_go_duration_ms("1h"), Some(3_600_000));
-        assert_eq!(parse_go_duration_ms("500ms"), Some(500));
-        assert_eq!(parse_go_duration_ms(""), None);
-        assert_eq!(parse_go_duration_ms("invalid"), None);
+    fn metrics_factory_rejects_unsupported_tags() {
+        register_all_features();
+        let err = registry::create_feature(
+            "metrics",
+            br#"{"listen": "127.0.0.1:9100", "tags": ["inbound-a"]}"#,
+        )
+        .map(|_| ())
+        .expect_err("metrics.tags must be rejected");
+        assert!(err.to_string().contains("metrics.tags"), "unexpected error: {err}");
+
+        // 空数组 = 未配置（不误伤只写 `"tags": []` 的配置）。
+        registry::create_feature("metrics", br#"{"listen": "127.0.0.1:9102", "tags": []}"#)
+            .expect("empty tags must build");
+    }
+
+    /// GH #512：probeInterval 差分对拍——合法 Go duration 全集按**纳秒**落进
+    /// config（Go proto 即 ns，旧实现 ms + 亚毫秒凑 1ms 丢失精度）；非法输入
+    /// 必须 ConfigInvalid 拒启，不再静默换 10s 默认。
+    #[test]
+    fn observatory_probe_interval_go_duration_parity() {
+        use std::{any::Any, sync::Arc as StdArc};
+
+        register_all_features();
+        let build = |s: &str| {
+            let json = format!(r#"{{"subjectOutbound": "p1", "probeInterval": "{s}"}}"#);
+            match registry::create_feature("observatory", json.as_bytes()) {
+                Ok(feat) => {
+                    let any_arc: StdArc<dyn Any + Send + Sync> = feat;
+                    let f = StdArc::downcast::<xray_app_observatory::ObservatoryFeature>(any_arc)
+                        .expect("feature is ObservatoryFeature");
+                    f.observer().config().probe_interval
+                },
+                Err(e) => panic!("valid Go duration {s:?} must build, got: {e}"),
+            }
+        };
+        // 与 Go time.ParseDuration 对拍（crates/xray-common/src/go_duration.rs
+        // 的单元测试含全集向量；此处钉 factory 接线 + ns 单位）。
+        assert_eq!(build("30s"), 30_000_000_000);
+        assert_eq!(build("1m30s"), 90_000_000_000);
+        assert_eq!(build("500us"), 500_000, "亚毫秒精度保留（Go proto = ns）");
+        assert_eq!(build("1.5ms"), 1_500_000);
+        // GH #463：负值（如 "-1s"）解析层 parity 钉在 xray-common
+        // go_duration.rs 单测（`parse_duration_ns("-1s") == Some(-1e9)`），
+        // 但 factory 配置策略改为拒收——见
+        // observatory_factory_rejects_negative_probe_interval。
+        assert_eq!(build("0"), 0, "显式 0 = 未配置，调度边界走 10s 默认");
+    }
+
+    /// GH #512：非法 probeInterval = 配置硬错（拒启），不静默回落默认。
+    #[test]
+    fn observatory_probe_interval_rejects_invalid_input() {
+        register_all_features();
+        for bad in ["abc", "1m30", " 30s", "30s ", "1.5", "1x", ""] {
+            let json = format!(r#"{{"subjectOutbound": "p1", "probeInterval": "{bad}"}}"#);
+            let err = match registry::create_feature("observatory", json.as_bytes()) {
+                Ok(_) => panic!("malformed probeInterval {bad:?} must be a config error"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(
+                    err,
+                    xray_features::FeatureError::ConfigInvalid { name: "observatory", .. }
+                ),
+                "expected ConfigInvalid for {bad:?}, got: {err:?}"
+            );
+        }
     }
 
     /// log 配置块解析（bd 4uu，对齐 Go infra/conf/log.go Build 语义）。

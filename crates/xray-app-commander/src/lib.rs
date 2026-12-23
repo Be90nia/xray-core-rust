@@ -1,6 +1,16 @@
 #![deny(warnings)]
 // 治理红线（bd 75rv ②）：任何 rustc warning 即构建失败；豁免一律显式 allow + 理由
-#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr))] // 测试目标统一豁免（print 宏断言便利），生产禁令不受影响
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::print_stdout,
+        clippy::print_stderr
+    )
+)]
+// 测试目标统一豁免（print 宏断言便利，bd g3cr 家规扩展）；spawn 走 xray_common::testing
+// （L3 闸不豁免），生产禁令不受影响
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 // 库代码禁直写控制台（诊断走 tracing）；豁免面见各文件 allow 与 clippy.toml 注释
 //! xray-app-commander：gRPC 命令注册中心。
@@ -8,7 +18,7 @@
 //! 对应 Go `app/commander/`：
 //! - `commander.go` → [`commander::Commander`]（service 容器 + 配置载体）
 //! - `service.go` → [`commander::Service`] trait + [`commander::ReflectionService`]
-//! - `outbound.go` → [`outbound::OutboundListener`] / `outbound::OutboundHandler` trait stub（依赖
+//! - `outbound.go` → [`outbound::OutboundListener`] / `outbound::OutboundDialer` trait stub（依赖
 //!   transport 全链路）
 //! - `config.proto` → [`commander::Config`] + [`commander::TypedMessageConfig`]
 //!
@@ -47,5 +57,5 @@ pub use error::CommanderError;
 pub use grpc::{LoggerServiceImpl, OutboundRuntime};
 pub use outbound::{CommanderConn, OutboundListener, OutboundRegistrar, StubOutboundHandler};
 pub use server::{OutboundHandlerImpl, OutboundHandlerRegistry, OutboundListenerImpl};
-// Re-export xray-features 的 OutboundHandler（统一 trait 入口）
-pub use xray_features::outbound::OutboundHandler;
+// Re-export xray-features 的 OutboundDialer（统一 trait 入口）
+pub use xray_features::outbound::OutboundDialer;

@@ -7,8 +7,9 @@
 //!
 //! 响应按 [len2|0xC0][bytes] 帧拆包投递上层。
 //!
-//! bd 2ktp ④：对齐 Xray-core fc8f8a45；resolver 仅 UDP 形态（Rust finalmask
-//! 栈为 UDP-only，TCP resolver 配置期报错，见 mod.rs）。
+//! bd 2ktp ④：对齐 Xray-core fc8f8a45；resolver 形态见 [`Resolver`]：`udp://` 走
+//! wrap 期拿到的隧道 conn，`https://`（DoH）走独立 TLS+h2 请求（[`super::doh`]）。
+//! `tcp://` 在本栈运行期拒绝（隧道为 UDP-only，无 TCP 拨号句柄）。
 
 use std::{
     io,
@@ -23,14 +24,18 @@ use std::{
 use async_trait::async_trait;
 use rand::RngCore;
 use tokio::sync::{Mutex, mpsc};
+use xray_frame::scope::ComponentScope;
 
 use super::{
     Config, ResolverKind, UdpIo,
     dns::{CLASS_IN, Message, Question, RR, RR_TYPE_OPT, message_from_wire_format},
-    domain::{Domain, type_map},
+    doh,
+    domain::{DEFAULT_CLIENT_TYPES, Domain, type_map},
     resp::Resp,
 };
 
+// hot-log 归口（能力收敛方案 §2 面 4）: xdns 每包 send/编码路径错误记录
+// —— 经 crate::HOT_LOG 栈缓冲门面（先过滤后格式化，级别未命中零格式化零分配）
 const INIT_POLL_DELAY: Duration = Duration::from_millis(500);
 const MAX_POLL_DELAY: Duration = Duration::from_secs(10);
 const SEND_QUEUE_CAP: usize = 16;
@@ -46,7 +51,7 @@ struct Packet {
 struct ClientState {
     client_id: [u8; 8],
     domains: Vec<Domain>,
-    resolvers: Vec<SocketAddr>,
+    resolvers: Vec<Resolver>,
     /// 各 resolver 连续未命中计数（Go `resolverSends`）。
     sends: Vec<AtomicU32>,
     /// 轮转游标（Go `resolverIndex`）。
@@ -56,11 +61,27 @@ struct ClientState {
     extra_poll: i32,
 }
 
+/// resolver 运行形态（Go `Resolver` 接口的两种实现，`resolver.go:17-27`）。
+enum Resolver {
+    /// `udp://`：经 wrap 期隧道 conn 发往解析器地址（Go `UDPResolver`）。
+    Udp(SocketAddr),
+    /// `https://`：DoH worker 组（Go `DOHResolver`）。
+    Doh(doh::DohResolver),
+}
+
 /// xdns 客户端：包装底层 UDP conn，按 DNS-over-UDP 隧道协议转发。
 pub(crate) struct XdnsConnClient {
     closed: Arc<AtomicBool>,
     write_tx: mpsc::Sender<Vec<u8>>,
     read_rx: Mutex<mpsc::Receiver<Packet>>,
+    /// ar3tf：三泵（recv/doh_recv/send）的唯一托管口（server.rs 同款）。
+    /// 全部走 `spawn_tracked` ⇒ 进 `JoinSet`，scope 随 conn drop 时 **abort 全组**
+    /// 才成立（`tokio::spawn` 句柄丢弃 ⇒ drop 后 recv 泵永阻塞在 `recv_from` 上
+    /// 持有 `Arc<dyn UdpIo>` ⇒ fd 不释放）。协作停机另走 `closed`（见 [`Drop`]）。
+    // fx 仅经 drop glue 生效（JoinSet 兜底 abort），生产无显式读点——同
+    // server.rs / uot/TcpWorker 先例。
+    #[allow(dead_code)]
+    fx: ComponentScope,
 }
 
 impl XdnsConnClient {
@@ -78,27 +99,54 @@ impl XdnsConnClient {
         for d in &config.domains {
             let edns0 = u16::try_from(d.edns0)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "xdns: invalid edns0"))?;
+            // Go client.go:72-74：Types 为空取 [16]
+            let types = if d.types.is_empty() { &DEFAULT_CLIENT_TYPES[..] } else { &d.types[..] };
             domains.push(Domain::new(
                 &d.name,
                 d.len_limit as usize,
                 d.label_limit as usize,
-                &d.types,
+                types,
                 edns0,
             )?);
         }
         let mut resolvers = Vec::with_capacity(config.resolvers.len());
-        for r in &config.resolvers {
-            if r.kind != ResolverKind::Udp {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "xdns: TCP resolver not supported (UDP-only stack)",
-                ));
+        // DoH worker → 解码环（无 DoH resolver 时 channel 无人使用，随 state 落空）。
+        let (doh_tx, doh_rx) = mpsc::channel::<(usize, Vec<u8>)>(SEND_QUEUE_CAP);
+        for (idx, r) in config.resolvers.iter().enumerate() {
+            match r.kind {
+                ResolverKind::Udp => {
+                    let addr: SocketAddr = r.addr.parse().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid resolver addr: {e}"),
+                        )
+                    })?;
+                    resolvers.push(Resolver::Udp(addr));
+                },
+                ResolverKind::Tcp => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "xdns: TCP resolver not supported (UDP-only stack)",
+                    ));
+                },
+                ResolverKind::Doh => {
+                    let params = r.doh.as_ref().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "xdns: DoH resolver missing validated tls params",
+                        )
+                    })?;
+                    resolvers.push(Resolver::Doh(doh::DohResolver::new(
+                        params,
+                        r.worker,
+                        idx,
+                        doh_tx.clone(),
+                    )?));
+                },
             }
-            let addr: SocketAddr = r.addr.parse().map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid resolver addr: {e}"))
-            })?;
-            resolvers.push(addr);
         }
+        // 所有 DoH worker 的发送端都在 resolvers 里；这里只留读端。
+        drop(doh_tx);
 
         let mut client_id = [0u8; 8];
         rand::rng().fill_bytes(&mut client_id);
@@ -120,11 +168,56 @@ impl XdnsConnClient {
         let (read_tx, read_rx) = mpsc::channel::<Packet>(1);
 
         let closed = Arc::new(AtomicBool::new(false));
+        let fx = ComponentScope::new("xray_transport::finalmask::xdns-client");
 
-        tokio::spawn(recv_loop(state.clone(), inner.clone(), closed.clone(), read_tx, poll_tx));
-        tokio::spawn(send_loop(state.clone(), inner, closed.clone(), write_rx, poll_rx));
+        let this = Self { closed: closed.clone(), write_tx, read_rx: Mutex::new(read_rx), fx };
 
-        Ok(Self { closed, write_tx, read_rx: Mutex::new(read_rx) })
+        // 三个数据面泵走**记账托管**（ar3tf，server.rs 同款）：`tokio::spawn` 句柄
+        // 丢弃 = detach ⇒ conn drop 后 recv 泵继续阻塞在 `recv_from` 上、持有
+        // `Arc<dyn UdpIo>` ⇒ fd 不释放。进 JoinSet 后 `fx` drop ⇒ JoinSet drop ⇒
+        // abort 全组，「scope 随 conn drop 兜底 abort」才成立。DoH worker 在
+        // doh.rs 内部 spawn（本层拿不到句柄），随 `state` drop ⇒ `DohResolver.tx`
+        // drop ⇒ worker `rx.recv()` 返 None 级联退出（探针 `after_drop == base`
+        // 实测覆盖该闭环）。
+        if this
+            .fx
+            .spawn(recv_loop(
+                state.clone(),
+                inner.clone(),
+                closed.clone(),
+                read_tx.clone(),
+                poll_tx.clone(),
+            ))
+            .is_err()
+        {
+            return Err(io::Error::other("xdns client recv spawn rejected"));
+        }
+        if this
+            .fx
+            .spawn(doh_recv_loop(state.clone(), doh_rx, read_tx, poll_tx, closed.clone()))
+            .is_err()
+        {
+            return Err(io::Error::other("xdns client doh recv spawn rejected"));
+        }
+        if this
+            .fx
+            .spawn(send_loop(state.clone(), inner, closed.clone(), write_rx, poll_rx))
+            .is_err()
+        {
+            return Err(io::Error::other("xdns client send spawn rejected"));
+        }
+
+        Ok(this)
+    }
+}
+
+impl Drop for XdnsConnClient {
+    fn drop(&mut self) {
+        // ar3tf：置协作停机位（对齐 Go `Close` 的 close(closeCh)，client.go:383-392
+        // ——此前 `closed` 全仓无 store(true)，协作停机路径完全失效）。三泵 abort
+        // 由 `fx` 字段 drop glue 完成；本字段 drop 后 `write_tx`/`read_rx` 随之
+        // 关闭（send_loop 见 None 即退、client_read 投递短路）。
+        self.closed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -170,7 +263,14 @@ async fn client_read(
             bs.clear();
             break;
         }
-        bs.push(b[..length].to_vec());
+        // i86yo / B-11：0 长度帧不投递。Go 同点（client.go:265-267）会产出空条目，
+        // 但 Go `ReadFrom` 交付的是 `n=0, err=nil` 的空数据报（net.PacketConn 无
+        // EOF 语义）；Rust 侧 `UdpIo::recv_from` 的 Ok(0) 会被上层 AsyncRead 消费
+        // 方读成 EOF ⇒ 隧道被误判断链。空包对上层无信息量 ⇒ 跳过；其余拆包
+        // quirk（超界清批 / 非终帧尾残清批）逐字节保留。
+        if length > 0 {
+            bs.push(b[..length].to_vec());
+        }
         if last {
             break;
         }
@@ -204,9 +304,30 @@ async fn recv_loop(
         }
         let (n, addr) = match inner.recv_from(&mut buf).await {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                // 对齐 Go `client.go:308-314`：closed 先查（静默退），否则记日志后
+                // **退出泵**（Go 为 LogErrorInner + return）。旧 `Err(_) => continue`
+                // = 持续 recv 错误零日志紧循环（bd ar3tf / CQ-02 / B-06）。用 WARN
+                // 不用 DEBUG：生产默认 loglevel=warn 下失败必须留痕。
+                // rjaxs-②（`ConnectionReset` 容忍，评估不加）：server.rs（bd quznp）
+                // 的 `ConnectionReset => continue` 是**服务端角色**的有意发散（多
+                // 客户端服务面 + 兜没走 no-connreset 口的 socket，server.rs 头注
+                // 「有意差异」）。客户端对齐 Go：任何 recv 错误即退泵。且 Windows
+                // 假错误已在 socket 层根治（bd d597w ioctl，`tools/check_udp_binds.py`
+                // 静态门守「生产裸 bind 即红」⇒ 隧道 socket 不可能上报
+                // ConnectionReset）；Linux 无连接 UDP 不产 ConnectionReset；
+                // `Interrupted` 由 tokio/mio 吞（同 Go netpoll）⇒ 此处加容忍 =
+                // 永不命中的死代码，且 Go 同点也 `return`（对拍不判 bug）。
+                if closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                crate::hot_log!(tracing::Level::WARN, "error={e} xdns client: recv failed");
+                break;
+            },
         };
-        let Some(idx) = state.resolvers.iter().position(|a| *a == addr) else {
+        let Some(idx) =
+            state.resolvers.iter().position(|r| matches!(r, Resolver::Udp(a) if *a == addr))
+        else {
             continue;
         };
         if client_read(&state, &buf[..n], addr, &read_tx).await {
@@ -260,7 +381,35 @@ async fn send_msg(
         }
     }
     state.index.store(i as u32, Ordering::Relaxed);
-    inner.send_to(&pack, state.resolvers[index]).await.map(|_| ())
+    match &state.resolvers[index] {
+        Resolver::Udp(addr) => inner.send_to(&pack, *addr).await.map(|_| ()),
+        Resolver::Doh(doh) => doh.send(&pack).await,
+    }
+}
+
+/// DoH 响应解码环：worker 取回的原始 DNS 响应 → 与 UDP 路径同一套解码/拆包
+/// （Go `DOHResolver.Read` → `xdnsClient.recv`）。
+async fn doh_recv_loop(
+    state: Arc<ClientState>,
+    mut resp_rx: mpsc::Receiver<(usize, Vec<u8>)>,
+    read_tx: mpsc::Sender<Packet>,
+    poll_tx: mpsc::Sender<()>,
+    closed: Arc<AtomicBool>,
+) {
+    while let Some((idx, body)) = resp_rx.recv().await {
+        if closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let addr = match state.resolvers.get(idx) {
+            Some(Resolver::Doh(doh)) => doh.remote_addr(),
+            // 下标不变量：worker 只回投本 client 的 resolver 下标
+            _ => continue,
+        };
+        if client_read(&state, &body, addr, &read_tx).await {
+            state.sends[idx].store(0, Ordering::Relaxed);
+            let _ = poll_tx.try_send(());
+        }
+    }
 }
 
 /// 单次 send：随机 domain/qtype，按 poll/small/frag 三形态编码，对应 Go `send`。
@@ -314,7 +463,11 @@ async fn send_once(state: &ClientState, inner: &dyn UdpIo, p: &[u8]) -> io::Resu
         return Ok(());
     }
 
-    tracing::error!(len = p.len(), "xdns client: payload size exceeds domain capacity");
+    crate::hot_log!(
+        tracing::Level::ERROR,
+        "len={} xdns client: payload size exceeds domain capacity",
+        p.len()
+    );
     Ok(())
 }
 
@@ -327,6 +480,10 @@ async fn send_loop(
     mut poll_rx: mpsc::Receiver<()>,
 ) {
     let mut delay = INIT_POLL_DELAY;
+    // DNS 查询发送失败 = 解析面断（查询发不出去 = DNS 全断），必须在生产默认
+    // warn 门下可见（Go 同点恒 error 级；DEBUG 不可见，bd u0pe2 ①）。限频：
+    // 故障窗首条 + 每 32 条，防上游不可达时随 poll/写入节奏刷屏。
+    let mut send_fails = 0u64;
     loop {
         if closed.load(Ordering::Relaxed) {
             return;
@@ -350,12 +507,26 @@ async fn send_loop(
         }
 
         if let Err(e) = send_once(&state, inner.as_ref(), pkt.as_deref().unwrap_or(&[])).await {
-            tracing::debug!(error = %e, "xdns client: send failed");
+            send_fails += 1;
+            if send_fails == 1 || send_fails % 32 == 0 {
+                crate::hot_log!(
+                    tracing::Level::WARN,
+                    "fails={send_fails} error={e} xdns client: send failed"
+                );
+            }
+        } else {
+            send_fails = 0;
         }
         // extraPoll：真实包后追加的空 poll 包
         for _ in 0..state.extra_poll {
             if let Err(e) = send_once(&state, inner.as_ref(), &[]).await {
-                tracing::debug!(error = %e, "xdns client: extra poll send failed");
+                send_fails += 1;
+                if send_fails == 1 || send_fails % 32 == 0 {
+                    crate::hot_log!(
+                        tracing::Level::WARN,
+                        "fails={send_fails} error={e} xdns client: extra poll send failed"
+                    );
+                }
             }
         }
 
@@ -370,7 +541,7 @@ impl UdpIo for XdnsConnClient {
             return Err(io::Error::other("xdns client closed"));
         }
         if buf.is_empty() || buf.len() > UDP_READ_BUF {
-            tracing::error!(len = buf.len(), "xdns client: err size");
+            crate::hot_log!(tracing::Level::ERROR, "len={} xdns client: err size", buf.len());
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "err size"));
         }
         let _ = self.write_tx.try_send(buf.to_vec());

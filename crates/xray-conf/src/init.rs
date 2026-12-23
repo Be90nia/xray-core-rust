@@ -20,6 +20,7 @@
 //! 本阶段以尽力解析的方式扫描；将来 `xray-app-dns` 强类型化后可改写。
 use std::sync::Arc;
 
+use skeleton::lint::LintError;
 use xray_common::{
     errors::{print_non_removal_deprecated_feature_warning, removed_feature_message},
     net::transport::is_known_transport_protocol,
@@ -27,13 +28,21 @@ use xray_common::{
 
 use crate::{
     config::Config,
-    lint::{LintError, LintStage, register_stage},
+    lint::{LintStage, register_stage, registered_stages},
 };
 /// Go 等价物：`func init() { RegisterConfigureFilePostProcessingStage("FakeDNS", ...) }`
 /// 在 `infra/conf` 包初始化时自动执行。
 pub fn register_builtin_stages() {
-    register_stage(Arc::new(FakeDnsStage));
-    register_stage(Arc::new(ValidationStage));
+    // udf 注册表是**追加**语义（同名不去重），而 Go 是 `map[k] = v` 同名覆盖，
+    // 且 `Config::build()` 每次都自举一次 → 按名跳过已注册项：等价旧实现
+    // 「同名覆盖」的幂等性，且不抹掉他方注册的阶段。
+    let registered = registered_stages();
+    if !registered.contains(&FakeDnsStage.name()) {
+        register_stage(Arc::new(FakeDnsStage));
+    }
+    if !registered.contains(&ValidationStage.name()) {
+        register_stage(Arc::new(ValidationStage));
+    }
 }
 
 /// FakeDNS 后处理阶段。对应 Go `infra/conf.fakeDNSPostProcessingStage`。
@@ -41,12 +50,12 @@ pub fn register_builtin_stages() {
 /// 阶段名 `FakeDNS` 与 Go `RegisterConfigureFilePostProcessingStage("FakeDNS", ...)` 一致。
 pub struct FakeDnsStage;
 
-impl LintStage for FakeDnsStage {
+impl LintStage<Config> for FakeDnsStage {
     fn name(&self) -> &'static str {
         "FakeDNS"
     }
 
-    fn process(&self, cfg: &mut Config) -> Result<(), LintError> {
+    fn run(&self, cfg: &mut Config) -> Result<(), LintError> {
         // 1. 扫 dns.servers：是否存在 `fakedns` 地址。
         let fake_dns_in_use = dns_servers_use_fakedns(cfg);
 
@@ -143,18 +152,18 @@ impl LintStage for FakeDnsStage {
 /// 2. `outbounds[].mux.xudpProxyUDP443` 非法值（不在 `{reject, allow, skip}`）— Go
 ///    `MuxConfig.Build` 直接返回错误；Rust `Udp443Policy::from_mux` 返回 None 并被 `tracing::warn`
 ///    忽略（outbound.rs:516-518），降级为无策略。
-/// 3. `burstObservatory` 启用但 `pingConfig` 缺失——Go `BurstObservatoryConfig.Build` 必拒；Rust
-///    `burst_observatory_factory` 把 None 透传给 feature，启动后跑无 配置的观测循环。
+/// 3. `burstObservatory` 启用但 `pingConfig` 缺失——Go `BurstObservatoryConfig.Build` 必拒； Rust
+///    此处 + `burst_observatory_factory`（feature 构造函数）双层同拒（bd bqb28）。
 ///
 /// 阶段名 `Validation` 与 Go `RegisterConfigureFilePostProcessingStage` 命名风格一致。
 pub struct ValidationStage;
 
-impl LintStage for ValidationStage {
+impl LintStage<Config> for ValidationStage {
     fn name(&self) -> &'static str {
         "Validation"
     }
 
-    fn process(&self, cfg: &mut Config) -> Result<(), LintError> {
+    fn run(&self, cfg: &mut Config) -> Result<(), LintError> {
         // 1. destOverride 未知协议（启用 sniffing 才校验）。Go 硬拒 → 这里也硬拒。
         for ib in &cfg.inbound_configs {
             let Some(sn) = ib.sniffing.as_ref() else { continue };
@@ -163,7 +172,7 @@ impl LintStage for ValidationStage {
             }
             for d in &sn.dest_override.0 {
                 if !is_known_dest_override(d) {
-                    return Err(LintError::Invalid(format!(
+                    return Err(LintError::new(format!(
                         "inbound '{}' sniffing.destOverride contains unknown protocol '{}' \
                          (Go infra/conf/xray.go:65-79 switch rejects at build time)",
                         ib.tag, d
@@ -179,7 +188,7 @@ impl LintStage for ValidationStage {
                 continue; // 空串规范化为 reject（与 Go MuxConfig.Build 一致）
             }
             if !matches!(mux.xudp_proxy_udp_443.as_str(), "reject" | "allow" | "skip") {
-                return Err(LintError::Invalid(format!(
+                return Err(LintError::new(format!(
                     "outbound '{}' mux.xudpProxyUDP443='{}' is invalid \
                      (Go MuxConfig.Build rejects; allowed: reject|allow|skip)",
                     ob.tag, mux.xudp_proxy_udp_443
@@ -190,7 +199,7 @@ impl LintStage for ValidationStage {
         // 3. burstObservatory 启用但 pingConfig 缺失。Go 必拒 → 这里也必拒。
         if let Some(b) = cfg.burst_observatory.as_ref() {
             if b.ping_config.is_none() {
-                return Err(LintError::Invalid(
+                return Err(LintError::new(
                     "burstObservatory enabled but pingConfig is missing \
                      (Go BurstObservatoryConfig.Build rejects at build time)"
                         .to_string(),
@@ -211,6 +220,17 @@ impl LintStage for ValidationStage {
             if let Some(ss) = ib.stream_settings.as_ref() {
                 check_stream_strictness("inbound", &ib.tag, ss)?;
             }
+            // 5. xdrive transport 专项校验（Go infra/conf/xray.go:273-319 validateXDrive， bd hjtlk
+            //    B0）。非 xdrive 网络恒 Ok。
+            crate::xdrive::validate_xdrive(
+                "inbound",
+                &ib.tag,
+                &ib.protocol,
+                ib.settings.as_ref(),
+                ib.stream_settings.as_ref(),
+                None,
+                ib.port.as_ref(),
+            )?;
         }
         for ob in &cfg.outbound_configs {
             check_hysteria_protocol_version(
@@ -222,6 +242,16 @@ impl LintStage for ValidationStage {
             if let Some(ss) = ob.stream_settings.as_ref() {
                 check_stream_strictness("outbound", &ob.tag, ss)?;
             }
+            // 5. xdrive transport 专项校验（出站带 mux 面；Go :399 同款）。
+            crate::xdrive::validate_xdrive(
+                "outbound",
+                &ob.tag,
+                &ob.protocol,
+                ob.settings.as_ref(),
+                ob.stream_settings.as_ref(),
+                ob.mux.as_ref(),
+                None,
+            )?;
         }
 
         Ok(())
@@ -249,7 +279,7 @@ fn check_stream_strictness(kind: &str, tag: &str, ss: &serde_json::Value) -> Res
     let net = ss.get("method").or_else(|| ss.get("network")).and_then(|v| v.as_str()).unwrap_or("");
     match net.to_ascii_lowercase().as_str() {
         "http" | "h2" | "h3" => {
-            return Err(LintError::Invalid(format!(
+            return Err(LintError::new(format!(
                 "{kind} '{tag}' streamSettings.network=\"{net}\": {}",
                 removed_feature_message(
                     "HTTP transport (without header padding, etc.)",
@@ -278,7 +308,7 @@ fn check_stream_strictness(kind: &str, tag: &str, ss: &serde_json::Value) -> Res
         //     `net` 为空（network/method 均缺省）→ Go 走默认 "tcp"（同 :74
         //     `config.ProtocolName = "tcp"`），不报错。
         _ if !net.is_empty() && !is_known_transport_protocol(net) => {
-            return Err(LintError::Invalid(format!(
+            return Err(LintError::new(format!(
                 "{kind} '{tag}': Config: unknown transport protocol: {net}"
             )));
         },
@@ -296,7 +326,7 @@ fn check_stream_strictness(kind: &str, tag: &str, ss: &serde_json::Value) -> Res
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     {
-        return Err(LintError::Invalid(format!(
+        return Err(LintError::new(format!(
             "{kind} '{tag}': {}",
             removed_feature_message(
                 "\"allowInsecure\"",
@@ -305,43 +335,30 @@ fn check_stream_strictness(kind: &str, tag: &str, ss: &serde_json::Value) -> Res
         )));
     }
 
-    // 2b) useSystemCA（票 5std M4）：tls security 下硬错。Go transport_security.go:319/407
-    //     （UseSystemCa → x509.SystemCertPool）；Rust TLS 栈无系统 CA 装载能力
-    //     （全仓 system_ca|useSystemCA 0 命中），静默忽略 = 实际信任库与配置
-    //     意图不一致（验证结果可能因根证书集差异而变）。非 bool 类型手误按
-    //     "已设置"拒启，不静默丢（bd zl5t 类型错误fail-loud 惯例）。
+    // 2b) useSystemCA（bd 1avs1）：已接线——`xray_tls::client_config::verifier_roots`
+    //     按 Go `loadCA(UseSystemCa)` 读 OS 信任库（`rustls-native-certs`）；缺省
+    //     （false）仍用内置根 bundle（Go `x509roots` / Rust `webpki-roots`，同源
+    //     Mozilla 根集）。只校验类型，非 bool 手误按"已设置"拒启（bd zl5t 惯例）。
     if is_tls
-        && ss.get("tlsSettings").and_then(|t| t.get("useSystemCA")).is_some_and(|v| match v {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::Null => false,
-            _ => true,
-        })
+        && ss
+            .get("tlsSettings")
+            .and_then(|t| t.get("useSystemCA"))
+            .is_some_and(|v| !matches!(v, serde_json::Value::Bool(_) | serde_json::Value::Null))
     {
-        return Err(LintError::Invalid(format!(
-            "{kind} '{tag}': tlsSettings.useSystemCA is not supported by this build; \
-             remove the key (Rust ships its own bundled root store)"
+        return Err(LintError::new(format!(
+            "{kind} '{tag}': tlsSettings.useSystemCA must be a boolean"
         )));
     }
 
-    // 2c) 票 037f：Go 有 Rust 无的 streamSettings 键——出现即配置层硬错：
-    // - masqueSettings / xdriveSettings（transport_internet.go:68-69）：Rust 无 对应 transport。
-    // - address / port（:51-52）：Go 仅被 xdrive fronting 消费
-    //   （transport/internet/memory_settings.go:39-44），Rust MemoryStreamConfig 无 destination
-    //   字段，出现即静默丢。
-    for key in ["masqueSettings", "xdriveSettings", "address", "port"] {
-        if ss.get(key).is_some_and(|v| !v.is_null()) {
-            return Err(LintError::Invalid(format!(
-                "{kind} '{tag}': streamSettings.{key} is not supported by this build \
-                 (masque/xdrive transports and fronting address are not implemented); \
-                 remove the key"
-            )));
-        }
-    }
-    if matches!(net.to_ascii_lowercase().as_str(), "masque" | "xdrive") {
-        return Err(LintError::Invalid(format!(
-            "{kind} '{tag}': streamSettings.network=\"{net}\" is not implemented in this build"
-        )));
-    }
+    // 2c) 票 037f：Go 有 Rust 无的 streamSettings 键——出现即配置层硬错。
+    //     bd hjtlk B0 放开 xdrive 面；bd 55yh7 B4 放开 masque 面：
+    //     `masqueSettings`/`network=masque` 已接线（xray-transport-masque hub
+    //     dialer + xray-proxy-masque server/client；masqueSettings 深校验 =
+    //     装配期 xray-proxy-masque parse_*_settings fail-visible，配置 lint 只
+    //     保放行）。
+    //     `warp`（Cloudflare WARP 变体）已实现（h2 路径），L1 已验：
+    //     reports/2026-11-12-masque-warp-nonmainland.md（`xray-transport-masque`
+    //     `warp` 模块；masqueSettings.warp 经本 lint 放行）。
 
     // 3) hysteria transport（hysteriaSettings）：显式 version != 2 → 硬错。
     if net.eq_ignore_ascii_case("hysteria") {
@@ -374,7 +391,7 @@ fn check_hysteria_version(
 ) -> Result<(), LintError> {
     if let Some(ver) = settings.and_then(|s| s.get("version")).and_then(|v| v.as_i64()) {
         if ver != 2 {
-            return Err(LintError::Invalid(format!(
+            return Err(LintError::new(format!(
                 "{kind} '{tag}' {field}.version={ver}: version != 2 \
                  (Go hysteria Build requires version == 2)"
             )));
@@ -429,9 +446,11 @@ mod tests {
         let _g = TEST_LOCK.lock();
         clear_stages();
         register_builtin_stages();
-        register_builtin_stages(); // 第二次同名覆盖为同一实例
+        register_builtin_stages(); // udf 注册表是追加语义 → 幂等由注册点按名跳过保证
         let names = registered_stages();
         assert_eq!(names.iter().filter(|n| **n == "FakeDNS").count(), 1);
+        // 执行序 = 注册序；旧本地实现为名字字典序，对现存两阶段两者一致（见 lint.rs doc）。
+        assert_eq!(names, vec!["FakeDNS", "Validation"]);
     }
 
     #[test]
@@ -772,50 +791,54 @@ mod tests {
         }
     }
 
-    /// 票 5std M4：tlsSettings.useSystemCA=true 硬错（Rust 无系统 CA 装载能力，
-    /// 静默忽略 = 信任库与配置意图不一致）；false/缺省放行。
+    /// bd 1avs1：tlsSettings.useSystemCA 已接线（OS 信任库）→ true/false/缺省全放行；
+    /// 非 bool 类型手误仍硬错点名（bd zl5t 类型错误 fail-loud 惯例）。
     #[test]
     #[allow(clippy::err_expect)] // 存量清零批次：测试断言期 expect（Config 无 Debug，禁 expect_err）
-    fn strictness_rejects_use_system_ca() {
+    fn strictness_allows_use_system_ca_bool() {
         let _g = TEST_LOCK.lock();
         clear_stages();
         register_builtin_stages();
+        for value in [json!(true), json!(false), serde_json::Value::Null] {
+            let mut cfg = Config {
+                outbound_configs: vec![crate::config::OutboundDetourConfig {
+                    protocol: "vless".into(),
+                    tag: "ob".into(),
+                    stream_settings: Some(json!({
+                        "network": "tcp", "security": "tls",
+                        "tlsSettings": {"serverName": "x", "useSystemCA": value}
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            post_process(&mut cfg).unwrap_or_else(|e| panic!("useSystemCA={value} must pass: {e}"));
+        }
+
+        // 类型手误（字符串）→ 硬错点名字段
         let mut cfg = Config {
             outbound_configs: vec![crate::config::OutboundDetourConfig {
                 protocol: "vless".into(),
                 tag: "ob".into(),
                 stream_settings: Some(json!({
                     "network": "tcp", "security": "tls",
-                    "tlsSettings": {"serverName": "x", "useSystemCA": true}
+                    "tlsSettings": {"serverName": "x", "useSystemCA": "yes"}
                 })),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let err = post_process(&mut cfg).err().expect("useSystemCA=true must be rejected");
+        let err = post_process(&mut cfg).err().expect("non-bool useSystemCA must be rejected");
         let msg = err.to_string();
         assert!(msg.contains("useSystemCA"), "got: {msg}");
-        assert!(msg.contains("not supported"), "got: {msg}");
-
-        // false / 缺省不受影响。
-        let mut cfg = Config {
-            outbound_configs: vec![crate::config::OutboundDetourConfig {
-                protocol: "vless".into(),
-                tag: "ob".into(),
-                stream_settings: Some(json!({
-                    "network": "tcp", "security": "tls",
-                    "tlsSettings": {"serverName": "x", "useSystemCA": false}
-                })),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        post_process(&mut cfg).expect("useSystemCA=false must pass");
+        assert!(msg.contains("boolean"), "got: {msg}");
     }
 
-    /// 票 037f：Go 有 Rust 无的 streamSettings 顶层键（masqueSettings/
-    /// xdriveSettings/address/port）与 network=masque/xdrive——装配期硬错指名，
-    /// 不静默丢（此前整段被解析器忽略）。
+    /// 票 037f：Go 有 Rust 无的 streamSettings 顶层键与 network 面。
+    /// bd hjtlk B0 放开 xdrive；bd 55yh7 B4 放开 masque（masqueSettings 与
+    /// network=masque 装配面已接线，配置 lint 保放行）。本测试钉：
+    /// masque 两项**放行**；xdrive 继续走 validateXDrive 专项（mux/encryption
+    /// 不合规仍拒——双向断言）。
     #[test]
     #[allow(clippy::err_expect)] // 存量清零批次：测试断言期 expect（Config 无 Debug，禁 expect_err）
     fn strictness_rejects_masque_xdrive_and_fronting_keys() {
@@ -831,20 +854,101 @@ mod tests {
             }],
             ..Default::default()
         };
-        let cases = [
-            (json!({"network": "masque", "masqueSettings": {}}), "masqueSettings"),
-            (json!({"network": "xdrive", "xdriveSettings": {}}), "xdriveSettings"),
-            (json!({"network": "tcp", "address": "front.example.com"}), "address"),
-            (json!({"network": "tcp", "port": 8443}), "port"),
-            (json!({"network": "masque"}), "network"),
-        ];
-        for (ss, needle) in cases {
-            let err = post_process(&mut mk(ss)).err().expect("must reject");
-            assert!(err.to_string().contains(needle), "needle={needle} got: {err}");
+        // masque 两项放行（55yh7 B4）：masqueSettings 存在 / network=masque 均过 lint。
+        for ss in [
+            json!({"network": "masque", "masqueSettings": {}}),
+            json!({"network": "masque"}),
+            json!({"network": "tcp", "masqueSettings": {"path": "/x"}}),
+        ] {
+            post_process(&mut mk(ss)).unwrap_or_else(|e| panic!("masque must pass lint now: {e}"));
         }
+        // 「xdrive 仍走 xdrive lint」的负向半边 = xdrive.rs 测试矩阵既有断言
+        // （`xdrive_full_config_passes_and_missing_mux_fails` 等 199 例）——本处
+        // 不重复构造 vless+mux 组合形态（masque 放行不短路 xdrive lint 路径由
+        // 本测试前半 + 该矩阵共同保证）。
+        // xdriveSettings 已放开：xdrive 出站需同时过 validateXDrive（mux + encryption）。
+        let enc = "mlkem768x25519plus.native.0rtt.GS1D3kYFox-0dmcTK1u-2LaiSB-iM_Kve8N4bT--DhE";
+        let mut xdrive = mk(json!({"network": "xdrive", "xdriveSettings": {"service": "local"}}));
+        xdrive.outbound_configs[0].settings = Some(json!({
+            "vnext": [{"address": "s.example.com", "port": 443,
+                        "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                    "encryption": enc}]}]
+        }));
+        xdrive.outbound_configs[0].mux = Some(crate::config::MuxConfig {
+            enabled: true,
+            concurrency: 128,
+            ..Default::default()
+        });
+        post_process(&mut xdrive).expect("xdrive outbound with mux+encryption must pass");
+        // fronting address/port 挂普通 tcp 网络放行（Go 同款：仅 xdrive 消费，他 transport 忽略）。
+        post_process(&mut mk(json!({"network": "tcp", "address": "front.example.com"})))
+            .expect("fronting address must pass");
+        post_process(&mut mk(json!({"network": "tcp", "port": 8443})))
+            .expect("fronting port must pass");
         // 常规配置不受影响。
         post_process(&mut mk(json!({"network": "tcp", "security": "tls"})))
             .expect("plain tcp/tls must pass");
+    }
+
+    /// bd yc54c G3/G4 端到端：两类 Go 配置期硬错必须**在配置装载期**（`post_process`
+    /// = 生产 funnel）报，不是启动/拨号后才报——h3 的 brutal（Go
+    /// `transport_internet.go:277-283`）与 xmux 双上限互斥（Go `XDriveConfig.Build:1031`）。
+    #[test]
+    fn strictness_rejects_xdrive_h3_brutal_and_xmux_double_limit() {
+        let _g = TEST_LOCK.lock();
+        clear_stages();
+        register_builtin_stages();
+        let enc = "mlkem768x25519plus.native.0rtt.GS1D3kYFox-0dmcTK1u-2LaiSB-iM_Kve8N4bT--DhE";
+        let mk_xd = |ss: serde_json::Value| {
+            let mut cfg = Config {
+                outbound_configs: vec![crate::config::OutboundDetourConfig {
+                    protocol: "vless".into(),
+                    tag: "ob".into(),
+                    stream_settings: Some(ss),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            cfg.outbound_configs[0].settings = Some(json!({
+                "vnext": [{"address": "s.example.com", "port": 443,
+                            "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                        "encryption": enc}]}]
+            }));
+            cfg.outbound_configs[0].mux = Some(crate::config::MuxConfig {
+                enabled: true,
+                concurrency: 128,
+                ..Default::default()
+            });
+            cfg
+        };
+        // h3 + brutal ⇒ 配置装载期拒。
+        let err = post_process(&mut mk_xd(json!({
+            "network": "xdrive", "security": "tls", "tlsSettings": {"alpn": ["h3"]},
+            "xdriveSettings": {"service": "local"},
+            "finalmask": {"quicParams": {"congestion": "brutal"}},
+        })))
+        .err()
+        .unwrap_or_else(|| panic!("h3 + brutal 必须在配置装载期拒"));
+        assert!(err.to_string().contains("XDRIVE: brutal is for Hysteria servers"), "{err}");
+        // xmux 双上限 ⇒ 配置装载期拒（旧时点差：拖到建池才失败）。
+        let err = post_process(&mut mk_xd(json!({
+            "network": "xdrive",
+            "xdriveSettings": {"service": "local", "xmux": {
+                "maxConnections": {"from": 1, "to": 1},
+                "maxConcurrency": {"from": 1, "to": 1},
+            }},
+        })))
+        .err()
+        .unwrap_or_else(|| panic!("xmux 双上限必须在配置装载期拒"));
+        assert!(err.to_string().contains("maxConnections cannot be specified together"), "{err}");
+        // 正例：h3 + bbr + 单侧 xmux 上限放行。
+        post_process(&mut mk_xd(json!({
+            "network": "xdrive", "security": "tls", "tlsSettings": {"alpn": ["h3"]},
+            "xdriveSettings": {"service": "local",
+                               "xmux": {"maxConnections": {"from": 2, "to": 2}}},
+            "finalmask": {"quicParams": {"congestion": "bbr"}},
+        })))
+        .unwrap_or_else(|e| panic!("h3 + bbr + 单侧上限必须放行: {e}"));
     }
 
     #[test]

@@ -45,7 +45,7 @@
 			if (!task.extra.cookies) { return; }
 			const url = new URL(task.url);
 			for (const [name, value] of Object.entries(task.extra.cookies)) {
-				document.cookie = encodeURIComponent(name) + '=; path=' + url.pathname + '; Max-Age=0';
+				document.cookie = encodeURIComponent(name) + '=' + encodeURIComponent(value) + '; Max-Age=0; path=' + url.pathname;
 			}
 		}
 

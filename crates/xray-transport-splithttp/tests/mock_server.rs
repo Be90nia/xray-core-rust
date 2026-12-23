@@ -116,7 +116,12 @@ async fn dial_packet_up_end_to_end_via_mock_http1_server() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         tls_config,
-        DialTarget { host: "127.0.0.1".into(), port: server_addr.port(), sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: server_addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         None,
         None,
         None,
@@ -125,8 +130,17 @@ async fn dial_packet_up_end_to_end_via_mock_http1_server() {
     let base_uri = format!("http://127.0.0.1:{}/", server_addr.port());
     let session_id = "test-session-1".to_string();
 
-    let conn =
-        dial_packet_up(client, base_uri, session_id, 1024, RangeConfig::new(0, 0)).await.unwrap();
+    let conn = dial_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
+        base_uri,
+        session_id,
+        1024,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    .unwrap();
 
     let mut conn = conn;
     let mut read_buf = vec![0u8; download_payload.len()];
@@ -148,6 +162,269 @@ async fn dial_packet_up_end_to_end_via_mock_http1_server() {
     drop(conn);
     tokio::time::sleep(Duration::from_millis(100)).await;
     server_task.abort();
+}
+
+/// 上行并发判别器（bd bnd8n）：多个 packet-up POST 必须同时在飞。
+///
+/// 修前实现每 POST `await` 完整 200 OK 才读下一块 → 服务端 200ms 延迟窗口内
+/// in-flight 恒 1（本例必红）。并发投递（Go dialer.go:517 每 chunk 一个
+/// goroutine）下应为多个。同一夹具顺带验证：并发乱序到达时按 seq 重排仍能
+/// 还原写入字节序（服务端 uploadQueue 语义）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packet_up_posts_run_concurrently_and_keep_seq_order() {
+    const POST_DELAY: Duration = Duration::from_millis(200);
+    const CHUNK: usize = 512;
+    const CHUNKS: usize = 4;
+
+    ensure_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let recorded: Arc<std::sync::Mutex<Vec<(u64, Vec<u8>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let (if_srv, peak_srv, rec_srv) = (in_flight.clone(), peak_in_flight.clone(), recorded.clone());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let io = TokioIo::new(stream);
+            let (in_flight, peak, recorded) = (if_srv.clone(), peak_srv.clone(), rec_srv.clone());
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let (in_flight, peak, recorded) =
+                        (in_flight.clone(), peak.clone(), recorded.clone());
+                    async move {
+                        if req.method() != Method::POST {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"dl")))
+                                    .unwrap(),
+                            );
+                        }
+                        // seq 默认 placement = path（`/{session}/{seq}`）
+                        let seq: u64 = req
+                            .uri()
+                            .path()
+                            .rsplit('/')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap();
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        recorded.lock().unwrap().push((seq, body.to_vec()));
+                        // 响应延迟 = "等 200 OK" 窗口：串行实现此窗口内 in-flight 恒 1
+                        tokio::time::sleep(POST_DELAY).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let config = Arc::new(Config {
+        host: format!("127.0.0.1:{}", addr.port()),
+        path: "/".into(),
+        ..Default::default()
+    });
+    let client = Arc::new(DefaultDialerClient::new(
+        config,
+        make_tls_config(),
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let mut conn = dial_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
+        format!("http://127.0.0.1:{}/", addr.port()),
+        "conc-sess".into(),
+        CHUNK,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    .unwrap();
+
+    let payload: Vec<u8> = (0..(CHUNK * CHUNKS)).map(|i| i as u8).collect();
+    conn.write_all(&payload).await.unwrap();
+
+    // 等 POST 全部落地（服务端每 POST 延迟 POST_DELAY）
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while recorded.lock().unwrap().len() * CHUNK < payload.len()
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    assert!(peak >= 2, "packet-up POST 必须并发在飞：peak in-flight = {peak}（串行实现恒 1）");
+
+    let mut pairs = recorded.lock().unwrap().clone();
+    assert!(pairs.len() >= CHUNKS, "expected >= {CHUNKS} POSTs, got {}", pairs.len());
+    let bytes: usize = pairs.iter().map(|(_, b)| b.len()).sum();
+    assert_eq!(bytes, payload.len(), "上行字节总数必须守恒");
+
+    pairs.sort_by_key(|(seq, _)| *seq);
+    let seqs: Vec<u64> = pairs.iter().map(|(seq, _)| *seq).collect();
+    let expected_seqs: Vec<u64> = (0..pairs.len() as u64).collect();
+    assert_eq!(seqs, expected_seqs, "seq 必须自 0 起单调无洞");
+    let reassembled: Vec<u8> = pairs.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+    assert_eq!(reassembled, payload, "按 seq 重排后字节序必须与写入一致");
+
+    drop(conn);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.abort();
+}
+
+/// issue #39：对端扣住响应头时，在飞 POST 响应任务必须受**独立的**响应名额约束
+/// （不是 body 写名额 4，也不是无界）。服务端收完 body 后延迟回 200；客户端连续
+/// 写 64 块（每块 ≤ CHUNK）。修前 pending 只受 body eos 即释的写名额影响 → 实测可
+/// 涨到 60+；修后必须收敛在 `MAX_PENDING_POST_RESPONSES`（16）附近。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_responses_are_bounded_under_withheld_responses() {
+    const CHUNK: usize = 512;
+    const CHUNKS: usize = 64;
+    const RESPONSE_DELAY: Duration = Duration::from_millis(300);
+    // = `dialer::MAX_PENDING_POST_RESPONSES`（h1 handler 计数口径，给 2 格宽限）。
+    const PENDING_BUDGET: usize = 16;
+
+    ensure_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let pending = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let recorded: Arc<std::sync::Mutex<Vec<(u64, Vec<u8>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let (pending_srv, peak_srv, received_srv) = (pending.clone(), peak.clone(), received.clone());
+    let recorded_srv = recorded.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let io = TokioIo::new(stream);
+            let (pending, peak, received) =
+                (pending_srv.clone(), peak_srv.clone(), received_srv.clone());
+            let recorded = recorded_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let (pending, peak, received) =
+                        (pending.clone(), peak.clone(), received.clone());
+                    let recorded = recorded.clone();
+                    async move {
+                        if req.method() != Method::POST {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        // seq 默认 placement = path（`/{session}/{seq}`）
+                        let seq: u64 = req
+                            .uri()
+                            .path()
+                            .rsplit('/')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap();
+                        // 收完 body = Go 服务端 push 后回 200；这里故意扣住响应头。
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        recorded.lock().unwrap().push((seq, body.to_vec()));
+                        received.fetch_add(1, Ordering::SeqCst);
+                        let now = pending.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(RESPONSE_DELAY).await;
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let config = Arc::new(Config {
+        host: format!("127.0.0.1:{}", addr.port()),
+        path: "/".into(),
+        ..Default::default()
+    });
+    let client = Arc::new(DefaultDialerClient::new(
+        config,
+        make_tls_config(),
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let mut conn = dial_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
+        format!("http://127.0.0.1:{}/", addr.port()),
+        "bounded-sess".into(),
+        CHUNK,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    .unwrap();
+
+    // 慢响应下的背压：write_all 可能在泵触顶后阻塞，放到独立任务里驱动。
+    let payload: Vec<u8> = (0..(CHUNK * CHUNKS)).map(|i| i as u8).collect();
+    let expected = payload.clone();
+    let writer = tokio::spawn(async move { conn.write_all(&payload).await.map(|()| conn) });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while received.load(Ordering::SeqCst) < CHUNKS && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(received.load(Ordering::SeqCst), CHUNKS, "所有 POST body 最终必须送达");
+
+    let peak_pending = peak.load(Ordering::SeqCst);
+    assert!(
+        peak_pending > 4,
+        "响应任务应能在 body 写名额之外并发（peak = {peak_pending}，疑似退化为 body 名额串行）"
+    );
+    assert!(
+        peak_pending <= PENDING_BUDGET + 2,
+        "扣住响应时 pending POST 任务必须受独立上限约束：peak = {peak_pending} > {PENDING_BUDGET}+2"
+    );
+
+    // 释放延迟响应后上传必须无丢失 / 无重复 / 无乱序（seq 自 0 连续，字节精确）
+    let mut pairs = recorded.lock().unwrap().clone();
+    pairs.sort_by_key(|(seq, _)| *seq);
+    let seqs: Vec<u64> = pairs.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(seqs, (0..CHUNKS as u64).collect::<Vec<_>>(), "seq 必须自 0 起单调无洞");
+    let reassembled: Vec<u8> = pairs.iter().flat_map(|(_, body)| body.iter().copied()).collect();
+    assert_eq!(reassembled, expected, "按 seq 重排后字节必须与写入逐字节一致");
+
+    let conn = writer.await.expect("writer task panicked").expect("upload write failed");
+    drop(conn);
+    server.abort();
 }
 
 #[tokio::test]
@@ -182,14 +459,20 @@ async fn post_packet_returns_bad_status_on_500() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         tls_config,
-        DialTarget { host: "127.0.0.1".into(), port: addr.port(), sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         None,
         None,
         None,
     ));
     let base_uri = format!("http://127.0.0.1:{}/", addr.port());
 
-    let result = client.post_packet(&base_uri, "sess", "0", bytes::Bytes::from_static(b"x")).await;
+    let result =
+        client.post_packet(&base_uri, "sess", "0", bytes::Bytes::from_static(b"x"), None).await;
     let err = result.unwrap_err();
     assert!(matches!(err, SplitHttpError::BadStatus(500)), "expected BadStatus(500), got {err:?}");
 }
@@ -228,7 +511,12 @@ async fn open_stream_get_non_200_yields_eof() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         tls_config,
-        DialTarget { host: "127.0.0.1".into(), port: addr.port(), sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         None,
         None,
         None,
@@ -341,14 +629,21 @@ async fn fingerprint_btls_end_to_end_http1() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         make_tls_config(),
-        DialTarget { host: "127.0.0.1".into(), port, sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port,
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         Some(Fingerprint::Chrome),
         Some(serde_json::json!({"allowInsecure": true})),
         None,
     ));
 
     let mut conn = dial_packet_up(
-        client,
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
         format!("https://127.0.0.1:{port}/"),
         "fp-sess".into(),
         1024,
@@ -378,14 +673,21 @@ async fn fingerprint_btls_end_to_end_http2() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         make_tls_config(),
-        DialTarget { host: "127.0.0.1".into(), port, sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port,
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         Some(Fingerprint::Chrome),
         Some(serde_json::json!({"allowInsecure": true})),
         None,
     ));
 
     let mut conn = dial_packet_up(
-        client,
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
         format!("https://127.0.0.1:{port}/"),
         "fp-sess".into(),
         1024,
@@ -456,17 +758,29 @@ async fn conn_drop_terminates_all_http_connections() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         make_tls_config(),
-        DialTarget { host: "127.0.0.1".into(), port: server_addr.port(), sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: server_addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         None,
         None,
         None,
     ));
     let base_uri = format!("http://127.0.0.1:{}/", server_addr.port());
 
-    let mut conn =
-        dial_packet_up(client, base_uri, "drop-sess".into(), 1024, RangeConfig::new(0, 0))
-            .await
-            .unwrap();
+    let mut conn = dial_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
+        base_uri,
+        "drop-sess".into(),
+        1024,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    .unwrap();
     let mut buf = vec![0u8; 2];
     conn.read_exact(&mut buf).await.unwrap();
     conn.write_all(b"x").await.unwrap();
@@ -582,14 +896,21 @@ async fn bridge_eof_propagates_without_conn_idle() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         make_tls_config(),
-        DialTarget { host: "127.0.0.1".into(), port: server_addr.port(), sni: String::new() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: server_addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
         None,
         None,
         None,
     ));
 
     let conn = dial_packet_up(
-        client,
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        None,
         format!("http://127.0.0.1:{}/", server_addr.port()),
         "bridge-eof-sess".into(),
         1024,
@@ -669,6 +990,49 @@ fn self_signed_tls() -> (String, String, rustls::pki_types::CertificateDer<'stat
 /// 断言：上行 POST → dispatcher echo → 下行 GET body 双向可达。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn packet_up_end_to_end_tls_h2_via_serve_http_conn() {
+    let (mut conn, listener) = hub_h2_echo_session(1024).await;
+
+    // 双向可达：上行 POST(seq) → upload_queue → ServerConn.reader → echo →
+    // ServerConn.writer → dl_tx → GET body。
+    conn.write_all(b"r2lq-echo-h2").await.expect("upload write");
+    let mut got = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(15), conn.read_exact(&mut got))
+        .await
+        .expect("echo round-trip timeout (h2 server data path broken)")
+        .expect("download read");
+    assert_eq!(&got, b"r2lq-echo-h2");
+
+    let _ = listener.close();
+}
+
+/// bd n8b4e：服务端 `add_conn` 零跳（无 duplex + copy_large 桥）后的字节级契约——
+/// 1 MiB 全量经「POST → upload_queue → ServerConn.reader → echo →
+/// ServerConn.writer → GET body」逐字节往返。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packet_up_end_to_end_echoes_1mib_byte_exact() {
+    const MIB: usize = 1024 * 1024;
+    let (mut conn, listener) = hub_h2_echo_session(64 * 1024).await;
+
+    let payload: Vec<u8> = (0..MIB as u32).map(|i| (i % 251) as u8).collect();
+    conn.write_all(&payload).await.expect("upload write");
+    let mut got = vec![0u8; MIB];
+    tokio::time::timeout(Duration::from_secs(60), conn.read_exact(&mut got))
+        .await
+        .expect("1 MiB echo timeout (h2 server data path stalled)")
+        .expect("download read");
+    assert_eq!(got, payload, "1 MiB 往返必须逐字节一致");
+
+    let _ = listener.close();
+}
+
+/// hub h2 echo 端到端骨架（TLS + packet-up 生产入口）：echo handler → 服务端 →
+/// 客户端拨号，返回已建立的连接与 listener（调用方负责 `close()`）。
+async fn hub_h2_echo_session(
+    max_each_post_bytes: usize,
+) -> (
+    xray_transport_splithttp::dialer::PacketUpConn,
+    Box<dyn xray_transport::listener_registry::TransportListener>,
+) {
     use xray_transport::{
         dialer::StreamSettings, listener_registry::ConnHandler, sockopt::SocketOptions,
     };
@@ -677,12 +1041,8 @@ async fn packet_up_end_to_end_tls_h2_via_serve_http_conn() {
     ensure_crypto_provider();
     let (cert_pem, key_pem, cert_der) = self_signed_tls();
 
-    // 预占随机端口（TransportListener 不暴露 local_addr）。
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server_addr = probe.local_addr().unwrap();
-    drop(probe);
-
     // echo dispatcher：读多少回多少（interop echo 语义的最小等价物）。
+    // 端口在 listen_splithttp 处取号（TransportListener 不暴露 local_addr）。
     let handler: ConnHandler = Arc::new(|conn| {
         tokio::spawn(async move {
             let mut conn = conn;
@@ -709,9 +1069,26 @@ async fn packet_up_end_to_end_tls_h2_via_serve_http_conn() {
         security_json: Some(serde_json::json!({ "cert": cert_pem, "key": key_pem })),
         ..Default::default()
     };
-    let listener = listen_splithttp(server_addr, &settings, &SocketOptions::default(), handler)
+    // TOCTOU 加固：bind(:0)→drop→listen_splithttp 再 bind 之间端口可能被
+    // 并行测试/其他进程抢占（Windows 10048 / Unix EADDRINUSE）——占用时换
+    // 端口重试至多 5 次。
+    let (server_addr, listener) = loop {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = probe.local_addr().unwrap();
+        drop(probe);
+        match listen_splithttp(
+            server_addr,
+            &settings,
+            &SocketOptions::default(),
+            Arc::clone(&handler),
+        )
         .await
-        .expect("listen_splithttp");
+        {
+            Ok(l) => break (server_addr, l),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("listen_splithttp: {e}"),
+        }
+    };
 
     // 客户端：rustls 信任自签证书；DefaultDialerClient rustls 分支
     // enable_http1+enable_http2 注入 [h2, http/1.1]（client.rs bd 3ze9 注释）。
@@ -727,34 +1104,377 @@ async fn packet_up_end_to_end_tls_h2_via_serve_http_conn() {
     let client = Arc::new(DefaultDialerClient::new(
         config,
         tls_config,
-        DialTarget { host: "127.0.0.1".into(), port: server_addr.port(), sni: "127.0.0.1".into() },
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: server_addr.port(),
+            sni: "127.0.0.1".into(),
+            sockopt: Default::default(),
+        },
         None,
         None,
         None,
     ));
 
-    let mut conn = tokio::time::timeout(
+    let conn = tokio::time::timeout(
         Duration::from_secs(15),
         dial_packet_up(
-            client,
+            xray_transport_splithttp::mux::wrap_xmux_client(client),
+            None,
+            None,
             format!("https://127.0.0.1:{}/", server_addr.port()),
             "r2lq-h2-echo-sess".into(),
-            1024,
+            max_each_post_bytes,
             RangeConfig::new(0, 0),
         ),
     )
     .await
     .expect("dial timeout (GET stream-down never established)")
     .expect("dial_packet_up");
+    (conn, listener)
+}
 
-    // 双向可达：上行 POST(seq) → upload_queue → 桥 → echo → dl_tx → GET body。
-    conn.write_all(b"r2lq-echo-h2").await.expect("upload write");
-    let mut got = [0u8; 12];
-    tokio::time::timeout(Duration::from_secs(15), conn.read_exact(&mut got))
+// ===== bd 43lut / biuu5：stream-up 明文 h1 流式上传拨号契约 =====
+
+/// 200 + 永不结束的响应体（stream-up POST 响应真实形态：SSE keepalive 流，
+/// 服务端每 scStreamUpServerSecs 推一次 padding，永不 EOF）。
+fn never_ending_body() -> http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible> {
+    use futures_util::TryStreamExt as _;
+    let (tx, rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::convert::Infallible>>();
+    tx.send(Ok(Bytes::from_static(b"ok"))).ok();
+    // tx 由挂起任务持有且永不再发数据：响应体保持未结束状态
+    tokio::spawn(async move {
+        std::future::pending::<()>().await;
+        drop(tx);
+    });
+    http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(
+        tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map_ok(hyper::body::Frame::data),
+    ))
+}
+
+/// bd 43lut：stream-up（upload_only=true）拨号必须在响应体未结束时立即返回
+/// （响应体由后台任务逐帧丢弃，Go io.Copy(io.Discard, resp.Body) goroutine
+/// 等价）。回归形态：inline collect().await 等永不结束的 SSE 流 → 本测试超时。
+#[tokio::test]
+async fn stream_up_dial_returns_while_upload_response_body_open() {
+    ensure_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let got_post = Arc::new(AtomicBool::new(false));
+
+    tokio::spawn({
+        let got_post = got_post.clone();
+        async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let got_post = got_post.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let got_post = got_post.clone();
+                        async move {
+                            if req.method() == Method::POST {
+                                got_post.store(true, Ordering::Relaxed);
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(never_ending_body())
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    });
+
+    let config = Arc::new(Config::default());
+    let client = Arc::new(DefaultDialerClient::new(
+        config,
+        make_tls_config(),
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let base_uri = format!("http://127.0.0.1:{}/", addr.port());
+    // 空 stream body：请求体立即完结，焦点在响应体永不结束
+    let upload = futures_util::stream::iter(Vec::<std::io::Result<Bytes>>::new());
+    let dial = client.open_stream_uploading(&base_uri, "43lut-sess", upload, true);
+    let (body_opt, _, _) = tokio::time::timeout(Duration::from_secs(10), dial)
         .await
-        .expect("echo round-trip timeout (h2 server data path broken)")
-        .expect("download read");
-    assert_eq!(&got, b"r2lq-echo-h2");
+        .expect("stream-up dial must return while upload response body is open (bd 43lut)")
+        .expect("dial ok");
+    assert!(body_opt.is_none(), "upload_only=true must return None body");
+    assert!(got_post.load(Ordering::Relaxed), "server must see the POST");
+}
 
-    let _ = listener.close();
+/// bd biuu5：明文 h1 流式上传请求必须带 `Connection: close`。Go h1 服务端未
+/// EnableFullDuplex——未读完永不结束的 chunked 上传体不写响应，缺该头两端
+/// 互等（Go DisableKeepAlives: true 恒发，位级取证 parity-s1-wire.md §4 F2）。
+#[tokio::test]
+async fn stream_up_plain_h1_request_carries_connection_close() {
+    ensure_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+
+    tokio::spawn({
+        let captured = captured.clone();
+        async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let captured = captured.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let captured = captured.clone();
+                        async move {
+                            if req.method() == Method::POST {
+                                let mut c = captured.lock().unwrap();
+                                c.extend(req.headers().iter().map(|(k, v)| {
+                                    format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))
+                                }));
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(never_ending_body())
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    });
+
+    let config = Arc::new(Config::default());
+    let client = Arc::new(DefaultDialerClient::new(
+        config,
+        make_tls_config(),
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let base_uri = format!("http://127.0.0.1:{}/", addr.port());
+    let upload = futures_util::stream::iter(Vec::<std::io::Result<Bytes>>::new());
+    let dial = client.open_stream_uploading(&base_uri, "biuu5-h1-sess", upload, true);
+    let (_, _, _) = tokio::time::timeout(Duration::from_secs(10), dial)
+        .await
+        .expect("dial must return (missing Connection: close deadlocks Go h1 server)")
+        .expect("dial ok");
+
+    let hdrs = captured.lock().unwrap().clone();
+    assert!(!hdrs.is_empty(), "POST must have reached server (dial returned only after response)");
+    let close = hdrs.iter().filter(|h| h.to_ascii_lowercase().starts_with("connection")).count();
+    assert_eq!(close, 1, "exactly one Connection header expected, got {hdrs:?}");
+    assert!(
+        hdrs.iter().any(|h| {
+            h.to_ascii_lowercase().starts_with("connection:")
+                && h.split_once(':')
+                    .map(|(_, v)| v.trim().eq_ignore_ascii_case("close"))
+                    .unwrap_or(false)
+        }),
+        "plain h1 streaming upload must carry `Connection: close`, got {hdrs:?}"
+    );
+}
+
+/// bd biuu5 反向契约：TLS/h2 路径的流式上传请求**不带** Connection 头
+/// （h2 协议禁 Connection 头，且 h2 路径双向全通不得破坏）。
+#[tokio::test]
+async fn stream_upload_tls_h2_request_has_no_connection_header() {
+    ensure_crypto_provider();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let mut server_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+    server_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let server_cfg = Arc::new(server_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+
+    let server = tokio::spawn({
+        let captured = captured.clone();
+        async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let acceptor = acceptor.clone();
+                let captured = captured.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else { return };
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let captured = captured.clone();
+                        async move {
+                            if req.method() == Method::POST {
+                                let mut c = captured.lock().unwrap();
+                                c.extend(req.headers().iter().map(|(k, v)| {
+                                    format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))
+                                }));
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(never_ending_body())
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+                });
+            }
+        }
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let tls_config =
+        rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let config = Arc::new(Config::default());
+    let client = Arc::new(DefaultDialerClient::new(
+        config,
+        tls_config,
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: "127.0.0.1".into(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let base_uri = format!("https://127.0.0.1:{}/", addr.port());
+    let upload = futures_util::stream::iter(Vec::<std::io::Result<Bytes>>::new());
+    let dial = client.open_stream_uploading(&base_uri, "biuu5-h2-sess", upload, true);
+    let (_, _, _) = tokio::time::timeout(Duration::from_secs(15), dial)
+        .await
+        .expect("h2 dial must return")
+        .expect("dial ok");
+
+    let hdrs = captured.lock().unwrap().clone();
+    assert!(!hdrs.is_empty(), "POST must have reached server (dial returned only after response)");
+    assert!(
+        !hdrs.iter().any(|h| h.to_ascii_lowercase().starts_with("connection")),
+        "h2/TLS streaming upload must not carry Connection header, got {hdrs:?}"
+    );
+
+    server.abort();
+}
+
+/// bd cgmcj：每 host 空闲连接上界。hyper-util legacy client 缺省
+/// `max_idle_per_host = usize::MAX` ⇒ 并发请求完成后全部留池（fd 积压）；
+/// 显式设 [`MAX_IDLE_PER_HOST`] 后超额连接在归还时被关闭，服务端
+/// `serve_connection` 返回 ⇒ `accepted - finished ≤ 上界`。
+#[tokio::test]
+async fn idle_connections_bounded_by_max_idle_per_host() {
+    use xray_transport_splithttp::client::MAX_IDLE_PER_HOST;
+
+    ensure_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let server_task = {
+        let accepted = Arc::clone(&accepted);
+        let finished = Arc::clone(&finished);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                accepted.fetch_add(1, Ordering::Relaxed);
+                let finished = Arc::clone(&finished);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let body = if req.method() == Method::GET {
+                            Full::new(Bytes::from_static(b"dl"))
+                        } else {
+                            Full::new(Bytes::new())
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder().status(StatusCode::OK).body(body).unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    // serve_connection 返回 = 对端关闭该 TCP（连接未被池保留）。
+                    finished.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        })
+    };
+
+    let client = Arc::new(DefaultDialerClient::new(
+        Arc::new(Config::default()),
+        make_tls_config(),
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let base_uri = format!("http://127.0.0.1:{}/", addr.port());
+
+    // 2×上界条并发 h1 POST：h1 连接独占 ⇒ 池空时逐请求各建一条。
+    let mut set = tokio::task::JoinSet::new();
+    for seq in 0..(MAX_IDLE_PER_HOST * 2) {
+        let client = Arc::clone(&client);
+        let base_uri = base_uri.clone();
+        set.spawn(async move {
+            client
+                .post_packet(
+                    &base_uri,
+                    "idle-cap-sess",
+                    &seq.to_string(),
+                    Bytes::from_static(b"p"),
+                    None,
+                )
+                .await
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        joined.unwrap().expect("post_packet 必须成功");
+    }
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let accepted_n = accepted.load(Ordering::Relaxed);
+    let finished_n = finished.load(Ordering::Relaxed);
+    assert!(
+        accepted_n > MAX_IDLE_PER_HOST,
+        "须建出多于上界的连接才有判定力（accepted={accepted_n}）"
+    );
+    assert!(
+        accepted_n.saturating_sub(finished_n) <= MAX_IDLE_PER_HOST,
+        "空闲连接数必须 ≤ max_idle_per_host（accepted={accepted_n}, finished={finished_n}, cap={MAX_IDLE_PER_HOST}）"
+    );
+
+    drop(client);
+    server_task.abort();
 }

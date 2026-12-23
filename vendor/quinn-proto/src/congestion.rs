@@ -65,6 +65,20 @@ pub trait Controller: Send + Sync {
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
+    /// Separate pacing budget (bytes) for the built-in send pacer's refill/burst
+    /// math, when a controller wants pacing to run at a different rate than
+    /// `window()` implies. `None` (default) derives everything from `window()`,
+    /// exactly as before this hook existed.
+    ///
+    /// quinn-proto local patch (bd aghxe / GH #236): a fixed-rate sender (Hysteria
+    /// Brutal) needs cwnd ≥ 2×BDP for ACK-clocking slack while its token budget
+    /// stays at 1×BDP; without this hook both gates derive from `window()` and one
+    /// of the two is always wrong. Red-line touch: vendor/quinn-proto
+    /// (quinn-proto pacing-window hook). 2026-12-21 PM 授权（bd aghxe / GH #236）。
+    fn pacing_window(&self) -> Option<u64> {
+        None
+    }
+
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {

@@ -265,11 +265,16 @@ fn normalize_go_style_args(mut argv: Vec<String>) -> Vec<String> {
 // P2 不成比例；路线 B 显式抬高上限（线程按需 spawn、闲置回收，上限本身零内存成本）
 // + 池水位周期监控，把静默饿死转成有界可观测。
 fn main() -> std::process::ExitCode {
+    let max_blocking = max_blocking_threads();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .max_blocking_threads(max_blocking_threads())
+        .max_blocking_threads(max_blocking)
         .build()
         .expect("tokio runtime must build");
+    // bd lh4az B1：mKCP 钉线预算与池上限**同源**（池的一半）——预算写死会与
+    // `XRAY_MAX_BLOCKING_THREADS` 脱钩，池被改小时 spawn_blocking 照样排队静默
+    // 挂死。`.max(1)` 防池=1 时预算 0 拒掉全部 mKCP 连接。
+    xray_transport_kcp::set_pinned_recv_budget((max_blocking / 2).max(1) as u64);
     runtime.block_on(async_main())
 }
 
@@ -296,6 +301,10 @@ fn max_blocking_threads() -> usize {
 /// 早期信号）；平水位 debug。run 模式订阅者挂载前（≤30s 窗口）的采样静默丢弃
 /// 属预期——启动基线由 log_runtime_snapshot 覆盖。
 fn spawn_blocking_pool_monitor() {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：常驻监控任务（HC-1 路线 B blocking 池水位采样）；进程级常驻：任务在进程启动时起、生命周期 = 进程（无宿主组件可挂），随进程退出回收，不迁托管口"
+    )]
     tokio::spawn(async {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -305,17 +314,13 @@ fn spawn_blocking_pool_monitor() {
             let pinned = xray_transport_kcp::pinned_recv_loops();
             let cap = max_blocking_threads();
             if pool_budget_at_risk(pinned, cap) {
-                tracing::warn!(
-                    pinned_recv_loops = pinned,
-                    max_blocking_threads = cap,
-                    "mKCP pinned recv loops reached half the blocking pool cap; spawn_blocking budget at risk"
-                );
+                xray_cli::LOG.warn(format!(
+                    "pinned_recv_loops={pinned} max_blocking_threads={cap} mKCP pinned recv loops reached half the blocking pool cap; spawn_blocking budget at risk"
+                ));
             } else {
-                tracing::debug!(
-                    pinned_recv_loops = pinned,
-                    max_blocking_threads = cap,
-                    "blocking pool headroom ok"
-                );
+                xray_cli::LOG.debug(format!(
+                    "pinned_recv_loops={pinned} max_blocking_threads={cap} blocking pool headroom ok"
+                ));
             }
         }
     });
@@ -549,5 +554,57 @@ mod blocking_pool_tests {
                 );
             }
         });
+    }
+}
+
+// ===== bd dxecd B-10：CLI 多值参数（Go `api adrules c1.json c2.json` / `api bi b1 b2`）=====
+#[cfg(test)]
+mod b10_multi_arg_tests {
+    use clap::Parser;
+
+    use super::*;
+
+    /// 多配置文件：Go `main/commands/all/api/rules_add.go` 接受 `c1.json [c2.json]...`。
+    #[test]
+    fn add_rule_accepts_multiple_config_files() {
+        let cli = Cli::try_parse_from(["xray", "api", "add-rule", "c1.json", "c2.json", "c3.json"])
+            .expect("多配置文件必须可解析");
+        let Some(Command::Api { command: ApiCommand::AddRule(a) }) = cli.command else {
+            panic!("应是 api add-rule")
+        };
+        assert_eq!(a.configs, vec!["c1.json", "c2.json", "c3.json"]);
+    }
+
+    /// 向后兼容：单配置文件用法（Go `adrules c1.json`）必须仍可用。
+    #[test]
+    fn add_rule_single_config_file_still_works() {
+        let cli = Cli::try_parse_from(["xray", "api", "add-rule", "c1.json"])
+            .expect("单配置文件必须可解析");
+        let Some(Command::Api { command: ApiCommand::AddRule(a) }) = cli.command else {
+            panic!("应是 api add-rule")
+        };
+        assert_eq!(a.configs, vec!["c1.json"]);
+    }
+
+    /// 多 tag：Go `main/commands/all/api/balancer_info.go` 接受 `b1 [b2]...`。
+    #[test]
+    fn balancer_info_accepts_multiple_tags() {
+        let cli = Cli::try_parse_from(["xray", "api", "balancer-info", "b1", "b2"])
+            .expect("多 tag 必须可解析");
+        let Some(Command::Api { command: ApiCommand::BalancerInfo(a) }) = cli.command else {
+            panic!("应是 api balancer-info")
+        };
+        assert_eq!(a.balancers, vec!["b1", "b2"]);
+    }
+
+    /// 向后兼容：单 tag 用法必须仍可用。
+    #[test]
+    fn balancer_info_single_tag_still_works() {
+        let cli =
+            Cli::try_parse_from(["xray", "api", "balancer-info", "b1"]).expect("单 tag 必须可解析");
+        let Some(Command::Api { command: ApiCommand::BalancerInfo(a) }) = cli.command else {
+            panic!("应是 api balancer-info")
+        };
+        assert_eq!(a.balancers, vec!["b1"]);
     }
 }

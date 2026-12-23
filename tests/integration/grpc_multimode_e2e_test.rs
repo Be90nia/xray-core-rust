@@ -2,7 +2,7 @@
 //!
 //! 4 variants verified through full xray-core `start_full` path:
 //!   1. gRPC + single mode (no TLS) — basic GunService/Tun
-//!   2. gRPC + TLS (self-signed + allowInsecure)
+//!   2. gRPC + TLS (服务端现场自签 cert/key + 客户端 allowInsecure)
 //!   3. gRPC + multiMode (TunMulti path)
 //!   4. gRPC + custom path ("/A/B/Tun" serviceName)
 //!
@@ -52,13 +52,6 @@ async fn start_echo() -> std::net::SocketAddr {
     addr
 }
 
-async fn pick_free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").await.expect("pick port");
-    let port = probe.local_addr().expect("probe addr").port();
-    drop(probe);
-    port
-}
-
 async fn socks5_echo_round_trip(proxy_port: u16, echo_port: u16, payload: &[u8]) {
     let mut sock = TcpStream::connect(("127.0.0.1", proxy_port)).await.expect("connect socks");
     sock.write_all(&[0x05, 0x01, 0x00]).await.expect("socks greet");
@@ -90,7 +83,7 @@ fn vless_inbound(port: u16, tag: &str) -> BuiltInbound {
                 .into_bytes(),
         },
         tag: tag.into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -136,31 +129,68 @@ fn socks_inbound(port: u16) -> BuiltInbound {
     BuiltInbound {
         entry: BuiltEntry { kind: "socks".into(), data: vec![] },
         tag: "socks-in".into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
     }
 }
 
+/// 服务端 TLS 配置补显式证书（bd mwvwd，波2 G6）：自签回退已删——`security=tls`
+/// 的服务端**缺 `tlsSettings.certificates` 即每条连接握手失败**（对齐 Go 语义）。
+/// 故 TLS 变体给服务端灌一对现场生成的自签 cert/key；客户端配置保持不变
+/// （`allowInsecure:true` 只作用于客户端验链）。
+fn server_settings_with_cert(client_settings: &serde_json::Value) -> serde_json::Value {
+    let mut server = client_settings.clone();
+    if server.get("security").and_then(|v| v.as_str()) != Some("tls") {
+        return server;
+    }
+    let (cert_pem, key_pem) = xray_tls::certificate::generate_self_signed_cert(&["localhost"])
+        .expect("generate self-signed cert");
+    let tls = server
+        .get_mut("tlsSettings")
+        .and_then(|v| v.as_object_mut())
+        .expect("security=tls requires tlsSettings object on the server side");
+    tls.insert(
+        "certificates".into(),
+        serde_json::json!([{ "certificate": [cert_pem], "key": [key_pem] }]),
+    );
+    server
+}
+
 async fn run_grpc_e2e(grpc_settings: serde_json::Value, payload: &[u8]) {
     let echo_addr = start_echo().await;
-    let vless_port = pick_free_port().await;
-    let socks_port = pick_free_port().await;
 
-    let mut server_cfg = BuiltConfig::default();
-    server_cfg.inbounds.push(vless_inbound(vless_port, "vless-grpc-mm-in"));
-    server_cfg.outbounds.push(freedom_outbound());
-    server_cfg.inbounds[0].stream_settings_json = Some(grpc_settings.clone());
-
-    let (_si, _so, sh) = start_full(&server_cfg).await.expect("vless-grpc server");
+    // 端口探测 TOCTOU 加固：占用（Windows 10048 / Unix EADDRINUSE）时换端口重试至多 5 次。
+    let (vless_port, _si, _so, sh) = loop {
+        let ports = xray_common::testing::pick_free_ports(1).await;
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-grpc-mm-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        // 服务端：TLS 变体自动补自签证书（缺证书 = 每条连接握手失败，bd mwvwd）
+        server_cfg.inbounds[0].stream_settings_json =
+            Some(server_settings_with_cert(&grpc_settings));
+        match start_full(&server_cfg).await {
+            Ok((si, so, sh)) => break (vless_port, si, so, sh),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("vless-grpc server start: {e:?}"),
+        }
+    };
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
-    let mut client_cfg = BuiltConfig::default();
-    client_cfg.inbounds.push(socks_inbound(socks_port));
-    client_cfg.outbounds.push(vless_outbound(vless_port, grpc_settings));
-
-    let (_ci, _co, ch) = start_full(&client_cfg).await.expect("vless-grpc client");
+    let (socks_port, _ci, _co, ch) = loop {
+        let ports = xray_common::testing::pick_free_ports(1).await;
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, grpc_settings.clone()));
+        match start_full(&client_cfg).await {
+            Ok((ci, co, ch)) => break (socks_port, ci, co, ch),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("vless-grpc client start: {e:?}"),
+        }
+    };
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
     socks5_echo_round_trip(socks_port, echo_addr.port(), payload).await;

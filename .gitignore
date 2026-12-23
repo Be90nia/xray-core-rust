@@ -1,5 +1,8 @@
 # Build
 /target
+# 并行代理的独立编译目录（CARGO_TARGET_DIR=target-<agent>）：只写 /target 会漏掉兄弟目录，
+# 而 /target-*/ 每个可达数十 GB，一次 git add -A 即事故。2026-11-01 卫生审计发现。
+/target-*/
 **/*.rs.bk
 *.pdb
 /target-fv/
@@ -81,6 +84,12 @@ docs/*
 !docs/benchmarks/
 # 例外: docs/audit-*.md 立项级审计(5 维+9 票+综合+立项级 共 6 份, 治理资产, 与 docs/refs/ 治理输入同级) 2026-10-12; PM 拍板入仓
 !docs/audit-*.md
+# 例外: docs/architecture/ 架构治理资产(ADR 目录 + 插件模型/udf 功能域全景/深度融合战役计划/masque 任务书/池化蓝图 + STABLE·RELEASE 门禁 + API 台账), 均被 CLAUDE.md §3 文档地图直接引用 2026-11-07; bd wio1d
+!docs/architecture/
+# 例外: docs/research/xray-frame-*.md 盘点底料(主仓能力盘点/udf 机制差距/池化归 udf/DNS 面/inbound-outbound 面), 被 CLAUDE.md §3 引用 2026-11-07; bd wio1d
+!docs/research/
+# 例外: docs/ops/ 运维流程文档(udf-frame pin 更新流程, fetch-udf action 与锚测试均指向, issue #68 决断) 2026-11-18
+!docs/ops/
 
 # 临时调试产物(应走 tools/logs/ 归档, 不入仓) 2026-10-12
 build-debug.log
@@ -99,3 +108,27 @@ stress-analysis-tmp/
 
 # 本地安全扫描工具二进制（osv-scanner 等；CI 侧直接下载官方 binary，不入库）2026-10-13
 tools/bin/
+
+# 审计/验证报告的临时 scratch（测试二进制 big.bin / exe / 抓包等，证据以 md 与原始文本为准）
+# 2026-11-01 卫生审计：reports 下未跟踪 scratch 曾累积 1.5GB
+reports/**/tmp/
+dist/tmp_*/
+
+# 社区标配文档不进仓（用户口供 2026-11-04：私有仓不塞，本地文件保留照常维护）
+/SECURITY.md
+/CONTRIBUTING.md
+/CODE_OF_CONDUCT.md
+/CHANGELOG.md
+# CITATION.cff 同属社区标配（CLAUDE.md §4 口径「及 CITATION 类」）；2026-11-06 清理时
+# 发现它仍被跟踪且内容已过期（写着 7 万行/20+ crate/master 87d72569/CI 9 绿，实际
+# 55 crate/36 万行/master ceb6a487/CI 10 门）⇒ GitHub 的 "Cite this repository"
+# 按钮会展示错误项目信息。已取消跟踪，本地文件保留。
+CITATION.cff
+
+# 审计/验证报告默认不入仓（AGENTS.md 落盘路由：报告进 <repo>/reports/ 且默认 .gitignore）
+# 2026-11-06：reports/ 下曾积压 178 个未跟踪文件，一次 `git add -A` 即全部误入仓。
+# 例外：已跟踪的历史报告保持跟踪（bd 票按路径引用它们，移动会断引用）。
+reports/
+# 独立验证/取证工装与运行产物（e2e harness、runs/、日志）：不入仓（2026-12-03 补；
+# 此前只有 *.log 被忽略，脚本/配置仍会被 `git add -A` 带进来——P0-B 复验时实测）。
+verify/

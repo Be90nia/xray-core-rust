@@ -50,6 +50,7 @@ impl RecordingProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let cap = Arc::clone(&captured);
         let st = Arc::clone(&stop);
+        #[allow(clippy::disallowed_methods, reason = "测试：stub UDP echo 线程（同步收包）")]
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let mut client: Option<SocketAddr> = None;
@@ -74,12 +75,27 @@ impl RecordingProxy {
         Self { captured, stop, addr }
     }
 
-    fn first_packet(&self) -> Vec<u8> {
-        loop {
-            if let Some(p) = self.captured.lock().first() {
-                return p.clone();
+    /// 取首个录制包。
+    ///
+    /// **必须让出执行权**：旧实现用 `thread::sleep` 同步忙等，不 yield ⇒ 调用方包在
+    /// `tokio::time::timeout` 里的 future 永远等不到轮询机会，测试挂到 CI 的
+    /// `timeout-minutes` 才被杀。改为 async 睡眠后，外层定时器与内部硬截止都可触发。
+    async fn first_packet(&self) -> Vec<u8> {
+        let wait = async {
+            loop {
+                if let Some(p) = self.captured.lock().first() {
+                    return p.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            thread::sleep(Duration::from_millis(20));
+        };
+        match tokio::time::timeout(Duration::from_secs(10), wait).await {
+            Ok(p) => p,
+            // 10s 无包 = 数据面根本没走 proxy 或被 mask 链吞了，属真失败：带状态 panic。
+            Err(_) => panic!(
+                "no packet captured by recording proxy within 10s (captured={})",
+                self.captured.lock().len()
+            ),
         }
     }
 }
@@ -104,6 +120,7 @@ fn mkcp_settings(finalmask: Option<&str>) -> StreamSettings {
 /// echo server handler：读到什么回什么。
 fn echo_handler() -> ConnHandler {
     Arc::new(|conn: Box<dyn Connection>| {
+        #[allow(clippy::disallowed_methods, reason = "测试：echo handler 任务")]
         tokio::spawn(async move {
             let (mut rd, mut wr) = tokio::io::split(conn);
             let mut buf = vec![0u8; 8192];
@@ -175,7 +192,7 @@ async fn mask_on_roundtrip_and_wire_bytes_are_masked() {
         // 2. 线上字节非裸 KCP：同配置 chain 可 decode（AEAD tag 验证 = 密码学证明）
         let fm: serde_json::Value = serde_json::from_str(MASK_ON).unwrap();
         let chain = parse_finalmask_udp_chain(Some(&fm)).unwrap().expect("chain");
-        let raw = proxy.first_packet();
+        let raw = proxy.first_packet().await;
         let decoded = chain.decode(&raw).expect("captured packet decodes under mask chain");
         assert_eq!(raw.len() - decoded.len(), 28 + 4, "overhead = aes128gcm(28) + srtp(4)");
         assert_ne!(raw, decoded, "wire bytes differ from plaintext KCP segment");
@@ -202,7 +219,7 @@ async fn mask_off_roundtrip_unchanged_and_wire_is_bare_kcp() {
         // （original FNV/长度校验 + AEAD tag 校验不可能偶然通过）
         let fm: serde_json::Value = serde_json::from_str(MASK_ON).unwrap();
         let chain = parse_finalmask_udp_chain(Some(&fm)).unwrap().expect("chain");
-        let raw = proxy.first_packet();
+        let raw = proxy.first_packet().await;
         assert!(chain.decode(&raw).is_err(), "bare KCP packet must not decode under mask chain");
     };
     if tokio::time::timeout(Duration::from_secs(60), run).await.is_err() {

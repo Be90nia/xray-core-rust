@@ -7,6 +7,12 @@
 //!   [`crate::ech_https_rr::extract_ech_and_ttl_from_dns_response`]
 //!
 //! # 对齐差异（有意为之）
+//! - **DoH 查询连接的 TLS 栈**（bd 4w092 a）：本函数用 rustls 原生 ClientHello
+//!   （[`crate::utls::default_client_config`]），Go 用 uTLS Chrome 模板 （`ech.go:203-225`
+//!   `utls.UClient(..., HelloChrome_Auto)`）。向 DoH 服务器
+//!   （Cloudflare/Google，本身是指纹检测方）暴露"非浏览器栈"只在配置同时要求 uTLS
+//!   指纹时才是承诺冲突 ⇒ 该组合由 [`crate::client_config::build_client_config`]
+//!   在配置期硬错拒启（不在此静默）； 未配指纹时本路径的 rustls 栈即配置本意，照常查询。
 //! - Go 的 EDNS0(4096)+随机 padding 与 `X-Padding` 头是流量指纹混淆项，不 影响正确性（DoH 无 UDP
 //!   512B 限制，主流 DoH 对无 EDNS 查询正常回答）。 ponytail: 指纹级对齐需要时再加。
 //! - Go `udp://` 经典 UDP 查询：本版明确报错（Go 可成功），待真实需求再补 datagram 路径。
@@ -16,13 +22,14 @@
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use h2::client;
 use http::{Method, Request, StatusCode, header::CONTENT_TYPE};
 use parking_lot::Mutex;
+use skeleton::clock::{Clock, SystemClock};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::rustls::ClientConfig;
 use xray_transport::connection::TcpConnection;
@@ -102,7 +109,7 @@ pub async fn query_ech_config(
     let (name, server) = parse_ech_dns_server(config_list, server_name)?;
     let cache_key = crate::ech::ech_cache_key(&server, &name, 0);
     if let Some(rec) = GLOBAL_ECH_CACHE.lock().get(&cache_key) {
-        if !rec.is_expired(Instant::now()) {
+        if !rec.is_expired(SystemClock.now_instant()) {
             tracing::debug!(target: "xray_tls::ech_doh", name = %name, server = %server, "ECH config cache hit");
             return Ok(rec.config.clone());
         }
@@ -112,7 +119,7 @@ pub async fn query_ech_config(
         cache_key,
         EchConfigRecord {
             config: config.clone(),
-            expire: Some(Instant::now() + Duration::from_secs(u64::from(ttl))),
+            expire: Some(SystemClock.now_instant() + Duration::from_secs(u64::from(ttl))),
         },
     );
     Ok(config)
@@ -240,6 +247,10 @@ where
         .await
         .map_err(|_| TlsError::EchApply("ECH DoH h2 handshake timeout".to_string()))?
         .map_err(|e| TlsError::EchApply(format!("ECH DoH h2 handshake: {e}")))?;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面连接任务（DoH h2 conn driver）；conn driver 随连接 drop 退（连接终则驱动退），寿命不越单条连接；本 crate 无 xray-frame 依赖（接线须先加依赖另票），不迁托管口"
+    )]
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -397,41 +408,54 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let conn_count = Arc::new(AtomicUsize::new(0));
         let count = conn_count.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：mock DoH accept 泵")]
         tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else { break };
                 count.fetch_add(1, Ordering::SeqCst);
                 let fqdn = fqdn.clone();
                 let ech = ech.clone();
+                #[allow(clippy::disallowed_methods, reason = "测试：mock DoH 每连接泵")]
                 tokio::spawn(async move {
                     let mut h2_conn = match h2::server::handshake(sock).await {
                         Ok(c) => c,
                         Err(_) => return,
                     };
                     while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
-                        let mut body = req.into_body();
-                        let mut q = Vec::new();
-                        while let Some(chunk) = body.data().await {
-                            q.extend_from_slice(&chunk.unwrap());
-                        }
-                        let query_msg = match Message::from_vec(&q) {
-                            Ok(m) => m,
-                            Err(_) => return,
-                        };
-                        let resp_payload =
-                            https_rr_response(query_msg.metadata.id, &fqdn, ech.clone(), ttl);
-                        let resp = http::Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_TYPE, "application/dns-message")
-                            .body(())
-                            .unwrap();
-                        let mut send = match respond.send_response(resp, false) {
-                            Ok(s) => s,
-                            Err(_) => return,
-                        };
-                        if send.send_data(Bytes::from(resp_payload), true).is_err() {
-                            return;
-                        }
+                        // 排空+应答放**独立任务**：accept 环是 h2 连接 I/O 的唯一驱动
+                        // 者，环内 `await` `data()` 自堵——DATA 未入缓冲时永久挂起
+                        // （bd ll2hr 同款，Linux 必现）。
+                        let fqdn = fqdn.clone();
+                        let ech = ech.clone();
+                        #[allow(clippy::disallowed_methods, reason = "测试：mock DoH 每请求泵")]
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut q = Vec::new();
+                            // fail-loud 护栏：读不齐 = 连接驱动被堵（把排空挪回 accept 环即复发）。
+                            let drained = timeout(Duration::from_secs(5), async {
+                                while let Some(chunk) = body.data().await {
+                                    q.extend_from_slice(&chunk.unwrap());
+                                }
+                            })
+                            .await;
+                            assert!(drained.is_ok(), "请求体未在 5s 内收齐：h2 连接驱动被堵");
+                            let query_msg = match Message::from_vec(&q) {
+                                Ok(m) => m,
+                                Err(_) => return,
+                            };
+                            let resp_payload =
+                                https_rr_response(query_msg.metadata.id, &fqdn, ech, ttl);
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/dns-message")
+                                .body(())
+                                .unwrap();
+                            let mut send = match respond.send_response(resp, false) {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            };
+                            let _ = send.send_data(Bytes::from(resp_payload), true);
+                        });
                     }
                 });
             }
@@ -516,11 +540,13 @@ mod tests {
         let ech_expected = ech.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：TLS mock accept 泵")]
         tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else { break };
                 let acceptor = acceptor.clone();
                 let ech_inner = ech.clone();
+                #[allow(clippy::disallowed_methods, reason = "测试：TLS mock 每连接泵")]
                 tokio::spawn(async move {
                     let tls = match acceptor.accept(sock).await {
                         Ok(t) => t,
@@ -531,33 +557,41 @@ mod tests {
                         Err(_) => return,
                     };
                     while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
-                        let mut body = req.into_body();
-                        let mut q = Vec::new();
-                        while let Some(chunk) = body.data().await {
-                            q.extend_from_slice(&chunk.unwrap());
-                        }
-                        let query_msg = match Message::from_vec(&q) {
-                            Ok(m) => m,
-                            Err(_) => return,
-                        };
-                        let payload = https_rr_response(
-                            query_msg.metadata.id,
-                            "tls-ech.example.com.",
-                            ech_inner.clone(),
-                            300,
-                        );
-                        let resp = http::Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_TYPE, "application/dns-message")
-                            .body(())
-                            .unwrap();
-                        let mut send = match respond.send_response(resp, false) {
-                            Ok(s) => s,
-                            Err(_) => return,
-                        };
-                        if send.send_data(Bytes::from(payload), true).is_err() {
-                            return;
-                        }
+                        // 排空+应答放**独立任务**：accept 环是 h2 连接 I/O 的唯一驱动
+                        // 者，环内 `await` `data()` 自堵（bd ll2hr 同款）。
+                        let ech_inner = ech_inner.clone();
+                        #[allow(clippy::disallowed_methods, reason = "测试：mock DoH 每请求泵")]
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut q = Vec::new();
+                            let drained = timeout(Duration::from_secs(5), async {
+                                while let Some(chunk) = body.data().await {
+                                    q.extend_from_slice(&chunk.unwrap());
+                                }
+                            })
+                            .await;
+                            assert!(drained.is_ok(), "请求体未在 5s 内收齐：h2 连接驱动被堵");
+                            let query_msg = match Message::from_vec(&q) {
+                                Ok(m) => m,
+                                Err(_) => return,
+                            };
+                            let payload = https_rr_response(
+                                query_msg.metadata.id,
+                                "tls-ech.example.com.",
+                                ech_inner,
+                                300,
+                            );
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/dns-message")
+                                .body(())
+                                .unwrap();
+                            let mut send = match respond.send_response(resp, false) {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            };
+                            let _ = send.send_data(Bytes::from(payload), true);
+                        });
                     }
                 });
             }

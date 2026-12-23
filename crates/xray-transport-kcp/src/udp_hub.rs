@@ -48,10 +48,13 @@ pub struct StdUdpHub {
 /// 读超时：关闭延迟上界（轮询粒度）。
 const READ_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// UDP 收包缓冲大小（Go `common/buf.Size = 8192`）。
+const KCP_RECV_BUF_SIZE: usize = 8192;
+
 impl StdUdpHub {
-    /// 绑定 UDP socket（对应 Go `net.ListenUDP`）。
+    /// 绑定 UDP socket（对应 Go `net.ListenUDP`；Windows 关 ICMP-unreachable 上报，bd d597w）。
     pub fn bind(addr: impl std::net::ToSocketAddrs) -> io::Result<Self> {
-        let socket = std::net::UdpSocket::bind(addr)?;
+        let socket = xray_transport::udp::bind_std_udp_no_connreset(addr)?;
         let local = socket.local_addr().ok();
         socket.set_read_timeout(Some(READ_POLL_TIMEOUT))?;
         Ok(Self { socket: Arc::new(socket), local, closed: Arc::new(AtomicBool::new(false)) })
@@ -85,9 +88,11 @@ fn is_transient(e: &io::Error) -> bool {
 
 impl UdpHub for StdUdpHub {
     fn receive(&self) -> Option<(Vec<u8>, SocketAddr)> {
-        // 对齐 Go 端 udp_hub 收包 buffer：基线 buf.Size=8192，但 KCP mss 默认 1350
-        // 加上 udpmask/TLS 包装后单包远大于 1500 MTU；任务票规格 2048 兼容 jumbo frame。
-        let mut buf = [0u8; 2048];
+        // 对齐 Go 端收包 buffer：Go `kcp/dialer.go::fetchInput` 用
+        // `payload := buf.New()`（`common/buf.Size = 8192`）+ `ReadFrom(input)`
+        // 直读，单包上限 8192。旧值 2048 ⇒ mtu 配大（如 4000）的对端发来的
+        // 数据报被**静默截断**（Go 能收全）→ 校验错/解包失败。
+        let mut buf = [0u8; KCP_RECV_BUF_SIZE];
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return None;
@@ -146,8 +151,9 @@ pub struct StdPacketInput {
 
 impl PacketInput for StdPacketInput {
     fn read_packet(&mut self) -> Option<Vec<u8>> {
-        // 对齐 receive 路径：2048 字节，覆盖 udpmask/TLS 包装后单 segment 长度。
-        let mut buf = [0u8; 2048];
+        // 对齐 receive 路径：8192 字节（Go `buf.Size`），覆盖 udpmask/TLS 包装后
+        // 单 segment 长度与大 mtu 配置。
+        let mut buf = [0u8; KCP_RECV_BUF_SIZE];
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return None;
@@ -287,6 +293,21 @@ mod tests {
         assert_eq!(p2, b"second");
     }
 
+    /// 大数据报不被截断（Go `buf.Size = 8192` 对齐）：旧收包缓冲 2048 ⇒
+    /// mtu 配大（如 4000）的对端发来的数据报被静默截断（Go 能收全）。
+    #[test]
+    fn receive_keeps_large_datagram_intact() {
+        let hub_a = StdUdpHub::bind("127.0.0.1:0").unwrap();
+        let hub_b = StdUdpHub::bind("127.0.0.1:0").unwrap();
+        let addr_b = hub_b.local_addr().unwrap();
+
+        let payload: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+        hub_a.write_to(&payload, addr_b).unwrap();
+        let (got, _src) = hub_b.receive().expect("recv");
+        assert_eq!(got.len(), payload.len(), "大数据报必须完整收下（不得按 2048 截断）");
+        assert_eq!(got, payload);
+    }
+
     #[test]
     fn close_does_not_panic() {
         let hub = StdUdpHub::bind("127.0.0.1:0").unwrap();
@@ -301,5 +322,58 @@ mod tests {
         let expected = socket.local_addr().unwrap();
         let hub = StdUdpHub::from_socket(socket);
         assert_eq!(hub.local_addr(), Some(expected));
+    }
+
+    /// bd d597w：`StdUdpHub::bind` 经 `bind_std_udp_no_connreset` 关掉 Windows
+    /// ICMP-unreachable 上报——发往死端口的包不得让下次 recv 拿 10054。
+    /// 对照组用裸 socket 证明本机确实投递该错误（对照组拿不到 = 探针失效）。
+    #[cfg(windows)]
+    #[test]
+    fn hub_bind_suppresses_icmp_unreachable() {
+        let probe =
+            |sock: &std::net::UdpSocket, dead_addr: std::net::SocketAddr| -> std::io::Result<()> {
+                sock.connect(dead_addr).unwrap();
+                sock.send(b"x").unwrap();
+                sock.set_read_timeout(Some(std::time::Duration::from_millis(600))).unwrap();
+                sock.recv(&mut [0u8; 32]).map(|_| ())
+            };
+
+        // 死端口探针（bd m5o6o）：并发用例可能抢到刚释放的端口 ⇒ 对照组拿不到 10054、
+        // hub 侧可能收到真应答。换新死端口重试；对照组实测 ConnectionReset 后才测 hub。
+        let mut last = String::new();
+        for _ in 0..5 {
+            let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dead_addr = dead.local_addr().unwrap();
+            drop(dead); // 端口无人监听 ⇒ 后续 ICMP Port Unreachable
+
+            // 对照组：裸 socket 必须拿到 ConnectionReset，否则本机不复现。
+            let bare = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            match probe(&bare, dead_addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {},
+                other => {
+                    last = format!("control: {other:?}");
+                    continue; // 端口被并发用例抢到监听（超时/真应答）→ 换探针重试
+                },
+            }
+
+            // hub socket：预期超时（WouldBlock/TimedOut），不得是 ConnectionReset。
+            let hub = StdUdpHub::bind("127.0.0.1:0").unwrap();
+            let sock = hub.socket_handle();
+            match probe(&sock, dead_addr) {
+                Ok(_) => {
+                    last = "hub: 真应答（探针端口被抢占）".to_string();
+                    continue;
+                },
+                Err(e) => {
+                    assert_ne!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "ICMP 假错误必须被关掉，实际 {e}"
+                    );
+                    return;
+                },
+            }
+        }
+        panic!("连续 5 个死端口探针都未复现 ICMP Port Unreachable（或端口被抢占）：{last}");
     }
 }

@@ -5,7 +5,10 @@
 use thiserror::Error;
 
 /// 路由器错误。对应 Go 中 router/balancer/rule 相关错误。
-#[derive(Debug, Error)]
+///
+/// `Clone`：脚本面（bd cp9gh）的 Lua error userdata 承载 RouterError 并在
+/// 结果读取时克隆回 Rust 侧（Go `PushError`/`ReadError` 的原生 error 往返）。
+#[derive(Debug, Clone, Error)]
 pub enum RouterError {
     /// 规则缺少有效字段（无任何 matcher 可构建）。
     #[error("this rule has no effective fields")]

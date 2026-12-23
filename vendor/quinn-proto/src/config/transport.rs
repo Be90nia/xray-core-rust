@@ -47,6 +47,9 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
+    // Xray-core-rust vendored patch (hysteria DATAGRAM frame cap, GH #231):
+    // 单帧上限与收包队列预算分离。None = 沿用 datagram_receive_buffer_size（上游行为）。
+    pub(crate) max_datagram_frame_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
@@ -201,11 +204,12 @@ impl TransportConfig {
     /// Must be at least 1200, which is the default, and lower than or equal to
     /// [`TransportConfig::initial_mtu`].
     ///
+    /// Client Initial datagrams and ack-eliciting server Initial datagrams are padded to at least
+    /// this size, subject to the peer's maximum UDP payload size.
+    ///
     /// Real-world MTUs can vary according to ISP, VPN, and properties of intermediate network links
-    /// outside of either endpoint's control. Extreme care should be used when raising this value
-    /// outside of private networks where these factors are fully controlled. If the provided value
-    /// is higher than what the network path actually supports, the result will be unpredictable and
-    /// catastrophic packet loss, without a possibility of repair. Prefer
+    /// outside of either endpoint's control. If this value exceeds what the network path supports,
+    /// connections may fail to be established because Initial datagrams cannot be delivered. Prefer
     /// [`TransportConfig::initial_mtu`] together with
     /// [`TransportConfig::mtu_discovery_config`] to set a maximum UDP payload size that robustly
     /// adapts to the network.
@@ -292,6 +296,23 @@ impl TransportConfig {
     /// The amount of payload data buffered may be smaller than `value` due to overhead.
     pub fn datagram_receive_buffer_size(&mut self, value: Option<usize>) -> &mut Self {
         self.datagram_receive_buffer_size = value;
+        self
+    }
+
+    /// Maximum size of a single incoming DATAGRAM frame, decoupled from the receive queue
+    /// budget ([`TransportConfig::datagram_receive_buffer_size`])
+    ///
+    /// Xray-core-rust vendored patch (GH #231). Upstream derives both the advertised
+    /// `max_datagram_frame_size` transport parameter and the per-frame admission check from
+    /// `datagram_receive_buffer_size`, so a receive budget sized to hold a burst of datagrams
+    /// also inflates the advertised frame size (and vice versa: a one-frame budget drops
+    /// queued datagrams before the application can drain them).
+    ///
+    /// `Some(n)` advertises and enforces `n` as the single-frame limit while the queue budget
+    /// stays independent. `None` (default) reproduces upstream behavior: frame limit = queue
+    /// budget. Datagrams are still disabled entirely by `datagram_receive_buffer_size(None)`.
+    pub fn max_datagram_frame_size(&mut self, value: Option<usize>) -> &mut Self {
+        self.max_datagram_frame_size = value;
         self
     }
 
@@ -392,6 +413,7 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            max_datagram_frame_size: None,
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
             deterministic_packet_numbers: false,
@@ -428,6 +450,7 @@ impl fmt::Debug for TransportConfig {
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
+            max_datagram_frame_size,
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
@@ -460,6 +483,7 @@ impl fmt::Debug for TransportConfig {
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+            .field("max_datagram_frame_size", max_datagram_frame_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);

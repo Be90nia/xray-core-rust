@@ -15,13 +15,21 @@
 
 use std::{io, net::SocketAddr, sync::Arc};
 
+use skeleton_infra::fx::FxScope;
 use tokio::{
     net::UdpSocket,
     sync::{Notify, mpsc},
 };
 
-/// UDP 收包缓冲区大小（对应 Go `finalmask.UDPSize = 4096`）。
-const UDP_BUFFER_SIZE: usize = 4096;
+// hot-log 归口（能力收敛方案 §2 面 4）: UDP hub recv 循环内每包收发错误/缓存满记录
+// —— 经 crate::HOT_LOG 栈缓冲门面（先过滤后格式化，级别未命中零格式化零分配）
+/// UDP 收包缓冲区大小（对应 Go `common/buf.Size = 8192`）。
+///
+/// Go `transport/internet/udp/hub.go::start` 用 `buffer := buf.New()`（池化
+/// 8192 字节）+ `ReadFrom(rawBytes)` 直读进池缓冲，收包上限 = 8192。
+/// 旧值 4096 误引 Go `finalmask.UDPSize`（那是 finalmask 载荷尺寸、不是 UDP
+/// 收包尺寸）⇒ >4096B 的数据报被**静默截断**（Go 能收 8KB）。现与 Go 对齐。
+const UDP_BUFFER_SIZE: usize = 8192;
 
 /// 默认收包 channel 容量（对应 Go `Hub.capacity = 256`）。
 const DEFAULT_CACHE_CAPACITY: usize = 256;
@@ -93,6 +101,10 @@ pub struct UdpHub {
     rx: Option<mpsc::Receiver<UdpPacket>>,
     close_notify: Arc<Notify>,
     recv_orig_dest: bool,
+    /// B6（bd 39hko 切片1）：recv 循环唯一托管口（坑约束 5）。协作停机仍走
+    /// close_notify；scope 随 hub drop 兜底 abort——socket 归 hub+循环共享，
+    /// 旧形态 drop 不 close = 循环持 socket 永驻（abort 收口为显式行为）。
+    fx: Arc<FxScope>,
 }
 
 impl UdpHub {
@@ -136,26 +148,39 @@ impl UdpHub {
         let (tx, rx) = mpsc::channel::<UdpPacket>(builder.capacity);
         let close_notify = Arc::new(Notify::new());
 
+        // B6（bd 39hko 切片1）：任务托管收口（坑约束 5）；拒发（bd 4l6c6）
+        // 计数 + 留痕后返回 Err（hub/fx drop 兜底释放 socket）。
+        let fx = Arc::new(FxScope::new());
         let hub = Self {
             socket: Arc::clone(&socket),
             io: io.clone(),
             rx: Some(rx),
             close_notify: Arc::clone(&close_notify),
             recv_orig_dest: builder.recv_orig_dest,
+            fx: Arc::clone(&fx),
         };
 
         // Spawn recv 循环。
         let recv_orig_dest = hub.recv_orig_dest;
-        tokio::spawn(async move {
-            match io {
-                Some(io) => {
-                    start_recv_loop_masked(&io, tx, close_notify).await;
-                },
-                None => {
-                    start_recv_loop(&socket, tx, close_notify, recv_orig_dest).await;
-                },
-            }
-        });
+        if xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "udp hub recv loop",
+            async move {
+                match io {
+                    Some(io) => {
+                        start_recv_loop_masked(&io, tx, close_notify).await;
+                    },
+                    None => {
+                        start_recv_loop(&socket, tx, close_notify, recv_orig_dest).await;
+                    },
+                }
+            },
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("udp hub recv loop spawn rejected"));
+        }
 
         Ok(hub)
     }
@@ -168,7 +193,12 @@ impl UdpHub {
     pub fn receive(mut self) -> mpsc::Receiver<UdpPacket> {
         // ponytail: 消费 receiver，让调用方直接 await。
         // 如果需要多次获取，改用 Arc<Mutex<Receiver>> 或 watch channel。
-        self.rx.take().expect("receive() called twice")
+        let rx = self.rx.take().expect("receive() called twice");
+        // hub 被消费后无人能再调 close——recv 循环语义 = detached 永驻（迁移前
+        // 同形）。forget scope 防随 self drop 把循环 abort（JoinSet drop = abort）；
+        // 泄漏面 = 单个 scope 容器，循环任务本身仍受托管记账。
+        std::mem::forget(self.fx);
+        rx
     }
 
     /// 拆分 hub：`(收包 receiver, 共享发送端)`。
@@ -248,12 +278,12 @@ async fn start_recv_loop(
                         };
                         // channel 满时丢弃（与 Go default 分支一致）。
                         if tx.try_send(packet).is_err() {
-                            tracing::debug!("UDP hub cache full, dropping packet");
+                            crate::hot_log!(DEBUG, "UDP hub cache full, dropping packet");
                         }
                     }
                     Err(e) => {
                         // 对应 Go：recv 错误 → log + break。
-                        tracing::warn!(error = %e, "failed to read UDP msg");
+                        crate::hot_log!(tracing::Level::WARN, "error={e} failed to read UDP msg");
                         break;
                     }
                 }
@@ -291,11 +321,11 @@ async fn start_recv_loop_masked(
                             target: None,
                         };
                         if tx.try_send(packet).is_err() {
-                            tracing::debug!("UDP hub cache full, dropping packet");
+                            crate::hot_log!(DEBUG, "UDP hub cache full, dropping packet");
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "failed to read UDP msg");
+                        crate::hot_log!(tracing::Level::WARN, "error={e} failed to read UDP msg");
                         break;
                     }
                 }
@@ -313,14 +343,15 @@ async fn start_recv_loop_masked(
 ///
 /// TPROXY 模式（Linux + `recv_orig_dest`）下用 `socket2` 在 bind 前设置
 /// `IP_TRANSPARENT`/`IP_RECVORIGDSTADDR`（IPv6 对应）socket option，使其能接收透明
-/// 代理流量并附带原始目标地址；其余情况走普通 `UdpSocket::bind`。
+/// 代理流量并附带原始目标地址；其余情况走 [`super::bind_udp_no_connreset`]
+/// （Windows 上顺带关掉 ICMP-unreachable 的错误上报，bd quznp）。
 async fn bind_udp(addr: SocketAddr, recv_orig_dest: bool) -> io::Result<UdpSocket> {
     #[cfg(target_os = "linux")]
     if recv_orig_dest {
         return bind_udp_tproxy_linux(addr);
     }
     let _ = recv_orig_dest;
-    UdpSocket::bind(addr).await
+    super::bind_udp_no_connreset(addr).await
 }
 
 #[cfg(target_os = "linux")]
@@ -394,57 +425,80 @@ async fn start_recv_loop_tproxy_linux(
     let mut cmsg_buf = [MaybeUninit::<u8>::zeroed(); CMSG_BUF_LEN];
 
     loop {
-        tokio::select! {
-            biased;
-            _ = close_notify.notified() => break,
-            res = socket.readable() => {
-                if let Err(e) = res {
-                    tracing::warn!(error = %e, "udp hub readable failed");
+        // 借用面：`msg` 独占借用 `data_buf`/`cmsg_buf`，且 `MsgHdrMut` 内持裸指针
+        // 非 `Send`——必须在块内结束借用、结果以数据形式带出，绝不能跨 `.await`
+        // 持有（`FxScope::spawn_tracked` 要求 `Future: Send`）。
+        enum Attempt {
+            Packet { n: usize, control_len: usize, source: Option<SocketAddr> },
+            WouldBlock,
+        }
+        let attempt = {
+            let mut iov = [MaybeUninitSlice::new(&mut data_buf)];
+            let mut name = empty_sockaddr();
+            let mut msg = MsgHdrMut::new()
+                .with_addr(&mut name)
+                .with_buffers(&mut iov)
+                .with_control(&mut cmsg_buf);
+
+            // 必须经 `try_io` 调 `recvmsg`：tokio 的 readiness 缓存**只由 try_io /
+            // async_io 在 syscall 返回 WouldBlock 时清除**。旧写法（`readable().await`
+            // 之后借 `SockRef` 直调 `recvmsg`）不清缓存——收到首包后每轮 `readable()`
+            // 立即 Ready、`recvmsg` 恒 WouldBlock → `continue` = 热自旋：多线程
+            // runtime 烧满一核，current_thread runtime（`#[tokio::test]` 默认形态）
+            // 被整个饿死（bd jf1wv 实测：wall 10s 烧 user 8.09 + sys 1.90）。回归门 =
+            // 本 crate `tests/udp_tproxy_chain.rs` 的三条 chain/starve 用例。
+            match socket.try_io(tokio::io::Interest::READABLE, || {
+                SockRef::from(&*socket).recvmsg(&mut msg, 0)
+            }) {
+                Ok(n) => {
+                    let control_len = msg.control_len();
+                    Attempt::Packet { n, control_len, source: name.as_socket() }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Attempt::WouldBlock,
+                Err(e) => {
+                    crate::hot_log!(tracing::Level::WARN, "error={e} failed to recvmsg UDP");
                     break;
-                }
-                let mut iov = [MaybeUninitSlice::new(&mut data_buf)];
-                let mut name = empty_sockaddr();
-                let mut msg = MsgHdrMut::new()
-                    .with_addr(&mut name)
-                    .with_buffers(&mut iov)
-                    .with_control(&mut cmsg_buf);
-                // tokio UdpSocket: AsFd → SockRef 借用底层 fd（不取所有权）。
-                let sock_ref = SockRef::from(socket);
-                match sock_ref.recvmsg(&mut msg, 0) {
-                    Ok(n) => {
-                        if n == 0 {
-                            continue;
-                        }
-                        // 先拷出 control_len，释放 msg 对 name/cmsg_buf 的可变借用。
-                        let control_len = msg.control_len();
-                        let source = name.as_socket();
-                        let target = parse_orig_dst_from_cmsg(&cmsg_buf, control_len);
-                        // SAFETY: n 为 recvmsg 返回的已接收字节数，data_buf 容量 ≥ n
-                        let payload = unsafe {
-                            std::slice::from_raw_parts(data_buf.as_ptr() as *const u8, n).to_vec()
-                        };
-                        let packet = UdpPacket {
-                            payload,
-                            source: source.unwrap_or_else(|| {
-                                SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0)
-                            }),
-                            target,
-                        };
-                        // channel 满时丢弃。
-                        if tx.try_send(packet).is_err() {
-                            tracing::debug!("UDP hub cache full, dropping packet");
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // 伪唤醒，重新等 readable。
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to recvmsg UDP");
-                        break;
-                    }
-                }
+                },
             }
+        };
+
+        match attempt {
+            Attempt::WouldBlock => {
+                // `try_io` 已在 WouldBlock 时清掉缓存：这次 `readable()` 才真的会
+                // 挂起等内核事件；close 信号可随时打断（与旧 select 形态等价）。
+                tokio::select! {
+                    biased;
+                    _ = close_notify.notified() => break,
+                    res = socket.readable() => {
+                        if let Err(e) = res {
+                            crate::hot_log!(tracing::Level::WARN, "error={e} udp hub readable failed");
+                            break;
+                        }
+                        continue;
+                    },
+                }
+            },
+            Attempt::Packet { n, control_len, source } => {
+                if n == 0 {
+                    continue;
+                }
+                let target = parse_orig_dst_from_cmsg(&cmsg_buf, control_len);
+                // SAFETY: n 为 recvmsg 返回的已接收字节数，data_buf 容量 ≥ n
+                let payload = unsafe {
+                    std::slice::from_raw_parts(data_buf.as_ptr() as *const u8, n).to_vec()
+                };
+                let packet = UdpPacket {
+                    payload,
+                    source: source.unwrap_or_else(|| {
+                        SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0)
+                    }),
+                    target,
+                };
+                // channel 满时丢弃。
+                if tx.try_send(packet).is_err() {
+                    crate::hot_log!(DEBUG, "UDP hub cache full, dropping packet");
+                }
+            },
         }
     }
 }
@@ -536,44 +590,6 @@ fn parse_orig_dst_from_cmsg(
     }
 }
 
-// ===== 旧 API 兼容 =====
-//
-// 保留 `register_udp_listener` / `unregister_udp_listener` 向后兼容，
-// 但标记为 deprecated——新代码应使用 `UdpHub::listen()`。
-
-use std::{collections::HashMap, sync::Mutex};
-
-static UDP_HUB: std::sync::OnceLock<Mutex<HashMap<SocketAddr, ()>>> = std::sync::OnceLock::new();
-fn udp_hub() -> &'static Mutex<HashMap<SocketAddr, ()>> {
-    UDP_HUB.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// UDP hub 注册表最大条目数。
-const MAX_UDP_HUB_ENTRIES: usize = 4096;
-
-/// 注册 UDP listener。锁中毒时静默忽略。
-#[deprecated(note = "use UdpHub::listen() instead")]
-pub fn register_udp_listener(addr: SocketAddr) -> io::Result<()> {
-    if let Ok(mut hub) = udp_hub().lock() {
-        if hub.len() >= MAX_UDP_HUB_ENTRIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("UDP hub registry full ({MAX_UDP_HUB_ENTRIES})"),
-            ));
-        }
-        hub.insert(addr, ());
-    }
-    Ok(())
-}
-
-/// 注销 UDP listener。锁中毒时静默忽略。
-#[deprecated(note = "use UdpHub::close() instead")]
-pub fn unregister_udp_listener(addr: SocketAddr) {
-    if let Ok(mut hub) = udp_hub().lock() {
-        hub.remove(&addr);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +626,33 @@ mod tests {
         assert_ne!(addr.port(), 0);
     }
 
+    /// 停机 → 端口释放（bd 39hko 切片1 验收④）：close → recv 循环退出 →
+    /// drop hub（托管 scope 随之收口，socket 归 hub+循环共享）→ 端口可重绑。
+    #[tokio::test]
+    async fn udp_hub_stop_releases_port() {
+        let hub =
+            UdpHub::listen("127.0.0.1:0".parse().unwrap(), &[], None).await.expect("listen 失败");
+        let addr = hub.local_addr().expect("local_addr 失败");
+
+        hub.close().expect("close 失败");
+        drop(hub);
+
+        // 端口释放证据：同端口可重新 bind。recv 循环退出经 runtime 异步生效
+        //（close_notify 唤醒 / scope abort），5s 墙钟上限轮询。
+        let wait_release = async {
+            loop {
+                if let Ok(sock) = UdpSocket::bind(addr).await {
+                    drop(sock);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait_release)
+            .await
+            .expect("udp port not released after close");
+    }
+
     #[tokio::test]
     async fn udp_hub_send_to() {
         let hub =
@@ -633,6 +676,27 @@ mod tests {
 
         assert_eq!(&buf[..n], b"world");
         assert_eq!(from, hub_addr);
+    }
+
+    /// 大数据报不被截断（Go `buf.Size = 8192` 对齐）：旧实现收包缓冲 4096 ⇒
+    /// >4096B 的数据报被静默截断（Go 能收 8KB）。
+    #[tokio::test]
+    async fn udp_hub_receives_large_datagram_intact() {
+        let hub =
+            UdpHub::listen("127.0.0.1:0".parse().unwrap(), &[], None).await.expect("listen 失败");
+        let hub_addr = hub.local_addr().expect("local_addr 失败");
+        let mut rx = hub.receive();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("bind sender");
+        let payload: Vec<u8> = (0..7000u32).map(|i| (i % 251) as u8).collect();
+        sender.send_to(&payload, hub_addr).await.expect("send_to 失败");
+
+        let packet = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("hub 关闭前应收到包");
+        assert_eq!(packet.payload.len(), payload.len(), "大数据报必须完整收下（不得按 4096 截断）");
+        assert_eq!(packet.payload, payload);
     }
 
     #[tokio::test]
@@ -735,5 +799,34 @@ mod tests {
         assert_eq!(&packet.payload, b"masked-ping");
         assert_eq!(packet.source, client_addr);
         assert!(packet.target.is_none());
+    }
+
+    /// udpmask `filter`（源 IP 准入）：hub 侧 `recv_from` 里被拒来源的包不投递，
+    /// 白名单命中的来源正常投递。来源恒为本机 127.0.0.1。
+    #[tokio::test]
+    async fn udp_hub_udpmask_filter_drops_rejected_source() {
+        use crate::finalmask::build_udpmask_manager_from_json;
+
+        async fn delivered(settings: serde_json::Value) -> bool {
+            let fm = serde_json::json!({"udp": [{"type": "filter", "settings": settings}]});
+            let mgr = build_udpmask_manager_from_json(Some(&fm)).expect("manager");
+            let hub = UdpHub::listen("127.0.0.1:0".parse().unwrap(), &[], Some(mgr))
+                .await
+                .expect("listen with udpmask");
+            let hub_addr = hub.local_addr().expect("local_addr");
+            let mut rx = hub.receive();
+            let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+            client.send_to(b"probe", hub_addr).await.expect("client send_to");
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await.is_ok()
+        }
+
+        // ① 白名单含本机来源 ⇒ 投递。
+        assert!(delivered(serde_json::json!({"allowedSourceIPs": ["127.0.0.1"]})).await);
+        // ② 白名单不含本机来源 ⇒ 丢弃。
+        assert!(!delivered(serde_json::json!({"allowedSourceIPs": ["192.0.2.0/24"]})).await);
+        // ③ 黑名单命中本机来源 ⇒ 丢弃。
+        assert!(!delivered(serde_json::json!({"blockedSourceIPs": ["127.0.0.0/8"]})).await);
+        // ④ 两表皆空 ⇒ 投递（不包装）。
+        assert!(delivered(serde_json::json!({})).await);
     }
 }

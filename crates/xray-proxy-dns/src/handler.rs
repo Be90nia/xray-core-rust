@@ -15,16 +15,24 @@
 //! 留切片3）。DNS 代理与其他 inbound 协议不同——它不主动 listen，而是接收
 //! dispatcher 分发的已建立连接。
 
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use xray_common::net::destination::Destination;
+use xray_frame::LogFacade;
 
 use crate::{
     config::{Config, DnsRule, RuleAction},
     dns_message::{DnsQuestion, build_dns_response, parse_dns_query},
     error::{DnsProxyError, Result},
 };
+
+/// 规则编译诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链
+/// 上 `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态
+/// 实测无效），迁移为唯一关红路径。域 = "dns"，target `xray_frame::dns` +
+/// mask_secrets。只在规则编译失败分支发射（装配冷路径）。
+static HANDLER_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("dns", vec![]));
+
 /// DNS 代理 Handler。对应 Go `proxy/dns/dns.go::Handler` struct。
 #[derive(Debug, Clone)]
 pub struct Handler {
@@ -96,12 +104,11 @@ impl Handler {
             match DnsRule::from_config(rc) {
                 Ok(rule) => rules.push(rule),
                 Err(e) => {
-                    tracing::error!(
-                        target: "xray_proxy_dns::handler",
-                        rule = idx,
-                        error = %e,
-                        "dns rule compile failed; rule disabled (fail-closed, never matches). Use Handler::try_init to refuse startup (Go Handler.Init returns this error)"
-                    );
+                    HANDLER_LOG.error(format!(
+                        "dns rule compile failed; rule disabled (fail-closed, never matches). \
+                         Use Handler::try_init to refuse startup (Go Handler.Init returns this \
+                         error) rule={idx} error={e}"
+                    ));
                     rules.push(DnsRule::inert(rc));
                 },
             }
@@ -242,15 +249,28 @@ pub fn encode_tcp_dns_message(msg: &[u8]) -> Result<Vec<u8>> {
 
 /// 从 TCP 流读取 DNS 消息（去除 2B BE 长度前缀）。
 ///
+/// 返回 `Ok(None)` = 新帧起点处干净 EOF（客户端正常关闭，Go `io.ReadFull`
+/// 0 字节 + EOF 语义）；帧内截断（部分前缀/身体后断流）仍为
+/// [`DnsProxyError::Io`] `UnexpectedEof`（GH #270，禁伪装成正常关闭）。
+///
 /// # Errors
-/// - 透传底层 IO 错误（包含 EOF）。
-pub async fn decode_tcp_dns_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+/// - 透传底层 IO 错误（含帧内 EOF）。
+pub async fn decode_tcp_dns_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
-    reader.read_exact(&mut len_buf).await?;
+    // 首前缀字节：0 字节 + EOF = 干净关闭；已消费任何帧字节后，不完整即错误。
+    let mut first = [0u8; 1];
+    let n = reader.read(&mut first).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    len_buf[0] = first[0];
+    reader.read_exact(&mut len_buf[1..]).await?;
     let len = u16::from_be_bytes(len_buf) as usize;
     let mut msg = vec![0u8; len];
     reader.read_exact(&mut msg).await?;
-    Ok(msg)
+    Ok(Some(msg))
 }
 
 /// Process 结果。切片3 会细化。
@@ -619,7 +639,7 @@ mod tests {
         assert_eq!(&framed[0..2], &(msg.len() as u16).to_be_bytes());
 
         let mut cursor = std::io::Cursor::new(framed);
-        let got = decode_tcp_dns_message(&mut cursor).await.expect("decode");
+        let got = decode_tcp_dns_message(&mut cursor).await.expect("decode").expect("frame");
         assert_eq!(got, msg);
     }
 

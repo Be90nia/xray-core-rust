@@ -162,9 +162,14 @@ fn go_proxy_type_url(protocol: &str) -> String {
     format!("xray.proxy.{pkg}.Config")
 }
 
+/// Rust CLI JSON 便利方言的显式类型名前缀（与服务端 `xray-core::proto_config`
+/// 的 `JSON_CONVENIENCE_PREFIX` 同源；标准 `xray.*` 类型名按 protobuf wire 严格解码）。
+const JSON_CONVENIENCE_PREFIX: &str = "xray.rust.json.";
+
 fn build_typed_message(type_name: &str, settings: Option<&serde_json::Value>) -> TypedMessage {
-    let type_url =
+    let canonical =
         if type_name.contains('.') { type_name.to_string() } else { go_proxy_type_url(type_name) };
+    let type_url = format!("{JSON_CONVENIENCE_PREFIX}{canonical}");
 
     let value = settings.map(|v| serde_json::to_vec(v).unwrap_or_default()).unwrap_or_default();
 
@@ -172,6 +177,12 @@ fn build_typed_message(type_name: &str, settings: Option<&serde_json::Value>) ->
 }
 
 /// 构建 AddRule 的 TypedMessage（路由规则）。
+///
+/// bd 9c8k6 ②：Go `api adrules` 走 `infra/conf.RouterConfig.Build()` 成
+/// `xray.app.router.Config`（rule[] + balancingRule[]）+ `serial.ToTypedMessage`。
+/// 旧实现把 type_url 写成**不存在**的 `xray.app.router.RoutingConfig`、value 是
+/// JSON —— 服务端按 protobuf 解必失败。这里复用生产装配同一解析器
+/// （`xray_core::wiring::parse_routing_json_to_proto`）产出 proto 再编码。
 fn build_rule_typed_message(json_data: &[u8]) -> Result<TypedMessage, CliError> {
     let config: serde_json::Value = serde_json::from_slice(json_data)
         .map_err(|e| CliError::InvalidArgument(format!("failed to parse JSON config: {e}")))?;
@@ -180,10 +191,13 @@ fn build_rule_typed_message(json_data: &[u8]) -> Result<TypedMessage, CliError> 
         .get("routing")
         .ok_or_else(|| CliError::InvalidArgument("config did not have \"routing\" field".into()))?;
 
-    Ok(TypedMessage {
-        r#type: "xray.app.router.RoutingConfig".to_string(),
-        value: serde_json::to_vec(routing).unwrap_or_default(),
-    })
+    let routing_json = serde_json::to_vec(routing)
+        .map_err(|e| CliError::InvalidArgument(format!("re-encode routing field: {e}")))?;
+    let proto = xray_core::wiring::parse_routing_json_to_proto(&routing_json)
+        .map_err(|e| CliError::InvalidArgument(format!("build routing config: {e}")))?;
+
+    use prost::Message as _;
+    Ok(TypedMessage { r#type: "xray.app.router.Config".to_string(), value: proto.encode_to_vec() })
 }
 
 /// 打印 gRPC 响应。proto 消息不实现 serde::Serialize，用 Debug 输出。
@@ -349,21 +363,43 @@ pub async fn execute_remove_outbound(args: &RemoveOutboundArgs) -> Result<(), Cl
 }
 
 /// add-rule：读取配置 → 构建 AddRuleRequest → gRPC 调用。
+///
+/// Go `rules_add.go`（上游 38f09025）：多配置文件时**逐个 add**，第 2 个起
+/// `should_append=true` ⇒ 后者追加合并而非覆盖前者（规则集取并集）。
+/// Go 侧先解码全部配置文件再逐个 add（任一文件解码失败即中止，不发起任何 add）。
 pub async fn execute_add_rule(args: &AddRuleArgs) -> Result<(), CliError> {
-    let data = load_config(&args.config)?;
-    let config = build_rule_typed_message(&data)?;
+    // Go rules_add.go:57-77 —— 先把全部配置文件解码为 routing config，任一失败即中止
+    // （此时尚未发起任何 AddRule，服务端规则集不变）。
+    let mut typed_configs = Vec::with_capacity(args.configs.len());
+    for path in &args.configs {
+        let data = load_config(path)?;
+        typed_configs.push(build_rule_typed_message(&data)?);
+    }
 
     let client = ApiClient::connect(&args.api.server, args.api.timeout).await?;
     let mut routing = client.routing_client();
 
-    let req = Request::new(AddRuleRequest { config: Some(config), should_append: args.append });
-    routing
-        .add_rule(req)
-        .await
-        .map_err(|e| CliError::ApiRequestFailed(format!("failed to add rule: {e}")))?;
+    for (index, config) in typed_configs.into_iter().enumerate() {
+        let req = Request::new(AddRuleRequest {
+            config: Some(config),
+            should_append: rule_should_append(index, args.append),
+        });
+        routing
+            .add_rule(req)
+            .await
+            .map_err(|e| CliError::ApiRequestFailed(format!("failed to add rule: {e}")))?;
 
-    println!("added rule");
+        println!("added rule");
+    }
     Ok(())
+}
+
+/// 第 `index` 个配置文件（0 起）的 `should_append` 取值。
+///
+/// Go `rules_add.go:97`（上游 38f09025）：首个请求沿用 `--append` 标志值，
+/// 其后一律 `true` ⇒ 多文件时后者追加合并，服务端规则集为各文件规则的并集。
+fn rule_should_append(index: usize, append_flag: bool) -> bool {
+    if index == 0 { append_flag } else { true }
 }
 
 /// remove-rule：发送 RemoveRuleRequest。
@@ -508,7 +544,7 @@ pub async fn execute_add_user(args: &AddUserArgs) -> Result<(), CliError> {
         if tag.is_empty() {
             continue;
         }
-        let users = extract_users_from_inbound(ib);
+        let users = extract_users_from_inbound(ib)?;
         if users.is_empty() {
             continue;
         }
@@ -597,22 +633,27 @@ pub async fn execute_inbound_user_count(args: &InboundUserCountArgs) -> Result<(
 }
 
 /// balancer-info：发送 GetBalancerInfoRequest { tag }。
+///
+/// Go `balancer_info.go`（上游 6ca6d8a6）：对**每个** tag 各查一次并各输出一次
+/// （原先只取 `unnamedArgs[0]`，其余 tag 被丢弃）。
 pub async fn execute_balancer_info(args: &BalancerInfoArgs) -> Result<(), CliError> {
     let client = ApiClient::connect(&args.api.server, args.api.timeout).await?;
     let mut routing = client.routing_client();
 
-    let req = Request::new(GetBalancerInfoRequest { tag: args.balancer.clone() });
-    let resp = routing
-        .get_balancer_info(req)
-        .await
-        .map_err(|e| CliError::ApiRequestFailed(format!("failed to get balancer info: {e}")))?
-        .into_inner();
+    for tag in &args.balancers {
+        let req = Request::new(GetBalancerInfoRequest { tag: tag.clone() });
+        let resp = routing
+            .get_balancer_info(req)
+            .await
+            .map_err(|e| CliError::ApiRequestFailed(format!("failed to get balancer info: {e}")))?
+            .into_inner();
 
-    // Go balancer_info.go:56-61：--json 消费 → 纯 JSON；缺省 → 表格。
-    if args.api.json {
-        print_json_value(&balancer_info_json(&resp));
-    } else {
-        show_balancer_info_table(&resp.balancer.unwrap_or_default());
+        // Go balancer_info.go:56-61：--json 消费 → 纯 JSON；缺省 → 表格。
+        if args.api.json {
+            print_json_value(&balancer_info_json(&resp));
+        } else {
+            show_balancer_info_table(&resp.balancer.unwrap_or_default());
+        }
     }
     Ok(())
 }
@@ -659,7 +700,8 @@ pub async fn execute_source_ip_block(args: &SourceIpBlockArgs) -> Result<(), Cli
     });
 
     let config = serde_json::to_vec(&routing_json).unwrap_or_default();
-    let typed = TypedMessage { r#type: "xray.app.router.RoutingConfig".to_string(), value: config };
+    // 同 adrules 路径：整份 xray.app.router.Config（bd 9c8k6 ②）
+    let typed = build_rule_typed_message(&config)?;
 
     let client = ApiClient::connect(&args.api.server, args.api.timeout).await?;
     let mut routing = client.routing_client();
@@ -756,70 +798,64 @@ pub async fn execute_online_users(args: &OnlineUsersArgs) -> Result<(), CliError
 /// 从标准 xray config JSON 提取每个 inbound 的用户列表。
 ///
 /// 对应 Go `extractInboundUsers` + 各协议的 `Build()`：支持 vmess / vless / trojan / ss /
-/// ss2022 / hysteria。每个用户构造 proto `User { level, email, account: TypedMessage }`。
+/// ss2022 / hysteria。每个用户构造 proto `User { level, email, account: TypedMessage }`，
+/// 其中 account 是 **Go 线格式的 proto Account**（bd c89uy）。
 fn extract_users_from_inbound(
     ib: &InboundHandlerConfig,
-) -> Vec<xray_proto::xray::common::protocol::User> {
-    let Some(proxy) = &ib.proxy_settings else { return Vec::new() };
-    // proxy.value 是 settings JSON 编码字节；根据 protocol 字段决定字段路径。
+) -> Result<Vec<xray_proto::xray::common::protocol::User>, CliError> {
+    let Some(proxy) = &ib.proxy_settings else { return Ok(Vec::new()) };
+    // proxy.value 是 settings JSON 编码字节；根据协议名决定用户字段路径。
     let settings: serde_json::Value = match serde_json::from_slice(&proxy.value) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(_) => return Ok(Vec::new()),
+    };
+    // 协议名取 type_url 的中段（"xray.proxy.<proto>.Config"，可带显式 JSON 便利前缀）
+    // ——**精确匹配**，不用 `contains`：后者会让 "shadowsocks" 命中 "shadowsocks_2022"
+    // （Go 的 ss2022 走 "shadowsocks" 协议名 + 2022 method，用户会被提取两遍）。
+    let type_url =
+        proxy.r#type.strip_prefix(JSON_CONVENIENCE_PREFIX).unwrap_or(proxy.r#type.as_str());
+    let Some(proto) = type_url.strip_prefix("xray.proxy.").and_then(|s| s.strip_suffix(".Config"))
+    else {
+        return Ok(Vec::new());
     };
 
     // vmess/vless/trojan: settings.clients[] = { id, email, level }
     // ss/ss2022:        settings.users[]   = { email, level, password, method?, cipher? }
-    // hysteria:         settings.users[]   = { auth, email, level }（clients 非空覆盖）
-    let candidates: &[(&str, &str)] = &[
-        ("vmess", "clients"),
-        ("vless", "clients"),
-        ("trojan", "clients"),
-        ("shadowsocks", "users"),
-        ("shadowsocks_2022", "users"),
-        ("hysteria", "users"),
-    ];
-    let mut users = Vec::new();
-    for (proto, field) in candidates {
-        if !proxy.r#type.contains(proto) {
-            continue;
-        }
-        // Go HysteriaServerConfig.Build：clients 字段在 JSON 中出现（含空数组）→ 覆盖 users。
-        let field = if *proto == "hysteria" {
+    // hysteria:         settings.users[]   = { auth, email, level }
+    let field = match proto {
+        "vmess" | "vless" | "trojan" => "clients",
+        "shadowsocks" | "shadowsocks_2022" | "hysteria" => {
+            // Go `infra/conf/shadowsocks.go:46-47` / `hysteria.go`：`clients` 字段在
+            // JSON 中出现（含空数组）⇒ 整体覆盖 `users`。
             match settings.get("clients").and_then(|v| v.as_array()) {
                 Some(_) => "clients",
-                None => *field,
+                None => "users",
             }
-        } else {
-            *field
-        };
-        let Some(arr) = settings.get(field).and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for entry in arr {
-            let email = entry.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let level = entry.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            // Go hysteria 的 account 类型在 account 子包（proxy/hysteria/account/config.proto），
-            // 载荷 = proto 编码 Account{auth}（infra/conf/hysteria.go:59-63），不走 JSON 透传。
-            let account = if *proto == "hysteria" {
-                let acc = xray_proto::xray::proxy::hysteria::account::Account {
-                    auth: entry.get("auth").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                };
-                TypedMessage {
-                    r#type: "xray.proxy.hysteria.account.Account".to_string(),
-                    value: prost::Message::encode_to_vec(&acc),
-                }
-            } else {
-                let account_json = serde_json::to_vec(entry).unwrap_or_default();
-                TypedMessage { r#type: format!("xray.proxy.{proto}.Account"), value: account_json }
-            };
-            users.push(xray_proto::xray::common::protocol::User {
-                level,
-                email,
-                account: Some(account),
-            });
-        }
+        },
+        _ => return Ok(Vec::new()),
+    };
+    let Some(arr) = settings.get(field).and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut users = Vec::new();
+    for entry in arr {
+        let email = entry.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let level = entry.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        // Go 线格式（bd c89uy）：account = TypedMessage{Type: "xray.proxy.<proto>.Account",
+        // Value: 该协议 Account 的 proto 字节}（Go `infra/conf/*.go` 各协议 `Build()`
+        // 产 `serial.ToTypedMessage(&<proto>Account{…})`）。旧实现把 value 写成 JSON
+        // ⇒ Go 服务端按 proto 解必失败（"proto: not found"），Go 客户端也无法被
+        // Rust 服务端解析。
+        let account =
+            xray_core::account::account_typed_message_from_config_json(proto, &settings, entry)
+                .map_err(|e| CliError::InvalidArgument(format!("build {proto} account: {e}")))?;
+        users.push(xray_proto::xray::common::protocol::User {
+            level,
+            email,
+            account: Some(account),
+        });
     }
-    users
+    Ok(users)
 }
 
 /// 单元测试：验证协议字段路径与 User 构造。
@@ -853,7 +889,7 @@ mod tests {
                 ]
             }),
         );
-        let users = extract_users_from_inbound(&ib);
+        let users = extract_users_from_inbound(&ib).expect("extract users");
         assert_eq!(users.len(), 2);
         assert_eq!(users[0].email, "a@x");
         assert_eq!(users[0].level, 1);
@@ -870,7 +906,7 @@ mod tests {
                 "clients": [{"id": "u", "email": "v@x", "level": 0}]
             }),
         );
-        let users = extract_users_from_inbound(&ib);
+        let users = extract_users_from_inbound(&ib).expect("extract users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].email, "v@x");
     }
@@ -883,7 +919,7 @@ mod tests {
                 "users": [{"email": "ss@x", "password": "p", "method": "aes-256-gcm", "level": 0}]
             }),
         );
-        let users = extract_users_from_inbound(&ib);
+        let users = extract_users_from_inbound(&ib).expect("extract users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].email, "ss@x");
     }
@@ -898,7 +934,7 @@ mod tests {
                 "users": [{"auth": "tok-1", "email": "hy@x", "level": 2}]
             }),
         );
-        let users = extract_users_from_inbound(&ib);
+        let users = extract_users_from_inbound(&ib).expect("extract users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].email, "hy@x");
         assert_eq!(users[0].level, 2);
@@ -921,7 +957,7 @@ mod tests {
                 "clients": [{"auth": "tok-2", "email": "new@x"}]
             }),
         );
-        let users = extract_users_from_inbound(&ib);
+        let users = extract_users_from_inbound(&ib).expect("extract users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].email, "new@x");
     }
@@ -929,14 +965,14 @@ mod tests {
     #[test]
     fn extract_unknown_proto_returns_empty() {
         let ib = inbound_with_settings("socks", serde_json::json!({"foo": "bar"}));
-        assert!(extract_users_from_inbound(&ib).is_empty());
+        assert!(extract_users_from_inbound(&ib).expect("extract users").is_empty());
     }
 
     #[test]
     fn extract_missing_proxy_settings_returns_empty() {
         let ib =
             InboundHandlerConfig { tag: "x".into(), receiver_settings: None, proxy_settings: None };
-        assert!(extract_users_from_inbound(&ib).is_empty());
+        assert!(extract_users_from_inbound(&ib).expect("extract users").is_empty());
     }
 
     #[test]
@@ -949,7 +985,35 @@ mod tests {
                 value: vec![0xff, 0xfe],
             }),
         };
-        assert!(extract_users_from_inbound(&ib).is_empty());
+        assert!(extract_users_from_inbound(&ib).expect("extract users").is_empty());
+    }
+
+    /// GH #396：CLI 的 JSON 方言带显式 `xray.rust.json.` 前缀，既不被服务端
+    /// 当作标准 protobuf 类型，也能继续被 add-user 的用户提取路径识别。
+    #[test]
+    fn build_inbound_configs_uses_explicit_json_convenience_type_urls() {
+        let raw = br#"{
+            "inbounds": [{
+                "tag": "in-1",
+                "protocol": "vless",
+                "port": 443,
+                "listen": "0.0.0.0",
+                "settings": {"clients": [{"id": "66ad4540-b58c-4ad2-9926-ea63445a9b57", "email": "a@x"}]}
+            }]
+        }"#;
+        let cfgs = build_inbound_configs(raw).expect("build inbound configs");
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(
+            cfgs[0].receiver_settings.as_ref().unwrap().r#type,
+            "xray.rust.json.xray.app.proxyman.ReceiverConfig"
+        );
+        assert_eq!(
+            cfgs[0].proxy_settings.as_ref().unwrap().r#type,
+            "xray.rust.json.xray.proxy.vless.Config"
+        );
+        let users = extract_users_from_inbound(&cfgs[0]).expect("extract users");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].email, "a@x");
     }
 
     // ===== --json 输出形态（Go showJSONResponse / balancer_info.go:56-61）=====
@@ -1021,5 +1085,24 @@ mod tests {
         let v = users_stats_json(&resp);
         assert!(v["users"][0].get("traffic").is_none());
         assert!(v["users"][0].get("ips").is_none());
+    }
+
+    // ===== bd dxecd B-10：CLI 多值参数（Go `api adrules c1.json c2.json` / `api bi b1 b2`）=====
+
+    /// **解析层测试待补**（下一会话）：clap v4 下 `Args` 结构体不实现 `Parser`，
+    /// 且在测试里自造命令树时「变体 + flatten」会被子命令化（报
+    /// `InvalidSubcommand` / `AddRuleArgs: Subcommand` 未满足）⇒ 解析层测试应落在
+    /// **真实命令树** `crates/xray-cli/src/bin/xray.rs`（那里 `AddRule(AddRuleArgs)` /
+    /// `BalancerInfo(BalancerInfoArgs)` 是带位置参数的子命令），用 `Cli::try_parse_from`
+    /// 断言 `configs` / `balancers` 的多值与单值兼容。
+    ///
+    /// Go `main/commands/all/api/rules_add.go`（上游 38f09025）：首个请求沿用
+    /// `--append` 标志值，其后一律 true ⇒ 多文件时后者追加合并而非覆盖。
+    #[test]
+    fn rule_should_append_matches_go_rules_add_semantics() {
+        assert!(!rule_should_append(0, false), "首个文件沿用标志值");
+        assert!(rule_should_append(0, true), "首个文件沿用标志值");
+        assert!(rule_should_append(1, false), "第二个起一律追加");
+        assert!(rule_should_append(2, false), "第三个起一律追加");
     }
 }

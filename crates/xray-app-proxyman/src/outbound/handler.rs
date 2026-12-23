@@ -19,7 +19,6 @@ use std::{io, net::IpAddr, sync::Arc};
 use async_trait::async_trait;
 use ipnet::IpNet;
 use rand::Rng;
-use tokio::net::UdpSocket;
 use xray_common::{net::destination::Destination, session::Session};
 use xray_proto::xray::app::proxyman::{MultiplexingConfig, SenderConfig};
 use xray_transport::{
@@ -40,12 +39,6 @@ use crate::{
 };
 
 // ── UoT 常量 ──────────────────────────────────────────────────
-
-/// UoT v1 魔术域名（对应 Go `uot.MagicAddress`）。
-const UOT_MAGIC_ADDRESS: &str = "UoT";
-
-/// UoT Legacy 魔术域名（对应 Go `uot.LegacyMagicAddress`）。
-const UOT_LEGACY_MAGIC_ADDRESS: &str = "UoTL";
 
 /// UoT 版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,8 +137,6 @@ pub struct OutboundHandlerEntry {
     socket_options: SocketOptions,
     /// 代理链目标 tag（对应 Go `senderSettings.ProxySettings.Tag`）
     proxy_chain_tag: Option<String>,
-    /// 出站管理器引用（代理链拨号时查找 chained handler）
-    outbound_manager: Option<Arc<crate::outbound::OutboundManager>>,
 }
 
 impl std::fmt::Debug for OutboundHandlerEntry {
@@ -209,7 +200,6 @@ impl OutboundHandlerEntry {
             stream_settings: StreamSettings::tcp(),
             socket_options: SocketOptions::default(),
             proxy_chain_tag: None,
-            outbound_manager: None,
         }
     }
 
@@ -275,57 +265,9 @@ impl OutboundHandlerEntry {
         self.stream_settings = settings;
     }
 
-    /// 设置 socket 选项
-    pub fn set_socket_options(&mut self, opts: SocketOptions) {
-        self.socket_options = opts;
-    }
-
     /// 设置代理链目标 tag
     pub fn set_proxy_chain_tag(&mut self, tag: Option<String>) {
         self.proxy_chain_tag = tag;
-    }
-
-    /// 设置出站管理器引用
-    pub fn set_outbound_manager(&mut self, manager: Option<Arc<crate::outbound::OutboundManager>>) {
-        self.outbound_manager = manager;
-    }
-
-    /// 获取 UoT (UDP over TCP) 连接。
-    ///
-    /// 对应 Go `Handler.getUoTConnection(ctx, dest)`。
-    /// 当目标地址是 UoT 魔术域名时，创建 UDP socket 并包装为 UoT 连接。
-    ///
-    /// # Errors
-    /// - [`ProxymanError::NilDestination`]：目标地址为空
-    /// - [`ProxymanError::NotUoTDestination`]：目标地址不是 UoT 魔术域名
-    /// - [`ProxymanError::ListenSocketFailed`]：UDP socket 绑定失败
-    pub async fn get_uo_t_connection(
-        &self,
-        dest_domain: Option<&str>,
-    ) -> Result<(UdpSocket, UotVersion), ProxymanError> {
-        let domain = dest_domain.ok_or(ProxymanError::NilDestination)?;
-        if domain.is_empty() {
-            return Err(ProxymanError::NilDestination);
-        }
-
-        // 判断 UoT 版本
-        let version = if domain == UOT_MAGIC_ADDRESS {
-            UotVersion::Current
-        } else if domain == UOT_LEGACY_MAGIC_ADDRESS {
-            UotVersion::Legacy
-        } else {
-            return Err(ProxymanError::NotUoTDestination);
-        };
-
-        // 绑定 UDP socket（对应 Go internet.ListenSystemPacket）
-        let socket = UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| ProxymanError::ListenSocketFailed(e.to_string()))?;
-
-        // ponytail: Go 用 uot.NewServerConn(packetConn, uotVersion) 包装。
-        // Rust 端无 sing uot crate，直接返回 (socket, version)，由上层桥接。
-        // 升级路径：实现 UoT ServerConn 包装层。
-        Ok((socket, version))
     }
 }
 
@@ -348,6 +290,10 @@ impl OutboundHandler for OutboundHandlerEntry {
         if self.sender_config.is_some() { Some("xray.app.proxyman.SenderConfig") } else { None }
     }
 
+    fn sender_settings(&self) -> Option<&SenderConfig> {
+        self.sender_config.as_ref()
+    }
+
     fn proxy_type_url(&self) -> &str {
         &self.proxy_type_url
     }
@@ -358,7 +304,6 @@ impl OutboundHandler for OutboundHandlerEntry {
             stream_settings: self.stream_settings.clone(),
             socket_options: self.socket_options.clone(),
             proxy_chain_tag: self.proxy_chain_tag.clone(),
-            outbound_manager: self.outbound_manager.clone(),
         });
 
         Box::pin(async move {
@@ -370,8 +315,9 @@ impl OutboundHandler for OutboundHandlerEntry {
             // Go: if ob.OriginalTarget != nil { dest = ob.OriginalTarget }
             let session = if session.original_target().is_some() {
                 let mut s = session.clone();
-                if let Some(orig) = s.original_target().cloned() {
-                    s.outbound.target = Some(orig);
+                let original = s.original_target().cloned();
+                if let Some(orig) = original {
+                    s.outbound_mut().target = Some(orig);
                 }
                 s
             } else {
@@ -399,45 +345,16 @@ impl OutboundHandler for OutboundHandlerEntry {
         let settings = self.stream_settings.clone();
         let sockopt = self.socket_options.clone();
         let proxy_tag = self.proxy_chain_tag.clone();
-        let outbound_manager = self.outbound_manager.clone();
         let dest = dest.clone();
 
         Box::pin(async move {
-            // 1. 代理链：如果 senderSettings.ProxySettings.HasTag()，通过 chained handler 拨号
+            // 1. 代理链：生产链路由 xray-core 经 dispatcher `OutboundHandlerManager` 装配
+            // （本 crate 无注册表）；有 tag 却没有链 = 显式失败，禁静默直拨。
             if let Some(tag) = proxy_tag {
-                match outbound_manager.as_ref() {
-                    Some(manager) if manager.get_handler(&tag).is_some() => {
-                        // 创建 duplex pipe：client 端返回给调用者，proxy 端桥接到 chained handler
-                        // Go: 通过 chained handler 的 dial() 建立真实连接，然后双向桥接
-                        let handler =
-                            manager.get_handler(&tag).expect("match arm guard above ensures Some");
-                        let mut chained_conn = handler.dial(&dest).await?;
-
-                        // 创建 pipe pair 做双向桥接
-                        let (client_stream, mut proxy_stream) = tokio::io::duplex(64 * 1024);
-
-                        // spawn 双向桥接：proxy_stream ↔ chained_conn
-                        tokio::spawn(async move {
-                            let _ =
-                                tokio::io::copy_bidirectional(&mut proxy_stream, &mut chained_conn)
-                                    .await;
-                        });
-
-                        let conn: Box<dyn xray_transport::connection::Connection> = Box::new(
-                            xray_transport::connection::DuplexConnection::new(client_stream),
-                        );
-                        return Ok(conn);
-                    },
-                    _ => {
-                        // proxy chain tag configured but manager/handler missing
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            format!(
-                                "chained proxy to tag '{tag}' has no outbound manager or handler"
-                            ),
-                        ));
-                    },
-                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("chained proxy to tag '{tag}' is not wired in this crate"),
+                ));
             }
 
             // 2. SendThrough/Via：生产实现在 xray-core try_build_handler（bd 7zc，
@@ -456,22 +373,17 @@ struct HandlerDialer {
     stream_settings: StreamSettings,
     socket_options: SocketOptions,
     proxy_chain_tag: Option<String>,
-    outbound_manager: Option<Arc<crate::outbound::OutboundManager>>,
 }
 
 #[async_trait]
 impl OutboundDialer for HandlerDialer {
     async fn dial(&self, dest: &Destination) -> io::Result<Box<dyn Connection>> {
-        // 1. 代理链
+        // 1. 代理链（链装配在 xray-core；此处有 tag 即显式失败，禁静默直拨）
         if let Some(tag) = &self.proxy_chain_tag {
-            if let Some(manager) = self.outbound_manager.as_ref() {
-                if manager.get_handler(tag).is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("chained proxy to tag '{tag}' not yet implemented"),
-                    ));
-                }
-            }
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("chained proxy to tag '{tag}' is not wired in this crate"),
+            ));
         }
         // 2. 直接拨号
         dial(dest, &self.stream_settings, &self.socket_options).await
@@ -820,7 +732,6 @@ mod tests {
         assert!(entry.proxy.is_none());
         assert_eq!(entry.stream_settings.protocol, "tcp");
         assert!(entry.proxy_chain_tag.is_none());
-        assert!(entry.outbound_manager.is_none());
     }
 
     #[test]

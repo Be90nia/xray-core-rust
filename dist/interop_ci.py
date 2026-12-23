@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """CI 互通测试 (跨平台): dist/interop_matrix.py 的 POSIX 移植, 本地脚本零改动.
 
-- suite rust:        Rust client<->Rust server, 6 协议 x 2 轮 = 12 测
+- suite rust:        Rust client<->Rust server, 7 协议 x 2 轮 = 14 测
 - suite go:          Go client -> Rust server (官方 xray-core release 二进制), 默认 12 协议
 - suite rust_to_go:  Rust client -> Go server 反向 (26zn 战役暴露盲区补缺), 默认 12 协议
-- suite extra:       新协议 (splithttp/grpc/reality + hysteria2/anytls/tuic/naive),
+- suite extra:       新协议 (splithttp/grpc/reality + hysteria2/anytls/tuic/naive + xdrive),
                      每协议 3 方向 (Rust<->Rust + Go->Rust + Rust->Go) = 3N 测;
                      Go 基线不支持的 proto 自动跳过 cross 方向, 仅 Rust<->Rust 保留.
 
-默认套件 = rust + go + rust_to_go + extra = 12+12+12+21 = 57 测 (Go 26.9.9 全支持口径;
+默认套件 = rust + go + rust_to_go + extra = 14+13+13+24 = 64 测 (Go 全支持口径;
 干跑按满矩阵列清单, 实跑由 runtime 探测门控自动跳过 Go 不支持的方向)
 (local 26.7.28 Go: hysteria2/anytls/tuic/naive 不支持, 实跑自动跳过相应 cross 方向)
 TLS 双向统一 pinnedPeerCertSha256 (bd 5x41: allowInsecure 配置期硬错), 证书由 openssl 现场生成.
@@ -25,6 +25,11 @@ REALITY 配置需 Python `cryptography` 包 (X25519 keypair); CI workflow 已装
   其它 URL = 换真上游, 此时不校验固定标记, 只校验 body 体积.
 教训: 整套用例"均匀全超时"先查上游可达性 (本机曾 43/43 皆因 youtube 不可达),
   不是协议回归 —— 判别法: 换 --upstream local 后转绿即上游问题.
+
+取证面已知缺口 (bd nwfbg 登记, 本期不做, 用之前先知道):
+  - 首连/次连未区分: 每用例只打一发 curl, 冷首连与复用路径混在同一判据里;
+  - 挂死无 --upstream local 二分复跑 (排除外网依赖仍需人工换 --upstream local 重跑);
+  - 无小集合 N 次计数率 (单发 PASS/FAIL, 没有成功率统计).
 """
 import argparse
 import base64
@@ -32,15 +37,20 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 UUID = 'b831381d-6324-4d53-ad4f-8cda48b30811'
 TPW = 'test-pass-12345'
 SS22_KEY = base64.b64encode(b'0123456789abcdef').decode()  # 16B for 2022-blake3-aes-128-gcm
-PROTOS = ['vmess', 'vless_vision_tls', 'trojan_tls', 'vless_ws', 'ss', 'ss2022']
+# vless_vision_enc（bd hr3el）：ENC(mlkem768) × vision 组合，三套件自动覆盖
+# Rust↔Rust / Go→Rust / Rust→Go 三角；Go 侧需基线 ≥ 26.11（ENC 支持）。
+PROTOS = ['vmess', 'vless_vision_tls', 'trojan_tls', 'vless_ws', 'ss', 'ss2022',
+          'vless_vision_enc']
 # 交叉套件新协议段：与 extra 套件共用 build_x/run_x_one（配置已随 extra 的 cross
 # 方向在 CI 双平台验证）。naive 不加（bd 88vp: Rust 无 naive inbound）。
 CROSS_X_PROTOS = ['splithttp', 'grpc', 'reality', 'hysteria2', 'anytls', 'tuic']
@@ -54,9 +64,20 @@ RUST_TO_GO_PROTOS = PROTOS + CROSS_X_PROTOS
 # 新协议套件：splithttp/grpc/reality 三件必交付，hysteria2/anytls/tuic/naive。
 # naive 已加回（bd 88vp 收口：xray-transport-naive inbound 已实现——rustls TLS +
 # h2 CONNECT + Basic auth + padding，naiveproxy 服务端语义；Go 基线无 naive，
-# 实跑 runtime 探测自动跳过 cross 方向，仅 Rust<->Rust）。
+# 实跑 runtime 探测自动跳过 cross 方向，仅 Rust<->Rust）。xdrive 已加回
+# （bd yc54c G1：service=local 共享文件夹 rendezvous，mock 级零外网依赖）。
 # 每个 proto 各跑 Rust↔Rust + Go→Rust + Rust→Go 三方向 = 3 测。
-EXTRA_PROTOS = ['splithttp', 'grpc', 'reality', 'hysteria2', 'anytls', 'tuic', 'naive']
+EXTRA_PROTOS = ['splithttp', 'grpc', 'reality', 'hysteria2', 'anytls', 'tuic', 'naive', 'xdrive']
+# xdrive 的 VLESS ENC 对（Go infra/conf/transport_test.go:513-519 的
+# xdriveEnc/xdriveDec；xdrive_go_interop.rs B6 三方向实测通过）。xdrive 硬要求
+# VLESS ENC + mux 开启（Go validateXDrive / 本仓 xray-conf lint 同款）。
+XDRIVE_ENC = 'mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I'
+XDRIVE_DEC = 'mlkem768x25519plus.native.600s.UKfUEMDdjlEnycTMBP0a08acky8vRRKSrM1MRnaYk3s'
+# vision × VLESS ENC 组合（bd hr3el）：ENC 密钥对固定 —— X25519 seed 000102..1f /
+# pub 8f40..295f（pub[31]=0x5f<128，过 Go server.go:150 最高位检查），与
+# dist/interop_enc.py 同源；服务端 600s 发票据、客户端 0rtt（首连恒走 1-RTT）。
+VISION_ENC_SEED_B64 = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8'
+VISION_ENC_PUB_B64 = 'j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8'
 BASE_PORT = 18100
 IS_WIN = os.name == 'nt'
 EXE = '.exe' if IS_WIN else ''
@@ -141,6 +162,23 @@ def build(proto, P):
              "users": [{"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
             "streamSettings": {"network": "tcp", "security": "tls",
                                "tlsSettings": {"serverName": "localhost", **tls_cli()}}}
+    elif proto == 'vless_vision_enc':
+        # bd tgf3v 修通后新增（bd hr3el 进 CI）：ENC 层在外层 TLS 之下，vision 在
+        # ENC 之上的明文层做 padding/DIRECT；外层必须是 TLS1.3（两侧 validate_flow
+        # 都要求）。备注：DIRECT 只在载荷本身是 TLS 时触发 —— 默认上游
+        # https://www.youtube.com/ 会触发（覆盖 ENC 之上的读写透传），
+        # --upstream local 的 HTTP echo 不触发（只覆盖 ENC+vision 的 padding 解包）。
+        dec = 'mlkem768x25519plus.native.600s.' + VISION_ENC_SEED_B64
+        enc = 'mlkem768x25519plus.native.0rtt.' + VISION_ENC_PUB_B64
+        si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
+              "settings": {"decryption": dec,
+                           "clients": [{"id": UUID, "flow": "xtls-rprx-vision"}]},
+              "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
+        co = {"protocol": "vless", "settings": {"vnext": [
+            {"address": "127.0.0.1", "port": P,
+             "users": [{"id": UUID, "encryption": enc, "flow": "xtls-rprx-vision"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls",
+                               "tlsSettings": {"serverName": "localhost", **tls_cli()}}}
     elif proto == 'vless_ws':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"decryption": "none", "clients": [{"id": UUID}]},
@@ -199,6 +237,13 @@ def _ensure_reality_keys():
         pub_b64 = _b64.urlsafe_b64encode(pub_b).rstrip(b'=').decode()
         _REALITY_KEYS = (priv_b64, pub_b64, '0123456789abcdef')
     return _REALITY_KEYS
+
+
+def _xdrive_folder(port):
+    """xdrive local 后端的共享文件夹（双端 rendezvous，服务端/客户端配置同目录）。
+    按端口隔离各用例；不预建——根目录由服务端 serve() 创建，其出现即就绪信号
+    （run_x_one 先删再等它重建，见 wait_path）。"""
+    return os.path.join(tempfile.gettempdir(), 'xdrive-interop-%d' % port)
 
 
 def build_x(proto, P):
@@ -276,14 +321,36 @@ def build_x(proto, P):
         # 客户端独立 hysteria outbound,
         # settings JSON 对齐 parse_hysteria_config (outbound.rs:2353): {version, servers[]}.
         # 2026-10-20 起 dialer 对齐 Go dialer.go:327-330：无 security=tls 硬错拒启，
-        # 测例补 streamSettings（自签证书显式 insecure 信任，Go 语义同款门）。
+        # 测例补 streamSettings（自签证书走 Go 同款 pin；私有键 insecure 已删，bd qp0ya）。
         co = {"protocol": "hysteria",
               "settings": {"version": 2,
                            "servers": [{"address": "127.0.0.1", "port": P,
                                         "auth": auth_pw, "serverName": "localhost"}]},
               "streamSettings": {"network": "hysteria", "security": "tls",
                                  "hysteriaSettings": {"version": 2},
-                                 "tlsSettings": {"serverName": "localhost", "insecure": True}}}
+                                 "tlsSettings": {"serverName": "localhost",
+                                                 "pinnedPeerCertSha256": PIN}}}
+    elif proto == 'xdrive':
+        # xdrive 传输承载 VLESS（bd yc54c G1）：service=local 共享文件夹 = 双端
+        # rendezvous（mock 级零外网依赖；隧道验收流量仍走默认 upstream）。配置
+        # 形态 = xdrive_go_interop.rs B6 三方向实测通过的同一份（ENC 对取自 Go
+        # transport_test.go:513-519；mux 是 validateXDrive 硬要求；小段+快轮询）。
+        # xdrive 入站不真 bind TCP（rendezvous 走文件夹，B6 实测）——run_x_one
+        # 对本 proto 跳过端口探测。
+        folder = _xdrive_folder(P)
+        xd = {"service": "local", "remoteFolder": folder,
+              "segmentBytes": 16 * 1024, "flushIntervalMs": 5,
+              "pollIntervalMs": 20, "maxPollIntervalMs": 50,
+              "sessionTtlSeconds": 60, "eagerWindowMs": 200, "holeTimeoutMs": 30000}
+        ss_xd = {"network": "xdrive", "xdriveSettings": xd}
+        si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
+              "settings": {"clients": [{"id": UUID}], "decryption": XDRIVE_DEC},
+              "streamSettings": ss_xd}
+        co = {"protocol": "vless", "settings": {"vnext": [
+            {"address": "127.0.0.1", "port": P,
+             "users": [{"id": UUID, "encryption": XDRIVE_ENC}]}]},
+              "streamSettings": {"network": "xdrive", "xdriveSettings": xd},
+              "mux": {"enabled": True}}
     elif proto == 'anytls':
         # anytls 协议对 dest 行为: 透明代理 (类似 vision); 用本地 echo 当 dest.
         auth_pw = 'anytls-secret'
@@ -354,7 +421,15 @@ def kill_bins(*paths):
                 subprocess.run(['cmd', '/c', 'taskkill /F /IM ' + os.path.basename(path)],
                                capture_output=True, timeout=5)
             else:
-                subprocess.run(['pkill', '-f', re.escape(path)], capture_output=True, timeout=5)
+                # 行首锚定（`^`）不可省：被测二进制的绝对路径会出现在**本脚本自身**
+                # 的命令行里（`--go /abs/path/xray` / `--rust /abs/path/xray`），
+                # 无锚定的 `pkill -f <path>` 会把父进程 python 一起打死 → 步骤 SIGTERM
+                # （CI 实证：ubuntu 在 #12 Rust/Rust 之后切 Go 方向时 exit 143
+                # "Terminated"，macOS 的 BSD pkill 行为不同故未暴露）。
+                # xray 进程的 cmdline 以二进制路径开头，python 的以 `python3` 开头，
+                # 故 `^` 精确区分二者。
+                subprocess.run(['pkill', '-f', '^' + re.escape(path)],
+                               capture_output=True, timeout=5)
         except Exception:
             pass
 
@@ -382,6 +457,24 @@ def wait_port(port, deadline_s, udp=False):
     return False
 
 
+def wait_path(path, deadline_s):
+    """文件系统就绪探测。xdrive local 后端不 bind 任何 socket（`serve()` 只建
+    storage 根，Go 同款）⇒ 目录出现 = 入站已装载（调用点先删目录再等重建）。"""
+    end = time.time() + deadline_s
+    while time.time() < end:
+        if os.path.isdir(path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def case_env():
+    """用例进程环境：RUST_LOG=debug（挂死复盘要协议层日志），INTEROP_RUST_LOG
+    可覆盖（例如 trace 手选）。`run` 的 EnvFilter 走 try_from_default_env ⇒
+    RUST_LOG 压过配置 loglevel（xray-cli run.rs init_tracing）。"""
+    return {**os.environ, 'RUST_LOG': os.environ.get('INTEROP_RUST_LOG', 'debug')}
+
+
 def stop(ps):
     for p in ps:
         p.terminate()
@@ -400,6 +493,67 @@ def log_tail(work, idx, err):
         except Exception:
             pass
     return err
+
+
+def _dump_cmd(f, cmd):
+    """跑一条取证命令，`$ cmd` + 原始输出字节写入 f；缺工具/失败写明，不静默。
+    落原始字节（不转码）：netstat 等在 Windows 上按 OEM 代码页输出，转码只会
+    毁掉人眼可读性。"""
+    if shutil.which(cmd[0]) is None:
+        f.write(('$ %s\n  skipped: 本机无此工具\n' % ' '.join(cmd)).encode())
+        return
+    f.write(('$ %s\n' % ' '.join(cmd)).encode())
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=20)
+        out = (r.stdout or b'') + (r.stderr or b'')
+        f.write(out if out else ('  (无输出, rc=%d)\n' % r.returncode).encode())
+    except Exception as e:
+        f.write(('  failed: %s\n' % e).encode())
+
+
+def collect_hang_evidence(procs, work, idx):
+    """挂死现场取证——必须在 stop() 之前调用（杀掉就没现场了）。
+    macOS `sample <pid> 1` 抓用户态栈（shutil.which 门控：Linux/Windows 无此工具
+    即写 skipped）；lsof 抓 socket/文件，netstat -anv 抓连接表。返回落盘路径。"""
+    path = os.path.join(work, 'e%d.evidence.txt' % idx)
+    with open(path, 'wb') as f:
+        for role, p in zip(('server', 'client'), procs):
+            f.write(('== %s pid=%d ==\n' % (role, p.pid)).encode())
+            if p.poll() is not None:
+                f.write(('  已退出 (rc=%s)\n' % p.returncode).encode())
+                continue
+            _dump_cmd(f, ['sample', str(p.pid), '1'])
+            _dump_cmd(f, ['lsof', '-nP', '-p', str(p.pid)])
+        _dump_cmd(f, ['netstat', '-anv'])
+    return path
+
+
+# curl -w 计时: 区分卡在 TCP connect / TLS appconnect / 首字节 starttransfer.
+CURL_FORMAT = ('HTTP:%{http_code} connect=%{time_connect} '
+               'appconnect=%{time_appconnect} start=%{time_starttransfer}')
+
+
+def curl_probe(S, bp, work, idx):
+    """环回验收 curl，返回 (body 体积, PASS, 是否超时, 错误摘要)。
+    --max-time 40 > 产品 DEFAULT_DIAL_TIMEOUT=16s（且 16s 从解析后才计、Rust 侧
+    解析无超时）——15s 会让 harness 先于产品结论杀进程，把「慢」判成「死」；
+    timeout=60 兜底 harness 自身。计时落 c 日志（-o 已吞 body，-w 在 stdout）。"""
+    if os.path.exists(bp):
+        os.remove(bp)  # 残留 body: curl 失败不截断, 上一轮结果会被当本轮
+    try:
+        r = subprocess.run(['curl', '-sS', '--max-time', '40',
+                            '-x', 'socks5h://127.0.0.1:%d' % S,
+                            UPSTREAM_URL, '-o', bp, '-w', CURL_FORMAT],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        return 0, False, True, str(e)[:60]
+    except Exception as e:
+        return 0, False, False, str(e)[:60]
+    with open(os.path.join(work, 'c%d.log' % idx), 'a', encoding='utf-8',
+              errors='replace') as f:
+        f.write('\n[curl] rc=%d %s\n' % (r.returncode, r.stdout.strip()))
+    bs, ok_body = body_verdict(bp)
+    return bs, ok_body, r.returncode == 28, r.stderr.strip()[:60]
 
 
 def body_verdict(bp):
@@ -466,10 +620,7 @@ def run_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
     procs = []
     bs, err, flag = 0, '', 'FAIL'
     try:
-        # vless_vision_tls 取证：macOS arm 上偶发 client 端握手提前断（server
-        # rustls 报 tls handshake eof），RUST_LOG=trace 全量留痕（s/c log 随
-        # 失败工件上传）。
-        env = {**os.environ, "RUST_LOG": "trace"} if proto == "vless_vision_tls" else None
+        env = case_env()
         slog = open(os.path.join(work, 's%d.log' % idx), 'wb')
         ps = subprocess.Popen([server_bin, 'run', '-c', scp], stdout=slog,
                               stderr=subprocess.STDOUT, env=env)
@@ -490,17 +641,12 @@ def run_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             else:
                 wait_port(S, 15)
                 bp = os.path.join(work, 'b%d.body' % idx)
-                if os.path.exists(bp):
-                    os.remove(bp)  # 残留 body: curl 失败不截断, 上一轮结果会被当本轮
-                try:
-                    r = subprocess.run(['curl', '-sS', '--max-time', '15', '-x', 'socks5h://127.0.0.1:%d' % S,
-                                        UPSTREAM_URL, '-o', bp, '-w', 'HTTP:%{http_code}'],
-                                       capture_output=True, text=True, timeout=20)
-                    bs, ok_body = body_verdict(bp)
-                    flag = 'PASS' if ok_body else 'FAIL'
-                    err = r.stderr.strip()[:60]
-                except Exception as e:
-                    flag, bs, err = 'FAIL', 0, str(e)[:60]
+                bs, ok_body, timed_out, err = curl_probe(S, bp, work, idx)
+                flag = 'PASS' if ok_body else 'FAIL'
+                if timed_out:
+                    # 先取证再杀：finally 的 stop() 会清掉现场
+                    err += ' evidence=%s' % os.path.basename(
+                        collect_hang_evidence(procs, work, idx))
     finally:
         stop(procs)
         kill_bins(server_bin, client_bin)
@@ -652,8 +798,7 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
     bs, err, flag = 0, '', 'FAIL'
     echo_t = None
     try:
-        # 多数新协议依赖网络: 走 RUST_LOG=trace 留痕 (splithttp 偶发 stuck 排查)
-        env = {**os.environ, "RUST_LOG": "trace"} if proto in ('splithttp', 'grpc', 'reality') else None
+        env = case_env()
         # REALITY 需要 echo 在 dest 端口 (build_x 已写死 P-1)
         if proto == 'reality':
             echo_t = _start_echo(P - 1, work, idx)
@@ -662,14 +807,24 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             if ee is not None and ee < 32:
                 print('!! REALITY dest flight EE=%dB < 32B mimicry budget: 认证 reality 握手'
                       '将失败 (padding<0); echo 需协商 ALPN 或加大 dest flight (见 _start_echo 注释)' % ee, flush=True)
+        if proto == 'xdrive':
+            shutil.rmtree(_xdrive_folder(P), ignore_errors=True)  # 就绪信号前提
         slog = open(os.path.join(work, 's%d.log' % idx), 'wb')
         ps = subprocess.Popen([server_bin, 'run', '-c', scp], stdout=slog,
                               stderr=subprocess.STDOUT, env=env)
         slog.close()
         procs.append(ps)
-        # hysteria/tuic 是 QUIC/UDP-only 监听, TCP connect 探测恒假失败
-        if not wait_port(P, 15, udp=proto in ('hysteria2', 'tuic')):
-            err = 'server 未监听 %d (15s)' % P
+        # hysteria/tuic 是 QUIC/UDP-only 监听, TCP connect 探测恒假失败.
+        # xdrive (local 后端) 不 bind 任何 socket: serve() 只建 storage 根
+        # (Go 同款, xdrive_go_interop.rs B6 实测) ⇒ 先删共享文件夹, 等 serve()
+        # 重建 = 入站已装载的确定性信号 (旧 sleep(1.0) 无判据 = 假就绪).
+        if proto == 'xdrive':
+            listening = wait_path(_xdrive_folder(P), 15)
+        else:
+            listening = wait_port(P, 15, udp=proto in ('hysteria2', 'tuic'))
+        if not listening:
+            err = ('server 未就绪 (15s): xdrive folder' if proto == 'xdrive'
+                   else 'server 未监听 %d (15s)' % P)
         else:
             clog = open(os.path.join(work, 'c%d.log' % idx), 'wb')
             pc = subprocess.Popen([client_bin, 'run', '-c', ccp], stdout=clog,
@@ -681,19 +836,12 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             else:
                 wait_port(S, 15)
                 bp = os.path.join(work, 'b%d.body' % idx)
-                if os.path.exists(bp):
-                    os.remove(bp)  # 残留 body: curl 失败不截断, 上一轮结果会被当本轮
-                try:
-                    r = subprocess.run(['curl', '-sS', '--max-time', '15',
-                                        '-x', 'socks5h://127.0.0.1:%d' % S,
-                                        UPSTREAM_URL, '-o', bp, '-w',
-                                        'HTTP:%{http_code}'],
-                                       capture_output=True, text=True, timeout=20)
-                    bs, ok_body = body_verdict(bp)
-                    flag = 'PASS' if ok_body else 'FAIL'
-                    err = r.stderr.strip()[:60]
-                except Exception as e:
-                    flag, bs, err = 'FAIL', 0, str(e)[:60]
+                bs, ok_body, timed_out, err = curl_probe(S, bp, work, idx)
+                flag = 'PASS' if ok_body else 'FAIL'
+                if timed_out:
+                    # 先取证再杀：finally 的 stop() 会清掉现场
+                    err += ' evidence=%s' % os.path.basename(
+                        collect_hang_evidence(procs, work, idx))
     finally:
         stop(procs)
         kill_bins(server_bin, client_bin)

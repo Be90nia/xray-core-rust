@@ -2,13 +2,15 @@
 //!
 //! Provide a key factory for AEAD ciphers.
 
-use crate::aead::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305Aead, CryptoError};
+use crate::aead::{Aes128Gcm, Aes192Gcm, Aes256Gcm, ChaCha20Poly1305Aead, CryptoError};
 
 /// AEAD key type identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyType {
     /// AES-128-GCM
     Aes128Gcm,
+    /// AES-192-GCM
+    Aes192Gcm,
     /// AES-256-GCM
     Aes256Gcm,
     /// ChaCha20-Poly1305
@@ -31,6 +33,11 @@ impl KeyCache {
         Aes128Gcm::new(key)
     }
 
+    /// Create AES-192-GCM cipher.
+    pub fn create_aes192_gcm(key: &[u8]) -> Result<Aes192Gcm, CryptoError> {
+        Aes192Gcm::new(key)
+    }
+
     /// Create AES-256-GCM cipher.
     pub fn create_aes256_gcm(key: &[u8]) -> Result<Aes256Gcm, CryptoError> {
         Aes256Gcm::new(key)
@@ -45,6 +52,7 @@ impl KeyCache {
     pub fn key_type_size(kt: KeyType) -> usize {
         match kt {
             KeyType::Aes128Gcm => 16,
+            KeyType::Aes192Gcm => 24,
             KeyType::Aes256Gcm | KeyType::ChaCha20Poly1305 => 32,
         }
     }
@@ -81,6 +89,15 @@ mod tests {
     }
 
     #[test]
+    fn test_create_aes192_gcm() {
+        let key = [0u8; 24];
+        let cipher = KeyCache::create_aes192_gcm(&key).unwrap();
+        assert_eq!(cipher.nonce_size(), 12);
+        assert_eq!(cipher.tag_size(), 16);
+        assert_eq!(cipher.key_size(), 24);
+    }
+
+    #[test]
     fn test_create_aes256_gcm() {
         let key = [0u8; 32];
         let cipher = KeyCache::create_aes256_gcm(&key).unwrap();
@@ -102,6 +119,7 @@ mod tests {
     fn test_invalid_key_length() {
         let bad_key = [0u8; 8];
         assert!(KeyCache::create_aes128_gcm(&bad_key).is_err());
+        assert!(KeyCache::create_aes192_gcm(&bad_key).is_err());
         assert!(KeyCache::create_aes256_gcm(&bad_key).is_err());
         assert!(KeyCache::create_chacha20_poly1305(&bad_key).is_err());
     }
@@ -109,6 +127,7 @@ mod tests {
     #[test]
     fn test_key_type_sizes() {
         assert_eq!(KeyCache::key_type_size(KeyType::Aes128Gcm), 16);
+        assert_eq!(KeyCache::key_type_size(KeyType::Aes192Gcm), 24);
         assert_eq!(KeyCache::key_type_size(KeyType::Aes256Gcm), 32);
         assert_eq!(KeyCache::key_type_size(KeyType::ChaCha20Poly1305), 32);
     }
@@ -127,6 +146,7 @@ mod tests {
     #[test]
     fn test_key_type_equality() {
         assert_eq!(KeyType::Aes128Gcm, KeyType::Aes128Gcm);
+        assert_ne!(KeyType::Aes128Gcm, KeyType::Aes192Gcm);
         assert_ne!(KeyType::Aes128Gcm, KeyType::Aes256Gcm);
         assert_ne!(KeyType::Aes128Gcm, KeyType::ChaCha20Poly1305);
     }

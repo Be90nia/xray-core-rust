@@ -109,7 +109,8 @@ pub struct BufferPolicy {
     /// Connection buffer size.
     ///
     /// `i32` 对齐 Go `Buffer.PerConnection int32`。约定：
-    /// - `>= 0`：每连接字节数（**仅 dispatch 用作 pipe limit，policy 本身不起分配**）。
+    /// - `>= 0`：每连接字节数（**dispatch 仅用作 pipe limit：IPC/DNS 路一侧建 pipe、 主路中继经
+    ///   `InboundDispatchHandler` 插有界 pipe，policy 本身不起分配**）。
     /// - `-1`：无限缓冲。Go `pipe.OptionsFromContext` 见 `bp.PerConnection < 0` 分支跳过
     ///   SizeLimit； Rust 由 `xray_app_dispatcher` 直接透传到
     ///   `pipe.limit`，`pipe::PipeOption::is_full` 在 `limit < 0` 时永不触发（已对齐 Go 行为）。
@@ -121,30 +122,57 @@ pub struct BufferPolicy {
 
 impl Default for BufferPolicy {
     fn default() -> Self {
-        Self { connection: *DEFAULT_BUFFER_CONNECTION_FROM_ENV, write: DEFAULT_BUFFER_WRITE }
+        Self { connection: default_buffer_connection(), write: DEFAULT_BUFFER_WRITE }
     }
 }
 
-/// env 原始串 → MiB 整数；缺失/非数字 → None（Go `GetValueAsInt`：
-/// 解析失败回退「未设置」语义，走 GOARCH 分支）。
+/// env 原始串 → MiB 整数；缺失/非数字/**超出 int32** → None（Go `GetValueAsInt`：
+/// `strconv.ParseInt(s, 10, 32)`，解析失败含溢出回退「未设置」语义，走 GOARCH 分支）。
 #[must_use]
-fn parse_xray_bufsize(raw: Option<&str>) -> Option<i64> {
-    raw.and_then(|v| v.trim().parse::<i64>().ok())
+fn parse_xray_bufsize(raw: Option<&str>) -> Option<i32> {
+    raw.and_then(|v| v.trim().parse::<i32>().ok())
 }
 
-/// `xray.ray.buffer.size` → SessionDefault per-connection buffer，进程级一次读取缓存
-/// （对齐 Go `defaultBufferSize atomic.Int32` init 时填充；Rust 无 SIGHUP
-/// reload 机制，进程生命周期内取一次值）。
+/// `xray.ray.buffer.size` → SessionDefault per-connection buffer。
 ///
 /// env 名优先级（bd 037f）：Go 原名 `xray.ray.buffer.size` /
 /// `XRAY_RAY_BUFFER_SIZE` 优先，Rust 历史名 `XRAY_BUFSIZE` 兜底（向后兼容；
 /// Go 部署脚本按 Go 文档设名直接生效）。
-static DEFAULT_BUFFER_CONNECTION_FROM_ENV: std::sync::LazyLock<i32> =
+///
+/// GH #569：Go `features/policy/policy.go:86` 的 `defaultBufferSize` 是
+/// `atomic.Int32` + `reloadEnvSettings`（经 `platform.RegisterEnvReload` 注册，
+/// `core/xray.go:192 initInstanceWithConfig` 每次实例初始化重跑）——环境值
+/// **可刷新**。此前 Rust 用不可变 `LazyLock<i32>` 首访问后永久冻结，晚初始化
+/// 的实例拿到的还是首读快照。现为 `LazyLock<AtomicI32>`：首访问读 env（热路径
+/// 一次 atomic load，零 env 查询/零分配），后续经
+/// [`reload_default_buffer_connection`] 刷新（xray-core `Instance::new_from_built`
+/// 在 Go 同一生命周期点调用）。已构造的 Policy 快照保持旧值（Go 同语义：
+/// `SessionPolicy` 构造时拷走 `PerConnection`）。
+static DEFAULT_BUFFER_CONNECTION_FROM_ENV: std::sync::LazyLock<std::sync::atomic::AtomicI32> =
     std::sync::LazyLock::new(|| {
-        default_buffer_connection_from_env(parse_xray_bufsize(
+        std::sync::atomic::AtomicI32::new(default_buffer_connection_from_env(parse_xray_bufsize(
             xray_common::platform::env::env_first_set(BUFFER_SIZE_ENV_NAMES).as_deref(),
-        ))
+        )))
     });
+
+/// SessionDefault per-connection buffer 当前值（热路径：一次 atomic load）。
+#[must_use]
+pub fn default_buffer_connection() -> i32 {
+    DEFAULT_BUFFER_CONNECTION_FROM_ENV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 重新解析 env → 刷新 SessionDefault per-connection buffer。
+///
+/// 对应 Go `features/policy/policy.go:88-90 reloadEnvSettings`
+/// （`defaultBufferSize.Store(readDefaultBufferSize())`）。调用点 =
+/// xray-core `Instance::new_from_built`（Go `initInstanceWithConfig` →
+/// `platform.ReloadEnvSettings()` 的等价生命周期点）。
+pub fn reload_default_buffer_connection() {
+    let fresh = default_buffer_connection_from_env(parse_xray_bufsize(
+        xray_common::platform::env::env_first_set(BUFFER_SIZE_ENV_NAMES).as_deref(),
+    ));
+    DEFAULT_BUFFER_CONNECTION_FROM_ENV.store(fresh, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// buffer size env 候选名，按优先级排列（Go 名在前，历史名兜底）。
 const BUFFER_SIZE_ENV_NAMES: &[&str] =
@@ -168,49 +196,43 @@ pub struct SystemStats {
     pub buffer: BufferPolicy,
 }
 
-/// `XRAY_BUFSIZE` env 解析 + GOARCH 分支 → 默认 buffer size（字节）。
+/// Go `readDefaultBufferSize` 的「无效/未设置」哨兵（`policy.go:90 defaultValue = -17`）。
 ///
-/// 对应 Go `features/policy/policy.go:87-106 init()` 中 defaultBufferSize 计算。
-/// 这里把 env 读取抽象为参数，调用方（装配层 `xray-app-policy`/`xray-core`）自行读
-/// `XRAY_BUFSIZE`，传入此函数求值。这样测试可独立验证各分支，且不污染 xray-features
-/// 全局状态。
+/// `EnvFlag.GetValueAsInt`（`ParseInt(s, 10, 32)`）解析失败——含 int32 溢出——即返回它；
+/// 显式写下 `-17` 也落到同一分支（Go `switch` 的 `case defaultValue`）。
+const GO_DEFAULT_BUFFER_SENTINEL: i32 = -17;
+
+// Go `readDefaultBufferSize` 的 GOARCH 缺省表（policy.go:94-102）。
+// rustc 架构名映射：Go "arm64" = `aarch64`；mipsle/mips64le 同报 `mips`/`mips64`。
+/// arch 名 → GOARCH 缺省字节数（纯函数：CI 在任意架构可断言全表，不依赖 ARM 硬件，GH #565）。
+fn arch_default_buffer_size(arch: &str) -> i32 {
+    match arch {
+        "arm" | "mips" => 0,
+        "aarch64" | "mips64" => 4 * 1024,
+        _ => 512 * 1024,
+    }
+}
+
+/// `xray.ray.buffer.size` env 解析 + GOARCH 分支 → 默认 buffer size（字节）。
 ///
-/// 规则（policy.go:91-105）：
-/// - `env == Some(0)`：映射为 `usize::MAX`（无限缓冲；Go `defaultBufferSize = -1`）。
-/// - `env == Some(n)`：返回 `n * 1024 * 1024`（MiB）。
-/// - `env == None`：按 GOARCH 分支：
-///   - `arm` / `mips` / `mipsle` → `0`（低功耗设备不预分配）
-///   - `arm64` / `mips64` / `mips64el` → `4096`（4 KiB cache）
-///   - 其他 → `524288`（512 KiB）
+/// 对应 Go `features/policy/policy.go:89-105` 的 `readDefaultBufferSize`。env 解析已
+/// 在 `parse_xray_bufsize` 按 Go `GetValueAsInt` 的 int32 界收口（GH #665）。
+///
+/// 规则：
+/// - `None` / 解析失败 / 显式 `-17` → 分架构缺省（`arch_default_buffer_size`）
+/// - `Some(0)` → `-1`（无限缓冲，Go `policy.go:91-93`）
+/// - 其他 → `int32(size) * 1024 * 1024`，**int32 回绕**同 Go 运行期算术
 #[must_use]
-pub fn default_buffer_connection_from_env(env_mb: Option<i64>) -> i32 {
+pub fn default_buffer_connection_from_env(env_mb: Option<i32>) -> i32 {
     match env_mb {
-        Some(0) => -1, // -1 表示无限缓冲（policy.go:91-93 defaultBufferSize = -1）
-        Some(n) if n > 0 => {
-            let bytes = n.saturating_mul(1024 * 1024);
-            // clamp 到 i32 正值上限；超出视为「错误配置 → 0」（与 Go int32 截断语义近似）
-            i32::try_from(bytes.min(i32::MAX as i64)).unwrap_or(0)
-        },
-        // 负数（除 0）、无效输入 → 0（Go defaultBufferSize = int32(负) 截断到 0）
-        Some(_) => 0,
-        None => {
-            #[cfg(any(target_arch = "arm", target_arch = "mips"))]
-            {
-                0
-            }
-            // 架构分支对齐 Go policy.go：arm/mips → 0，mips64 → 4KB，其余 → 512KB。
-            // 注意 rustc 的 target_arch 无 "arm64"/"mips64el" 值（对应 aarch64/mips64），
-            // 原写法这两个值恒不匹配；aarch64 落入 512KB 分支与 Go 的 4KB 分支存在
-            // 已知偏差，改 cfg 值会变更激活行为，维持现状待专项票。
-            #[cfg(target_arch = "mips64")]
-            {
-                (4 * 1024) as i32
-            }
-            #[cfg(not(any(target_arch = "arm", target_arch = "mips", target_arch = "mips64")))]
-            {
-                512 * 1024
-            }
-        },
+        // Go `readDefaultBufferSize` 的 `defaultValue` 哨兵：未设置/解析失败/溢出，
+        // 以及显式写 `-17`，都走 GOARCH 缺省表。
+        None | Some(GO_DEFAULT_BUFFER_SENTINEL) => arch_default_buffer_size(std::env::consts::ARCH),
+        // -1 表示无限缓冲（Go `defaultBufferSize = -1`）。
+        Some(0) => -1,
+        // Go `int32(size) * 1024 * 1024`：int32 运行期算术，溢出静默回绕
+        // （如 2147483647 → -1048576、-7 → -7340032，负值即 pipe 无限）。
+        Some(n) => n.wrapping_mul(1024 * 1024),
     }
 }
 
@@ -226,6 +248,17 @@ pub trait PolicyManager: Send + Sync {
     ///
     /// Corresponds to Go's `(*Manager).ForSystem()`.
     fn for_system(&self) -> SystemStats;
+
+    /// 该 level 显式配置的 per-connection 缓冲上限（`levels.<n>.bufferSize`，字节）。
+    ///
+    /// `Some(bytes)` = 显式配置（`>= 0` 字节上限、`< 0` 显式无限）；`None` = 未配置
+    /// （回落 session 默认）——主路中继 pipe 限界只在显式配置时启用（bd b7acj：
+    /// 未认证 / 未设置保持原行为）。默认实现以「与 [`BufferPolicy::default`] 不同」
+    /// 判定显式配置，生产 manager 覆写为按配置原始字段判定。
+    fn configured_buffer_size(&self, level: u32) -> Option<i32> {
+        let connection = self.policy_for_level(level).buffer.connection;
+        (connection != BufferPolicy::default().connection).then_some(connection)
+    }
 }
 
 /// 默认 Policy Feature 实现（essentialFeatures fallback）。
@@ -240,8 +273,19 @@ impl Feature for DefaultPolicyFeature {
 }
 
 impl PolicyManager for DefaultPolicyFeature {
-    fn policy_for_level(&self, _level: u32) -> Policy {
-        Policy::default()
+    /// 对应 Go `features/policy/default.go:12-18` 的 `DefaultManager.ForLevel`：
+    /// `SessionDefault()`，且 **level 1 的 `ConnectionIdle` = 600s**。
+    ///
+    /// 只在**完全没有 policy 配置**时生效（有配置走 `xray_app_policy::Manager`，
+    /// 它不改写 level 1 —— Go `app/policy.(*Instance).ForLevel` 同样不改）。
+    /// bd yh01f(a)：此前这里返回 `Policy::default()`（connIdle 300s），
+    /// 未配 policy 时 level-1 空闲窗比 Go 短一半。
+    fn policy_for_level(&self, level: u32) -> Policy {
+        let mut policy = Policy::default();
+        if level == 1 {
+            policy.timeout.connection_idle = Duration::from_secs(600);
+        }
+        policy
     }
 
     fn for_system(&self) -> SystemStats {
@@ -253,6 +297,13 @@ impl PolicyManager for DefaultPolicyFeature {
 mod tests {
     use super::*;
 
+    /// 本模块共享 env 锁（bd 3kie7）：进程 env 与 env 派生静态
+    /// （`DEFAULT_BUFFER_CONNECTION_FROM_ENV`，首次初始化读 env）是进程级全局，
+    /// 所有触碰它们的测试必须共用这一把锁串行化——函数局部锁只串行化自己，
+    /// 与无锁读者并发时读者会在 set_var/恢复窗口内读到中间态
+    /// （CI 实证：524288 != 2097152）。
+    static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn test_feature_policy_constant() {
         assert_eq!(FEATURE_POLICY, "policy");
@@ -260,6 +311,7 @@ mod tests {
 
     #[test]
     fn test_default_policy() {
+        let _g = ENV_LOCK.lock(); // 双读 static：两处 default 必须同窗一致
         let policy = Policy::default();
         assert_eq!(policy.timeout.handshake, DEFAULT_HANDSHAKE_TIMEOUT);
         assert_eq!(policy.timeout.connection_idle, DEFAULT_CONN_IDLE_TIMEOUT);
@@ -268,7 +320,11 @@ mod tests {
         assert!(!policy.stats.user_uplink);
         assert!(!policy.stats.user_downlink);
         assert!(!policy.stats.user_online, "user_online must default false");
-        assert_eq!(policy.buffer.connection, DEFAULT_BUFFER_CONNECTION);
+        assert_eq!(
+            policy.buffer.connection,
+            BufferPolicy::default().connection,
+            "Policy::default 必须内嵌 BufferPolicy::default（arch 对齐 Go，9utc3③）"
+        );
     }
 
     #[test]
@@ -311,13 +367,14 @@ mod tests {
 
     #[test]
     fn test_system_stats_buffer_default_aligns_go_default() {
-        // 对齐 Go features/policy/policy.go:52-56 System{Buffer: defaultBufferPolicy()}
-        // 及 defaultBufferPolicy() = Buffer{PerConnection: 512 * 1024}（policy.go:108-112）。
-        // Rust proto 当前 SystemPolicy 未暴露 buffer 字段，所以 SystemStats.buffer 走
-        // BufferPolicy::default()=512 KiB。
+        let _g = ENV_LOCK.lock(); // SystemStats::default 读 env 派生静态，禁与 reload 写者并发
+        // 对齐 Go features/policy/policy.go:52-56 System{Buffer: defaultBufferPolicy()}。
+        // Rust BufferPolicy::default() 走 env 桥 + 按 arch 对齐 Go（aarch64/mips64=4KiB，
+        // 其余=512KiB，9utc3③）——SystemPolicy proto 未暴露 buffer 字段 ⇒
+        // SystemStats.buffer 直接回落 BufferPolicy::default()。
         let s = SystemStats::default();
-        assert_eq!(s.buffer.connection, DEFAULT_BUFFER_CONNECTION);
-        assert_eq!(s.buffer.connection, 512 * 1024);
+        assert_eq!(s.buffer.connection, BufferPolicy::default().connection);
+        assert_eq!(s.buffer.connection, default_buffer_connection_from_env(None));
         assert_eq!(s.buffer.write, DEFAULT_BUFFER_WRITE);
         // 同时验证 stats 子结构仍是 default（与原行为兼容）
         assert!(!s.inbound_uplink);
@@ -333,16 +390,61 @@ mod tests {
         let size = default_buffer_connection_from_env(Some(0));
         assert_eq!(size, -1_i32, "env=0 must map to unlimited (-1_i32), got {size}");
     }
-    /// `XRAY_BUFSIZE=N`（N>0）→ N MiB（policy.go:104 `defaultBufferSize = int32(size) * 1024 *
-    /// 1024`）。
+
+    /// bd 9utc3（F7）：env 缺省的**当前架构分支值**钉死——本测试在哪个架构编译
+    /// 就断言哪个架构的分支（x86_64 = 512KB 不变；aarch64 = 4KB 对齐 Go arm64，
+    /// CI build matrix 的 aarch64-apple-darwin 会编译本测试；arm/mips = 0 不变）。
+    /// 同一测试三架构各自为锚，aarch64 分支改坏在任一架构的 CI 上都红。
+    #[test]
+    fn test_default_buffer_env_none_matches_goarch_table() {
+        let expected = if cfg!(any(target_arch = "arm", target_arch = "mips")) {
+            0
+        } else if cfg!(any(target_arch = "mips64", target_arch = "aarch64")) {
+            4 * 1024
+        } else {
+            512 * 1024
+        };
+        assert_eq!(
+            default_buffer_connection_from_env(None),
+            expected,
+            "arch={} 的 env 缺省分支漂移（Go policy.go:91-105 分架构表）",
+            std::env::consts::ARCH
+        );
+    }
+    /// `xray.ray.buffer.size=N`（N>0）→ N MiB（policy.go:104 `defaultBufferSize =
+    /// int32(size) * 1024 * 1024`）。
     #[test]
     fn test_default_buffer_env_n_mb_scales_by_mb() {
         assert_eq!(default_buffer_connection_from_env(Some(1)), 1024 * 1024);
         assert_eq!(default_buffer_connection_from_env(Some(8)), 8 * 1024 * 1024);
         assert_eq!(default_buffer_connection_from_env(Some(64)), 64 * 1024 * 1024);
-        // 负数（除 0）→ 0（与 Go int32(负) 行为近似）；
-        // 巨大值会被 clamp 到 i32::MAX（与 Go int32 溢出不同，但不会 panic）。
-        assert_eq!(default_buffer_connection_from_env(Some(-7)), 0);
+        // GH #665：Go 的乘法是 int32 运行期算术 ⇒ 负值与超大值静默回绕，不回 0 也不 clamp。
+        assert_eq!(default_buffer_connection_from_env(Some(-7)), -7 * 1024 * 1024);
+        assert_eq!(
+            default_buffer_connection_from_env(Some(i32::MAX)),
+            -1024 * 1024,
+            "最大 int32 MiB 值回绕到 -1 MiB（Go 同式）"
+        );
+    }
+
+    /// GH #665：Go `readDefaultBufferSize` 的 -17 哨兵——未设置/解析失败/显式 -17
+    /// 都走 GOARCH 缺省，而不是 0 或负数回绕。
+    #[test]
+    fn test_default_buffer_env_sentinel_uses_arch_default() {
+        let arch_default = arch_default_buffer_size(std::env::consts::ARCH);
+        assert_eq!(default_buffer_connection_from_env(Some(-17)), arch_default);
+        assert_eq!(default_buffer_connection_from_env(None), arch_default);
+    }
+    /// GH #565：GOARCH 映射全表可在任意架构验证（不依赖 ARM 硬件）。
+    /// 对应 Go `readDefaultBufferSize` 的 `arm`/`mips`→0、`arm64`/`mips64`→4 KiB、其余→512 KiB。
+    #[test]
+    fn test_arch_default_buffer_size_goarch_table() {
+        assert_eq!(arch_default_buffer_size("arm"), 0);
+        assert_eq!(arch_default_buffer_size("mips"), 0);
+        assert_eq!(arch_default_buffer_size("aarch64"), 4 * 1024);
+        assert_eq!(arch_default_buffer_size("mips64"), 4 * 1024);
+        assert_eq!(arch_default_buffer_size("x86_64"), 512 * 1024);
+        assert_eq!(arch_default_buffer_size("unknown-arch"), 512 * 1024);
     }
     /// 未设 env：按本机 GOARCH 分支取值（policy.go:94-102）。
     /// 本机 Windows x86_64 落入「其他」分支 → 512 KiB。
@@ -352,32 +454,32 @@ mod tests {
         #[cfg(any(target_arch = "arm", target_arch = "mips"))]
         assert_eq!(size, 0, "arm/mips GOARCH branch expects 0");
         // rustc target_arch 无 "arm64"/"mips64el"（对应 aarch64/mips64），恒假值已删。
-        #[cfg(target_arch = "mips64")]
-        assert_eq!(size, 4096, "mips64 GOARCH branch expects 4 KiB");
-        #[cfg(not(any(target_arch = "arm", target_arch = "mips", target_arch = "mips64")))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "mips64"))]
+        assert_eq!(size, 4096, "aarch64/mips64 GOARCH 分支期望 4 KiB（9utc3③）");
+        #[cfg(not(any(
+            target_arch = "arm",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "aarch64"
+        )))]
         assert_eq!(size, 512 * 1024, "其他 GOARCH 分支（x86_64 等）期望 512 KiB");
     }
 
-    /// SystemStats.buffer 默认 512 KiB（policy.go:108-112 `defaultBufferPolicy()`），验证
-    /// SystemPolicy proto 未暴露 buffer 字段时 `system_stats_from_proto` 仍回落到
-    /// `BufferPolicy::default()`=512 KiB。
+    /// SystemStats.buffer 默认随 arch 对齐 Go（aarch64/mips64=4 KiB，其余=512 KiB，
+    /// policy.go:108-112 `defaultBufferPolicy()`），验证 SystemPolicy proto 未暴露
+    /// buffer 字段时 `system_stats_from_proto` 仍回落到 `BufferPolicy::default()`。
     #[test]
     fn test_system_stats_buffer_default_roundtrip_via_default_policy() {
-        // 对应 Go features/policy/policy.go:52-56 System{Buffer: defaultBufferPolicy()}
-        // 与 policy.go:108-112 defaultBufferPolicy() = Buffer{PerConnection: 512*1024}
-        // 已由现有 test_system_stats_buffer_default_aligns_go_default 覆盖；这里补一个
-        // 走 `default_buffer_connection_from_env` 路径的反向验证：env 缺省下的 512 KiB
-        // 应等于 SystemStats::default().buffer.connection（GOARCH 「其他」分支）。
-        #[cfg(not(any(target_arch = "arm", target_arch = "mips", target_arch = "mips64")))]
-        {
-            let sys = SystemStats::default();
-            assert_eq!(sys.buffer.connection, default_buffer_connection_from_env(None));
-            assert_eq!(sys.buffer.connection, 512 * 1024);
-        }
+        let _g = ENV_LOCK.lock(); // SystemStats::default 读 env 派生静态，禁与 reload 写者并发
+        // 对应 Go features/policy/policy.go:52-56 System{Buffer: defaultBufferPolicy()}。
+        // 走 `default_buffer_connection_from_env` 路径的反向验证：env 缺省下该值必须
+        // 等于 SystemStats::default().buffer.connection（架构无关断言，9utc3③）。
+        let sys = SystemStats::default();
+        assert_eq!(sys.buffer.connection, default_buffer_connection_from_env(None));
     }
 
-    /// XRAY_BUFSIZE 原始串解析：有效整数/空白容忍/非数字与缺失回退 None
-    /// （Go GetValueAsInt 解析失败 = 未设置语义）。
+    /// buffer size env 原始串解析：有效整数/空白容忍/非数字与缺失回退 None
+    /// （Go GetValueAsInt 解析失败 = 未设置语义）；**int32 越界同样回退**（GH #665）。
     #[test]
     fn test_parse_xray_bufsize_env_raw() {
         assert_eq!(parse_xray_bufsize(Some("4")), Some(4));
@@ -386,16 +488,22 @@ mod tests {
         assert_eq!(parse_xray_bufsize(Some("abc")), None, "非数字必须回退未设置");
         assert_eq!(parse_xray_bufsize(Some("")), None);
         assert_eq!(parse_xray_bufsize(None), None);
+        // Go `strconv.ParseInt(s, 10, 32)`：int32 界内接受，越界即解析失败。
+        assert_eq!(parse_xray_bufsize(Some("2147483647")), Some(i32::MAX));
+        assert_eq!(parse_xray_bufsize(Some("2147483648")), None, "int32 正溢出必须回退缺省");
+        assert_eq!(parse_xray_bufsize(Some("-2147483648")), Some(i32::MIN));
+        assert_eq!(parse_xray_bufsize(Some("-2147483649")), None, "int32 负溢出必须回退缺省");
+        assert_eq!(parse_xray_bufsize(Some("99999999999999999999")), None);
     }
 
     /// env 桥接端到端：BufferPolicy::default().connection 必须等于
     /// `default_buffer_connection_from_env(parse(env))`（sm80⑤ 接线：
     /// 此前 default 恒 512 KiB，buffer size env 零消费）。
-    /// 不 set_var：LazyLock 进程级缓存 + 测试并行会互相污染。
     /// 期望值按 BUFFER_SIZE_ENV_NAMES 顺序解析（bd 037f：Go 名优先），
     /// 与静态消费点同源。
     #[test]
     fn test_buffer_policy_default_follows_env_bridge() {
+        let _g = ENV_LOCK.lock(); // 读 live env + static，必须与 reload 写者互斥（bd 3kie7 CI 实证）
         let env = parse_xray_bufsize(
             xray_common::platform::env::env_first_set(BUFFER_SIZE_ENV_NAMES).as_deref(),
         );
@@ -404,6 +512,61 @@ mod tests {
             default_buffer_connection_from_env(env),
             "BufferPolicy::default must consume buffer size env via bridge"
         );
+    }
+
+    /// GH #569 回归：env 变更 → [`reload_default_buffer_connection`] →
+    /// 新建 `Policy::default()` / `BufferPolicy::default()` 使用新值；
+    /// reload 前已构造的 Policy 快照保持旧值（一致性规则 = 拷贝语义，Go 同：
+    /// `SessionPolicy` 构造时拷走 `PerConnection`，之后 `defaultBufferSize.Store`
+    /// 不回溯已建实例）。未 reload 不翻转（热路径一次 atomic load，零 env 查询）。
+    /// env 是进程全局：持锁串行化 + 结束恢复原值并重解析（惯例同 xray-common
+    /// env.rs 测试）。
+    #[test]
+    fn reload_refreshes_default_buffer_connection() {
+        let _g = ENV_LOCK.lock(); // 模块级共享锁：与其它 env/static 触碰测试互斥（bd 3kie7）
+
+        const NAME: &str = "xray.ray.buffer.size"; // 优先级最高（bd 037f）
+        let saved = std::env::var_os(NAME);
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试持全局锁串行化 env 访问，set_var 窗口封闭。
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var(NAME, v),
+                        None => std::env::remove_var(NAME),
+                    }
+                }
+                // 按恢复后的 env 重解析，不把测试值泄漏给同进程其它测试。
+                reload_default_buffer_connection();
+            }
+        }
+        // SAFETY: 同上
+        unsafe { std::env::remove_var(NAME) };
+        let _restore = Restore(saved);
+
+        reload_default_buffer_connection();
+        let before = default_buffer_connection();
+        let snapshot = Policy::default(); // 旧值快照
+
+        // SAFETY: 同上
+        unsafe { std::env::set_var(NAME, "2") };
+        // 未 reload：缓存语义不翻转（Go defaultBufferSize.Load 同）。
+        assert_eq!(default_buffer_connection(), before);
+        reload_default_buffer_connection();
+        assert_eq!(default_buffer_connection(), 2 * 1024 * 1024);
+        assert_eq!(BufferPolicy::default().connection, 2 * 1024 * 1024);
+        assert_eq!(Policy::default().buffer.connection, 2 * 1024 * 1024);
+        // reload 幂等：env 未变，重复 reload 不漂移。
+        reload_default_buffer_connection();
+        assert_eq!(default_buffer_connection(), 2 * 1024 * 1024);
+        // 快照一致性：reload 前构造的 Policy 保持旧值，不回溯。
+        assert_eq!(snapshot.buffer.connection, before);
+        // 非法值 → readDefaultBufferSize 哨兵路径 → GOARCH 缺省。
+        // SAFETY: 同上
+        unsafe { std::env::set_var(NAME, "abc") };
+        reload_default_buffer_connection();
+        assert_eq!(default_buffer_connection(), default_buffer_connection_from_env(None));
     }
 
     /// bd 037f：env 名优先级——Go 原名在前、Rust 历史名兜底（顺序即契约）。
@@ -423,6 +586,7 @@ mod tests {
     /// clamp 到默认值（与 Go 行为：proto `Some(0)` 覆盖为 0）。
     #[test]
     fn test_vmess_closing_timeout_zero_is_immediate_flush() {
+        let _g = ENV_LOCK.lock(); // BufferPolicy::default 首次初始化读 env，须持锁
         // 对应 Go testing/scenarios/policy_test.go:46 TestVMessClosing
         // policy.Config{Timeout{UplinkOnly: 0, DownlinkOnly: 0}}
         let policy = Policy {
@@ -455,6 +619,7 @@ mod tests {
     /// 本测试断言 connection=0 可正常表示，与无限（-1_i32）不冲突。
     #[test]
     fn test_zero_buffer_connection_zero_is_legal_value() {
+        let _g = ENV_LOCK.lock(); // BufferPolicy::default 首次初始化读 env，须持锁
         let policy = Policy {
             timeout: TimeoutPolicy::default(),
             stats: StatsPolicy::default(),
@@ -470,11 +635,13 @@ mod tests {
 
     // ====== 改（Batch10 P3 无限支持）======
 
-    /// 默认 connection 与 Go defaultBufferSize 512 KiB 对齐。
+    /// 默认 connection 与 Go defaultBufferSize 对齐（arch 分支：aarch64/mips64=4 KiB，
+    /// 其余=512 KiB；env 桥 sm80⑤）。
     #[test]
     fn test_default_buffer_connection_is_positive_default() {
+        let _g = ENV_LOCK.lock(); // static 默认与 from_env(None) 必须同窗一致
         let buf = BufferPolicy::default();
-        assert_eq!(buf.connection, DEFAULT_BUFFER_CONNECTION);
+        assert_eq!(buf.connection, default_buffer_connection_from_env(None));
         assert!(buf.connection > 0, "default must not be unlimited");
     }
 

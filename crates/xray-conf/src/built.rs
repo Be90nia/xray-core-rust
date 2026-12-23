@@ -48,8 +48,12 @@ pub struct BuiltInbound {
     pub entry: BuiltEntry,
     /// 入站 tag，路由匹配与日志关联。
     pub tag: String,
-    /// 监听端口（取 PortList 第一个 range 的起始端口）。
-    pub port: Option<u16>,
+    /// 监听端口集合（PortList 全部 range 按闭区间展开，保序；UDS/tun 为空）。
+    ///
+    /// 一个逻辑入站 = 一份共享配置 + 多个监听端口（Go `AlwaysOnInboundHandler`
+    /// 每端口一个 worker、同 tag）：端口不是独立入站，运行时按本集合起多个
+    /// listener、共用一个 slot。
+    pub ports: Vec<u16>,
     /// 监听地址（IP / Domain 字符串）。
     pub listen: Option<String>,
     /// streamSettings 子对象（TLS/WS/gRPC 等），原样透传给传输层。
@@ -126,12 +130,20 @@ impl Config {
         // version 等硬错都在该链触发）。Rust 的 lint 注册表此前仅测试调用
         // （生产死代码），而 build() 是所有配置的唯一生产 funnel（xray-cli
         // run.rs `load_first_config` → `Config::build`），故在此自举内置阶段
-        // （register_stage 同名覆盖，幂等）并执行。阶段回调需要 `&mut Config`
-        // （FakeDNS 默认池填充），而 build(&self) 不可变：在克隆体上校验，
-        // 填充不回写——除新增硬错外，生产行为与既有完全一致。
+        // （register_builtin_stages 按名跳过已注册项，幂等）并执行。
+        //
+        // 阶段回调是**写回型**（FakeDNS 默认池填充），故在克隆体上跑后必须由产物侧
+        // 读**该克隆体**（bd j9rn3）：此前把克隆体丢掉、继续读原始 `self`，注入结果
+        // 全丢——`dns.servers:["fakedns"]` 而无 `fakeDns` 块时产物缺 fakeDns app，
+        // DNS 照常返回 240/4 假 IP 但无反向映射，连接全失败且零日志。
         crate::init::register_builtin_stages();
-        crate::lint::post_process(&mut self.clone())?;
+        let mut staged = self.clone();
+        crate::lint::post_process(&mut staged)?;
+        staged.build_staged()
+    }
 
+    /// [`Config::build`] 的后半程：读已完成 lint 阶段的配置（注入已回写）。
+    fn build_staged(&self) -> Result<BuiltConfig> {
         // Go xray.go:532-536：Build 第一步注入 env，先于后续 env:VAR 值展开。
         // SAFETY: build_config 在进程启动早期、工作线程/异步 runtime 创建之前
         // 单次调用，与 Go os.Setenv（xray.go:534）语义对齐；无并发 env 访问窗口。
@@ -196,7 +208,8 @@ impl Config {
                 })?,
                 None => Vec::new(),
             };
-            // 展开 PortList 所有 range 为多个 BuiltInbound（对齐 Go 多端口监听）。
+            // PortList 全部 range 按闭区间展开为**一个**逻辑入站的端口集合
+            //（对齐 Go multi-port 监听：同 tag 下每端口一个 worker，不拆成多条）。
             let ports: Vec<u16> = match &ib.port {
                 Some(pl) => pl.0.iter().flat_map(|r| r.start..=r.end).collect(),
                 None => vec![],
@@ -221,35 +234,19 @@ impl Config {
                     ),
                 });
             }
-            if ports.is_empty() && portless_ok {
-                // UDS/tun 无端口 → 推一个占位 BuiltInbound（port=None, listen=Some），
-                // 上层 listener 会按 UDS/tun 形态接管（不依赖 port 字段）。
-                out.inbounds.push(BuiltInbound {
-                    entry: BuiltEntry { kind: ib.protocol.clone(), data: data.clone() },
-                    tag: ib.tag.clone(),
-                    port: None,
-                    listen: ib.listen.as_ref().map(|a| a.0.clone()),
-                    stream_settings_json: ib.stream_settings.clone(),
-                    sniffing_json: ib
-                        .sniffing
-                        .as_ref()
-                        .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
-                });
-                continue;
-            }
-            for port in ports {
-                out.inbounds.push(BuiltInbound {
-                    entry: BuiltEntry { kind: ib.protocol.clone(), data: data.clone() },
-                    tag: ib.tag.clone(),
-                    port: Some(port),
-                    listen: ib.listen.as_ref().map(|a| a.0.clone()),
-                    stream_settings_json: ib.stream_settings.clone(),
-                    sniffing_json: ib
-                        .sniffing
-                        .as_ref()
-                        .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
-                });
-            }
+            // 一条配置 = 一个 BuiltInbound（UDS/tun 无端口时 ports 为空，上层按
+            // listen 形态接管）。
+            out.inbounds.push(BuiltInbound {
+                entry: BuiltEntry { kind: ib.protocol.clone(), data },
+                tag: ib.tag.clone(),
+                ports,
+                listen: ib.listen.as_ref().map(|a| a.0.clone()),
+                stream_settings_json: ib.stream_settings.clone(),
+                sniffing_json: ib
+                    .sniffing
+                    .as_ref()
+                    .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
+            });
         }
 
         // Outbounds
@@ -393,7 +390,8 @@ mod tests {
         ],
         "outbounds": [
             { "protocol": "freedom", "tag": "direct" },
-            { "protocol": "vless", "tag": "proxy", "settings": { "vnext": [] } }
+            { "protocol": "vless", "tag": "proxy",
+              "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443 }] } }
         ],
         "routing": { "rules": [] },
         "log": { "loglevel": "warning" }
@@ -428,6 +426,24 @@ mod tests {
         assert_eq!(built.app_count(), 2);
         assert_eq!(built.inbound_count(), 1);
         assert_eq!(built.outbound_count(), 2);
+    }
+
+    /// bd bx7my：udf 注册表是**追加**语义（同名不去重），而 `build()` 每次自举内置
+    /// 阶段——幂等靠 `register_builtin_stages` 按名跳过，连续 build 后阶段表必须恒定
+    /// （旧本地实现是 `map[k] = v` 同名覆盖）。
+    #[test]
+    fn repeated_build_does_not_grow_stage_table() {
+        let _g = registry_lock();
+        crate::lint::clear_stages();
+        let cfg = Config::from_json_str(MINIMAL_CONFIG).expect("parse");
+        for round in 1..=5 {
+            cfg.build().expect("build");
+            assert_eq!(
+                crate::lint::registered_stages(),
+                vec!["FakeDNS", "Validation"],
+                "第 {round} 次 build 后阶段表必须仍是两项"
+            );
+        }
     }
 
     #[test]
@@ -575,6 +591,34 @@ mod tests {
         assert!(kinds.contains(&"burstObservatory"));
     }
 
+    /// bd j9rn3（bd w5krw T-3）：走 `build()` 全链，钉住**注入回写生效**。
+    ///
+    /// `dns.servers: ["fakedns"]` 且未写 `fakeDns` 块 ⇒ `FakeDNS` 阶段在 build 内
+    /// 填默认池（Go `infra/conf/fakedns.go:74-118`），该填充必须出现在 `BuiltConfig.apps`
+    /// 里——否则 fakeDns app 缺失，DNS 照常返回 240/4 假 IP 但无反向映射，连接全失败
+    /// 且零日志。修前此断言必红（post_process 跑在克隆体上且不回写）。
+    #[test]
+    fn build_applies_fakedns_default_pool_injection() {
+        let _g = registry_lock();
+        let json = r#"{
+            "dns": { "servers": ["fakedns"] },
+            "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("build");
+        let entry = built
+            .apps
+            .iter()
+            .find(|a| a.kind == "fakeDns")
+            .expect("FakeDNS stage must inject default pools into built apps");
+        let v: Value = serde_json::from_slice(&entry.data).unwrap();
+        let pools = v.as_array().expect("dual-stack default = pool array");
+        assert_eq!(pools.len(), 2, "双栈默认双池, got {v}");
+        assert_eq!(pools[0]["ipPool"], "198.18.0.0/15");
+        assert_eq!(pools[0]["poolSize"], 32768);
+        assert_eq!(pools[1]["ipPool"], "2001:2::/48");
+    }
+
     // ===== transportLayer 代理门控（bd enk）=====
 
     /// transportLayer=true → tag 注入 sockopt.dialerProxy，proxySettings 清空。
@@ -609,6 +653,7 @@ mod tests {
             "outbounds": [
                 {
                     "protocol": "vless", "tag": "out",
+                    "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443 }] },
                     "proxySettings": { "tag": "proxy-out", "transportLayer": true }
                 }
             ]
@@ -631,6 +676,7 @@ mod tests {
             "outbounds": [
                 {
                     "protocol": "vless", "tag": "out",
+                    "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443 }] },
                     "proxySettings": { "tag": "proxy-out" }
                 }
             ]
@@ -689,7 +735,7 @@ mod tests {
         assert_eq!(built.inbounds.len(), 1);
         let ib = &built.inbounds[0];
         assert_eq!(ib.tag, "uds-in");
-        assert!(ib.port.is_none(), "UDS inbound should have port=None");
+        assert!(ib.ports.is_empty(), "UDS inbound should have no ports");
         assert_eq!(ib.listen.as_deref(), Some("/tmp/xray.sock"));
     }
 
@@ -705,7 +751,7 @@ mod tests {
         }"#;
         let cfg: Config = serde_json::from_str(json).unwrap();
         let built = cfg.build().expect("abstract UDS inbound should build");
-        assert!(built.inbounds[0].port.is_none());
+        assert!(built.inbounds[0].ports.is_empty());
     }
 
     /// 6k4h: protocol=tun 不需要 port（Go xray.go:140-143 豁免）。
@@ -721,7 +767,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         let built = cfg.build().expect("tun inbound should build without port");
         assert_eq!(built.inbounds[0].entry.kind, "tun");
-        assert!(built.inbounds[0].port.is_none());
+        assert!(built.inbounds[0].ports.is_empty());
     }
 
     /// 6k4h: 其它协议（vless）无 port 仍应硬报错（保持原行为）。
@@ -737,5 +783,41 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         let err = cfg.build().unwrap_err();
         assert!(err.to_string().contains("inbound.port"), "unexpected error: {err}");
+    }
+
+    /// bd k6hpb（GH #403）：PortList 端口范围 = **一个**逻辑入站的多端口集合
+    /// （Go `AlwaysOnInboundHandler` 每端口一个 worker、同 tag），不得拆成同 tag
+    /// 多条——拆开后第二个端口就因 `existing tag found` 拒启。
+    #[test]
+    fn build_port_range_is_one_inbound_with_all_ports() {
+        let _g = registry_lock();
+        let json = r#"{
+            "inbounds": [
+                { "protocol": "vless", "tag": "multi", "port": "10000-10003",
+                  "settings": { "decryption": "none" } }
+            ],
+            "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("port range inbound should build");
+        assert_eq!(built.inbounds.len(), 1, "range must stay one logical inbound");
+        assert_eq!(built.inbounds[0].ports, vec![10000, 10001, 10002, 10003]);
+    }
+
+    /// bd k6hpb：多个不相邻 range 同样落在一个入站的端口集合里（保序）。
+    #[test]
+    fn build_multiple_disjoint_ranges_share_one_inbound() {
+        let _g = registry_lock();
+        let json = r#"{
+            "inbounds": [
+                { "protocol": "vless", "tag": "multi", "port": "10000-10001,10005",
+                  "settings": { "decryption": "none" } }
+            ],
+            "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("multi-range inbound should build");
+        assert_eq!(built.inbounds.len(), 1);
+        assert_eq!(built.inbounds[0].ports, vec![10000, 10001, 10005]);
     }
 }

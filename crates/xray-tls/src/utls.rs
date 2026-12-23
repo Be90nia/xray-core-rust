@@ -38,7 +38,8 @@ use tokio_rustls::{
     rustls::{ClientConfig, ServerConfig},
     server::TlsStream as ServerTlsStream,
 };
-use tracing::debug;
+use tracing::{debug, warn};
+use xray_common::alloc_site;
 use xray_transport::connection::Connection;
 
 use crate::fingerprint::Fingerprint;
@@ -107,15 +108,6 @@ impl<S> Conn<S> {
     pub fn get_ref(&self) -> (&S, &tokio_rustls::rustls::ClientConnection) {
         self.inner.get_ref()
     }
-
-    /// 启用 REALITY Spider 流量填充。
-    ///
-    /// 当前为 no-op：rustls 不提供 per-record 大小控制 API。
-    /// 未来可通过 TLS record layer 手动分段实现。
-    pub fn enable_spider_padding(&mut self, _limit: Option<usize>) {
-        // TODO: rustls 无 set_plaintext_buffer_limit API。
-        // 需自定义 TLS record wrapper 或等待 rustls PR #2382 合入。
-    }
 }
 
 impl<S: Connection + Unpin> AsyncRead for Conn<S> {
@@ -124,9 +116,15 @@ impl<S: Connection + Unpin> AsyncRead for Conn<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // 站点归因（票 4y9ns）：rustls 读路径（record 解密 + 明文交付）。
+        // 客户端下行主路径（srv→cli 的 200MB）全走此面——9.24 MB/MB 的
+        // 嫌疑面此前无站点标记（只标了写面），致 W0 工具误判为「BoringSSL
+        // C 侧堆不可见」。此处标记后可见：plain-TLS 客户端走的是 **rustls**
+        // （无 fingerprint → 标准 rustls 栈），其分配对 Rust 分配器可见。
+        let _site = alloc_site::enter(alloc_site::TLS_READ);
         // dirty 期间借读侧 poll 机会推进滞留：对端通常阻塞在读我们的
         // 尾部数据上（请求没发全它不回响应），duplex/TCP 窗口一旦空出
-        // 即唤醒本任务，此处 flush 得以继续，否则滞留无 poll 机会可推。
+        // 即唤醒本任务，此处 flush 得以推进，否则滞留无 poll 机会可推。
         // flush 的 Pending/Err 不改变 read 结果（底层若断，read 自会报）。
         if self.dirty {
             match Pin::new(&mut self.inner).poll_flush(cx) {
@@ -144,6 +142,8 @@ impl<S: Connection + Unpin> AsyncWrite for Conn<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // 站点归因（z02z8）：rustls 逐写 record 封装分配（4y9ns 嫌疑面）。
+        let _site = alloc_site::enter(alloc_site::TLS_WRITE);
         let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
         // tokio-rustls 0.26 是 BufWriter 语义：poll_write Ok(n) 只保证
         // 数据进入 rustls session 缓冲，write_io Pending（底层窗口满）时
@@ -191,6 +191,10 @@ impl<S: Connection + Unpin> Connection for Conn<S> {
         // F3：rustls read_tls 每次 recv 吃满内部缓冲、多 record 批量解密，
         // 64KB 调用方读缓冲减少 poll 往返（harness chain 148→332 MB/s）。
         64 * 1024
+    }
+
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.alpn_protocol()
     }
 }
 
@@ -251,13 +255,6 @@ impl<S> ServerConn<S> {
     pub fn get_ref(&self) -> (&S, &tokio_rustls::rustls::ServerConnection) {
         self.inner.get_ref()
     }
-
-    /// 启用 Spider 流量填充（服务端）。
-    ///
-    /// 当前为 no-op：rustls 不提供 per-record 大小控制 API。
-    pub fn enable_spider_padding(&mut self, _limit: Option<usize>) {
-        // TODO: 同 Conn::enable_spider_padding
-    }
 }
 
 impl<S: Connection + Unpin> AsyncRead for ServerConn<S> {
@@ -266,6 +263,8 @@ impl<S: Connection + Unpin> AsyncRead for ServerConn<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // 站点归因（票 4y9ns）：rustls 读路径（服务端下行同面）。
+        let _site = alloc_site::enter(alloc_site::TLS_READ);
         // 同 Conn::poll_read：dirty 期间借读侧 poll 机会推进 write 滞留。
         if self.dirty {
             match Pin::new(&mut self.inner).poll_flush(cx) {
@@ -284,6 +283,7 @@ impl<S: Connection + Unpin> AsyncWrite for ServerConn<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         // 同 Conn::poll_write：尽力冲净 session 滞留，Pending 记 dirty。
+        let _site = alloc_site::enter(alloc_site::TLS_WRITE);
         let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
         match Pin::new(&mut self.inner).poll_flush(cx) {
             Poll::Ready(Ok(())) => self.dirty = false,
@@ -317,45 +317,17 @@ impl<S: Connection + Unpin> Connection for ServerConn<S> {
 }
 
 // ============================================================
-// uTLS UConn（btls 指纹伪装 + rustls fallback）
+// uTLS UConn（btls 指纹伪装）
 // ============================================================
-
-/// UConn 内部连接（btls 或 rustls）。
-#[allow(clippy::large_enum_variant)] // btls SSL 与 rustls Conn 尺寸差固有，Box 化反增间接层
-enum UConnInner<S> {
-    /// 标准 rustls 连接（指纹不支持 btls 时的 fallback）。
-    Rustls(Conn<S>),
-    /// btls (BoringSSL) 连接（真实浏览器指纹）。
-    Btls(crate::btls_client::BtlsConn<S>),
-}
 
 /// uTLS 客户端连接包装。
 ///
-/// 对应 Go `utls.UConn`。根据 `Fingerprint` 选择 btls（真实指纹）或 rustls（fallback）。
+/// 对应 Go `utls.UConn`。rustls fallback 已随「清单外指纹硬错」裁决删除
+/// （票 bvvx0）：指纹要么被 btls 支持（真实 ClientHello），要么硬错。
 pub struct UConn<S> {
-    inner: UConnInner<S>,
+    inner: crate::btls_client::BtlsConn<S>,
     /// 用户期望的 uTLS 指纹。
     pub fingerprint: Fingerprint,
-}
-
-impl<S> UConn<S> {
-    /// 返回协商出的 ALPN 协议。未协商返回 `None`。
-    #[must_use]
-    pub fn alpn_protocol(&self) -> Option<&[u8]> {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.alpn_protocol(),
-            UConnInner::Btls(_) => None, // btls 通过 negotiated_protocol() 获取
-        }
-    }
-
-    /// 返回 ServerName（SNI）。
-    #[must_use]
-    pub fn server_name(&self) -> &str {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.server_name(),
-            UConnInner::Btls(_) => "", // btls 通过 handshake_server_name() 获取
-        }
-    }
 }
 
 impl<S: Connection + Unpin> AsyncRead for UConn<S> {
@@ -364,10 +336,8 @@ impl<S: Connection + Unpin> AsyncRead for UConn<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            UConnInner::Rustls(c) => Pin::new(c).poll_read(cx, buf),
-            UConnInner::Btls(c) => Pin::new(c).poll_read(cx, buf),
-        }
+        // 站点归因由 BtlsConn::poll_read 标记（TLS_READ）。
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -377,90 +347,61 @@ impl<S: Connection + Unpin> AsyncWrite for UConn<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.inner {
-            UConnInner::Rustls(c) => Pin::new(c).poll_write(cx, buf),
-            UConnInner::Btls(c) => Pin::new(c).poll_write(cx, buf),
-        }
+        // 站点归因由 BtlsConn::poll_write 标记（TLS_WRITE）。
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            UConnInner::Rustls(c) => Pin::new(c).poll_flush(cx),
-            UConnInner::Btls(c) => Pin::new(c).poll_flush(cx),
-        }
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            UConnInner::Rustls(c) => Pin::new(c).poll_shutdown(cx),
-            UConnInner::Btls(c) => Pin::new(c).poll_shutdown(cx),
-        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 impl<S: Connection + Unpin> Connection for UConn<S> {
     fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.remote_addr(),
-            UConnInner::Btls(c) => c.remote_addr(),
-        }
+        self.inner.remote_addr()
     }
 
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.local_addr(),
-            UConnInner::Btls(c) => c.local_addr(),
-        }
+        self.inner.local_addr()
     }
 
     fn raw_tcp_clone(&self) -> Option<tokio::net::TcpStream> {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.raw_tcp_clone(),
-            UConnInner::Btls(c) => c.raw_tcp_clone(),
-        }
+        self.inner.raw_tcp_clone()
     }
 
     fn tls_readbuf_size(&self) -> usize {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.tls_readbuf_size(),
-            // btls SSL_read 单 record 语义：64KB 缓冲零收益，保持缺省 8KB。
-            UConnInner::Btls(_) => 0,
-        }
+        self.inner.tls_readbuf_size()
+    }
+
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.inner.alpn_protocol()
     }
 }
 
 impl<S: Connection + Unpin> ConnInterface for UConn<S> {
     fn handshake<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        match &mut self.inner {
-            UConnInner::Rustls(c) => c.handshake(),
-            UConnInner::Btls(c) => c.handshake(),
-        }
+        self.inner.handshake()
     }
 
     fn verify_hostname<'a>(
         &'a self,
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.verify_hostname(host),
-            UConnInner::Btls(c) => c.verify_hostname(host),
-        }
+        self.inner.verify_hostname(host)
     }
 
     fn handshake_server_name<'a>(
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
-        match &mut self.inner {
-            UConnInner::Rustls(c) => c.handshake_server_name(),
-            UConnInner::Btls(c) => c.handshake_server_name(),
-        }
+        self.inner.handshake_server_name()
     }
 
     fn negotiated_protocol<'a>(&'a self) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
-        match &self.inner {
-            UConnInner::Rustls(c) => c.negotiated_protocol(),
-            UConnInner::Btls(c) => c.negotiated_protocol(),
-        }
+        self.inner.negotiated_protocol()
     }
 }
 
@@ -537,10 +478,13 @@ where
 /// 对应 Go `tls.UClient` + `UConn.WebsocketHandshakeContext`（websocket/
 /// httpupgrade dialer 共用，tls.go:98-133）：指纹模板的其余 ClientHello 形态
 /// 保持，仅把 ALPN 扩展重写为 `alpn`；`None` = 保持模板 ALPN。
+///
+/// `config` 已不被本函数使用（btls 只认指纹模板；rustls 回退随票 bvvx0 删除），
+/// 保留形参只为调用方签名稳定（`xray-transport-tcp/register.rs` 属红线文件）。
 pub async fn u_client_with_alpn<S>(
     stream: S,
     server_name: &str,
-    config: Arc<ClientConfig>,
+    _config: Arc<ClientConfig>,
     fingerprint: Fingerprint,
     ech_config_list: Option<&str>,
     // btls 回接验证（pz6c）：`tlsSettings` 原文，内部构建服务端证书验证器
@@ -552,77 +496,63 @@ where
     S: Connection + Unpin,
 {
     let alpn_wire = alpn.map(encode_alpn_wire);
-    // 尝试 btls（真实指纹）
-    if let Some(result) = crate::btls_client::connector_for_fingerprint(&fingerprint) {
-        match result {
-            Ok(_) => {
-                debug!(target: "xray_tls::utls", ?fingerprint, server_name, "u_client: 尝试 btls 指纹伪装");
-                // ECH DNS 形式（Go ech.go ApplyECH "://" 分支）：握手前真实查询
-                // （DoH，`ech_doh::query_ech_config`），结果 base64 回灌——resolve 的
-                // base64 分支原样解码，且 base64 不含 "://" 不会误入占位分支；
-                // 查询失败保持原串 → resolve 走 Full 语义落 INVALID_ECH_CONFIG
-                // （对齐 Go defer 失败语义：ECH 获取失败必须连接失败，不静默明文）。
-                let ech_resolved;
-                let ech_list: Option<&str> = match ech_config_list {
-                    Some(list) if list.contains("://") => {
-                        use base64::Engine as _;
-                        match crate::ech_doh::query_ech_config(list, server_name, None).await {
-                            Ok(bytes) => {
-                                ech_resolved =
-                                    base64::engine::general_purpose::STANDARD.encode(bytes);
-                                Some(ech_resolved.as_str())
-                            },
-                            Err(e) => {
-                                debug!(target: "xray_tls::utls", error = %e,
-                                    "ECH DoH query failed; falling back to invalid config (connection will fail)");
-                                Some(list)
-                            },
-                        }
-                    },
-                    other => other,
-                };
-                match crate::btls_client::BtlsConn::connect_with_alpn(
-                    stream,
-                    server_name,
-                    fingerprint,
-                    ech_list,
-                    // 回接证书验证（pz6c）：allowInsecure=true → None 跳过；
-                    // 否则 webpki/pinned verifier 对 btls peer 链做链+主机名验证。
-                    crate::client_config::build_server_cert_verifier(security_json)?,
-                    alpn_wire.as_deref(),
-                    // 0-RTT 总闸（幂等首写协议 opt-in，缺省关）。
-                    crate::tls_session_cache::parse_allow_early_data(security_json),
-                )
-                .await
-                {
-                    Ok(btls_conn) => {
-                        return Ok(UConn { inner: UConnInner::Btls(btls_conn), fingerprint });
-                    },
-                    Err(e) => {
-                        debug!(target: "xray_tls::utls", ?fingerprint, error = %e, "btls 握手失败, fallback 到 rustls");
-                        // fallback: 重新建立 TCP 连接已不可能（stream 被 consume），返回错误
-                        return Err(e);
-                    },
-                }
-            },
-            Err(e) => {
-                // 清单外指纹（InvalidData）等 connector 构建失败：硬错。
-                // 配置了指纹却静默回退标准 rustls 等于伪装失效（批3 裁决）。
-                return Err(e);
-            },
-        }
-    }
-    // rustls fallback：无 ECH 能力（rustls 无该 feature），配置了 ECH 时 warn。
-    if let Some(list) = ech_config_list {
-        tracing::warn!(
-            target: "xray_tls::utls",
-            len = list.len(),
-            "ECH config list ignored on rustls fallback (btls fingerprint unavailable); connection proceeds without ECH"
-        );
-    }
-    debug!(target: "xray_tls::utls", ?fingerprint, server_name, "u_client: rustls fallback");
-    let inner = client(stream, server_name, config).await?;
-    Ok(UConn { inner: UConnInner::Rustls(inner), fingerprint })
+    debug!(target: "xray_tls::utls", ?fingerprint, server_name, "u_client: btls 指纹伪装");
+    // ECH DNS 形式（Go ech.go ApplyECH "://" 分支）：握手前真实查询
+    // （DoH，`ech_doh::query_ech_config`），结果 base64 回灌——resolve 的
+    // base64 分支原样解码，且 base64 不含 "://" 不会误入占位分支；
+    // 查询失败保持原串 → resolve 走 Full 语义落 INVALID_ECH_CONFIG
+    // （对齐 Go defer 失败语义：ECH 获取失败必须连接失败，不静默明文）。
+    let ech_resolved;
+    let ech_list: Option<&str> = match ech_config_list {
+        Some(list) if list.contains("://") => {
+            use base64::Engine as _;
+            match crate::ech_doh::query_ech_config(list, server_name, None).await {
+                Ok(bytes) => {
+                    ech_resolved = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    Some(ech_resolved.as_str())
+                },
+                Err(e) => {
+                    warn!(target: "xray_tls::utls", error = %e,
+                        "ECH DoH query failed; falling back to invalid config (connection will fail)");
+                    Some(list)
+                },
+            }
+        },
+        other => other,
+    };
+    // 清单外指纹在 `connect_with_alpn` 内硬错（InvalidData）——没有 rustls
+    // 回退：配置了指纹却静默回退标准 ClientHello 等于伪装失效（批3 裁决）。
+    // bd 4w092(c)：btls 路径按 rustls 同口径接 `masterKeyLog`（Go `copyConfig`
+    // 把 KeyLogWriter 搬进 utls 配置）——装到本次 `SSL_CTX` 的 keylog 回调。
+    let keylog: Option<crate::btls_client::KeylogSink> = crate::server_config::open_master_key_log(
+        security_json.unwrap_or(&serde_json::Value::Null),
+    )
+    .map(|writer| -> crate::btls_client::KeylogSink {
+        std::sync::Arc::new(move |line: &str| writer.write_nss_line(line))
+    });
+    let conn = crate::btls_client::BtlsConn::connect_with_alpn(
+        stream,
+        server_name,
+        fingerprint,
+        ech_list,
+        // 回接证书验证（pz6c）：allowInsecure=true → None 跳过；
+        // 否则 webpki/pinned verifier 对 btls peer 链做链+主机名验证。
+        crate::client_config::build_server_cert_verifier(security_json)?,
+        // GH #208：信任/验证策略摘要进 session cache 键（不同 pin/根/客户端证书
+        // 策略的 ticket 互不复用）。
+        crate::tls_session_cache::policy_digest(security_json),
+        alpn_wire.as_deref(),
+        // 0-RTT 总闸（幂等首写协议 opt-in，缺省关）。
+        crate::tls_session_cache::parse_allow_early_data(security_json),
+        // bd 9anht：`enableSessionResumption` 真实取值（改前此处写死 None ⇒ 键失效）。
+        crate::tls_session_cache::parse_enable_session_resumption(security_json),
+        keylog.as_ref(),
+    )
+    .await
+    .inspect_err(|e| {
+        warn!(target: "xray_tls::utls", ?fingerprint, error = %e, "btls 握手失败（无 rustls 回退）");
+    })?;
+    Ok(UConn { inner: conn, fingerprint })
 }
 
 /// ALPN 协议列表 → openssl wire 格式（每项前缀单字节长度）。
@@ -654,16 +584,21 @@ pub fn websocket_handshake_alpn(security_json: Option<&serde_json::Value>) -> Ve
     }
 }
 
-/// 默认 `ClientConfig`：使用 webpki-roots 系统 root + ring provider。
+/// 默认 `ClientConfig`：平台系统根 ∪ webpki-roots + ring provider。
 ///
-/// 对应 Go `tls.Config{ RootCAs: nil }`（nil 时 Go 用系统 root pool）。
-/// 返回的 config 可在多次 `client()`/`u_client()` 调用间复用（`Arc` clone 廉价）。
+/// 对应 Go `tls.Config{ RootCAs: nil }`（nil 时 Go 用系统 root pool，GH #346）：
+/// 根池策略单点在 [`xray_common::tls_roots::default_client_root_store`]，与
+/// Router webhook / Geodata 下载器同一份"平台根 ∪ webpki"。
+/// 返回的 config 可在多次 `client()` 调用间复用（进程级装载一次，`Arc` clone 廉价）。
+/// `u_client` 系列不再消费它（btls 走指纹模板，rustls 回退已删）。
 #[must_use]
 pub fn default_client_config() -> Arc<ClientConfig> {
-    xray_common::ensure_default_crypto_provider();
-    let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth())
+    static DEFAULT: std::sync::LazyLock<Arc<ClientConfig>> = std::sync::LazyLock::new(|| {
+        xray_common::ensure_default_crypto_provider();
+        let root_store = xray_common::tls_roots::default_client_root_store();
+        Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth())
+    });
+    Arc::clone(&DEFAULT)
 }
 
 // ============================================================
@@ -698,11 +633,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：uTLS mock accept 泵")]
         tokio::spawn(async move {
             loop {
                 if let Ok((stream, _)) = listener.accept().await {
                     let acceptor = acceptor.clone();
                     let msg = msg;
+                    #[allow(clippy::disallowed_methods, reason = "测试：uTLS mock 每连接应答泵")]
                     tokio::spawn(async move {
                         let tcp = TcpConnection::new(stream);
                         if let Ok(mut tls) = acceptor.accept(tcp).await {
@@ -767,6 +704,46 @@ mod tests {
         assert_eq!(buf, b"u-insecure-ok\n");
     }
 
+    /// bd 4w092(c)：btls 指纹路径的 `masterKeyLog` 真实落盘。
+    ///
+    /// Go `copyConfig` 把 `KeyLogWriter` 搬进 utls 配置；本仓落点是本次
+    /// `SSL_CTX` 的 keylog 回调（`btls` 导出 `SSL_CTX_set_keylog_callback`）。
+    #[tokio::test]
+    async fn u_client_btls_writes_master_key_log() {
+        let (addr, _cert_der) = spawn_test_server(b"keylog-ok\n").await;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "xray_tls_btls_keylog_{}_{}.log",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let json = serde_json::json!({
+            "allowInsecure": true,
+            "masterKeyLog": path.to_string_lossy(),
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut u = u_client(
+            TcpConnection::new(tcp),
+            "localhost",
+            default_client_config(),
+            Fingerprint::Random,
+            None,
+            Some(&json),
+        )
+        .await
+        .expect("btls handshake with masterKeyLog");
+        let mut buf = Vec::new();
+        u.read_to_end(&mut buf).await.expect("read ok");
+
+        let logged = std::fs::read_to_string(&path).expect("masterKeyLog file must be written");
+        std::fs::remove_file(&path).ok();
+        assert!(
+            logged.contains("CLIENT_HANDSHAKE_TRAFFIC_SECRET"),
+            "expected NSS client handshake secret line, got: {logged:?}"
+        );
+    }
+
     /// md5i：websocket_handshake_alpn —— Go `WebsocketHandshakeContext` +
     /// `WithNextProto("http/1.1")` 的 ALPN 解析语义。
     #[test]
@@ -824,18 +801,31 @@ mod tests {
         assert_eq!(sni, "localhost");
     }
 
+    /// GH #346：默认 config 的根池 = 平台根 ∪ webpki（与 webhook/geodata 同一策略），
+    /// 且不在根池内的自签证书仍被拒绝。
     #[test]
-    fn default_client_config_uses_webpki_roots() {
-        // webpki_roots 可能因版本变化为空，但应能构造
-        let config = default_client_config();
-        let _ = Arc::strong_count(&config);
+    fn default_client_config_uses_system_plus_webpki_roots() {
+        let store = xray_common::tls_roots::default_client_root_store();
+        assert!(
+            store.roots.iter().any(|a| a.subject == webpki_roots::TLS_SERVER_ROOTS[0].subject),
+            "默认根池必须含 webpki 根（并集不减少公共信任面）"
+        );
+    }
+
+    /// 不在根池内的自签证书：默认 config 仍拒绝（信任面不放宽到任意证书）。
+    #[tokio::test]
+    async fn default_client_config_rejects_untrusted_cert() {
+        let (addr, _cert_der) = spawn_test_server(b"untrusted\n").await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let result = client(TcpConnection::new(tcp), "localhost", default_client_config()).await;
+        assert!(result.is_err(), "自签证书不在根池内，默认 config 必须拒绝");
     }
 
     /// btls (BoringSSL) Chrome 133 指纹端到端测试。
     /// 连接真实 TLS server (cloudflare.com:443)，验证握手成功。
     /// 标 #[ignore] 因需要网络——CI 默认跳过，手动跑 `cargo test -- --ignored`。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore]
+    #[ignore = "需真实网络（cloudflare.com:443 出网）；CI 无外网保证，手动 --ignored 跑"]
     async fn btls_chrome133_handshakes_with_real_server() {
         let tcp = tokio::net::TcpStream::connect("cloudflare.com:443")
             .await
@@ -863,7 +853,7 @@ mod tests {
     /// btls 连接自签证书 rustls server 的调试测试。
     /// 标 #[ignore]——用于诊断 'unknown BoringSSL error' 根因。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore]
+    #[ignore = "调试床：自签对端诊断 BoringSSL error，失败只打 stderr 不 panic，人工判读；手动 --ignored 跑"]
     async fn btls_chrome133_with_self_signed_server_debug() {
         let (addr, _cert_der) = spawn_test_server(b"btls-self-signed\n").await;
 
@@ -899,7 +889,7 @@ mod tests {
     ///
     /// 验证每个指纹都能成功握手 + ALPN 协商为 h2 或 http/1.1。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore]
+    #[ignore = "需真实网络（3 个真实 TLS server × 全 Modern 指纹）；CI 无外网保证，手动 --ignored 跑"]
     async fn btls_all_modern_fingerprints_handshake() {
         let fingerprints: Vec<(Fingerprint, &str)> = vec![
             (Fingerprint::Chrome, "Chrome(preset)"),

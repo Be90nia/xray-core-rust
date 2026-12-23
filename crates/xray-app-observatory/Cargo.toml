@@ -14,6 +14,15 @@ xray-buf = { path = "../xray-buf" }
 xray-transport = { path = "../xray-transport" }
 xray-app-dispatcher = { path = "../xray-app-dispatcher" }
 xray-tls = { path = "../xray-tls" }
+# P3-3：观测事件复用 xray_frame::observe 统一四元组与 LogFacade 落点。
+xray-frame = { path = "../xray-frame" }
+# B6（bd t975）：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
+# path 形态同 xray-app-dns（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# bd bf92：status 时间戳走 skeleton::clock（P1-12 同款 Arc<dyn Clock> + with_clock）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
+# GH #305/#306：探测 URL 走标准 HTTP URI 解析（origin-form 请求目标 + authority Host 头）。
+http = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
@@ -21,4 +30,12 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 async-trait = "0.1"
+
+[dev-dependencies]
+# observe_stream 集成测试的事件捕获（P1-5 同款 set_default + with_writer）。
+tracing-subscriber = { workspace = true }
+# bd 1z8m5/3dkvq：burst scheduler 跨轮验收走 `#[tokio::test(start_paused = true)]` + `time::advance`
+# （interval 下限 10s，不靠真实等待）。workspace 的 tokio `full` 不含 test-util；
+# 仅测试构建生效，不进生产依赖树。
+tokio = { workspace = true, features = ["test-util"] }
 

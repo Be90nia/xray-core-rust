@@ -6,8 +6,11 @@ use parking_lot::Mutex;
 
 use crate::{
     config::GeodataConfig,
-    downloader::{AssetDownloader, GeodataReloader, reload_with_update},
+    downloader::{
+        AssetDownloader, GeodataReloader, reload_with_update, reload_with_update_parallel,
+    },
     error::{GeodataError, at_error},
+    loader::GeodataLoadPool,
 };
 
 /// Scheduler trait：把 cron 表达式 + 回调注册到调度器，返回可取消的 handle。
@@ -106,12 +109,11 @@ impl GeodataInstance {
         Ok(())
     }
 
-    /// Close：取消调度。
+    /// Close：取消调度。幂等（GH #404，对齐 Go `Instance.Close`）：未启动或
+    /// 重复 close 都返回 `Ok(())`。并发 close 持同一把状态锁，首个 caller
+    /// 执行取消并阻塞到 join 完成，其余 caller 排队后看到已关闭直接成功。
     pub fn close(&self) -> Result<(), GeodataError> {
         let mut g = self.state.lock();
-        if !g.running {
-            return Err(GeodataError::NotRunning);
-        }
         if let Some(h) = g.handle.take() {
             h.cancel();
         }
@@ -128,12 +130,25 @@ impl GeodataInstance {
         reloader: &dyn GeodataReloader,
     ) -> Result<(), GeodataError> {
         if self.config.assets.is_empty() {
-            // 无 asset：仅 reload
-            return reloader.reload();
+            // 无 asset：仅 reload（GH #417：失败按 Error 留痕一次）
+            return reloader.reload().inspect_err(at_error);
         }
-        reload_with_update(downloader, reloader, &self.config.assets).inspect_err(|e| {
-            at_error(e);
-        })
+        // download=Info / reload·commit=Error 已在 reload_with_update 内按阶段记录。
+        reload_with_update(downloader, reloader, &self.config.assets)
+    }
+
+    /// 生产更新路径（GH #722）：走 GeodataLoadPool 并行下载/暂存，随后按
+    /// 与原串行路径相同的 swap/reload/commit/rollback 语义落地。
+    pub fn execute_with_pool(
+        &self,
+        downloader: std::sync::Arc<dyn AssetDownloader>,
+        reloader: &dyn GeodataReloader,
+        pool: &GeodataLoadPool,
+    ) -> Result<(), GeodataError> {
+        if self.config.assets.is_empty() {
+            return reloader.reload().inspect_err(at_error);
+        }
+        reload_with_update_parallel(downloader, reloader, &self.config.assets, pool)
     }
 
     /// 仅 reload（不下载，与 Go `reload()` 等价）。
@@ -207,12 +222,63 @@ mod tests {
         inst.close().unwrap();
     }
 
+    /// GH #404（行为变更）：旧行为 close-before-start 返回 NotRunning；Go
+    /// `Instance.Close` 幂等，未启动应返回 Ok。
     #[test]
-    fn instance_close_without_start_errors() {
+    fn instance_close_without_start_is_ok() {
         let cfg = GeodataConfig::default();
         let inst = GeodataInstance::new(cfg);
-        let err = inst.close().unwrap_err();
-        assert!(matches!(err, GeodataError::NotRunning));
+        inst.close().expect("close before start must be idempotent Ok");
+        assert!(!inst.is_running());
+    }
+
+    #[test]
+    fn instance_repeated_close_is_ok() {
+        let cfg = GeodataConfig { cron: "* * * * *".into(), ..Default::default() };
+        let inst = GeodataInstance::new(cfg);
+        let (s, _) = counting_scheduler();
+        inst.start_with_callback(&*s, Box::new(|| {})).unwrap();
+        inst.close().unwrap();
+        inst.close().unwrap();
+        assert!(!inst.is_running());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "测试：并发 close 竞态需真线程，非生产路径")]
+    fn instance_concurrent_close_cancels_once() {
+        let cfg = GeodataConfig { cron: "* * * * *".into(), ..Default::default() };
+        let inst = Arc::new(GeodataInstance::new(cfg));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        struct CancelCountingScheduler(Arc<AtomicUsize>);
+        impl Scheduler for CancelCountingScheduler {
+            fn schedule(
+                &self,
+                _cron: &str,
+                _cb: Box<dyn Fn() + Send + Sync>,
+            ) -> Result<ScheduleHandle, GeodataError> {
+                let c = Arc::clone(&self.0);
+                Ok(ScheduleHandle::new(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }))
+            }
+        }
+        let s = CancelCountingScheduler(Arc::clone(&cancels));
+        inst.start_with_callback(&s, Box::new(|| {})).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let inst = Arc::clone(&inst);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                inst.close()
+            }));
+        }
+        barrier.wait();
+        for t in threads {
+            t.join().unwrap().expect("concurrent close must succeed");
+        }
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -223,6 +289,28 @@ mod tests {
         inst.start_with_callback(&*s, Box::new(|| {})).unwrap();
         inst.close().unwrap();
         assert!(!inst.is_running());
+    }
+
+    /// GH #404：schedule 注册失败后实例仍未运行，close 必须安全幂等。
+    #[test]
+    fn instance_close_after_failed_schedule_is_safe() {
+        struct FailingScheduler;
+        impl Scheduler for FailingScheduler {
+            fn schedule(
+                &self,
+                _cron: &str,
+                _cb: Box<dyn Fn() + Send + Sync>,
+            ) -> Result<ScheduleHandle, GeodataError> {
+                Err(GeodataError::ScheduleFailed("boom".into()))
+            }
+        }
+        let cfg = GeodataConfig { cron: "* * * * *".into(), ..Default::default() };
+        let inst = GeodataInstance::new(cfg);
+        let err = inst.start_with_callback(&FailingScheduler, Box::new(|| {})).unwrap_err();
+        assert!(matches!(err, GeodataError::ScheduleFailed(_)), "got {err:?}");
+        assert!(!inst.is_running());
+        inst.close().expect("close after failed schedule must be safe");
+        inst.close().expect("repeated close stays idempotent");
     }
 
     #[test]

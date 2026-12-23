@@ -196,6 +196,12 @@ pub mod xray {
                 }
             }
             pub mod finalmask {
+                pub mod filter {
+                    include!(concat!(
+                        env!("OUT_DIR"),
+                        "/xray.transport.internet.finalmask.filter.rs"
+                    ));
+                }
                 pub mod fragment {
                     include!(concat!(
                         env!("OUT_DIR"),

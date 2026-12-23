@@ -15,12 +15,11 @@
 //! 拨号到 echo server → echo 返回 → 经 anytls 反向 → 回到 reader。
 
 #![cfg(test)]
-
+#![cfg_attr(test, allow(clippy::disallowed_macros))] // 测试脚手架：直印进度；spawn 走 xray_common::testing（L3 闸不豁免）
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 use xray_app_dispatcher::default::{DefaultDispatcher, DialBridge, SimpleOhm, SniffingRequest};
 use xray_buf::{
     io::{Reader, Writer},
@@ -32,17 +31,18 @@ use xray_proxy_anytls::{
     dispatcher::make_dial_fn,
     server::AnytlsMockServer,
 };
+use xray_tls::inbound_acceptor::InboundTlsAcceptor;
 
 /// 起简单 echo TCP server。
 async fn start_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("anytls-echo-accept-loop", async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            tokio::spawn(async move {
+            xray_common::testing::spawn("anytls-echo-conn", async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = vec![0u8; 4096];
                 loop {
@@ -94,7 +94,7 @@ async fn dispatcher_e2e_anytls_loopback_echo() {
 
     // 2. anytls mock server
     let (server_config, cert_der) = make_server_config();
-    let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let tls_acceptor = Arc::new(InboundTlsAcceptor::Rustls(Arc::new(server_config).into()));
     let anytls_server =
         AnytlsMockServer::start("127.0.0.1:0".parse().unwrap(), tls_acceptor, None).await.unwrap();
     let anytls_addr = anytls_server.local_addr;
@@ -106,7 +106,10 @@ async fn dispatcher_e2e_anytls_loopback_echo() {
         "test-password",
         make_client_config(&cert_der),
     );
-    let client = Arc::new(AnytlsClient::new(client_config));
+    let client = Arc::new(AnytlsClient::new(
+        client_config,
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+    ));
 
     // 4. dispatcher + DialBridge(AnytlsClient)
     let ohm = SimpleOhm::new();
@@ -147,7 +150,7 @@ async fn dispatcher_e2e_anytls_loopback_echo() {
     drop(w);
     drop(r);
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }
 
 #[tokio::test]
@@ -156,7 +159,7 @@ async fn dispatcher_e2e_anytls_loopback_large_payload() {
 
     let echo_addr = start_echo_server().await;
     let (server_config, cert_der) = make_server_config();
-    let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let tls_acceptor = Arc::new(InboundTlsAcceptor::Rustls(Arc::new(server_config).into()));
     let anytls_server =
         AnytlsMockServer::start("127.0.0.1:0".parse().unwrap(), tls_acceptor, None).await.unwrap();
     let anytls_addr = anytls_server.local_addr;
@@ -167,7 +170,10 @@ async fn dispatcher_e2e_anytls_loopback_large_payload() {
         "test-password",
         make_client_config(&cert_der),
     );
-    let client = Arc::new(AnytlsClient::new(client_config));
+    let client = Arc::new(AnytlsClient::new(
+        client_config,
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+    ));
 
     let ohm = SimpleOhm::new();
     ohm.set_default(Arc::new(DialBridge::new(
@@ -213,5 +219,5 @@ async fn dispatcher_e2e_anytls_loopback_large_payload() {
     drop(w);
     drop(r);
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }

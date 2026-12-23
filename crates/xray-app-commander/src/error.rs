@@ -2,6 +2,8 @@
 //!
 //! 对应 Go `app/commander/` 各 `errors.New("...")` 与 grpc 启动错误的具体化。
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Commander 错误。
@@ -31,9 +33,28 @@ pub enum CommanderError {
     #[error("commander closed")]
     Closed,
 
+    /// 异步关闭等待后台 gRPC serve task 终止超时（GH #491）：未确认终止，
+    /// 不能报告为已关闭。
+    #[error("commander close timed out waiting for gRPC serve task termination after {0:?}")]
+    CloseTimeout(Duration),
+
     /// 注册器（registrar）操作错误。来自 [`GrpcServerRegistrar`](crate::GrpcServerRegistrar) 实现。
     #[error("registrar error: {0}")]
     Registrar(String),
+
+    /// `api.services` 声明了服务但后端未注入（bd lu37q）。
+    ///
+    /// 对应 Go `RequireFeatures(callback, false)` + `common.Must`：拿不到 feature
+    /// 即 panic（进程退出），而不是注册一个恒 UNIMPLEMENTED 的空服务。
+    #[error("api service(s) declared but no backend injected: {services}")]
+    ServiceNotRegistered { services: String },
+
+    /// outbound 模式（无 `listen`）未注入 dispatch registrar（GH #587）。
+    ///
+    /// 对应 Go `RequireFeatures(outbound.Manager)`：拿不到生产出站表时 API tag
+    /// 没有路由，缺失依赖必须启动期报错，不能 warn 后照样报启动成功。
+    #[error("commander outbound mode (tag=`{tag}`) requires a dispatch registrar")]
+    MissingDispatchRegistrar { tag: String },
 }
 
 /// 警告日志辅助。
@@ -91,6 +112,15 @@ mod tests {
     fn error_display_closed() {
         let e = CommanderError::Closed;
         assert_eq!(e.to_string(), "commander closed");
+    }
+
+    #[test]
+    fn error_display_close_timeout() {
+        let e = CommanderError::CloseTimeout(Duration::from_secs(5));
+        assert_eq!(
+            e.to_string(),
+            "commander close timed out waiting for gRPC serve task termination after 5s"
+        );
     }
 
     #[test]

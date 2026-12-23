@@ -12,10 +12,12 @@
 
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
+use skeleton::clock::Clock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use xray_common::{
     bitmask::Bitmask,
@@ -41,6 +43,13 @@ use crate::{
     validator::{MemoryUser, TimedUserValidator, Validator},
 };
 
+/// AEAD 头阶段的读流失败（Go `OpenVMessAEADHeader` 的 `io.ReadFull` 失败）：
+/// `should_drain=false`（不计 AEAD 层 bytes）但仍进 drain 分支；与初始 16B
+/// authID 短读（`VmessError::Io`，不 drain）区分。
+fn aead_read_failed(e: std::io::Error) -> VmessError {
+    VmessError::AeadReadFailed { msg: e.to_string(), should_drain: false, bytes_read: 0 }
+}
+
 /// Session ID：用于反重放，由 user_uuid + requestBodyKey + requestBodyIV 组成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId {
@@ -50,46 +59,72 @@ pub struct SessionId {
 }
 /// 会话历史（对应 Go `SessionHistory`）。
 ///
-/// Go 端 `SessionHistory` 用 `task.Periodic(30s)` 周期清理过期 session；本实现
-/// 之前用 lazy retain 每次 add 全表扫描 O(n)（s3fj：高峰 100k 连接每条新连接付
-/// O(100k) 扫描 + 全局 Mutex 持有拉长）。改为启动时 spawn 一次性后台任务，
-/// 周期 30s（对齐 Go）做 retain——add_if_not_exists 不再做扫描，只查过期项。
+/// Go 端 `SessionHistory` 用 `task.Periodic(30s)` 周期清理过期 session。本实现
+/// 同样**只在装配点**（[`SessionHistory::start_cleanup`]，随 inbound 停机取消）
+/// 起 30s 周期 retain；`add_if_not_exists` 只做一次哈希查找，不做任何全表扫描
+/// （bd s3fj / txtpo：旧实现的阈值惰性扫描在 1 万条后是每连接 O(n)）。
 pub struct SessionHistory {
     inner: Mutex<HashMap<SessionId, Instant>>,
     ttl: Duration,
+    /// 时间源：生产 = 进程级 compat 钟；测试可注入 `MockClock` 得确定性时间线。
+    /// 字段化而非全局安装，避免同进程并行测试互踩。
+    clock: Arc<dyn Clock>,
 }
 
 /// 周期清理间隔（对齐 Go `task.Periodic(30s)`）。
-#[allow(dead_code)] // Go 对齐常量：清理接线随 dispatcher 稳定批次跟进
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 
 impl SessionHistory {
-    /// 创建空 history，TTL=3 分钟（对应 Go `time.Minute * 3`），启动周期清理任务。
+    /// 创建空 history，TTL=3 分钟（对应 Go `time.Minute * 3`）。
     ///
-    /// ponytail: 周期任务与 history 同生命周期；如需显式停止可换 `AbortHandle`。
-    /// 本结构只在 ServerSession 中持引用，进程退出时 task 自动 drop，无泄漏。
+    /// 清理任务不在构造函数里起（结构无 ctx 注入面）：生产装配点在
+    /// [`SessionHistory::start_cleanup`] 显式接线。
     #[must_use]
     pub fn new() -> Self {
-        Self { inner: Mutex::new(HashMap::new()), ttl: Duration::from_secs(180) }
+        Self::with_ttl(Duration::from_secs(180))
+    }
+
+    /// 装配期调用：起 30s 周期清理任务（Go `SessionHistory` 的 `task.Periodic`）。
+    ///
+    /// 长驻清理循环归 component 域（bd 34nb2），经 `ComponentScope::spawn` 托管
+    /// （随组件 scope 关停取消）。持 `Weak`：history 释放后循环自然退出。拒发
+    /// 由 component 域分流件留痕；拒发 = 清理循环未起（反重放历史不过期，内存
+    /// 缓增长）。
+    pub fn start_cleanup(self: &Arc<Self>, scope: &xray_frame::scope::ComponentScope) {
+        let weak = Arc::downgrade(self);
+        let _ = scope.spawn(async move {
+            let mut ticker = tokio::time::interval(CLEANUP_INTERVAL);
+            // Go time.Ticker 丢 tick 不补发
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let Some(history) = weak.upgrade() else { return };
+                history.retain_expired();
+            }
+        });
+    }
+
+    /// 丢弃过期条目（Go `SessionHistory.clean`）。
+    fn retain_expired(&self) {
+        let now = self.clock.now_instant();
+        self.inner.lock().retain(|_, expire| *expire > now);
     }
 
     /// 用自定义 TTL。
     #[must_use]
     pub fn with_ttl(ttl: Duration) -> Self {
-        Self { inner: Mutex::new(HashMap::new()), ttl }
+        Self::with_ttl_and_clock(ttl, xray_frame::compat::clock())
+    }
+
+    /// 测试注入口：显式时间源（确定性断言，零 `sleep`）。
+    fn with_ttl_and_clock(ttl: Duration, clock: Arc<dyn Clock>) -> Self {
+        Self { inner: Mutex::new(HashMap::new()), ttl, clock }
     }
 
     /// 添加 session，若已存在且未过期则返回 false（拒绝）。
     pub fn add_if_not_exists(&self, session: SessionId) -> bool {
         let mut inner = self.inner.lock();
-        // s3fj：当前实现仍 lazy retain（O(n)），但不再每次扫描——只在 map size 超过
-        // `RETAIN_THRESHOLD`（10000）时触发一次清理；均摊 O(1)。生产环境真正周期清理
-        // 待 `spawn_cleanup` 后台任务上线（依赖字段重构，见 fn 内注释）。
-        const RETAIN_THRESHOLD: usize = 10_000;
-        let now = Instant::now();
-        if inner.len() >= RETAIN_THRESHOLD {
-            inner.retain(|_, expire| *expire > now);
-        }
+        let now = self.clock.now_instant();
         if let Some(expire) = inner.get(&session) {
             if *expire > now {
                 return false;
@@ -177,7 +212,9 @@ impl<'v> ServerSession<'v> {
                 OpenHeaderError::InvalidKeyLength(n) => {
                     VmessError::Other(format!("cmd_key length mismatch: {n}"))
                 },
-                OpenHeaderError::Io(io) => VmessError::Io(io),
+                // Go encrypt.go:112：AEAD 层读流失败 shouldDrain=false（只 acknowledge
+                // 16B），但仍属 AEAD 阶段 ⇒ 进 drain 分支。
+                OpenHeaderError::Io(io) => aead_read_failed(io),
                 OpenHeaderError::Crypto { msg, should_drain, bytes_read } => {
                     VmessError::AeadReadFailed { msg, should_drain, bytes_read }
                 },
@@ -246,12 +283,17 @@ impl<'v> ServerSession<'v> {
             return Err(VmessError::ReadPaddingFailed);
         }
 
-        let expected_auth = authenticate(&payload[..payload.len() - 4]);
+        // Go `server.go:225-232`：FNV1a 覆盖 `buffer.BytesTo(-4)` = **已解析的
+        // header 段**（38B base + addr + padding），checksum 紧随其后；同一 AEAD
+        // 明文块里 header 之后的多余字节不参与校验。旧实现用 `payload.len()-4`
+        // 当边界，带尾部字节时与 Go 结论相反（互通隐患，bd e4ct8a）。
+        let auth_end = base_len - 4;
+        let expected_auth = authenticate(&payload[..auth_end]);
         let actual_auth = u32::from_be_bytes([
-            payload[payload.len() - 4],
-            payload[payload.len() - 3],
-            payload[payload.len() - 2],
-            payload[payload.len() - 1],
+            payload[auth_end],
+            payload[auth_end + 1],
+            payload[auth_end + 2],
+            payload[auth_end + 3],
         ]);
         if expected_auth != actual_auth {
             return Err(VmessError::InvalidAuth);
@@ -500,7 +542,10 @@ impl<'v> ServerSession<'v> {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            // 恒写终止 chunk：NoTerminationSignal 是**服务端账户**的实验（Go
+            // `proxy/vmess/inbound/inbound.go:217` transferResponse 只看 `account`），
+            // 不经请求 option 字节（GH #556）。
+            false,
         )?;
         Ok(())
     }
@@ -529,7 +574,7 @@ impl<'v> ServerSession<'v> {
 
         // 2. Async read 26B (18B enc_len + 8B nonce)
         let mut prefix = [0u8; 26];
-        reader.read_exact(&mut prefix).await?;
+        reader.read_exact(&mut prefix).await.map_err(aead_read_failed)?;
 
         // 3. Decrypt length inline to determine payload size
         let nonce_bytes: &[u8] = &prefix[18..26];
@@ -560,7 +605,7 @@ impl<'v> ServerSession<'v> {
 
         // 4. Async read encrypted payload
         let mut enc_payload = vec![0u8; usize::from(payload_len) + 16];
-        reader.read_exact(&mut enc_payload).await?;
+        reader.read_exact(&mut enc_payload).await.map_err(aead_read_failed)?;
 
         // 5. Construct cursor with all header bytes and call sync open
         let mut all = Vec::with_capacity(26 + enc_payload.len());
@@ -723,27 +768,75 @@ impl<'v> ServerSession<'v> {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            // 恒写终止 chunk：NoTerminationSignal 是**服务端账户**的实验（Go
+            // `proxy/vmess/inbound/inbound.go:217` transferResponse 只看 `account`），
+            // 不经请求 option 字节（GH #556）。
+            false,
         )
         .await?;
         Ok(())
     }
 }
 
-/// 检测 CPU 是否有 AES-GCM 硬件加速（对应 Go `HasAESGCMHardwareSupport`）。
+// ============================================================
+// AES-GCM 硬件加速判定（Go `common/protocol/headers.go` 的
+// `HasAESGCMHardwareSupport` 兼容表）
+// ============================================================
+//
+// 基线：XTLS/Xray-core@676eaf66（v26.11.9）`common/protocol/headers.go`：
+//
+// ```go
+// hasGCMAsmAMD64 = cpu.X86.HasAES && cpu.X86.HasPCLMULQDQ && cpu.X86.HasSSE41 && cpu.X86.HasSSSE3
+// hasGCMAsmARM64 = (cpu.ARM64.HasAES && cpu.ARM64.HasPMULL) || (GOOS == "darwin" && GOARCH == "arm64")
+// hasGCMAsmS390X = cpu.S390X.HasAES && cpu.S390X.HasAESCTR && cpu.S390X.HasGHASH
+// hasGCMAsmPPC64 = GOARCH == "ppc64" || GOARCH == "ppc64le"
+// ```
+//
+// 本仓只对齐 **Auto 选择**（`SecurityType::Auto` → AES-128-GCM / ChaCha20-Poly1305）；
+// 显式配置的算法不受影响。s390x/ppc64 保持 `false`（⇒ ChaCha20-Poly1305）：
+// Go 的 true 来自 **Go 自己的汇编实现**，而本仓 AEAD 后端（RustCrypto `aes`/`ghash`）
+// 的硬件路径只有 x86(`aes`+`pclmulqdq`) 与 aarch64(`aes`+`pmull`)，s390x/ppc64 一律走
+// 软件回退 ⇒ 在这两族架构上判 true 会**在软件实现上**启用 AES 并谎称"硬件加速"。
+// 另：s390x 的 MSA (AES/AESCTR/GHASH) 探测在 std 仍是 unstable
+// （`s390x_target_feature`，issue 150259），稳定构建无法查询。
+
+/// x86/x86_64 的判定（纯函数，便于按特征组合做表驱动测试）。
 ///
-/// AES-NI + PCLMULQDQ 指令同时存在才返回 true（Go 用 `cpu.X86.HasAES && cpu.X86.HasPCLMULQDQ`）。
+/// Go 的四个条件缺一不可——`SSE4.1`/`SSSE3` 是 Go 汇编 GCM 实现的前置（缺它们 Go 会
+/// 回退 ChaCha），只查 AES+PCLMULQDQ 会在老 CPU 上与 Go 选出不同算法。
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn x86_aes_gcm_supported(aes: bool, pclmul: bool, sse41: bool, ssse3: bool) -> bool {
+    aes && pclmul && sse41 && ssse3
+}
+
+/// aarch64 的判定（纯函数）。`darwin` 对应 Go 的 `GOOS == "darwin" && GOARCH == "arm64"`
+/// 无条件快路径（Apple Silicon 恒有 AES+PMULL）。
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(crate) fn arm64_aes_gcm_supported(aes: bool, pmull: bool, darwin: bool) -> bool {
+    (aes && pmull) || darwin
+}
+
+/// 检测 CPU 是否有 AES-GCM 硬件加速（对应 Go `HasAESGCMHardwareSupport`）。
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn has_aes_gcm_hardware_support() -> bool {
-    std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq")
+    x86_aes_gcm_supported(
+        std::is_x86_feature_detected!("aes"),
+        std::is_x86_feature_detected!("pclmulqdq"),
+        std::is_x86_feature_detected!("sse4.1"),
+        std::is_x86_feature_detected!("ssse3"),
+    )
 }
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn has_aes_gcm_hardware_support() -> bool {
-    std::arch::is_aarch64_feature_detected!("aes")
-        && std::arch::is_aarch64_feature_detected!("neon")
+    arm64_aes_gcm_supported(
+        std::arch::is_aarch64_feature_detected!("aes"),
+        std::arch::is_aarch64_feature_detected!("pmull"),
+        cfg!(target_os = "macos"),
+    )
 }
 
+/// s390x / ppc64 / 其余架构：见上方基线注释——硬件路径不存在或 std 无法探测。
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn has_aes_gcm_hardware_support() -> bool {
     false
@@ -755,8 +848,70 @@ mod tests {
 
     #[test]
     fn aes_gcm_hardware_detection_is_callable() {
-        // 对应 Go HasAESGCMHardwareSupport — 运行时 AES-NI+PCLMULQDQ 检测
+        // 本机判定必须能跑通（Go `HasAESGCMHardwareSupport` 的运行时检测面）
         let _supported: bool = has_aes_gcm_hardware_support();
+    }
+
+    /// x86/x86_64 特征表：Go 要求 AES ∧ PCLMULQDQ ∧ SSE4.1 ∧ SSSE3 全中。
+    #[test]
+    fn x86_predicate_matches_go_requirements() {
+        for bits in 0u8..16 {
+            let (aes, pclmul, sse41, ssse3) =
+                (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            assert_eq!(
+                x86_aes_gcm_supported(aes, pclmul, sse41, ssse3),
+                aes && pclmul && sse41 && ssse3,
+                "aes={aes} pclmul={pclmul} sse41={sse41} ssse3={ssse3}"
+            );
+        }
+        // 票面回归：AES+PCLMULQDQ 但缺 SSE4.1/SSSE3（Westmere/老 Atom 一类）⇒ Go 回退 ChaCha
+        assert!(!x86_aes_gcm_supported(true, true, false, false));
+        assert!(!x86_aes_gcm_supported(true, true, true, false));
+        assert!(!x86_aes_gcm_supported(true, true, false, true));
+        assert!(x86_aes_gcm_supported(true, true, true, true));
+    }
+
+    /// aarch64 特征表：Go 要求 (AES ∧ PMULL) ∨ darwin/arm64。
+    #[test]
+    fn arm64_predicate_matches_go_requirements() {
+        assert!(arm64_aes_gcm_supported(true, true, false), "AES+PMULL ⇒ Go 选 AES-GCM");
+        assert!(
+            !arm64_aes_gcm_supported(true, false, false),
+            "只有 AES 没有 PMULL（票面点名的 NEON 误判）⇒ Go 回退 ChaCha"
+        );
+        assert!(!arm64_aes_gcm_supported(false, true, false));
+        assert!(!arm64_aes_gcm_supported(false, false, false));
+        assert!(arm64_aes_gcm_supported(false, false, true), "darwin/arm64 恒快路径");
+        assert!(arm64_aes_gcm_supported(true, true, true));
+    }
+
+    /// bd txtpo：周期清理的实质动作 = `retain_expired`（30s 任务只是驱动它）。
+    /// 过期条目被丢弃、未过期条目保留。
+    ///
+    /// 5nuq3：旧版用 `with_ttl(1ms)` + 真实钟，insert→retain 间隔只要超过 1ms 就把
+    /// live 误丢（macOS 负载机必现）。改注入 `MockClock`：时间只在显式 `advance`
+    /// 前进，与调度/负载无关。
+    #[test]
+    fn session_history_retain_expired_drops_only_expired() {
+        use skeleton::clock::MockClock;
+        let clock = Arc::new(MockClock::new());
+        let h = SessionHistory::with_ttl_and_clock(Duration::from_millis(1), clock.clone());
+        let expired = SessionId { user: [1u8; 16], key: [2u8; 16], nonce: [3u8; 16] };
+        assert!(h.add_if_not_exists(expired));
+        clock.advance(Duration::from_millis(2)); // 超过 TTL：条目确定过期
+        let live = SessionId { user: [4u8; 16], key: [5u8; 16], nonce: [6u8; 16] };
+        assert!(h.add_if_not_exists(live));
+        h.retain_expired();
+        assert_eq!(h.len(), 1, "只保留未过期条目");
+        assert!(h.add_if_not_exists(expired), "过期条目可重新加入");
+    }
+
+    /// 装配点接线存在性：`start_cleanup` 在装配根 scope 上起周期任务（不 panic）。
+    #[tokio::test]
+    async fn session_history_start_cleanup_spawns_on_component_scope() {
+        let scope = xray_frame::scope::ComponentScope::new("vmess-session-history");
+        let h = Arc::new(SessionHistory::with_ttl(Duration::from_millis(1)));
+        h.start_cleanup(&scope);
     }
     use xray_common::uuid::UUID;
 
@@ -883,6 +1038,51 @@ mod tests {
         // 已在 decode 层读且不在 cursor 内：bytes_read = 26 + payload_enc
         // = sealed.len() - 16。
         assert_eq!(bytes_read, sealed.len() - 16);
+    }
+
+    /// bd e4ct8a：FNV1a 只覆盖 header 段（38B base + addr + padding + checksum 在前）；
+    /// header 之后同块内的尾部字节不参与校验（Go `server.go:225-232`
+    /// `buffer.BytesTo(-4)`）。旧实现以 `payload.len()-4` 为边界 ⇒ 带尾部字节时
+    /// 与 Go 结论相反。
+    #[test]
+    fn header_auth_covers_header_segment_only() {
+        let uuid = sample_uuid();
+        let account = crate::account::MemoryAccount::new(uuid);
+        let user = crate::validator::MemoryUser::new("alice@example.com", account);
+        let (validator, _cmd_key) = sample_validator_with_user();
+        let history = SessionHistory::new();
+        let mut server = ServerSession::new(&validator, &history);
+
+        // 38B base：version + body_iv(16) + body_key(16) + resp_hdr + option
+        // + (pad_len<<4|security) + reserved + command
+        let mut payload = Vec::new();
+        payload.push(crate::encoding::VERSION);
+        payload.extend_from_slice(&[7u8; 16]);
+        payload.extend_from_slice(&[9u8; 16]);
+        payload.push(0); // response header
+        payload.push(0); // option
+        payload.push(SecurityType::Aes128Gcm.as_u8()); // padding_len = 0
+        payload.push(0); // reserved
+        payload.push(crate::VmessCommand::from(Command::Tcp).as_u8());
+        crate::encoding::write_address_port(
+            &mut payload,
+            &Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            53,
+        )
+        .expect("ipv4 encodes");
+        let auth = authenticate(&payload);
+        payload.extend_from_slice(&auth.to_be_bytes());
+        let header_segment_len = payload.len();
+        assert_eq!(header_segment_len, 38 + 7 + 4, "38B base + IPv4 addr/port + FNV1a");
+
+        // header 之后的多余字节：Go 不覆盖，Rust 修复后同样不覆盖
+        payload.extend_from_slice(&[0xFF; 10]);
+
+        let header = server
+            .parse_decoded_header_payload(&payload, &user)
+            .expect("header-段校验必须通过（尾部字节不参与 FNV1a）");
+        assert_eq!(header.command, Command::Tcp);
+        assert_eq!(header.security, SecurityType::Aes128Gcm);
     }
 
     #[test]

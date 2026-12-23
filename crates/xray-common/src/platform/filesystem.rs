@@ -80,7 +80,10 @@ fn asset_file_location(file: &str) -> io::Result<(PathBuf, fs::Metadata)> {
 /// 元素不含 `.`/`..`/空（`//`）、非绝对路径；
 /// Windows 下额外拒绝盘符（`C:` / `C:\`）、UNC（`\\server\share`）
 /// 与 `NUL` 设备名（Go `filepath.isWindowsNulName`）。
-fn validate_local_name(file: &str) -> io::Result<()> {
+///
+/// 对 geodata 下载器公开：Go `downloadOne` 经 `filesystem.ResolveAsset`
+/// 间接吃到该校验，Rust 侧下载器资产目录可注入，需在同一处显式调用。
+pub fn validate_local_name(file: &str) -> io::Result<()> {
     let reject =
         || io::Error::new(io::ErrorKind::InvalidInput, "asset path must stay in asset directory");
     if file.is_empty() || file == "." {
@@ -142,10 +145,12 @@ fn is_nul_device_name(file: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 进程级 env 变更互斥锁（测试并行时串行化）：与 `platform::tests`（读
+    // `xray.location.asset`）共用同一把锁——env 是进程全局，写侧不持锁则读侧会
+    // 读到写侧的临时目录。
+    use crate::platform::ENV_LOCK;
 
-    /// 进程级 env 变更互斥锁（测试并行时串行化）。
-    static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
+    #[allow(clippy::disallowed_methods, reason = "测试：临时目录唯一名（pid+纳秒）")]
     fn unique_dir(label: &str) -> PathBuf {
         let mut d = std::env::temp_dir();
         d.push(format!(

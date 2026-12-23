@@ -12,7 +12,7 @@ use std::{any::Any, collections::VecDeque, sync::Arc};
 use async_trait::async_trait;
 use parking_lot::{Condvar, Mutex};
 use xray_common::{net::destination::Destination, session::Session};
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer, OutboundError};
 
 use crate::error::{MetricsError, at_warning};
 
@@ -196,7 +196,7 @@ impl Outbound {
 }
 
 #[async_trait]
-impl OutboundHandler for Outbound {
+impl OutboundDialer for Outbound {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -222,6 +222,71 @@ impl OutboundHandler for Outbound {
     fn can_handle(&self, _destination: &Destination) -> bool {
         // metrics outbound 只处理 metrics 流量，不区分 destination。
         true
+    }
+}
+
+/// dispatcher 适配器：把 metrics [`Outbound`] 挂进生产出站表
+/// （`xray_app_dispatcher::DispatchHandler`，bd 0z7zt）。
+///
+/// 对应 Go `app/metrics/outbound.go:59-103` 的 `Outbound`（`outbound.Handler`）：
+/// 路由规则 `outboundTag` 命中本 tag 后，dispatcher 把
+/// [`xray_transport::link::Link`] 交给 `dispatch`——Link →
+/// [`xray_transport::cnc::ContentNetworkConnection`]（on-close 信号对齐 Go
+/// `ConnectionOnClose(closeSignal)`）→ 投递内部 listener → 阻塞等连接关闭
+/// （Go `<-closeSignal.Wait()`，outbound.go:84）。
+///
+/// 实现模式与本仓已验证先例同款：`xray-app-commander/src/server.rs:186-232`
+/// （Commander tag 形态的 `OutboundHandlerImpl`）。
+pub struct MetricsDispatchHandler {
+    outbound: Arc<Outbound>,
+}
+
+impl MetricsDispatchHandler {
+    /// 包裹 metrics outbound（tag 取自 outbound）。
+    #[must_use]
+    pub fn new(outbound: Arc<Outbound>) -> Self {
+        Self { outbound }
+    }
+}
+
+impl std::fmt::Debug for MetricsDispatchHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsDispatchHandler")
+            .field("tag", &self.outbound.tag())
+            .field("closed", &self.outbound.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl xray_app_dispatcher::DispatchHandler for MetricsDispatchHandler {
+    fn tag(&self) -> &str {
+        self.outbound.tag()
+    }
+
+    fn dispatch(
+        &self,
+        _dest: &Destination,
+        link: xray_transport::link::Link,
+    ) -> xray_app_dispatcher::default::PinFuture<()> {
+        let outbound = Arc::clone(&self.outbound);
+        let closed = self.outbound.is_closed();
+        Box::pin(async move {
+            if closed {
+                // Go outbound.go:68-72：closed → Interrupt 两侧。Rust：drop link
+                // 两半即中断（reader/writer 落地即断）。
+                return;
+            }
+            let (reader, writer) = link.into_parts();
+            let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+            let conn = xray_transport::cnc::ContentNetworkConnection::new(reader, writer)
+                .with_on_close(move || {
+                    let _ = close_tx.send(());
+                });
+            outbound.dispatch(Box::new(conn));
+            // Go outbound.go:84 `<-closeSignal.Wait()`：HTTP server 消费完连接
+            // （Drop 触发 on_close）前，本 dispatch 任务保持存活。
+            let _ = close_rx.await;
+        })
     }
 }
 
@@ -322,6 +387,10 @@ mod tests {
         // 跨线程：启动 accept，等待其阻塞后 close，应唤醒并返回 Err
         let l = Arc::new(OutboundListener::new());
         let l2 = l.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试用阻塞 accept 的 OS 线程验证 unblock 时序；无 PluginContext 可穿，按 clippy.toml 指引逐处登记"
+        )]
         let handle = std::thread::spawn(move || l2.accept());
         // 给 worker 时间进入等待
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -334,6 +403,10 @@ mod tests {
     fn accept_blocks_until_add_unblocks() {
         let l = Arc::new(OutboundListener::new());
         let l2 = l.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试用阻塞 accept 的 OS 线程验证 add 解除阻塞；无 PluginContext 可穿，按 clippy.toml 指引逐处登记"
+        )]
         let handle = std::thread::spawn(move || l2.accept());
         std::thread::sleep(std::time::Duration::from_millis(50));
         l.try_add(boxed(42));

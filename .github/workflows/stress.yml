@@ -10,6 +10,19 @@ on:
         description: 'Run duration in hours (job timeout = hours*60 + 90min build margin)'
         required: false
         default: '5'
+      concurrency:
+        description: 'S1/S5-S12 短连接并发档位（极端压测可给 32/64）'
+        required: false
+        default: '8'
+      s2_conns:
+        description: 'S2 长连接条数'
+        required: false
+        default: '4'
+      constrained:
+        description: '极端模式：Linux 上 taskset 单核 + XRAY_MEM_LIMIT_MB=512/XRAY_MAX_CONNS=32 + nofile 4096（模拟 1 核 512MB 小鸡）'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   stress:
@@ -17,34 +30,43 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 分批跑：12 场景 all 并发时 5 个短连接风暴场景(s1/s5/s7/s8/s11)挤兑 ephemeral 端口预算，
-        # 实测(run 35558871262)各 fail 15 万次成功仅数百；两批各 6 场景避开
+        # 分批跑：19 场景 all 并发时多个短连接风暴场景挤兑 ephemeral 端口预算，
+        # 实测(run 35558871262)各 fail 15 万次成功仅数百；按批避开。
+        # c 批 = s13-s19（bd 2byyv 新增：ws/httpupgrade/mux/半开风暴/慢读/UDP/26 入站）。
         include:
-          - os: macos-14
+          - os: macos-15
             label: macos
             batch: a
-          - os: macos-14
+          - os: macos-15
             label: macos
             batch: b
+          - os: macos-15
+            label: macos
+            batch: c
           - os: ubuntu-latest
             label: linux
             batch: a
           - os: ubuntu-latest
             label: linux
             batch: b
+          - os: ubuntu-latest
+            label: linux
+            batch: c
           - os: windows-latest
             label: windows
             batch: all
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # udf-frame 拉料（workspace manifest 解析需 crates/udf-frame 存在，缺料即红）
+      - uses: ./.github/actions/fetch-udf
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable 分支头（2026-11-07 解析）
       # 泄漏门禁脚本（tools/check_stress_leak.py）需要 python；setup-python 三平台统一提供
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.x'
-      # boringssl cmake 配置需要 go（macos-14 镜像缺省无 go）
-      - uses: actions/setup-go@v5
+      # boringssl cmake 配置需要 go（macOS 镜像缺省无 go）
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
       - name: Install protoc
@@ -67,12 +89,29 @@ jobs:
       - name: Raise FD limit (Linux/macOS)
         shell: bash
         run: |
-          # macos-14 runner 默认 ulimit -n 256,Linux 默认 1024,都不够 6 场景 × 200 conn/s × 5h。
+          # macOS runner 默认 ulimit -n 256,Linux 默认 1024,都不够 6 场景 × 200 conn/s × 5h。
           # hard limit 通常 >= 524288(GHA runner),把 soft 提到 hard 即可。
           target=524288
           cur=$(ulimit -n)
           ulimit -Sn "$target" 2>/dev/null || ulimit -n "$target" 2>/dev/null || true
           echo "nofile: ${cur} → $(ulimit -n) (target ${target})"
+      - name: Expand ephemeral port range (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Linux 默认 ip_local_port_range = 32768-60999（28k）；高并发短连接风暴下
+          # harness 自身端口耗尽会被记成 SUT 失败（history run 35558871262 曾各 fail 15 万）。
+          sudo sysctl -w net.ipv4.ip_local_port_range="1025 64510"
+          sysctl net.ipv4.ip_local_port_range
+      - name: Expand ephemeral port range (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # macOS 默认动态端口 49152-65535（16k）；32 并发短连接 × TIME_WAIT 120s ≈ 25k 在途
+          # ⇒ EADDRINUSE 风暴会被记成 SUT 失败（同 Linux/Windows 的历史坑）。
+          sudo sysctl -w net.inet.ip.portrange.first=32768
+          sudo sysctl -w net.inet.ip.portrange.last=65535
+          sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last
       - name: Expand ephemeral port range (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -85,34 +124,86 @@ jobs:
           # TIME_WAIT 120s → 30s(注册表,重启栈后生效;min=30)
           Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name TcpTimedWaitDelay -Value 30 -Type DWord
           Write-Host "dynamic port: 1025-65534, TIME_WAIT=30s"
+      - name: Apply extreme constraint (1-core / 512MB emulation env)
+        if: runner.os == 'Linux' && inputs.constrained
+        shell: bash
+        run: |
+          # 小鸡形态的应用层预算：512MB 档（small ≈ 96MiB 预算 / max_conns 32）。
+          # CPU 单核绑定与 nofile 4096 在 Run stress step 里同 shell 设置（ulimit 不跨 step）。
+          echo "XRAY_MEM_LIMIT_MB=512" >> "$GITHUB_ENV"
+          echo "XRAY_MAX_CONNS=32" >> "$GITHUB_ENV"
+          echo "constrained: mem=512MB max_conns=32 (cpu pin + nofile applied at run)"
       - name: Build harness
         run: cargo build --release -p xray-stress
       - name: Run stress (${{ matrix.label }}-${{ matrix.batch }})
         shell: pwsh
+        env:
+          CONSTRAINED: ${{ inputs.constrained }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          S2_CONNS: ${{ inputs.s2_conns }}
         run: |
           # ulimit 已在 Raise FD limit step 提到 524288(Linux/macOS),Windows 不限
           $nofile = if ($IsLinux -or $IsMacOS) { & bash -c 'ulimit -n' } else { (Get-Process -Id $PID).Handle }
           Write-Host "nofile (best-effort): $nofile"
           $hours = if ($env:HOURS_OVERRIDE) { [int]$env:HOURS_OVERRIDE } else { if ("${{ inputs.hours }}") { [int]"${{ inputs.hours }}" } else { 5 } }
+          $conc = if ($env:CONCURRENCY) { [int]$env:CONCURRENCY } else { 8 }
+          $s2 = if ($env:S2_CONNS) { [int]$env:S2_CONNS } else { 4 }
           if ("${{ matrix.batch }}" -eq "a") { $batch = "s1,s2,s3,s4,s5,s6" }
           elseif ("${{ matrix.batch }}" -eq "b") { $batch = "s7,s8,s9,s10,s11,s12" }
-          else { $batch = "s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12" }
-          Write-Host "batch: $batch, hours: $hours"
-          ./target/release/xray-stress `
-            --duration ($hours * 3600) `
-            --concurrency 8 --s2-conns 4 `
-            --scenarios $batch `
-            --sample-interval 30 `
-            --drain-secs 360 `
-            --out-dir stress-out
+          elseif ("${{ matrix.batch }}" -eq "c") { $batch = "s13,s14,s15,s16,s17,s18,s19" }
+          else { $batch = "s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,s13,s14,s15,s16,s17,s18,s19" }
+          Write-Host "batch: $batch, hours: $hours, concurrency: $conc, s2_conns: $s2, constrained: $env:CONSTRAINED"
+          $cargs = "--duration $($hours * 3600) --concurrency $conc --s2-conns $s2 --scenarios $batch --s1-delay-ms 300 --sample-interval 30 --drain-secs 360 --out-dir stress-out"
+          if ($IsLinux -and $env:CONSTRAINED -eq 'true') {
+            # 极端模式：单核绑定 + 低 fd（ulimit 只在本 shell 生效，故与 taskset 同 shell 设置）
+            & bash -c "ulimit -n 4096; exec taskset -c 0 ./target/release/xray-stress $cargs"
+          } else {
+            Invoke-Expression "./target/release/xray-stress $cargs"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # 泄漏门禁：fd/RSS 斜率判定，超阈非零退出 → job 红。
       # 360s drain 窗覆盖 s12 connIdle 300s；RSS 负载期超阈但有 drain 回落 = 固有堆积放行。
       # 阈值调整见 tools/check_stress_leak.py 头注释（默认锚定 docs/impl-stress-leak-* 实测）。
       - name: Leak gate (fd/RSS slope)
         shell: bash
         run: python tools/check_stress_leak.py --csv stress-out/metrics.csv
+      # 功能断言（默认与极端模式都跑）：崩溃由退出码捕获；这里堵「进程活着但功能已死」。
+      # 判据 = 每场景**末窗**（最后 1/4 采样）内 conn_ok 仍在增长 ⇒ 中后期全挂会 FAIL；
+      # 拒绝风暴/成功率低是触顶期望行为，不据此判红。
+      - name: Functional assertions (windowed / per-scenario)
+        shell: bash
+        env:
+          CONSTRAINED: ${{ inputs.constrained }}
+        run: |
+          python - <<'EOF'
+          import csv, os, sys
+          rows = list(csv.DictReader(open('stress-out/metrics.csv', encoding='utf-8')))
+          if len(rows) < 4:
+              sys.exit(f'FAIL: metrics.csv 采样不足（{len(rows)} 行）= 进程早崩或未跑起来')
+          by_scen = {}
+          for r in rows:
+              if r['scenario'] in ('__proc__', '__drain__'):
+                  continue
+              by_scen.setdefault(r['scenario'], []).append(int(r['conn_ok']))
+          if not by_scen:
+              sys.exit('FAIL: 无场景采样（链路未起/进程崩）')
+          # 末窗 = 每场景最后 max(2, n//4) 个采样；窗口内累计值必须仍增长。
+          dead = [n for n, v in by_scen.items()
+                  if len(v) < 2 or v[-1] - v[max(0, len(v) - max(2, len(v) // 4))] <= 0]
+          proc = [r for r in rows if r['scenario'] == '__proc__']
+          rss_peak = max((float(r['rss_mb']) for r in proc), default=0.0)
+          fd_vals = [int(r['fd_count']) for r in proc if r['fd_count'] not in ('-', '')]
+          print(f'assert: scenarios={len(by_scen)} dead={dead} rss_peak={rss_peak:.1f}MB '
+                f'fd_peak={max(fd_vals) if fd_vals else -1} constrained={os.environ.get("CONSTRAINED")}')
+          if dead:
+              sys.exit(f'FAIL: 末窗内无成功连接（功能已死）：{dead}')
+          # 极端模式（512MB 档，预算 96MiB）另加 RSS 绝对上限近似 OOM 判据。
+          if os.environ.get('CONSTRAINED') == 'true' and rss_peak > 600:
+              sys.exit(f'FAIL: RSS 峰值 {rss_peak:.0f}MB > 600MB（512MB 档预算严重超支）')
+          print('PASS: 功能存活（末窗每场景均有成功连接）')
+          EOF
       - name: Upload results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: stress-${{ matrix.label }}-${{ matrix.batch }}

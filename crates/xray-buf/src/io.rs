@@ -29,6 +29,15 @@ pub enum Error {
     #[error("write error: {0}")]
     WriteError(String),
 
+    /// 读取失败的底层 std 错误：保留 `kind`（`ReadError` 只剩 string，
+    /// 诊断面无法区分 ConnectionReset / UnexpectedEof / BrokenPipe）。
+    #[error("read error: {0}")]
+    ReadIo(std::io::Error),
+
+    /// 写入失败的底层 std 错误：同 [`Error::ReadIo`] 保留 `kind`。
+    #[error("write error: {0}")]
+    WriteIo(std::io::Error),
+
     /// 超时
     #[error("timeout")]
     TimeoutError,
@@ -45,16 +54,19 @@ pub enum Error {
 /// 判断是否为读取错误
 #[inline]
 pub fn is_read_error(err: &Error) -> bool {
-    matches!(err, Error::ReadError(_))
+    matches!(err, Error::ReadError(_) | Error::ReadIo(_))
 }
 
 /// 判断是否为写入错误
 #[inline]
 pub fn is_write_error(err: &Error) -> bool {
-    matches!(err, Error::WriteError(_))
+    matches!(err, Error::WriteError(_) | Error::WriteIo(_))
 }
 
 /// 将 std::io::Error 转换为本模块的 Error，自动分类读写
+///
+/// 保留底层 `err`（`ReadIo`/`WriteIo`）而不降级成 string——`kind` 是诊断面
+/// 上区分「对端 Reset」与「正常 EOF」的唯一信息。
 pub fn classify_io_error(err: std::io::Error, is_read: bool) -> Error {
     if err.kind() == std::io::ErrorKind::TimedOut {
         return Error::TimeoutError;
@@ -62,7 +74,20 @@ pub fn classify_io_error(err: std::io::Error, is_read: bool) -> Error {
     if err.kind() == std::io::ErrorKind::Interrupted {
         return Error::Interrupted;
     }
-    if is_read { Error::ReadError(err.to_string()) } else { Error::WriteError(err.to_string()) }
+    if is_read { Error::ReadIo(err) } else { Error::WriteIo(err) }
+}
+
+/// 保 `kind` 转回 std 错误（[`Error::ReadIo`]/[`Error::WriteIo`] 原样归还）。
+impl From<Error> for std::io::Error {
+    fn from(err: Error) -> Self {
+        match err {
+            Error::ReadIo(e) | Error::WriteIo(e) => e,
+            Error::TimeoutError => std::io::ErrorKind::TimedOut.into(),
+            Error::Interrupted => std::io::ErrorKind::Interrupted.into(),
+            Error::Eof => std::io::ErrorKind::UnexpectedEof.into(),
+            Error::ReadError(_) | Error::WriteError(_) => std::io::Error::other(err.to_string()),
+        }
+    }
 }
 
 // ========== Result 类型 ==========
@@ -91,6 +116,29 @@ pub trait Reader: Send {
     fn poll_read_multi_buffer(&mut self, cx: &mut Context<'_>) -> Poll<Result<MultiBuffer>> {
         let mut fut = self.read_multi_buffer();
         fut.as_mut().poll(cx)
+    }
+
+    /// 关闭读取器（对应 Go `common.Close`）。
+    ///
+    /// 默认空操作——与 Go 一致：只有底层实现 `Closable` 时 `common.Close` 才真正
+    /// 传递关闭；Rust 侧需要关闭资源的读取器覆写本方法（[`crate::reader::BufferedReader`]
+    /// 会把关闭传给被包装的 Reader）。
+    fn close(&mut self) {}
+
+    /// 中断读取器（对应 Go `common.Interruptible`）。
+    ///
+    /// 默认空操作——与 Go 一致：只有底层实现 interruptible 契约时 `common.Interrupt`
+    /// 才真正传递；[`crate::reader::BufferedReader`] 会把中断传给被包装的 Reader，
+    /// [`crate::pipe::Reader`] 覆写为中断 pipe（丢弃 buffered 数据并转 errord，GH #643）。
+    fn interrupt(&self) {}
+
+    /// 是否为 in-memory pipe 读端（对应 Go `*pipe.Reader` 类型断言）。
+    ///
+    /// 供需要区分「dispatcher 内部管道桥」与真实连接读端的调用方使用（mux
+    /// client `Dispatch` 的返回契约，GH #122）。默认 `false`；只有
+    /// [`crate::pipe::Reader`] 覆写为 `true`。
+    fn is_pipe_reader(&self) -> bool {
+        false
     }
 }
 
@@ -155,6 +203,18 @@ impl Reader for Box<dyn Reader> {
     /// （如 `pipe::Reader`）的 poll 覆写 → 又变回「每次 poll 重建 future」。
     fn poll_read_multi_buffer(&mut self, cx: &mut Context<'_>) -> Poll<Result<MultiBuffer>> {
         (**self).poll_read_multi_buffer(cx)
+    }
+
+    fn close(&mut self) {
+        (**self).close();
+    }
+
+    fn interrupt(&self) {
+        (**self).interrupt();
+    }
+
+    fn is_pipe_reader(&self) -> bool {
+        (**self).is_pipe_reader()
     }
 }
 
@@ -252,13 +312,6 @@ pub fn new_readv_reader_whole(r: tokio::net::TcpStream) -> Box<dyn Reader> {
     }
 }
 
-/// 将 tokio AsyncRead 包装为 UDP 包语义的 Reader
-///
-/// 对应 Go 的 `buf.NewPacketReader(io.Reader)`，使用 PacketReader 实现。
-pub fn new_packet_reader(r: impl AsyncRead + Unpin + Send + 'static) -> Box<dyn Reader> {
-    Box::new(crate::reader::PacketReader::new(r))
-}
-
 /// 将 tokio AsyncWrite 包装为 Writer
 ///
 /// 对应 Go 的 `buf.NewWriter(io.Writer)`，使用 SequentialWriter 实现。
@@ -299,6 +352,27 @@ mod tests {
         assert!(is_write_error(&err));
     }
 
+    /// 诊断面回归门：分类后的错误必须仍能还出原始 `io::ErrorKind`，
+    /// 否则 bridge 侧只能看到字符串「read error: …」，无法区分 Reset 与 EOF。
+    #[test]
+    fn test_classify_io_error_preserves_kind() {
+        let read = classify_io_error(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer"),
+            true,
+        );
+        assert!(is_read_error(&read));
+        let read: std::io::Error = read.into();
+        assert_eq!(read.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(read.to_string(), "reset by peer");
+
+        let write = classify_io_error(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"),
+            false,
+        );
+        assert!(is_write_error(&write));
+        assert_eq!(std::io::Error::from(write).kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
     #[test]
     fn test_classify_io_error_timeout() {
         let io_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout");
@@ -336,14 +410,5 @@ mod tests {
         let mut writer = new_writer(buffer);
         let mb = MultiBuffer::from_buffer(crate::buffer::Buffer::from_vec(b"hello".to_vec()));
         writer.write_multi_buffer(mb).await.expect("write should succeed");
-    }
-
-    #[tokio::test]
-    async fn test_new_packet_reader() {
-        use std::io::Cursor;
-        let cursor = Cursor::new(b"packet data".to_vec());
-        let mut reader = new_packet_reader(cursor);
-        let mb = reader.read_multi_buffer().await.expect("read should succeed");
-        assert!(!mb.is_empty());
     }
 }

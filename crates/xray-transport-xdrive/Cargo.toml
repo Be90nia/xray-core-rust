@@ -1,0 +1,67 @@
+[package]
+name = "xray-transport-xdrive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# xdrive 传输族（bd hjtlk B1）：对象存储承载的 VLESS 传输层——本地文件后端 +
+# 分段 WAL + Conn/Listener/Dial。对应 Go `transport/internet/xdrive/` @ `676eaf66`。
+[dependencies]
+xray-common = { path = "../xray-common" }
+xray-transport = { path = "../xray-transport" }
+# XMUX 池（§3.5.2 白拿清单）：泛型 XmuxManager/XmuxConn/ManagerPool 直接消费，
+# 禁复制（规划 §5 B2；层间同型先例 = hysteria/splithttp → xray-transport-quic）。
+xray-transport-splithttp = { path = "../xray-transport-splithttp" }
+# TLS 客户端配置（build_client_config：security/tlsSettings → rustls ClientConfig）。
+xray-tls = { path = "../xray-tls" }
+xray-frame = { path = "../xray-frame" }
+# clock 契约（Clock/SystemClock）与 std_ext 散件（fsx 原子写/遍历、encode hex、
+# id::RandomId 会话 ID、cache SyncTtlCache oauth2 token）。path 形态同各消费方
+# （udf-frame 仓内工作副本即改即用）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
+# cancel_pair/CancelToken/ScopeClosed（fx 域取消对；tokio feature = fx 域本体）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+udf-std-ext = { path = "../udf-frame/std-ext", features = ["random"] }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+async-trait = { workspace = true }
+# share_key 内容摘要（storage.go sha256；禁用 std_ext::hash——那是 FNV-1a/XXH64
+# 非加密摘要）。版本与 xray-proxy-ss 既有依赖一致。
+sha2 = "0.10"
+# 槽位描述帧校验（Go hash/crc32 IEEE；已在依赖树内——xray-proxy-ss/vmess 同版本，
+# 不新增图外 crate）。
+crc32fast = "1"
+# SigV4 签名（s3.go；hmac 0.12 与 ss/trojan/vmess/reality 四 crate 同版本）。
+hmac = "0.12"
+
+# HTTP 客户端栈（Go client.go 的 hyper 对应面：legacy Client + 连接池 + ALPN h2/h1）
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+hyper-rustls = { workspace = true }
+rustls = { workspace = true }
+http = { workspace = true }
+http-body = "1"
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+tower-service = "0.3"
+# h3 面（Go client.go 的 http3.Transport 分支）：h3 0.0.8 / h3-quinn 0.0.10 /
+# quinn 0.11 均已在 workspace 依赖树内（splithttp H3 / quic crate 同源），不新增图外 crate。
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+quinn = { workspace = true }
+futures-util = { workspace = true }
+# h3 driver 的 poll_close（与 splithttp h3_client 同款消费面）
+xray-transport-quic = { path = "../xray-transport-quic" }
+# template namesRegex（Go regexp 对应；1.12 已在依赖树内——tonic/tracing-subscriber
+# 传递引入，不新增 crate 入图）
+regex = "1"
+
+[dev-dependencies]
+# xmux 复用锚的 TLS mock 服务端（tokio-rustls 已在 workspace 依赖树内）
+tokio-rustls = { workspace = true }
+
+# bd g3cr 同款：生产代码零 unwrap（测试代码由 clippy.toml allow-unwrap-in-tests 豁免）
+[lints.clippy]
+unwrap_used = "deny"

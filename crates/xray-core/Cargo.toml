@@ -5,8 +5,37 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# T1.1：Instance::close 停机编排走 udf ShutdownCoordinator（默认开）；关 = 旧逆序
+# close 循环（无超时/无 panic 隔离）。W1-1b 起 Instance::start 启动编排
+# （xray-frame assembly::Framework bring_up，失败逆序回滚）随同一门：关 = 旧
+# 注册序循环。shutdown 域 std-only 零 feature——
+# default-features = false 避开 runtime/pool 默认档拖入运行时面。
+default = ["shutdown-coordinator"]
+# W1-1a：xray-frame 转为**必需依赖**——生产构造路径经其 PluginRegistry（见
+# src/arm_registry.rs）。此前为 optional（仅 shutdown-coordinator 拉起），使
+# --no-default-features 构建下会缺注册表 = 第二条构造路径（两套并存复发）。
+# 停机编排门本身仍是 feature（关 = 旧逆序 close 循环，行为不变）。
+shutdown-coordinator = []
+# B5 step4：framework 注入点（`start_full_with_outbound_handlers`，出站 handler 由
+# xray-cli framework 桥灌入）——仅门控该函数的存在，default 构建下不可见，行为零变化。
+framework-assembly = []
+
 [dependencies]
 xray-common = { path = "../xray-common" }
+# T1.1 停机编排桥依赖（依赖形态对齐 xray-frame 注释约定：path 指向仓内
+# crates/udf-frame 唯一形态，不锁 rev）。B6（bd 39hko 切片1）起非 optional：
+# spawn 托管面（skeleton_infra::fx::FxScope，坑约束 5）为 L3 闸全量收口方向，
+# 代码无条件编译；tokio feature 供 fx 域；default-features = false 延续
+# 「不拖 runtime/pool 默认档」原口径。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", default-features = false, features = ["tokio", "memgov"] }
+# bd 8zs12 停机报告出口（随 shutdown-coordinator feature 门）：报告走 xray-frame
+# LogFacade（tracing 门面）——`xray_common::log` general 出口受 LogInstance::close
+# gate=Off 控制而吞报告（真机实证）；tracing 进程级订阅器不随 feature 关闭。
+# 依赖方向合规：xray-frame 零 xray-core 依赖（骨架不感知血肉），无环。
+# W1-1a：非 optional——生产构造路径经其 PluginRegistry（src/arm_registry.rs）；
+# optional 会在 --no-default-features 下让注册表消失 = 第二条构造路径。
+xray-frame = { path = "../xray-frame" }
 base64 = "0.22"
 hex = "0.4"
 xray-features = { path = "../xray-features" }
@@ -40,6 +69,11 @@ xray-transport-kcp = { path = "../xray-transport-kcp" }
 xray-transport-splithttp = { path = "../xray-transport-splithttp" }
 xray-transport-naive = { path = "../xray-transport-naive" }
 xray-transport-websocket = { path = "../xray-transport-websocket" }
+# xdrive 传输族注册（bd hjtlk B1：register_all_transports 两行接线）
+xray-transport-xdrive = { path = "../xray-transport-xdrive" }
+# MASQUE（RFC 9484 CONNECT-IP；bd 55yh7 B4：构造表两行 + 聚合口两行接线）
+xray-transport-masque = { path = "../xray-transport-masque" }
+xray-proxy-masque = { path = "../xray-proxy-masque" }
 xray-app-commander = { path = "../xray-app-commander" }
 xray-app-dns = { path = "../xray-app-dns" }
 xray-app-geodata = { path = "../xray-app-geodata" }
@@ -79,7 +113,16 @@ webpki-roots = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 serde_json = { workspace = true }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+# 双主路一致性台账（tests/assembly_path_equivalence.rs）：框架路行为级观测面
+# （xray_cli::framework 投影）在本 crate 的集成测试里消费——Cargo 允许 dev-dep
+# 闭环（xray-cli 依赖 xray-core 为 normal dep）。framework-assembly 特性经
+# dev-dep 统一进本 crate 的测试构建（连带启用 framework-assembly 注入点），
+# 仅影响测试目标；生产行为零变化。台账断言随 `cargo test -p xray-core` 默认
+# 执行（bd gjqm7「框架路零 CI 保护」就此收口；e2e 真机面仍另票 je3u3）。
+xray-cli = { path = "../xray-cli", features = ["framework-assembly"] }
+# P3-2 对拍测试（cfg(test)）：插件 build 管线（build_plugins_from_config）vs 旧 core 解析面。
+# xray-frame 已是[dependencies]必需项（W1-1a），此处不再重复声明。
 # TUN 设备代理——仅 Linux/Android/FreeBSD 自动编译
 # macOS 不编译（需 utun 权限）；Windows 已支持（wintun.dll 放 exe 旁即用，bd cv3w/ijn7）
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "windows"))'.dependencies]

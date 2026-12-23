@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
+use xray_frame::scope::ComponentScope;
 
 use super::{UDP_SIZE, UdpIo, Udpmask};
 
@@ -72,6 +73,15 @@ impl Udpmask for UdphopConfig {
     }
 }
 
+/// 收包队列深度（bd sp1gi）。
+///
+/// Go `udpHopConn.readCh` 是**无缓冲** `chan packet`（`udphop/conn.go:90`）：`recv`
+/// 协程在 `readCh <- packet` 上阻塞直到 `ReadFrom` 取走，即用户态同时最多一包在途。
+/// tokio 有界 mpsc 最小容量 1 → 「一包排队 + 一包在途」≈ 2×`UDP_SIZE` 上界：
+/// 应用读慢时收包泵阻塞在 send、不再 drain socket，内核缓冲满后由内核丢包（与 Go
+/// 同款背压），用户态内存不随收包速率增长。
+const READ_QUEUE_DEPTH: usize = 1;
+
 /// 单个活跃 socket + 其收包转发任务（对应 Go 每个 dial 出的 conn 一个 recv 协程）。
 struct HopSocket {
     io: Arc<dyn UdpIo>,
@@ -90,7 +100,7 @@ struct HopCore {
 /// hop 任务与 UdpIo 实现共享的状态 + 配置快照。
 struct HopShared {
     core: Mutex<HopCore>,
-    tx: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+    tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     local: bool,
     remote: bool,
     remote_once: bool,
@@ -103,13 +113,16 @@ struct HopShared {
 /// udphop 连接（对应 Go `udpHopConn`，client-only）。
 pub struct UdpHopConn {
     shared: Arc<HopShared>,
-    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
-    hop_task: Option<JoinHandle<()>>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    /// hop 周期任务唯一托管口（坑约束 5）。scope 归 conn 独占、无 close 调用；
+    /// Drop 随 conn 释放 abort（与原「存储 JoinHandle + Drop abort」等价收口）。
+    #[allow(dead_code)]
+    fx: ComponentScope,
 }
 
 impl UdpHopConn {
     fn new(raw: Box<dyn UdpIo>, cfg: &UdphopConfig) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(READ_QUEUE_DEPTH);
         let raw: Arc<dyn UdpIo> = Arc::from(raw);
         let cur = HopSocket { recv_task: spawn_forwarder(Arc::clone(&raw), tx.clone()), io: raw };
         let shared = Arc::new(HopShared {
@@ -124,9 +137,10 @@ impl UdpHopConn {
             remote_ports: cfg.remote_ports.clone(),
         });
         // 仅在确有跳变维度时起周期任务；remoteOnce-only 时 Go 的 ticker 空转，此处直接省略。
-        let hop_task = if shared.local || shared.remote {
+        let fx = ComponentScope::new("xray_transport::finalmask::udphop");
+        if shared.local || shared.remote {
             let s = Arc::clone(&shared);
-            Some(tokio::spawn(async move {
+            let _ = fx.spawn(async move {
                 loop {
                     // Go RandBetween(from>to 时交换)；校验保证 >=5，.max(0) 防 i64 负值转 u64。
                     let (lo, hi) =
@@ -135,11 +149,9 @@ impl UdpHopConn {
                     tokio::time::sleep(Duration::from_secs(secs as u64)).await;
                     hop_once_shared(&s).await;
                 }
-            }))
-        } else {
-            None
-        };
-        Self { shared, rx: tokio::sync::Mutex::new(rx), hop_task }
+            });
+        }
+        Self { shared, rx: tokio::sync::Mutex::new(rx), fx }
     }
 
     /// 执行一次跳变（hop 循环体；仅测试用——确定性驱动单次跳变，不等真实间隔）。
@@ -178,7 +190,7 @@ async fn hop_once_shared(s: &HopShared) {
         Ok(sock) => sock,
         Err(e) => {
             // Go：dial 失败还原 addr + 记 "hop err"，保持当前 socket。
-            tracing::warn!(target = %new_target, error = %e, "xmc udphop hop dial failed");
+            crate::LOG.warn(format!("target={new_target} error={e} xmc udphop hop dial failed"));
             return;
         },
     };
@@ -250,19 +262,25 @@ async fn bind_unspecified(target: SocketAddr) -> io::Result<UdpSocket> {
     } else {
         SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
     };
-    UdpSocket::bind(bind).await
+    crate::udp::bind_udp_no_connreset(bind).await
 }
 
 /// 单 socket 收包转发任务：所有包推入共享队列（对应 Go recv 协程 + readCh）。
+/// 队列满即阻塞 send（Go 在无缓冲 `readCh` 上阻塞同构，背压见 [`READ_QUEUE_DEPTH`]）；
 /// Err 退出 = 该 socket 被丢弃/关闭（每跳常规拆线），对应 Go recv 的 closed 分支。
-fn spawn_forwarder(
-    io: Arc<dyn UdpIo>,
-    tx: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
-) -> JoinHandle<()> {
+fn spawn_forwarder(io: Arc<dyn UdpIo>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)>) -> JoinHandle<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（socket 收包转发）；数据面泵：寿命 = 该 UDP socket（socket 关闭即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+    )]
     tokio::spawn(async move {
         let mut buf = vec![0u8; UDP_SIZE];
         while let Ok((n, addr)) = io.recv_from(&mut buf).await {
-            if tx.send((buf[..n].to_vec(), addr)).is_err() {
+            // shortcut: 每包一次堆分配（Go 用 sync.Pool 复用 UDPSize 缓冲）。
+            // `UdpIo::recv_from(&mut [u8])` 要求拷进 caller 缓冲，中间持有物只能
+            // 是自有缓冲；条数已被队列深度限住（有界），去掉分配需引入回收入口。
+            let pkt = buf[..n].to_vec();
+            if tx.send((pkt, addr)).await.is_err() {
                 break; // 接收端已关闭（连接丢弃）
             }
         }
@@ -301,9 +319,8 @@ impl UdpIo for UdpHopConn {
 
 impl Drop for UdpHopConn {
     fn drop(&mut self) {
-        if let Some(t) = self.hop_task.take() {
-            t.abort();
-        }
+        // hop 周期任务由 self.fx（FxScope）随 conn 释放收口；此处 abort 的是
+        // 数据面转发任务（当前跳与上一跳 socket 的 recv pump）。
         let mut core = self.shared.core.lock();
         core.cur.recv_task.abort();
         if let Some(p) = core.prev.take() {
@@ -476,5 +493,69 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), roundtrip)
             .await
             .expect("udphop remoteOnce roundtrip should complete well under 10s");
+    }
+
+    /// 高速灌入 + 应用不读：收包泵必须被有界队列阻塞，用户态只留一包（bd sp1gi）。
+    ///
+    /// 判别器：假 `UdpIo` 即时无限产出（等价内核缓冲永不满），无界队列下计数器会
+    /// 一路涨到 `LIMIT`；有界队列下收包泵停在 send 上，计数停在绝对上界 2。
+    #[tokio::test]
+    async fn slow_consumer_bounds_read_queue() {
+        use std::{
+            future,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct FloodIo {
+            yielded: Arc<AtomicUsize>,
+            limit: usize,
+            addr: SocketAddr,
+        }
+
+        #[async_trait]
+        impl UdpIo for FloodIo {
+            async fn send_to(&self, buf: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                if self.yielded.fetch_add(1, Ordering::Relaxed) >= self.limit {
+                    // 模拟 socket 不再产出：永久挂起（无界实现的兜底上限）。
+                    future::pending::<()>().await;
+                }
+                tokio::task::yield_now().await; // 无 IO 的假 socket 必须让出执行权
+                let n = 64.min(buf.len());
+                buf[..n].fill(0xAB);
+                Ok((n, self.addr))
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.addr)
+            }
+        }
+
+        const LIMIT: usize = 10_000;
+        let yielded = Arc::new(AtomicUsize::new(0));
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let io: Arc<dyn UdpIo> =
+            Arc::new(FloodIo { yielded: Arc::clone(&yielded), limit: LIMIT, addr });
+        let (tx, mut rx) = mpsc::channel(READ_QUEUE_DEPTH);
+        let task = spawn_forwarder(io, tx.clone());
+
+        // 应用侧（rx）刻意不读，只放收包泵跑一会。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let taken = yielded.load(Ordering::Relaxed);
+        // 绝对上界（不随实现常量放大）：一包排队 + 一包卡在 send 上 = 2。
+        assert!(
+            taken <= 2,
+            "慢消费者下收包泵必须被阻塞：已取 {taken} 包（上界 2，无界兜底上限 {LIMIT}）"
+        );
+        assert_eq!(tx.max_capacity(), READ_QUEUE_DEPTH, "队列深度必须是有界常量");
+        let mut queued = 0usize;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert!((1..=2).contains(&queued), "用户态排队包数超界（≤2）: {queued}");
+        task.abort();
     }
 }

@@ -120,7 +120,7 @@ fn dokodemo_inbound(tag: &str, port: u16, echo_port: u16) -> BuiltInbound {
             data: format!(r#"{{"address":"127.0.0.1","port":{echo_port}}}"#).into_bytes(),
         },
         tag: tag.into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -136,7 +136,7 @@ fn ss_inbound(port: u16) -> BuiltInbound {
                 .to_vec(),
         },
         tag: "ss-in".into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -147,15 +147,24 @@ fn ss_inbound(port: u16) -> BuiltInbound {
 /// freedom default；按开关追加 dokodemo → echo 与 shadowsocks 入站。
 async fn start_api_instance(with_traffic_path: bool, with_ss_inbound: bool) -> ApiInstance {
     // pick_free_port 是 bind-then-drop 的 TOCTOU：并行测试可能在 drop 与真正 bind
-    // 之间抢走端口（Windows os error 10048）。整体重建配置重试几次即可，
+    // 之间抢走端口（Windows os error 10048 / Linux os error 98）。整体重建配置重试几次即可，
     // 无需改生产装配；非端口类错误立即上抛，不允许被重试掩盖。
     let mut last = String::new();
     for _ in 0..5 {
         match start_api_instance_once(with_traffic_path, with_ss_inbound).await {
             Ok(v) => return v,
             Err(e) => {
+                // 判据必须大小写不敏感：Linux 的 io::Error 文案是
+                // "Address already in use (os error 98)"（大写 A），
+                // Windows 是 "... (os error 10048)"——只认小写会把端口竞态误判成
+                // 非端口错直接 panic（bd 33ln1，CI Linux 实测）。
                 let dbg = format!("{e:?}");
-                if !dbg.contains("10048") && !dbg.contains("address in use") {
+                let lower = dbg.to_ascii_lowercase();
+                if !lower.contains("10048")
+                    && !lower.contains("address already in use")
+                    && !lower.contains("address in use")
+                    && !lower.contains("os error 98")
+                {
                     panic!("start_full failed (not a port race): {dbg}");
                 }
                 last = dbg;
@@ -221,18 +230,19 @@ async fn connect(addr: &str) -> Channel {
     panic!("failed to connect commander gRPC at {addr}: {last:?}");
 }
 
-/// proxy_settings TypedMessage（value = settings JSON，与 CLI `api add-inbound` 同约定）。
+/// proxy_settings TypedMessage（value = settings JSON，与 CLI `api add-inbound` 同约定；
+/// GH #396 起 Rust CLI JSON 方言使用显式 `xray.rust.json.` 前缀）。
 fn proxy_settings(kind: &str, settings: serde_json::Value) -> TypedMessage {
     TypedMessage {
-        r#type: format!("xray.proxy.{kind}.Config"),
+        r#type: format!("xray.rust.json.xray.proxy.{kind}.Config"),
         value: serde_json::to_vec(&settings).unwrap(),
     }
 }
 
-/// receiver_settings TypedMessage（listen/port JSON）。
+/// receiver_settings TypedMessage（listen/port JSON；Rust CLI JSON 方言显式前缀）。
 fn receiver_settings(port: u16) -> TypedMessage {
     TypedMessage {
-        r#type: "xray.app.proxyman.ReceiverConfig".into(),
+        r#type: "xray.rust.json.xray.app.proxyman.ReceiverConfig".into(),
         value: serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1","port":port})).unwrap(),
     }
 }

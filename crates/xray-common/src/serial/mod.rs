@@ -5,12 +5,24 @@
 /// 带类型 URL 的消息，用于多态消息传递。
 ///
 /// 对应 Go 版本 `common/serial.TypedMessage`，类似 protobuf Any 的包装器。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TypedMessage {
     /// 类型标识 URL
     pub type_url: String,
     /// 消息体字节
     pub value: Vec<u8>,
+}
+
+// Debug 脱敏：账户类消息体（protocol.User.account）是可逆凭据字节，禁止经
+// derive(Debug) 进入 tracing/panic 输出（安全审计红线：含密码/UUID 的 struct
+// 不得 derive Debug；与 UUID/ID 的自定义 Debug 同族）。只保留类型 URL 与长度。
+impl std::fmt::Debug for TypedMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedMessage")
+            .field("type_url", &self.type_url)
+            .field("value", &format_args!("[REDACTED; {} bytes]", self.value.len()))
+            .finish()
+    }
 }
 
 impl TypedMessage {
@@ -77,6 +89,16 @@ mod tests {
         let msg = TypedMessage::new("test", vec![4, 5]);
         let cloned = msg.clone();
         assert_eq!(msg, cloned);
+    }
+
+    /// 账户消息体是认证凭据字节：Debug 只留类型 URL 与长度（GH #632）。
+    #[test]
+    fn test_typed_message_debug_redacts_payload() {
+        let msg = TypedMessage::new("type.googleapis.com/xray.vless.Account", vec![0xde, 0xad]);
+        assert_eq!(
+            format!("{msg:?}"),
+            "TypedMessage { type_url: \"type.googleapis.com/xray.vless.Account\", value: [REDACTED; 2 bytes] }"
+        );
     }
 
     #[test]

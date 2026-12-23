@@ -11,7 +11,10 @@
 
 use std::{future::Future, io, net::IpAddr, pin::Pin};
 
-use xray_common::{errors::removed_feature_message, net::destination::Destination};
+use xray_common::{
+    errors::removed_feature_message,
+    net::{address::Address, destination::Destination},
+};
 
 use crate::connection::Connection;
 
@@ -94,8 +97,16 @@ pub type TransportDialFn = Arc<
 pub struct StreamSettings {
     /// 传输协议名（`"tcp"` / `"websocket"` / `"grpc"` / `"httpupgrade"` / `"splithttp"` / ...）。
     /// 空字符串视为 `"tcp"`。
+    ///
+    /// **不变量（bd vwhnw）**：经 [`StreamSettings::from_json`] 构造时恒为小写
+    /// （归一化真源）。程序化构造须自行给规范值——下游按精确匹配 / 注册表键
+    /// （[`get_transport_dialer`] 大小写敏感）消费。
     pub protocol: String,
     /// 安全层名（`"none"` / `"tls"` / `"reality"`）。空或 `"none"` 表示无 TLS。
+    ///
+    /// **不变量（bd vwhnw）**：同 [`Self::protocol`]，经 [`StreamSettings::from_json`]
+    /// 构造时恒为小写；[`Self::is_tls`] 与 [`Self::validate_security`] 另做一次
+    /// 忽略大小写的防御（程序化构造面）。
     pub security: String,
     /// 传输层配置 JSON（对应 Go `ProtocolSettings`）。各协议 crate 自行 `serde_json::from_value`。
     pub transport_json: Option<serde_json::Value>,
@@ -106,6 +117,23 @@ pub struct StreamSettings {
     pub sockopt_json: Option<serde_json::Value>,
     /// Finalmask 流量伪装配置 JSON（对应 Go `finalmask` 字段，本仓库 finalmask 模块）。
     pub finalmask_json: Option<serde_json::Value>,
+    /// fronting 连接目标（Go `StreamConfig.Address`/`Port` → `MemoryStreamConfig.Destination`，
+    /// transport_internet.go:51-52 + memory_settings.go:39-44）。仅 xdrive fronting 消费
+    /// （bd hjtlk B1）；缺省 `None` ⇒ 既有 transport 行为零变化。
+    pub fronting: Option<(Address, u16)>,
+}
+
+/// `streamSettings.address` + `port` → fronting 目标（Go `memory_settings.go:39-44` 的
+/// `MemoryStreamConfig.Destination` 语义：address 非空即建 Destination，port 缺省 0）。
+///
+/// 返回 `None`：address 缺失/为空（Go 同款：Address 为 nil 不建 Destination）。port 越界
+/// 落 0——xray-conf lint 硬拒（Go 是 JSON unmarshal 硬错），此处运行时宽容。`Address`
+/// 的 `FromStr` 对任意非空串返回 `Domain`（Go `net.ParseAddress` 同款），`filter` 已保非空。
+pub(crate) fn parse_fronting(v: &serde_json::Value) -> Option<(Address, u16)> {
+    let addr = v.get("address").and_then(|a| a.as_str()).filter(|s| !s.is_empty())?;
+    let port =
+        v.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+    addr.parse::<Address>().ok().map(|address| (address, port))
 }
 
 impl StreamSettings {
@@ -119,6 +147,7 @@ impl StreamSettings {
             security_json: None,
             sockopt_json: None,
             finalmask_json: None,
+            fronting: None,
         }
     }
 
@@ -138,13 +167,24 @@ impl StreamSettings {
         for w in removed_feature_warnings(v) {
             xray_common::log::warning(w);
         }
+        // 归一化真源（bd vwhnw）：`protocol` 与 `security` 在此**统一转小写**，下游
+        // 所有精确匹配（`protocol == "tcp"`、`security == "reality"`、
+        // `get_transport_dialer(protocol)` 的 HashMap 键）因此天然安全。
+        // 形态选 `to_ascii_lowercase`：两字段的合法值全是 ASCII 字面量
+        // （Go `network`/`security` 枚举），ASCII 折叠与其 `strings.ToLower`
+        // 在这些值上等同，且不查 Unicode 表。
         let protocol = v
             .get("method")
             .or_else(|| v.get("network"))
             .and_then(|n| n.as_str())
             .unwrap_or("tcp")
-            .to_string();
-        let security = v.get("security").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            .to_ascii_lowercase();
+        // Go `infra/conf/transport_internet.go` 对 `security` 做 `strings.ToLower`
+        // 归一（TLS 两端也已归一）。此处**一处归到底**：下游 `xray-transport-tcp`
+        // 的 register 用 `== "reality"` 精确匹配，`security:"REALITY"` 曾因此落到
+        // 普通 TLS 分支（握手失败但不落明文）——本行修掉全部下游精确匹配点。
+        let security =
+            v.get("security").and_then(|s| s.as_str()).unwrap_or("").to_ascii_lowercase();
         // 协议特定配置：尝试 `<protocol>Settings`（如 `wsSettings`/`grpcSettings`/`tcpSettings`）。
         // Go JSON 解析器约定 `network` 值与 settings 字段名对应（`tcp`→`tcpSettings`,
         // `ws`→`wsSettings`, ...）。 ponytail: Go JSON 字段名约定 `<proto>Settings`，但 Go
@@ -180,22 +220,39 @@ impl StreamSettings {
         // Socket 选项（`sockopt`）与 finalmask 流量伪装配置。
         let sockopt_json = v.get("sockopt").cloned();
         let finalmask_json = v.get("finalmask").cloned();
-        Self { protocol, security, transport_json, security_json, sockopt_json, finalmask_json }
+        let fronting = parse_fronting(v);
+        Self {
+            protocol,
+            security,
+            transport_json,
+            security_json,
+            sockopt_json,
+            finalmask_json,
+            fronting,
+        }
     }
 
     /// 是否启用 TLS（`security == "tls"` 或 `security == "reality"`，大小写不敏感
     /// ——对齐 Go `strings.ToLower(c.Security)`）。
+    ///
+    /// 形态选 `eq_ignore_ascii_case`：候选值全是 ASCII 字面量，ASCII 折叠与 Go
+    /// `ToLower` 在它们上等同；比 `to_lowercase()` 少一次分配，也不做 Unicode
+    /// 折叠（`"ＴＬＳ"` 在 Go 里同样判否）。方向性防御：`from_json` 已归一，
+    /// 这里兜程序化构造。
     #[must_use]
     pub fn is_tls(&self) -> bool {
-        matches!(self.security.to_lowercase().as_str(), "tls" | "reality")
+        self.security.eq_ignore_ascii_case("tls") || self.security.eq_ignore_ascii_case("reality")
     }
 
     /// security 值启动/拨号期校验（对齐 Go `infra/conf/transport_internet.go:100-132`
     /// Build 语义，大小写归一同 Go ToLower）：`""`/`none`/`tls`/`reality` 合法；
     /// `xtls` 是已移除特性硬错；其他未知值硬错。此前未知值（含 `xtls`、拼写错误）
     /// 经 `is_tls()==false` 静默裸连。
+    ///
+    /// 归一形态同 [`Self::is_tls`]：合法值全是 ASCII 字面量 ⇒ `to_ascii_lowercase`
+    /// 与 Go `ToLower` 等值（错误文案回显原始 `other`，不改写用户输入）。
     pub fn validate_security(&self) -> io::Result<()> {
-        match self.security.to_lowercase().as_str() {
+        match self.security.to_ascii_lowercase().as_str() {
             "" | "none" | "tls" | "reality" => Ok(()),
             "xtls" => Err(io::Error::other(
                 "Legacy XTLS has been removed, please use xtls-rprx-vision with TLS or REALITY",
@@ -204,12 +261,15 @@ impl StreamSettings {
         }
     }
 
-    /// 启动期 sockopt 数值校验（对齐 Go 解码期硬错）。
+    /// 启动期 sockopt 校验（对齐 Go 解码期硬错）。
+    ///
+    /// 参数是 `streamSettings.sockopt` **子对象**（不是整个 `streamSettings`；
+    /// 取法 `stream_settings_json.and_then(|v| v.get("sockopt"))`）。
     ///
     /// Go `SocketConfig.Build`（infra/conf/transport_sockopt.go:70-84）对
     /// `tcpFastOpen` 非 bool/数字类型硬错；int32 字段越界在 `json.Unmarshal`
     /// 解码期即报错。Rust 此前 `as i32`/`as u32` 静默回绕、非法类型静默忽略，
-    /// 此处在装配期对齐为拒启。
+    /// 此处在装配期对齐为拒启。`interface` 名解析失败同样在此拒启（bd fop51）。
     pub fn validate_sockopt_json(v: Option<&serde_json::Value>) -> std::io::Result<()> {
         const I32_MIN: i64 = i32::MIN as i64;
         const I32_MAX: i64 = i32::MAX as i64;
@@ -263,6 +323,34 @@ impl StreamSettings {
                 }
             }
         }
+        // Go system_dialer.go:111 / system_listener.go:93：idle×interval<0 硬错
+        // （一个关、一个开是自相矛盾配置）。负值本身合法=关 keepalive（bd kyy50）。
+        let ka_idle = obj.get("tcpKeepAliveIdle").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ka_interval = obj.get("tcpKeepAliveInterval").and_then(|v| v.as_i64()).unwrap_or(0);
+        if ka_idle != 0 && ka_interval != 0 && (ka_idle < 0) != (ka_interval < 0) {
+            return Err(std::io::Error::other(format!(
+                "sockopt: invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: \
+                 {ka_idle} {ka_interval}"
+            )));
+        }
+        // `interface`：名字解析不出来 = 拒启。Go 逐平台核过——windows
+        // sockopt_windows.go:36-39 "failed to find the interface"、darwin
+        // sockopt_darwin.go:136-140/226-230 "failed to get interface <name>"、
+        // linux sockopt_linux.go:23-27 BindToDevice 失败 "failed to set Interface"
+        // 全是硬错（无 warn 路径）。只有 freebsd 例外：sockopt_freebsd.go 的
+        // apply*SocketOptions 完全不读 `Interface`（Go 静默忽略该字段），故 freebsd
+        // 不校验，保持「Go 能起的配置能起」。
+        // 注：`socket_options()` 里仍保留 warn 降级，那是 programmatic 构造面
+        // （不经过此门）的兜底；生产装配必经本函数，故不会静默不绑网卡。
+        #[cfg(not(target_os = "freebsd"))]
+        if let Some(name) = obj.get("interface").and_then(|v| v.as_str()).filter(|n| !n.is_empty())
+        {
+            crate::sockopt::resolve_interface_index(name).map_err(|e| {
+                std::io::Error::other(format!(
+                    "sockopt.interface: failed to get interface {name}: {e}"
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -275,9 +363,8 @@ impl StreamSettings {
     /// `addressPortStrategy` / `trustedXForwardedFor` / `tcpWindowClamp` / `tcpMaxSeg` /
     /// `penetrate` / `tcpUserTimeout`（毫秒）/ `customSockopt` / `receiveBufferSize` /
     /// `sendBufferSize`（本仓库 opt-in，Go 无此字段）。
-    /// 缺省字段用 [`SocketOptions::default`]。Go `interface`（接口名字符串）JSON 暂不
-    /// 解析（[`SocketOptions::bind_if_index`](crate::sockopt::SocketOptions) 字段已备，
-    /// 尚无 JSON 入口）。
+    /// 缺省字段用 [`SocketOptions::default`]。`interface`（接口名字符串，Go
+    /// `SocketConfig.Interface`）在本处解析为 `bind_if_index`（见下方解析段）。
     #[must_use]
     pub fn socket_options(&self) -> SocketOptions {
         let mut opts = SocketOptions::default();
@@ -293,11 +380,24 @@ impl StreamSettings {
         if let Some(v) = obj.get("tcpFastOpen") {
             opts.tcp_fast_open = v.as_bool().unwrap_or_else(|| v.as_i64().is_some_and(|n| n > 0));
         }
-        if let Some(v) = obj.get("tcpKeepAliveInterval").and_then(|v| v.as_u64()) {
-            opts.tcp_keepalive_interval = std::time::Duration::from_secs(v);
-        }
-        if let Some(v) = obj.get("tcpKeepAliveIdle").and_then(|v| v.as_u64()) {
-            opts.tcp_keepalive_idle = std::time::Duration::from_secs(v);
+        // Go system_dialer.go:110-125：idle/interval 任一为负 = 关闭 keepalive
+        // （Chrome 45s 缺省不套用，`keepAliveConfig.Enable=false`）；两者符号相反
+        // = Go 硬错，装配期 [`Self::validate_sockopt_json`] 已拒。此前用
+        // `as_u64()` 把 -1 静默吞成 None，"关 keepalive" 的配置变成什么都不做
+        // （bd kyy50），保底仍是 45s 探测。
+        let ka_idle = obj.get("tcpKeepAliveIdle").and_then(|v| v.as_i64());
+        let ka_interval = obj.get("tcpKeepAliveInterval").and_then(|v| v.as_i64());
+        if ka_idle.is_some_and(|v| v < 0) || ka_interval.is_some_and(|v| v < 0) {
+            // 双零 = `set_keepalive_config` 直接 no-op，即 Go `Enable: false`。
+            opts.tcp_keepalive_idle = std::time::Duration::ZERO;
+            opts.tcp_keepalive_interval = std::time::Duration::ZERO;
+        } else {
+            if let Some(v) = ka_idle {
+                opts.tcp_keepalive_idle = std::time::Duration::from_secs(v as u64);
+            }
+            if let Some(v) = ka_interval {
+                opts.tcp_keepalive_interval = std::time::Duration::from_secs(v as u64);
+            }
         }
         // MPTCP（bd 6tl，Go `SocketConfig.TcpMptcp` 字段 19，JSON `tcpMptcp`）。
         if let Some(v) = obj.get("tcpMptcp").and_then(|v| v.as_bool()) {
@@ -356,22 +456,21 @@ impl StreamSettings {
             opts.dialer_proxy = v.to_string();
         }
         // sockopt.interface → bind_if_index（Go `SocketConfig.Interface` 字段 21，
-        // JSON 键 `interface`/`Interface`，infra/conf/transport_sockopt.go:51；
-        // Go 各平台 apply*SocketOptions 通过 net.InterfaceByName 解析为 interface index
-        // 后填到 IP_BOUND_IF/SO_BINDTODEVICE/IP_UNICAST_IF 等 setsockopt。Rust 端
-        // 提前在 JSON 解析阶段做 name→index 解析，失败时 warn 并保留 bind_if_index=0
-        // 行为对齐 Go `errors.New("failed to get interface ...") -> 返回错` 的宽容
-        // 形态：返回的 Result 让调用方决定 warn 还是硬错；此处降级为 warn+忽略。
+        // JSON 键 `interface`，infra/conf/transport_sockopt.go:51；Go 各平台
+        // apply*SocketOptions 通过 net.InterfaceByName 解析为 interface index 后填到
+        // IP_BOUND_IF/SO_BINDTODEVICE/IP_UNICAST_IF 等 setsockopt）。Rust 端提前在
+        // JSON 解析阶段做 name→index 解析，避免 connect/accept 高频路径上 syscall。
+        //
+        // 解析失败在装配期已被 [`Self::validate_sockopt_json`] 硬拒（bd fop51，
+        // 对齐 Go 三平台硬错），这里的 warn 降级只剩 programmatic 构造面
+        // （不经配置门的直接构造）可达，属兜底而非生产路径。
         if let Some(v) = obj.get("interface").and_then(|v| v.as_str()) {
             use crate::sockopt::resolve_interface_index;
             match resolve_interface_index(v) {
                 Ok(idx) => opts.bind_if_index = idx,
-                Err(e) => tracing::warn!(
-                    target: "xray_transport",
-                    interface = v,
-                    error = %e,
-                    "failed to resolve interface name to index (Go sockopt rejects); ignoring sockopt.interface"
-                ),
+                Err(e) => crate::LOG.warn(format!(
+                    "interface={v} error={e} failed to resolve interface name to index (Go sockopt rejects); ignoring sockopt.interface"
+                )),
             }
         }
         // Happy Eyeballs（bd 0ko，Go `SocketConfig.HappyEyeballs`）。
@@ -395,14 +494,15 @@ impl StreamSettings {
         // 路径对未知值宽容回退 AsIs 并 warn——装配期 validate_sockopt_json 硬错）。
         if let Some(v) = obj.get("domainStrategy").and_then(|v| v.as_str()) {
             opts.domain_strategy = parse_domain_strategy(v).unwrap_or_else(|| {
-                tracing::warn!(value = v, "unsupported domain strategy, fallback to AsIs");
+                crate::LOG.warn(format!("value={v} unsupported domain strategy, fallback to AsIs"));
                 crate::sockopt::DomainStrategy::AsIs
             });
         }
         // addressPortStrategy（Go transport_sockopt.go:124-146，同上宽容）。
         if let Some(v) = obj.get("addressPortStrategy").and_then(|v| v.as_str()) {
             opts.address_port_strategy = parse_address_port_strategy(v).unwrap_or_else(|| {
-                tracing::warn!(value = v, "unsupported address port strategy, fallback to None");
+                crate::LOG
+                    .warn(format!("value={v} unsupported address port strategy, fallback to None"));
                 crate::sockopt::AddressPortStrategy::None
             });
         }
@@ -650,7 +750,9 @@ pub async fn dial_transport(
 /// 对应 Go `transportDialerCache[protocol](ctx, dest, streamSettings)`。
 /// tcp/raw 默认注册了含 security 包装的 dialer（`xray-transport-tcp`），
 /// 故 `network:"tcp", security:"tls"` 等配置会正确包装 TLS。未注册时
-/// tcp/raw fallback 到 `system_dialer::dial_system`（裸 TCP，向后兼容）。
+/// 仅裸 TCP（security 空/`none`）允许 fallback 到 `system_dialer::dial_system`；
+/// 显式要求 TLS/REALITY 必须 fail-closed（typed `NotFound`，开 socket 前拒绝），
+/// 不得降级成明文绕过安全层（GH #576）。
 pub async fn dial_with_settings(
     protocol: &str,
     destination: &Destination,
@@ -662,8 +764,19 @@ pub async fn dial_with_settings(
         return dialer_fn(destination, sockopt, settings).await;
     }
     // fallback：未注册协议（如未调用 register_dialer 的测试环境），
-    // tcp/raw 走裸系统拨号，保持向后兼容。
+    // 仅裸 tcp/raw 走系统拨号；TLS/REALITY 由注册的 tcp dialer 应用安全层，
+    // 缺失时拒绝而不是明文降级。
     if protocol == "tcp" || protocol == "raw" {
+        settings.validate_security()?;
+        if settings.is_tls() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{protocol} dialer not registered; refusing plaintext fallback for security={}",
+                    settings.security
+                ),
+            ));
+        }
         return crate::system_dialer::dial_system(destination, sockopt).await;
     }
     Err(io::Error::new(io::ErrorKind::NotFound, format!("{protocol} dialer not registered")))
@@ -717,6 +830,72 @@ mod transport_cache_tests {
         let bogus = StreamSettings { security: "tlss".into(), ..StreamSettings::tcp() };
         let err = bogus.validate_security().unwrap_err().to_string();
         assert!(err.contains("Unknown security"), "got: {err}");
+    }
+
+    /// bd vwhnw：`from_json` 是 `security` / `protocol` 的归一化真源。上游 Go
+    /// `transport_internet.go:98` 是 `switch strings.ToLower(c.Security)`，
+    /// `TransportProtocol.Build` 亦 `strings.ToLower` ⇒ 大写变体是真 TLS/真协议。
+    /// 归一后下游全部精确匹配（`== "reality"`、`== "tcp"`、dialer 注册表键）才成立。
+    #[test]
+    fn from_json_normalizes_protocol_and_security() {
+        let s = StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "WS",
+            "security": "TLS"
+        })));
+        assert_eq!(s.protocol, "ws", "protocol 须归一小写才能命中注册表键");
+        assert_eq!(s.security, "tls");
+        assert!(s.is_tls());
+
+        let r = StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "TCP",
+            "security": "REALITY"
+        })));
+        assert_eq!(r.protocol, "tcp");
+        assert_eq!(r.security, "reality", "`== \"reality\"` 分支（入站/传输）依赖此不变量");
+        assert!(r.is_tls());
+
+        // 缺省不变
+        let d = StreamSettings::from_json(Some(&serde_json::json!({})));
+        assert_eq!((d.protocol.as_str(), d.security.as_str()), ("tcp", ""));
+    }
+
+    /// bd hjtlk B0/R1：fronting 缺省 `None`——不含 address/port 的既有 JSON 解析结果
+    /// 零变化（其他 transport 不受新字段影响）。
+    #[test]
+    fn from_json_fronting_defaults_to_none() {
+        let s = StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "ws", "security": "tls", "wsSettings": {"path": "/x"},
+            "tlsSettings": {"serverName": "s.example.com"}
+        })));
+        assert_eq!(s.protocol, "ws");
+        assert_eq!(s.security, "tls");
+        assert!(s.transport_json.is_some());
+        assert!(s.security_json.is_some());
+        assert!(s.fronting.is_none());
+        assert!(StreamSettings::from_json(None).fronting.is_none());
+        // 仅 port 无 address → Go 侧 Address nil 不建 Destination ⇒ None。
+        let p = StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "xdrive", "port": 8443
+        })));
+        assert!(p.fronting.is_none());
+    }
+
+    /// fronting 解析：address+port → `Some((addr, port))`；仅 address → port 0
+    /// （Go memory_settings.go:39-44：Address 非 nil 即建 Destination，Port 缺省 0）。
+    #[test]
+    fn from_json_fronting_parses_address_port() {
+        let s = StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "xdrive", "address": "front.example.com", "port": 8443
+        })));
+        assert_eq!(s.fronting, Some((Address::new_domain("front.example.com"), 8443)));
+
+        let ip = StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "xdrive", "address": "127.0.0.1"
+        })));
+        assert_eq!(
+            ip.fronting.map(|(a, p)| (a.to_string(), p)),
+            Some(("127.0.0.1".to_string(), 0))
+        );
     }
 
     #[test]
@@ -822,6 +1001,32 @@ mod transport_cache_tests {
         assert!(o.tproxy);
         assert!(o.reuse_port);
     }
+    /// Windows：`sockopt.interface` 在配置解析期解析为 `bind_if_index`
+    /// （Go `InterfaceByName` + `IP_UNICAST_IF`）。修复前 Windows 侧
+    /// `resolve_interface_index` 恒 `Unsupported` ⇒ 该键 warn 后被静默丢弃。
+    #[cfg(windows)]
+    #[test]
+    fn socket_options_resolves_interface_name_on_windows() {
+        let iface = xray_common::net::interface::interfaces()
+            .expect("enumerate adapters")
+            .into_iter()
+            .find(|i| i.index > 0)
+            .expect("at least one adapter with an ifindex");
+        let mut s = StreamSettings::tcp();
+        s.sockopt_json = Some(serde_json::json!({ "interface": iface.name }));
+        assert_eq!(
+            s.socket_options().bind_if_index,
+            iface.index,
+            "interface={} 应解析为该适配器索引",
+            iface.name
+        );
+        // 不存在的网卡名：`socket_options()` 这一层（programmatic 构造面）仍降级
+        // warn + 索引 0；生产装配必经 `validate_sockopt_json` 硬拒（bd fop51，
+        // 见 `validate_sockopt_json_rejects_unknown_interface`）。
+        s.sockopt_json = Some(serde_json::json!({ "interface": "no-such-adapter-doubj" }));
+        assert_eq!(s.socket_options().bind_if_index, 0);
+    }
+
     #[test]
     fn socket_options_defaults_without_json() {
         let s = StreamSettings::tcp();
@@ -848,6 +1053,51 @@ mod transport_cache_tests {
             let mut s = StreamSettings::tcp();
             s.sockopt_json = Some(serde_json::json!({ "tcpFastOpen": off }));
             assert!(!s.socket_options().tcp_fast_open, "tfo={off} must disable");
+        }
+    }
+
+    /// bd kyy50：Go `tcpKeepAliveIdle/-Interval < 0` = 关闭 keepalive
+    /// （system_dialer.go:114-117 `Enable=false`）。此前 `as_u64()` 把 -1 静默吞成
+    /// None → 配置变成"什么都不做"，仍按 Chrome 45s 缺省探测。修后两字段归零
+    /// （[`set_keepalive_config`] 双零直接 no-op = 不设 SO_KEEPALIVE）。
+    #[test]
+    fn socket_options_negative_keepalive_disables_keepalive() {
+        use super::StreamSettings;
+        for json in [
+            serde_json::json!({ "tcpKeepAliveIdle": -1 }),
+            serde_json::json!({ "tcpKeepAliveInterval": -1 }),
+            serde_json::json!({ "tcpKeepAliveIdle": -1, "tcpKeepAliveInterval": 0 }),
+            serde_json::json!({ "tcpKeepAliveIdle": -1, "tcpKeepAliveInterval": -1 }),
+        ] {
+            let mut s = StreamSettings::tcp();
+            s.sockopt_json = Some(json.clone());
+            // 纯负/零组合不是 Go 的硬错面（idle×interval==0）。
+            StreamSettings::validate_sockopt_json(s.sockopt_json.as_ref())
+                .expect("negative-or-zero keepalive is legal");
+            let o = s.socket_options();
+            assert_eq!(o.tcp_keepalive_idle, std::time::Duration::ZERO, "json={json}");
+            assert_eq!(o.tcp_keepalive_interval, std::time::Duration::ZERO, "json={json}");
+        }
+    }
+
+    /// bd kyy50：Go `system_dialer.go:111` idle×interval<0 硬错（一关一开自相矛盾）。
+    #[test]
+    fn validate_sockopt_json_rejects_mixed_sign_keepalive() {
+        use super::StreamSettings;
+        for json in [
+            serde_json::json!({ "tcpKeepAliveIdle": -1, "tcpKeepAliveInterval": 30 }),
+            serde_json::json!({ "tcpKeepAliveIdle": 30, "tcpKeepAliveInterval": -1 }),
+        ] {
+            let err = StreamSettings::validate_sockopt_json(Some(&json))
+                .expect_err("mixed-sign keepalive must reject");
+            assert!(err.to_string().contains("TcpKeepAliveIdle"), "json={json} err={err}");
+        }
+        for json in [
+            serde_json::json!({ "tcpKeepAliveIdle": -1, "tcpKeepAliveInterval": 0 }),
+            serde_json::json!({ "tcpKeepAliveIdle": -1, "tcpKeepAliveInterval": -1 }),
+            serde_json::json!({ "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 30 }),
+        ] {
+            StreamSettings::validate_sockopt_json(Some(&json)).expect("legal keepalive combo");
         }
     }
 
@@ -889,6 +1139,53 @@ mod transport_cache_tests {
         // 缺省/null。
         assert!(StreamSettings::validate_sockopt_json(None).is_ok());
         assert!(StreamSettings::validate_sockopt_json(Some(&serde_json::Value::Null)).is_ok());
+    }
+
+    /// bd fop51：`sockopt.interface` 名字解析失败 ⇒ 装配期 Err（Go windows
+    /// sockopt_windows.go:36-39 "failed to find the interface"、darwin :136-140
+    /// "failed to get interface <name>"、linux :23-27 BindToDevice 失败，全是硬错）。
+    /// 消息必须能定位到写错的那个名字。
+    #[test]
+    fn validate_sockopt_json_rejects_unknown_interface() {
+        use super::StreamSettings;
+        let obj = serde_json::json!({ "interface": "no-such-nic-xyz" });
+        let err = StreamSettings::validate_sockopt_json(Some(&obj))
+            .expect_err("unknown interface must reject at assembly");
+        assert!(err.to_string().contains("no-such-nic-xyz"), "{err}");
+    }
+
+    /// 不回归：`interface` 未配置 / 空串（Go `config.Interface != ""` 门）仍放行。
+    #[test]
+    fn validate_sockopt_json_accepts_absent_or_empty_interface() {
+        use super::StreamSettings;
+        assert!(StreamSettings::validate_sockopt_json(Some(&serde_json::json!({}))).is_ok());
+        assert!(
+            StreamSettings::validate_sockopt_json(Some(&serde_json::json!({ "interface": "" })))
+                .is_ok()
+        );
+        assert!(StreamSettings::validate_sockopt_json(None).is_ok());
+    }
+
+    /// 真实存在网卡名放行：windows 取首个枚举适配器，linux `lo`，macOS `lo0`。
+    /// freebsd 不在此测：Go `sockopt_freebsd.go` 根本不读 `Interface`，本仓同样不校验。
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn validate_sockopt_json_accepts_existing_interface() {
+        use super::StreamSettings;
+        #[cfg(windows)]
+        let name = xray_common::net::interface::interfaces()
+            .expect("enumerate adapters")
+            .into_iter()
+            .find(|i| i.index > 0)
+            .expect("at least one adapter with an ifindex")
+            .name;
+        #[cfg(target_os = "linux")]
+        let name = String::from("lo");
+        #[cfg(target_os = "macos")]
+        let name = String::from("lo0");
+        let obj = serde_json::json!({ "interface": name });
+        StreamSettings::validate_sockopt_json(Some(&obj))
+            .unwrap_or_else(|e| panic!("interface={name} 应放行：{e}"));
     }
 
     /// 票 037f：domainStrategy / addressPortStrategy 非法值装配期硬错（对齐 Go
@@ -1174,6 +1471,7 @@ mod transport_cache_tests {
         // TCP 协议走 system_dialer（应能连接本地 listener）。
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1309,6 +1607,7 @@ mod transport_cache_tests {
         rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
             let accept_task = tokio::spawn(async move {
                 let _ = listener.accept().await;
             });
@@ -1319,5 +1618,51 @@ mod transport_cache_tests {
             assert!(result.is_ok());
             accept_task.await.unwrap();
         });
+    }
+
+    /// GH #576：TCP dialer 未注册时，显式 TLS/REALITY 必须 fail-closed（typed
+    /// NotFound）且在开 socket 前拒绝，不得降级成明文 TCP。
+    async fn assert_unregistered_tls_fails_closed(security: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dest = Destination::tcp(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let settings = StreamSettings { security: security.to_string(), ..StreamSettings::tcp() };
+        let result = dial_with_settings("tcp", &dest, &SocketOptions::default(), &settings).await;
+        match result {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound, "must be typed NotFound"),
+            Ok(_) => panic!("security={security} must fail closed without registered tcp dialer"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "dial must reject before opening any socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn unregistered_tls_dialer_fails_closed() {
+        assert_unregistered_tls_fails_closed("tls").await;
+    }
+
+    #[tokio::test]
+    async fn unregistered_reality_dialer_fails_closed() {
+        assert_unregistered_tls_fails_closed("reality").await;
+    }
+
+    /// GH #576：未注册 dialer 时 security=none 的裸 TCP 兼容 fallback 仍保留。
+    #[tokio::test]
+    async fn unregistered_none_security_keeps_bare_tcp_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let dest = Destination::tcp(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let settings = StreamSettings { security: "none".into(), ..StreamSettings::tcp() };
+        let result = dial_with_settings("tcp", &dest, &SocketOptions::default(), &settings).await;
+        assert!(result.is_ok());
+        accept_task.await.unwrap();
     }
 }

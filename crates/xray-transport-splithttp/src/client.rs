@@ -50,18 +50,18 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
+use parking_lot::Mutex;
 use rustls::{ClientConfig as RustlsClientConfig, pki_types::ServerName};
-use tokio::{io::AsyncRead as AsyncReadTrait, sync::mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::io::StreamReader;
 use tower_service::Service as TowerService;
-use tracing::debug;
 pub use xray_tls::fingerprint::Fingerprint;
 use xray_tls::utls::{ConnInterface, UConn};
 use xray_transport::connection::{Connection, TcpConnection};
 
 use crate::{
     config::{Config, RequestMeta},
+    connection::{DownloadBody, download_body},
     error::{Result, SplitHttpError},
 };
 
@@ -79,6 +79,9 @@ pub struct DialTarget {
     pub port: u16,
     /// TLS SNI。空 = 回退 hyper 默认（URI authority host）。
     pub sni: String,
+    /// `socketSettings`（bd w5jhf：显式 `receiveBufferSize` 随拨号下发；缺省
+    /// 0 = 不设置，r5j96 缺省语义不变）。
+    pub sockopt: xray_transport::sockopt::SocketOptions,
 }
 
 /// 忽略 URI host、恒拨 `DialTarget` 的 TCP connector（hyper-util Service 语义）。
@@ -98,6 +101,8 @@ pub struct DestTcpConnector {
     /// finalmask TCP 伪装（bd dppv；None/空 manager = 恒等）——TCP 后、TLS 前
     /// 套上（Go splithttp/dialer.go:127-134 dialContext 内 WrapConnClient）。
     tcpmask: Option<Arc<xray_transport::finalmask::TcpmaskManager>>,
+    /// `socketSettings`（bd w5jhf：显式 `receiveBufferSize` 随拨号下发）。
+    sockopt: xray_transport::sockopt::SocketOptions,
 }
 
 impl TowerService<Uri> for DestTcpConnector {
@@ -113,19 +118,9 @@ impl TowerService<Uri> for DestTcpConnector {
         let host = std::sync::Arc::clone(&self.host);
         let port = self.port;
         let tcpmask = self.tcpmask.clone();
+        let sockopt = self.sockopt.clone();
         Box::pin(async move {
-            let tcp = xray_transport::sockopt::dial_client_tcp((host.as_ref(), port)).await?;
-            tcp.set_nodelay(true).ok();
-            // bd 88m0/0kqj 客户端侧：下行 SO_RCVBUF 缺省 16MB（窗钉修复）。
-            xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
-            // finalmask（bd dppv）：TCP 后、TLS 前——首字节 = mask 头。
-            let conn: Box<dyn Connection> = match tcpmask.as_ref() {
-                Some(m) => xray_transport::finalmask::wrap_conn_client_into_connection(
-                    m,
-                    Box::new(TcpConnection::new(tcp)),
-                )?,
-                None => Box::new(TcpConnection::new(tcp)),
-            };
+            let conn = dial_masked_tcp(&host, port, &sockopt, tcpmask.as_ref()).await?;
             Ok(DestTcpStream(TokioIo::new(conn)))
         })
     }
@@ -177,6 +172,11 @@ impl HttpConnection for DestTcpStream {
 /// error 是 `Infallible`，通过 `map_err` 闭包转换（match infallible {} unreachable）。
 pub type ReqBody = BoxBody<Bytes, std::io::Error>;
 
+/// packet-up 上行 in-flight 名额槽（bd jz351 C4）：POST 请求体携带，hyper 取走
+/// body eos 帧（payload 全部交给编码器）即 take 释放；Drop 兜底幂等（请求取消 /
+/// 连接死亡 / 重放后旧 body 被弃）。`Option::take` 原子性保证名额恰好释放一次。
+pub(crate) type PermitSlot = Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 /// 下载流终止信号：发送端由拨号方接到 [`crate::connection::SplitConn`] 的
 /// `on_close`（连接 drop 即 send），接收端在 lazy reader 任务里终止 GET。
 /// 对齐 Go `splitConn.onClose → reader.Close()` 的断连传播语义。
@@ -188,16 +188,44 @@ pub type CloseSignal = tokio::sync::oneshot::Receiver<()>;
 /// （流式上传）。两者都 box 成 [`ReqBody`]。
 pub type HyperClient = Client<SplitConnector, ReqBody>;
 
+/// 站点归因 Executor（S3）。**两个消费点**：
+/// ① `DefaultDialerClient::new` → hyper-util legacy Client **内部 spawn** 的
+///    连接任务 + hyper h2 内部 `execute_h2_future`（ConnTask/Pipe/Send 任务，
+///    hyper-util 把本 Executor 透传给 `hyper::client::conn::http2::Builder`）；
+/// ② `dialer::dial_reality_stream_one` → REALITY 直连路径（非生产，见该函数文档）的
+///    `http2::Builder::new(...)`——hyper 1.10 的 h2 client 在 handshake 末尾经
+///    builder executor spawn ConnTask，运行期又 spawn 响应 body Pipe/Send 任务
+///    （proto/h2/client.rs:192/556/566）——传 `TokioExecutor` 则全部落 untagged。
+/// 机制：`execute` 处用 [`alloc_site::scope`] 包住 future（bd a65px：跨 await
+/// 必须 scope）后委托 `TokioExecutor`，spawn 语义不变。
+#[derive(Clone, Default)]
+pub(crate) struct SiteTaskExecutor;
+
+impl<F> hyper::rt::Executor<F> for SiteTaskExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        TokioExecutor::new().execute(xray_common::alloc_site::scope(
+            xray_common::alloc_site::XHTTP_CLI_H2CONN,
+            fut,
+        ));
+    }
+}
+
 /// 出站 connector（[`TowerService`] for `Uri`）。
 ///
 /// - [`SplitConnector::Rustls`]：hyper-rustls 现有路径（fingerprint 空），TCP 由
 ///   [`DestTcpConnector`] 恒拨 dest，TLS 由 hyper-rustls 完成。
 /// - [`SplitConnector::Btls`]：fingerprint 非空，TCP 后用 `xray_tls::utls::u_client` 完成 btls
 ///   真实浏览器指纹握手（对应 Go splithttp `dialContext` 的 `tls.UClient`）。
+/// - [`SplitConnector::Reality`]：`security=reality`，TCP 后用 REALITY 握手（对应 Go splithttp
+///   `dialContext` 的 `reality.UClient`）。
 #[derive(Clone)]
 pub enum SplitConnector {
     Rustls(HttpsConnector<DestTcpConnector>),
     Btls(BtlsDial),
+    Reality(RealityDial),
 }
 
 /// [`SplitConnector::Btls`] 分支的拨号参数（忽略 URI authority，恒拨 dest）。
@@ -207,7 +235,8 @@ pub struct BtlsDial {
     pub port: u16,
     /// TLS SNI（tlsSettings.serverName，空回退 dest host）。
     pub sni: String,
-    /// 自建 config，清单外指纹由 u_client 回退此 config 走 rustls）。
+    /// rustls config，仅为 `u_client` 形参保留：`u_client` 已不使用它
+    /// （rustls 回退随票 bvvx0 删除，指纹要么 btls 要么硬错）。
     pub config: Arc<RustlsClientConfig>,
     pub fingerprint: Fingerprint,
     /// `tlsSettings` 原文（pz6c）：btls 指纹握手后回接证书验证用
@@ -216,6 +245,49 @@ pub struct BtlsDial {
     pub security_json: Option<serde_json::Value>,
     /// finalmask TCP 伪装（bd dppv；None/空 manager = 恒等）——TCP 后、TLS 前。
     pub tcpmask: Option<Arc<xray_transport::finalmask::TcpmaskManager>>,
+    /// `socketSettings`（bd w5jhf：显式 `receiveBufferSize` 随拨号下发）。
+    pub sockopt: xray_transport::sockopt::SocketOptions,
+}
+
+/// [`SplitConnector::Reality`] 分支的拨号参数（忽略 URI authority，恒拨 dest）。
+///
+/// REALITY 握手下沉到 connector 内完成（Go `splithttp/dialer.go::dialContext` 把
+/// `reality.UClient` 塞进 dialContext 的同形），其后的 HTTP 客户端、mode 分发与
+/// xmux 池与 TLS 路径完全共用一条代码——修前 REALITY 固定走 stream-one 直连路径，
+/// 显式 mode 被无视（服务端钉 packet-up 时 400）。
+#[derive(Clone)]
+pub struct RealityDial {
+    pub host: Arc<str>,
+    pub port: u16,
+    /// 握手配置来源：`handshake_over` 只消费其中的 `security_json`（realitySettings），
+    /// 按 `Arc` 共享——connector 每次新建连接都 clone 一次。
+    pub settings: Arc<xray_transport::dialer::StreamSettings>,
+    pub tcpmask: Option<Arc<xray_transport::finalmask::TcpmaskManager>>,
+    pub sockopt: xray_transport::sockopt::SocketOptions,
+}
+
+/// TCP 层（dest 恒拨 + 客户端 rcvbuf 语义 + finalmask）——三个 connector 分支共用。
+///
+/// Go `splithttp/dialer.go:127-134` dialContext 层序：拨 dest（忽略 URI authority）
+/// → 客户端 rcvbuf 语义（bd r5j96：缺省**不设置**下行 SO_RCVBUF，交 OS autotune）
+/// → finalmask WrapConnClient（首字节 = mask 头）。
+async fn dial_masked_tcp(
+    host: &str,
+    port: u16,
+    sockopt: &xray_transport::sockopt::SocketOptions,
+    tcpmask: Option<&Arc<xray_transport::finalmask::TcpmaskManager>>,
+) -> io::Result<Box<dyn Connection>> {
+    let tcp = xray_transport::sockopt::dial_client_tcp((host, port)).await?;
+    tcp.set_nodelay(true).ok();
+    xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
+    xray_transport::sockopt::apply_explicit_receive_buffer_size(&tcp, sockopt)?;
+    match tcpmask {
+        Some(m) => xray_transport::finalmask::wrap_conn_client_into_connection(
+            m,
+            Box::new(TcpConnection::new(tcp)),
+        ),
+        None => Ok(Box::new(TcpConnection::new(tcp))),
+    }
 }
 
 /// [`SplitConnector`] 的统一 response 流。满足 hyper-util legacy Client 的
@@ -224,6 +296,11 @@ pub struct BtlsDial {
 /// - Rustls 分支原生 `MaybeHttpsStream` 自带 rt traits（转发保留 `connected()` 的 ALPN/HttpInfo
 ///   元数据）。
 /// - Btls 分支 `UConn` 只实现 tokio traits，用 `TokioIo` 桥接。
+// 每连接一份（非每包）：`Btls` 变体 1080B 来自 `UConn` 内联 `BtlsConn`——删掉
+// `UConnInner` 的 rustls 死变体后最大/次大变体比值超过阈值才触发本 lint，绝对尺寸
+// 未变（无新增内存）、交付形态也未变。Box 化会让数据面每次 poll_read/write 多一次
+// 间接寻址，不划算（同 `transport.rs` 的 `XhSource`）。
+#[allow(clippy::large_enum_variant)]
 pub enum SplitStream {
     Rustls(MaybeHttpsStream<DestTcpStream>),
     Btls {
@@ -231,6 +308,9 @@ pub enum SplitStream {
         /// ALPN 协商出 `h2` 时 hyper 须走 HTTP/2（`Connected::negotiated_h2`）。
         alpn_h2: bool,
     },
+    /// REALITY 握手后的流（`RealityConnection`：tokio traits，用 `TokioIo` 桥到
+    /// hyper rt）。
+    Reality(TokioIo<Box<dyn Connection>>),
 }
 
 impl TowerService<Uri> for SplitConnector {
@@ -242,7 +322,7 @@ impl TowerService<Uri> for SplitConnector {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         match self {
             SplitConnector::Rustls(c) => c.poll_ready(cx),
-            SplitConnector::Btls(_) => Poll::Ready(Ok(())),
+            SplitConnector::Btls(_) | SplitConnector::Reality(_) => Poll::Ready(Ok(())),
         }
     }
 
@@ -256,22 +336,13 @@ impl TowerService<Uri> for SplitConnector {
                 let dial = dial.clone();
                 Box::pin(async move {
                     // Go dialContext：TCP 恒拨出站 dest，忽略 URI authority。
-                    let tcp = xray_transport::sockopt::dial_client_tcp((
-                        dial.host.to_string(),
+                    let conn = dial_masked_tcp(
+                        &dial.host,
                         dial.port,
-                    ))
+                        &dial.sockopt,
+                        dial.tcpmask.as_ref(),
+                    )
                     .await?;
-                    tcp.set_nodelay(true).ok();
-                    // bd 88m0/0kqj 客户端侧：下行 SO_RCVBUF 缺省 16MB（窗钉修复）。
-                    xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
-                    // finalmask（bd dppv）：TCP 后、指纹 TLS 前——首字节 = mask 头。
-                    let conn: Box<dyn Connection> = match dial.tcpmask.as_ref() {
-                        Some(m) => xray_transport::finalmask::wrap_conn_client_into_connection(
-                            m,
-                            Box::new(TcpConnection::new(tcp)),
-                        )?,
-                        None => Box::new(TcpConnection::new(tcp)),
-                    };
                     let conn = xray_tls::utls::u_client(
                         conn,
                         &dial.sni,
@@ -284,6 +355,20 @@ impl TowerService<Uri> for SplitConnector {
                     // ALPN 协商结果决定 hyper 的 HTTP 版本（浏览器预设 [h2, http/1.1]）。
                     let alpn_h2 = ConnInterface::negotiated_protocol(&conn).await == "h2";
                     Ok(SplitStream::Btls { io: TokioIo::new(conn), alpn_h2 })
+                })
+            },
+            SplitConnector::Reality(dial) => {
+                let dial = dial.clone();
+                Box::pin(async move {
+                    let conn = dial_masked_tcp(
+                        &dial.host,
+                        dial.port,
+                        &dial.sockopt,
+                        dial.tcpmask.as_ref(),
+                    )
+                    .await?;
+                    let conn = xray_reality::register::handshake_over(conn, &dial.settings).await?;
+                    Ok(SplitStream::Reality(TokioIo::new(conn)))
                 })
             },
         }
@@ -299,6 +384,7 @@ impl hyper::rt::Read for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_read(cx, buf),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_read(cx, buf),
+            SplitStream::Reality(io) => Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -312,6 +398,7 @@ impl hyper::rt::Write for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_write(cx, buf),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_write(cx, buf),
+            SplitStream::Reality(io) => Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -319,6 +406,7 @@ impl hyper::rt::Write for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_flush(cx),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_flush(cx),
+            SplitStream::Reality(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -326,6 +414,7 @@ impl hyper::rt::Write for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_shutdown(cx),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_shutdown(cx),
+            SplitStream::Reality(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -338,6 +427,10 @@ impl HttpConnection for SplitStream {
                 let connected = Connected::new();
                 if *alpn_h2 { connected.negotiated_h2() } else { connected }
             },
+            // REALITY：Go `decideHTTPVersion` 对 reality 恒返回 "2"（h2 优先），且与
+            // 直连路径 `dial_reality_stream_one` 的无条件 h2 握手同语义——ALPN 协商
+            // 结果不改判（REALITY 指纹可完全不发 ALPN）。
+            SplitStream::Reality(_) => Connected::new().negotiated_h2(),
         }
     }
 }
@@ -345,6 +438,74 @@ impl HttpConnection for SplitStream {
 /// 构造一次性 body（`Bytes` → `Full<Bytes>` boxed，零拷贝）。
 fn make_full_body(b: Bytes) -> ReqBody {
     Full::new(b).map_err(|e: std::convert::Infallible| -> std::io::Error { match e {} }).boxed()
+}
+
+/// packet-up POST body：payload + in-flight 名额槽（bd jz351 C4）。
+///
+/// Go `dialer.go:533-535` 主循环只等 httptrace WroteRequest（请求字节写完），
+/// **不等响应**；hyper legacy client 无该回执。hyper 从 body 取走 eos 帧 =
+/// payload 全部交给编码器 ⇒ 即时 take 释放名额，泵的名额周转与 RTT 解耦（响应
+/// 头何时到达不再影响）。Drop 兜底覆盖「请求取消 / 连接死亡 / 重放后旧 body 被
+/// 弃」全路径，幂等；重放路径名额已随首败预释放（瞬态超额 ≤ 重放数，名额只减
+/// 不增）。
+struct PermitReleaseBody {
+    inner: ReqBody,
+    slot: PermitSlot,
+}
+
+impl PermitReleaseBody {
+    fn release(&mut self) {
+        self.slot.lock().take();
+    }
+}
+
+impl Drop for PermitReleaseBody {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl hyper::body::Body for PermitReleaseBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
+        let out = Pin::new(&mut self.inner).poll_frame(cx);
+        // eos 判定（bd jz351 C4）：exact-size hint 归零 = 最后一帧已被取走——
+        // hyper 对已知 Content-Length 的 body 发完即判 eos，**可能不再 poll 到
+        // None**，故不能只等 None；None 兜底保留（unknown-size body）。两处
+        // `Option::take` 幂等。
+        match &out {
+            Poll::Ready(Some(Ok(_))) => {
+                if self.inner.size_hint().exact() == Some(0) {
+                    self.release();
+                }
+            },
+            Poll::Ready(None) => self.release(),
+            _ => {},
+        }
+        out
+    }
+
+    fn is_end_stream(&self) -> bool {
+        hyper::body::Body::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::Body::size_hint(&self.inner)
+    }
+}
+
+/// packet-up POST body 构造：有名额槽时包 `PermitReleaseBody`（eos 即释），
+/// 否则裸 `Full`（测试路径）。
+fn packet_body(payload: Bytes, slot: Option<PermitSlot>) -> ReqBody {
+    match slot {
+        Some(slot) => PermitReleaseBody { inner: make_full_body(payload), slot }.boxed(),
+        None => make_full_body(payload),
+    }
 }
 
 /// 空 body（GET 请求用）。
@@ -375,7 +536,26 @@ pub struct DefaultDialerClient {
     pub client: HyperClient,
     /// 连接是否已关闭（任何 IO 错误后置 true，等价 Go `closed` 字段）。
     closed: Arc<AtomicBool>,
+    /// 「建连失败」回调（**池层注入**，bd m2mmm 评审 B2）。
+    ///
+    /// 本次**建连型**请求失败（非 200 / 传输错误）⇒ 通知池层归还取用预约并把
+    /// 该 client 标记为不可复用。缺省 = 无（非池化连接不需要）。
+    dial_failure: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
+
+/// 每 host 空闲连接上界（bd cgmcj）。hyper-util legacy client 缺省
+/// `max_idle_per_host = usize::MAX`（`client.rs:1045`）⇒ 只受 idle timeout 约束，
+/// 每个 host 的空闲 fd 数无上界；CDN 出站是「大量不同域名」形态（每个 xmux
+/// manager key 一个 host）⇒ 90s 窗口内高并发即 fd 积压点。
+///
+/// 256MB 机器口径：单条空闲 h2/h1 连接 RSS < 100KiB（TLS 状态 + h2 帧缓冲，
+/// 流控窗是信用不是预分配）⇒ 4 × 100KiB = 400KiB/host。取 4：packet-up 的
+/// GET(下)/POST(上) 各一条 + 一条 xmux 并发余量，池满即直接关连接（不排队）。
+///
+/// 内存登记簿锚（bd sgdwm）：xray-core `memory_budget::HYPER_MAX_IDLE_PER_HOST_CONNECTIONS`
+/// 与本常量交叉断言；h2 发送缓冲（[`crate::transport::H2_MAX_SEND_BUF_SIZE`]）
+/// 单独按连接数入簿。
+pub const MAX_IDLE_PER_HOST: usize = 4;
 
 impl DefaultDialerClient {
     /// 创建新客户端。`tls_config` 由调用方（[`crate::dialer`]）从 `stream_settings`
@@ -394,6 +574,9 @@ impl DefaultDialerClient {
     /// `[h2, http/1.1]`（builder.rs:346）；用户 alpn 已在 register.rs
     /// decide_http_version 消费（本调用之前）。btls 分支不读
     /// config.alpn_protocols（指纹 ALPN 走模板/显式覆盖），不受影响。
+    /// h2 接收窗运行时不可调（无翻倍 API），只能握手前定：窗组 = 静态保底
+    /// （`flow_window::client_windows()`；RTT 探针已随 lf51l 删除——阶梯撤掉后它零
+    /// 消费者，却让每条代理连接多拨一条可指纹化的一次性 TCP）。
     #[must_use]
     pub fn new(
         config: Arc<Config>,
@@ -416,10 +599,11 @@ impl DefaultDialerClient {
                 fingerprint: fp,
                 security_json,
                 tcpmask,
+                sockopt: dial.sockopt,
             })
         } else {
-            // clear 只在 rustls 分支：btls 分支的 config 原样传给 u_client
-            // （清单外指纹回退 rustls 时保留 alpn）。
+            // clear 只在 rustls 分支（btls 分支不读 config.alpn_protocols，
+            // 指纹 ALPN 走模板/显式覆盖）。
             tls_config.alpn_protocols.clear();
             let mut builder =
                 HttpsConnectorBuilder::new().with_tls_config(tls_config).https_or_http();
@@ -432,21 +616,46 @@ impl DefaultDialerClient {
                 host: std::sync::Arc::from(dial.host.as_str()),
                 port: dial.port,
                 tcpmask,
+                sockopt: dial.sockopt,
             });
             SplitConnector::Rustls(https)
         };
+        Self::with_connector(config, connector)
+    }
+
+    /// REALITY 出站客户端（Go `dialContext` 内 `reality.UClient` 等价物）。
+    ///
+    /// REALITY 握手在 connector 内完成，其后与 TLS 路径共用**同一个** hyper-util
+    /// client 装配（h2 窗 / keep-alive / 池参数全同值）⇒ mode 分发与 xmux 池无需
+    /// 为 REALITY 另立一套（bd jf0f1）。
+    #[must_use]
+    pub fn new_reality(config: Arc<Config>, reality: RealityDial) -> Self {
+        Self::with_connector(config, SplitConnector::Reality(reality))
+    }
+
+    /// hyper-util client 装配（三条 connector 分支共用同一组 h2 窗 / keep-alive /
+    /// 池参数）。
+    fn with_connector(config: Arc<Config>, connector: SplitConnector) -> Self {
         // （hyper-util 默认值，等价 Go http.Transport.IdleConnTimeout）。pool_timer
         // 必须配，否则 idle_timeout 不生效（hyper-util 已知坑）。
         // bd wz2b C2：hyper-util legacy client h2 全默认（流窗 2MB/连窗 5MB/send
         // 1MB）——packet-up/stream-down 路径下载钉 2MB/RTT（169ms≈11.8MB/s）、上行钉
-        // 1MB/RTT。32/32MB 流窗/连窗 + 16MB send 与 stream-one dialer.rs 同批同值
+        // 1MB/RTT。32/32MB 流窗/连窗 + 16MiB send 与 stream-one dialer.rs 同批同值
         // （bd c9oc F-A 流窗 32MB 同步，理由同 dialer.rs；生产 argo xhttp 走本 builder）。
-        let client = Client::builder(TokioExecutor::new())
+        // 窗组 = 静态保底（RTT 阶梯已撤；探针已删，见 flow_window 模块头）。
+        let win = crate::flow_window::client_windows();
+        let client = Client::builder(SiteTaskExecutor)
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Some(Duration::from_secs(90)))
-            .http2_initial_stream_window_size(32 * 1024 * 1024)
-            .http2_initial_connection_window_size(32 * 1024 * 1024)
-            .http2_max_send_buf_size(16 * 1024 * 1024)
+            // 每 host 空闲连接硬上界（bd cgmcj）：缺省 usize::MAX = 无界 fd 积压。
+            .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+            .http2_initial_stream_window_size(win.stream_window)
+            .http2_initial_connection_window_size(win.connection_window)
+            .http2_max_send_buf_size(win.max_send_buf)
+            // 下行大帧广告（campaign C1）：SETTINGS_MAX_FRAME_SIZE = 1 MiB，服务端
+            // 下行 DATA 按 1 MiB 分帧——帧数 /64，flush 与回填事件同步变疏。
+            // 1<<20 = Go http2defaultMaxFrameSize（h2_bundle.go:3477，双重锚定）。
+            .http2_max_frame_size(1 << 20)
             // h2 连接级 keep-alive PING：对齐 Go dialer.go http2 分支
             // ReadIdleTimeout = ChromeH2KeepAlivePeriod 45s（net.go:20）；
             // timeout 15s = Go http2.PingTimeout 缺省。对抗 CDN 100s idle 切断
@@ -459,12 +668,37 @@ impl DefaultDialerClient {
             .http2_keep_alive_interval(crate::transport::H2_KEEP_ALIVE_INTERVAL)
             .http2_keep_alive_timeout(Duration::from_secs(15))
             .build(connector);
-        Self { config, client, closed: Arc::new(AtomicBool::new(false)) }
+        Self {
+            config,
+            client,
+            closed: Arc::new(AtomicBool::new(false)),
+            dial_failure: Mutex::new(None),
+        }
     }
 
     /// 连接是否已关闭。
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// 安装「建连失败」回调（池层注入，bd m2mmm 评审 B2）。
+    ///
+    /// 池层（[`crate::mux`]）在 client 入池时安装：本次**建连型**请求失败 ⇒ 归还
+    /// 取用预约 + 标记该 client 不可复用（下次取用即剪枝）。
+    pub fn set_dial_failure_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.dial_failure.lock() = Some(hook);
+    }
+
+    /// 通知「本次建连失败」（非 200 / 传输错误）。
+    ///
+    /// **只在建连型请求上触发**：拨号时同步等待响应的 POST（stream-up / stream-one）
+    /// 与请求构造失败。**不触发**于分包上传（[`Self::post_packet`]）与后台 lazy GET
+    /// 失败——那两条路径请求已建连成功，预约由连接关闭释放（否则会误减别人的预约）。
+    fn notify_dial_failure(&self) {
+        let hook = self.dial_failure.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// 把 [`RequestMeta`] 转换为 `hyper::Request<ReqBody>`，body 用 `Full<Bytes>`。
@@ -535,10 +769,17 @@ impl DefaultDialerClient {
         session_id: &str,
         body: Option<Vec<u8>>,
         close: Option<CloseSignal>,
-    ) -> Result<(Box<dyn AsyncReadTrait + Send + Unpin>, SocketAddr, SocketAddr)> {
+    ) -> Result<(DownloadBody, SocketAddr, SocketAddr)> {
         let is_get = body.is_none();
-        let meta = self.config.build_stream_request_meta(base_uri, session_id, body)?;
-        let req = Self::build_request(meta)?;
+        // 请求构造失败 ⇒ 拨号中止 ⇒ 预约无处释放（dialer 不会装 set_on_close）⇒ 通知池层。
+        let meta = self.config.build_stream_request_meta(base_uri, session_id, body).inspect_err(
+            |_| {
+                self.notify_dial_failure();
+            },
+        )?;
+        let req = Self::build_request(meta).inspect_err(|_| {
+            self.notify_dial_failure();
+        })?;
 
         if is_get {
             // stream-down GET：发出即返回。server 端（Go 26.9.9 hub `SetFlushNext`）
@@ -553,6 +794,8 @@ impl DefaultDialerClient {
         // body = Some（一次性 POST）：对齐 Go `PostPacket`，同步等响应。
         let resp = self.client.request(req).await.map_err(|e| {
             self.closed.store(true, Ordering::Relaxed);
+            // 传输错误 ⇒ 拨号中止 ⇒ 归还取用预约（否则幽灵预约滞留，bd m2mmm 评审 B2）。
+            self.notify_dial_failure();
             SplitHttpError::Hyper(e.to_string())
         })?;
 
@@ -560,6 +803,8 @@ impl DefaultDialerClient {
             // 读 status 后丢弃 body（drain）
             let status = resp.status();
             let _ = resp.into_body().collect().await;
+            // 非 200 ⇒ 拨号中止 ⇒ 归还取用预约 + 标记 client 不可复用。
+            self.notify_dial_failure();
             return Err(SplitHttpError::BadStatus(status.as_u16()));
         }
 
@@ -575,7 +820,7 @@ impl DefaultDialerClient {
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
 
         let stream = BodyDataStream::new(resp.into_body()).map_err(hyper_err_to_io);
-        Ok((Box::new(StreamReader::new(stream)), remote, local))
+        Ok((download_body(stream), remote, local))
     }
 
     /// 打开 streaming 上传流（stream-up / stream-one mode）。
@@ -596,13 +841,17 @@ impl DefaultDialerClient {
         session_id: &str,
         body_stream: S,
         upload_only: bool,
-    ) -> Result<(Option<BodyDataStream<hyper::body::Incoming>>, SocketAddr, SocketAddr)>
+    ) -> Result<(Option<DownloadBody>, SocketAddr, SocketAddr)>
     where
         S: Stream<Item = std::io::Result<Bytes>> + Send + Sync + 'static,
     {
         // 1. 构造 RequestMeta（body 用空 Vec 占位走 POST 分支，实际 body 由 StreamBody 提供）
-        let mut meta =
-            self.config.build_stream_request_meta(base_uri, session_id, Some(Vec::new()))?;
+        let mut meta = self
+            .config
+            .build_stream_request_meta(base_uri, session_id, Some(Vec::new()))
+            .inspect_err(|_| {
+                self.notify_dial_failure();
+            })?;
         // body 不在 RequestMeta，清空（避免 Vec 与 BoxBody 语义混淆）
         meta.body = None;
 
@@ -612,11 +861,29 @@ impl DefaultDialerClient {
 
         // 2. 构造 hyper Request，body 用 StreamBody
         let streaming_body = make_stream_body(body_stream);
-        let req = Self::build_request_with_body(meta, streaming_body)?;
+        let mut req = Self::build_request_with_body(meta, streaming_body).inspect_err(|_| {
+            self.notify_dial_failure();
+        })?;
+        // bd biuu5：明文 h1 流式上传必须带 `Connection: close`（Go dialer.go
+        // `DisableKeepAlives: true` 等价）。Go h1 服务端未 EnableFullDuplex——未
+        // 读完请求体不写响应，而 xhttp 上传体是永不结束的 chunked 流，keep-alive
+        // 请求下两端互等；`close` 使 Go 跳过 discard-request-body 直接写响应
+        // （位级取证 reports/audit-2026-10-28/parity-s1-wire.md §4 F2）。
+        // 仅明文路径加：hyper-util legacy client 明文只走 h1（无 h2c），scheme
+        // =http 即明文 h1；TLS 路径（scheme=https）协商 h2 时 Connection 属非法
+        // 头且 h2 双向全通，不加。
+        if req.uri().scheme_str() == Some("http") {
+            req.headers_mut().insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("close"),
+            );
+        }
 
         // 3. 发送请求
         let resp = self.client.request(req).await.map_err(|e| {
             self.closed.store(true, Ordering::Relaxed);
+            // 传输错误 ⇒ 拨号中止 ⇒ 归还取用预约（bd m2mmm 评审 B2）。
+            self.notify_dial_failure();
             SplitHttpError::Hyper(e.to_string())
         })?;
 
@@ -632,24 +899,38 @@ impl DefaultDialerClient {
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
 
         if upload_only {
-            // stream-up：drain body，返回 None
-            let _ = resp.into_body().collect().await;
+            // stream-up：主路径立即返回，响应体后台丢弃（Go client.go uploadOnly
+            // 分支把 io.Copy(io.Discard, resp.Body) 放 goroutine）。stream-up 的
+            // POST 响应体是永不结束的 SSE/keepalive 流（服务端每
+            // scStreamUpServerSecs 推一次 X-padding），inline await 会把 dial
+            // 永久挂死（bd 43lut）；且 collect() 会把 padding 持续堆进内存，
+            // 必须逐帧丢弃。
+            spawn_upload_body_drain(resp.into_body());
             Ok((None, remote, local))
         } else {
             // stream-one：检查 200 + 返回 body stream
             if resp.status() != StatusCode::OK {
                 let status = resp.status();
                 let _ = resp.into_body().collect().await;
+                // 非 200 ⇒ 拨号中止 ⇒ 归还取用预约 + 标记 client 不可复用
+                // （bd m2mmm 评审 B2：失败路径不释放预约 ⇒ 幽灵预约永久滞留）。
+                self.notify_dial_failure();
                 return Err(SplitHttpError::BadStatus(status.as_u16()));
             }
-            Ok((Some(BodyDataStream::new(resp.into_body())), remote, local))
+            Ok((
+                Some(download_body(BodyDataStream::new(resp.into_body()).map_err(hyper_err_to_io))),
+                remote,
+                local,
+            ))
         }
     }
 
     /// 发送单个上传分包（packet-up mode）。
     ///
     /// 构造 POST 请求（method 由 [`Config::normalized_uplink_http_method`] 决定），
-    /// 等待 200 OK 后返回。body 完整发送（非 streaming）。
+    /// 请求体携带 in-flight 名额槽：hyper 取走 body eos 帧（payload 全部交给编码
+    /// 器，≈ Go httptrace WroteRequest）即释名额并立即返回 200 校验结果，响应体
+    /// drain 移交后台（`spawn_post_body_drain`）。body 完整发送（非 streaming）。
     ///
     /// GOAWAY / 连接级错误后重放一次（Go dffc7ada：packet-up 请求定义
     /// `Request.GetBody` 使 h2 可重放）。body 是内存 `Vec<u8>`，请求天然可重产
@@ -671,19 +952,28 @@ impl DefaultDialerClient {
         session_id: &str,
         seq_str: &str,
         payload: Bytes,
+        permit_slot: Option<PermitSlot>,
     ) -> Result<()> {
-        let meta = self.config.build_packet_request_meta(base_uri, session_id, seq_str, payload)?;
-        match self.client.request(Self::build_request(meta.clone())?).await {
+        let mut meta =
+            self.config.build_packet_request_meta(base_uri, session_id, seq_str, payload)?;
+        let body = packet_body(meta.body.take().unwrap_or_default(), permit_slot.clone());
+        match self.client.request(Self::build_request_with_body(meta.clone(), body)?).await {
             Ok(resp) => return Self::post_packet_finish(resp).await,
             Err(e) if is_packet_replayable(&e) => {
-                debug!(target: "splithttp", error = %e, seq = seq_str, "packet-up request failed on connection level, replaying once (GetBody)");
+                crate::hot_log!(
+                    DEBUG,
+                    "error={e} seq={seq_str} packet-up request failed on connection level, replaying once (GetBody)"
+                );
             },
             Err(e) => {
                 self.closed.store(true, Ordering::Relaxed);
                 return Err(SplitHttpError::Hyper(e.to_string()));
             },
         }
-        match self.client.request(Self::build_request(meta)?).await {
+        // 重放：新 body 引用同一 slot——名额已随首败的 body Drop 预释放，此处
+        // eos/Drop take 幂等空操作（名额守恒，见 [`PermitReleaseBody`] 文档）。
+        let body = packet_body(meta.body.take().unwrap_or_default(), permit_slot);
+        match self.client.request(Self::build_request_with_body(meta, body)?).await {
             Ok(resp) => Self::post_packet_finish(resp).await,
             Err(e) => {
                 self.closed.store(true, Ordering::Relaxed);
@@ -692,12 +982,16 @@ impl DefaultDialerClient {
         }
     }
 
-    /// packet-up 响应收尾：drain body + 200 校验。
+    /// packet-up 响应收尾：200 校验即时返回，body drain 移交后台（bd jz351 C4）。
+    ///
+    /// 旧实现 inline `collect().await` = 名额持有期覆盖响应收尾（上行 4MB/RTT 的
+    /// 根因之一）。现名额已在 body eos 释放，此处只剩错误语义：非 200 即报（泵
+    /// 收割终止上传，时序对齐 Go `client.Do` 在 goroutine 内完成）；drain 后台
+    /// 自终（hyper-util 要求消费 body 才回池连接；packet-up 响应 ≤1KB padding /
+    /// 错误页，连接死亡或 EOF 即退出）。
     async fn post_packet_finish(resp: http::Response<hyper::body::Incoming>) -> Result<()> {
         let status = resp.status();
-        // drain body（hyper-util 要求消费 body 释放连接回 pool）
-        let _ = resp.into_body().collect().await;
-
+        spawn_post_body_drain(resp.into_body());
         if status != StatusCode::OK {
             return Err(SplitHttpError::BadStatus(status.as_u16()));
         }
@@ -705,9 +999,49 @@ impl DefaultDialerClient {
     }
 }
 
+/// packet-up POST 响应体的后台丢弃任务（Go `client.go:101-119` `io.Copy(io.Discard,
+/// resp.Body)` goroutine 等价）。不持名额、无取消句柄需求：响应收完 / 连接死亡即退出。
+fn spawn_post_body_drain(body: hyper::body::Incoming) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵（坑约束⑫）——packet-up 响应体后台 drain；响应收完即自终，连接死亡报错退出，不迁托管口"
+    )]
+    tokio::spawn(async move {
+        let mut body = body;
+        while let Some(frame) = body.frame().await {
+            if let Err(e) = frame {
+                // drain 失败是连接回收卫生问题（真错误已由 post_packet 返回值 /
+                // 泵收割留痕），DEBUG 级避免连接关闭期刷屏（u0pe2 口径）。
+                crate::hot_log!(DEBUG, "error={e} packet-up response drain");
+                break;
+            }
+        }
+    });
+}
+
 /// `hyper::Error` → `std::io::Error`（h2 body 流转发用）。
 pub(crate) fn hyper_err_to_io(e: hyper::Error) -> std::io::Error {
     std::io::Error::other(e.to_string())
+}
+
+/// stream-up POST 响应体的后台丢弃任务（Go `io.Copy(io.Discard, resp.Body)`
+/// goroutine 等价）。响应体永不主动结束（SSE keepalive），连接死亡或服务端
+/// 关闭会话时读端报错/EOF，任务自然退出。
+fn spawn_upload_body_drain(body: hyper::body::Incoming) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——stream-up 上传响应体后台丢弃任务；随请求体 EOF/连接断开自终，停机不拆在途泵，不迁托管口"
+    )]
+    tokio::spawn(async move {
+        let mut body = body;
+        while let Some(frame) = body.frame().await {
+            if let Err(e) = frame {
+                // 上传响应体读失败 = 上行流断，一次性留痕（随即 break；u0pe2）。
+                crate::hot_log!(tracing::Level::WARN, "error={e} stream-up upload response drain");
+                break;
+            }
+        }
+    });
 }
 
 /// packet-up 重放资格判定（Go `canRetryError`，x/net http2 transport_common.go:
@@ -762,7 +1096,7 @@ fn spawn_h2_lazy_reader(
     client: HyperClient,
     req: Request<ReqBody>,
     close: Option<CloseSignal>,
-) -> Box<dyn AsyncReadTrait + Send + Unpin> {
+) -> DownloadBody {
     let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(8);
     let mut close_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match close {
         Some(rx) => Box::pin(async move {
@@ -770,6 +1104,10 @@ fn spawn_h2_lazy_reader(
         }),
         None => Box::pin(std::future::pending()),
     };
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——h2 懒读任务（GET 响应头 + body 流转发）；随 body 流 EOF/连接断开自终，停机不拆在途泵，不迁托管口"
+    )]
     tokio::spawn(async move {
         tokio::select! {
             _ = &mut close_fut => (),
@@ -799,17 +1137,18 @@ fn spawn_h2_lazy_reader(
                         }
                     }
                     Ok(resp) => {
-                        debug!(target: "splithttp", status = %resp.status(), "unexpected GET status");
+                        crate::hot_log!(DEBUG, "status={} unexpected GET status", resp.status());
                     }
                     Err(e) => {
                         closed.store(true, Ordering::Relaxed);
-                        debug!(target: "splithttp", error = %e, "GET request failed");
+                        // GET 失败 = 下载腿死，一次性留痕（任务随即 return；u0pe2）。
+                        crate::hot_log!(tracing::Level::WARN, "error={e} GET request failed");
                     }
                 }
             }
         }
     });
-    Box::new(StreamReader::new(ReceiverStream::new(rx)))
+    download_body(ReceiverStream::new(rx))
 }
 
 #[cfg(test)]
@@ -818,6 +1157,25 @@ mod tests {
     // 这里仅放与 hyper-util 配置相关的轻量断言。
 
     use super::*;
+
+    /// C4 名额槽守恒（bd jz351）：eos 释放 + 重复 release + Drop 兜底，名额恰好
+    /// 回到 semaphore 一次（`Option::take` 幂等）。
+    #[tokio::test]
+    async fn permit_slot_releases_exactly_once_across_eos_and_drop() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let slot: PermitSlot = Arc::new(parking_lot::Mutex::new(Some(permit)));
+        let mut body = PermitReleaseBody {
+            inner: make_full_body(Bytes::from_static(b"payload")),
+            slot: Arc::clone(&slot),
+        };
+        assert!(slot.lock().is_some(), "构造后名额应在槽内");
+        body.release(); // eos 帧被取走（poll_frame 内触发同款路径）
+        assert!(slot.lock().is_none(), "eos 释放后槽应空");
+        body.release(); // 重复触发（None 分支/Drop 竞争）
+        drop(body); // Drop 兜底再触发
+        assert_eq!(sem.available_permits(), 1, "名额恰好释放一次（守恒）");
+    }
 
     /// h2 keep-alive PING 接线（wp9o 形态：hyper-util legacy Builder 无配置
     /// getter——断言常量锚定 Go ChromeH2KeepAlivePeriod=45s（net.go:20）+
@@ -830,6 +1188,91 @@ mod tests {
             .http2_keep_alive_timeout(Duration::from_secs(15));
     }
 
+    /// 8780187e 防回档钉子（wp9o 形态：Builder 无 getter——断言常量值 + setter
+    /// 链可调用；不 build 不拨号）：h2 初始流窗/连窗 32MB + 每流 send buf
+    /// 16MiB（bd wz2b C2 上行钉 / bd c9oc F-A 在途平台钉，argo xhttp 增益）。
+    /// 削弱常量 = 本测试红；builder 回退内联字面量 = 常量失引用，clippy dead_code 红。
+    /// bd rjzw2：这些常量现在恒为定窗结果（RTT 阶梯已撤）——不随 RTT 变见
+    /// `h2_windows_do_not_follow_rtt`。
+    #[test]
+    fn h2_window_pins_match_wz2b_c9oc() {
+        assert_eq!(
+            crate::transport::H2_INITIAL_STREAM_WINDOW,
+            32 * 1024 * 1024,
+            "流窗回档 <32MB：bd c9oc F-A 在途平台跌回 ~10MB 钉，argo 下行必劣化"
+        );
+        assert_eq!(
+            crate::transport::H2_INITIAL_CONNECTION_WINDOW,
+            32 * 1024 * 1024,
+            "连窗不得低于流窗（bd c9oc F-A：低于即另成钉）"
+        );
+        assert_eq!(
+            crate::transport::H2_MAX_SEND_BUF_SIZE,
+            16 * 1024 * 1024,
+            "send buf 回档 1MB：上行钉 1MB/RTT（bd wz2b）"
+        );
+        let _builder = Client::builder(TokioExecutor::new())
+            .http2_initial_stream_window_size(crate::transport::H2_INITIAL_STREAM_WINDOW)
+            .http2_initial_connection_window_size(crate::transport::H2_INITIAL_CONNECTION_WINDOW)
+            .http2_max_send_buf_size(crate::transport::H2_MAX_SEND_BUF_SIZE);
+    }
+
+    /// 撤阶梯防回档（33bacd22 曾把 CDN 边缘 RTT 当端到端 RTT 用，8MB send_buf
+    /// / 0.2s ≈ 40MB/s 直接成为吞吐上限，实测 35MB/s）：定窗函数不再收 RTT，
+    /// 窗组恒等于静态保底。阶梯若借尸还魂 = 本测试红（签名编译不过）。
+    #[test]
+    fn h2_windows_are_static_fallback() {
+        assert_eq!(crate::flow_window::client_windows(), crate::flow_window::CLIENT_FALLBACK);
+    }
+
+    /// bd r5j96：完整 TCP connector（[`DestTcpConnector`] = dial_client_tcp +
+    /// apply_client_dial_rcvbuf）走完后，底层 socket 的 SO_RCVBUF 必须是**内核缺省
+    /// 量级**——缺省两平台均**不设置** SO_RCVBUF（显式 setsockopt 在两平台都是
+    /// 「关掉接收窗 autotune 并把窗钉在请求值」：Windows 关 Winsock autotune；
+    /// Linux 会被 rmem_max 钳到 208KB 并锁 autotune）。
+    ///
+    /// 判据用**对照差值**而非绝对阈值：单看「< 4MB」在 Linux 上恒真（显式 4MB
+    /// 被 rmem_max 钳到 425984，仍 < 4MB），区分不出「没设」与「设了但被钳制」。
+    /// 故与「同平台显式设 4MB」的对照 socket 比——两者必须不同。
+    ///
+    /// ⚠️ 原 1f43481b 防回档锁（>= 4MB）已由 bd r5j96 推翻：4MB 缺省自身即锁窗源
+    /// （Linux 比不设更差）。该锁的治本方案（读循环排水模式）另立 bd cna1g。
+    #[tokio::test]
+    async fn dest_connector_does_not_pin_recvbuf() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let mut connector = DestTcpConnector {
+            host: std::sync::Arc::from("127.0.0.1"),
+            port,
+            tcpmask: None,
+            sockopt: Default::default(),
+        };
+        let uri: Uri = "http://127.0.0.1/xh/".parse().unwrap();
+        let stream = connector.call(uri).await.unwrap();
+        // DestTcpStream(TokioIo<Box<dyn Connection>>)：取内层连接克隆裸 socket 回读
+        // （测试子模块可见私有字段；raw_tcp_clone 经 Box 透传到 TcpConnection 的 dup）。
+        let conn = stream.0.into_inner();
+        let tcp = conn.raw_tcp_clone().expect("connector 无 tcpmask 时产物应是 TcpConnection");
+        drop(conn);
+        accept.await.unwrap();
+        let got = socket2::SockRef::from(&tcp).recv_buffer_size().unwrap();
+        // 对照：同平台显式设 4MB 后的回读（Windows 4194304 / Linux 425984）。
+        let ctrl = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        ctrl.set_recv_buffer_size(4 * 1024 * 1024).unwrap();
+        let explicit_4mb = ctrl.recv_buffer_size().unwrap();
+        assert_ne!(
+            got, explicit_4mb,
+            "bd r5j96：缺省不得钉 SO_RCVBUF（须保留 OS autotune）: got={got} explicit_4mb={explicit_4mb}"
+        );
+    }
     #[test]
     fn build_request_basic_get() {
         let meta = RequestMeta {
@@ -976,7 +1419,12 @@ mod tests {
         let _c = DefaultDialerClient::new(
             Arc::new(Config::default()),
             tls,
-            DialTarget { host: "127.0.0.1".into(), port: 0, sni: String::new() },
+            DialTarget {
+                host: "127.0.0.1".into(),
+                port: 0,
+                sni: String::new(),
+                sockopt: Default::default(),
+            },
             None,
             None,
             None,
@@ -1009,7 +1457,12 @@ mod tests {
         let c = std::sync::Arc::new(DefaultDialerClient::new(
             config,
             client_tls(cert),
-            DialTarget { host: "127.0.0.1".into(), port, sni: "127.0.0.1".into() },
+            DialTarget {
+                host: "127.0.0.1".into(),
+                port,
+                sni: "127.0.0.1".into(),
+                sockopt: Default::default(),
+            },
             None,
             None,
             None,
@@ -1018,7 +1471,7 @@ mod tests {
         let base = format!("https://127.0.0.1:{port}/");
         let cc = std::sync::Arc::clone(&c);
         let pp = tokio::spawn(async move {
-            cc.post_packet(&base, "sess", "0", bytes::Bytes::from_static(b"hello xray")).await
+            cc.post_packet(&base, "sess", "0", bytes::Bytes::from_static(b"hello xray"), None).await
         });
 
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), pp)
@@ -1061,15 +1514,65 @@ mod tests {
         let c = DefaultDialerClient::new(
             config,
             client_tls(cert),
-            DialTarget { host: "127.0.0.1".into(), port, sni: "127.0.0.1".into() },
+            DialTarget {
+                host: "127.0.0.1".into(),
+                port,
+                sni: "127.0.0.1".into(),
+                sockopt: Default::default(),
+            },
             None,
             None,
             None,
         );
 
         let base = format!("https://127.0.0.1:{port}/");
-        let err = c.post_packet(&base, "sess", "0", bytes::Bytes::from_static(b"x")).await;
+        let err = c.post_packet(&base, "sess", "0", bytes::Bytes::from_static(b"x"), None).await;
         assert!(matches!(err, Err(SplitHttpError::BadStatus(503))), "{err:?}");
         server.await.expect("mock server");
+    }
+
+    /// bd w5jhf 预算闸（统一口在 sockopt 机制面）：显式 `receiveBufferSize`
+    /// ≤ 1 MiB 判定通过；**超限 ⇒ 拨号失败且错误点名上限值**（fail-visible，禁
+    /// 静默钳制）。判定发生在 setsockopt **之前**（connector 内，socket 已建但
+    /// 未被设置）。
+    #[tokio::test]
+    async fn explicit_receive_buffer_budget_gate_blocks_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        // 显式 4 MiB（免确认档）：判定通过（真实生效由机制面契约测试覆盖）。
+        let ok_opts = xray_transport::sockopt::SocketOptions {
+            receive_buffer_size: xray_transport::sockopt::SO_RCVBUF_FREE_TIER_MAX as i32,
+            ..Default::default()
+        };
+        xray_transport::sockopt::check_explicit_receive_buffer_size(&ok_opts)
+            .expect("4 MiB = 免确认档，判定须通过");
+
+        // 显式大档（16 MiB，未确认）：connector 拨号失败，错误点名确认开关。
+        let over_opts = xray_transport::sockopt::SocketOptions {
+            receive_buffer_size: 16 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut connector = DestTcpConnector {
+            host: std::sync::Arc::from("127.0.0.1"),
+            port,
+            tcpmask: None,
+            sockopt: over_opts,
+        };
+        let uri: Uri = "http://127.0.0.1/xh/".parse().unwrap();
+        let err = match connector.call(uri).await {
+            Ok(_) => panic!("未确认的大档 receiveBufferSize 必须让拨号失败（不得静默钳制）"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains(xray_transport::sockopt::ALLOW_LARGE_RCVBUF_ENV),
+            "错误须点名确认开关 {}：{msg}",
+            xray_transport::sockopt::ALLOW_LARGE_RCVBUF_ENV
+        );
+        accept.await.unwrap();
     }
 }

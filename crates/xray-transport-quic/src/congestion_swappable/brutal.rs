@@ -2,6 +2,20 @@
 //!
 //! 算法：以恒定速率 `bps` 发送，但根据近 5 秒 ACK 率动态调整 effective rate。
 //! ACK 率 < 0.8 钳制为 0.8；样本不足时按 1.0 处理。
+//!
+//! 速率由 quinn 内建 Pacer 经 vendor 钩子（bd aghxe）单独强制：`Controller::pacing_window`
+//! 供出 0.8×1×BDP 预算 ⇒ quinn Pacer 补充率 1.25×预算/srtt = bps/ack_rate，与 Go
+//! quic-go 真 pacer（budget 按 bps/ack_rate 计时累积）逐字节同值；`delay()` 的 vendor
+//! 补丁等到「下一个数据报预算」而非补满 2ms 桶，宿主定时器 1ms 粒度不再把速率钉在
+//! capacity/唤醒周期。cwnd 回归 Go 字面 2×bps×rtt/ack_rate：它只兜 ACK 时钟抖动的
+//! 在途余量（quinn 闸是严格式 `in_flight + next >= window`），不再强制速率——1×BDP
+//! cwnd 直接闸速率的时代（PR #1029）实测 0.83-0.88×目标（RTT60 0.62-0.83×），缺口即
+//! cwnd 恰卡在 BDP 上、延迟 ACK/估计噪声直接变成发送停顿。
+//!
+//! Windows 11 后台/受限进程会静默忽略 `timeBeginPeriod(1)`，导致 quinn `Timer::Pacing` 退化到
+//! ~15.6ms：本 sender 持有 `timer_resolution::TimerResolutionGuard`（bd gpw69），仅在
+//! 活跃 Brutal 会话期间清扫节流位并抬升进程计时器分辨率，最后一个会话 drop 时恢复原状态
+//! （PM 拍板：不做进程全局永久抬分辨率，功耗取舍不可接受）。
 
 use std::sync::Arc;
 
@@ -18,7 +32,15 @@ use super::{
 const PKT_INFO_SLOT_COUNT: usize = 5;
 const MIN_SAMPLE_COUNT: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
+/// cwnd = Go 字面 2×bps×rtt/ack_rate（Go `brutal.go` `GetCongestionWindow` 同式）：
+/// 只兜 ACK 时钟抖动的在途余量，不强制速率（速率由 `pacing_budget` 供出的 quinn
+/// Pacer 预算单独管，bd aghxe）。quinn 无 pacing-rate 钩子的时代（PR #1029）曾把
+/// 本系数压到 1.0 用 cwnd 当速率闸，实测欠速 0.83-0.88×（RTT60 0.62-0.83×）。
 const CONGESTION_WINDOW_MULTIPLIER: f64 = 2.0;
+
+/// quinn Pacer 预算系数：预算 = 0.8×1×BDP ⇒ quinn 补充率 1.25×预算/srtt =
+/// bps/ack_rate，恰为目标速率（Go pacer 同值）。0.8 与 quinn 的 1.25 互为倒数。
+const PACING_WINDOW_MULTIPLIER: f64 = 0.8;
 
 /// 单个 slot 的 ACK/Loss 计数（对应 Go `pktInfo`）。
 #[derive(Debug, Default, Clone, Copy)]
@@ -35,6 +57,9 @@ pub struct BrutalSender {
     pacer: Arc<Pacer>,
     /// 与 pacer 闭包共享的 ack_rate（用于 effective bps 计算）。
     shared_ack_rate: Arc<Mutex<f64>>,
+    /// 活跃 Brutal 会话的 Windows 计时器分辨率守卫（bd gpw69）：随本 sender 构造进入、
+    /// drop 退出；进程级 refcount，仅最后会话退出时恢复原状态。
+    _timer_resolution: super::timer_resolution::TimerResolutionGuard,
 }
 
 struct BrutalInner {
@@ -87,6 +112,7 @@ impl BrutalSender {
             }),
             pacer,
             shared_ack_rate,
+            _timer_resolution: super::timer_resolution::TimerResolutionGuard::acquire(),
         }
     }
 
@@ -161,6 +187,24 @@ impl CongestionControl for BrutalSender {
             cwnd = inner.max_datagram_size;
         }
         cwnd
+    }
+
+    fn pacing_budget(&self) -> Option<ByteCount> {
+        let inner = self.inner.lock();
+        // 预算 = 0.8×bps×srtt/ack_rate ⇒ quinn Pacer 补充 1.25×预算/srtt = bps/ack_rate
+        // （0.8 与 quinn 的 1.25 互为倒数；srtt 在比值中相消，速率与 RTT 估计无关——
+        // Go pacer 语义）。无 RTT 样本时跟随 cwnd 的 10 KiB 地板；BDP 数学值 < 1 MTU 的
+        // 极端档（小带宽×亚毫秒 RTT）钳到 MTU，速率退化口径与 cwnd 地板一致（bd gqpck）。
+        let rtt = inner.rtt_stats.as_ref().map(|p| p.smoothed_rtt()).unwrap_or_default();
+        if rtt.is_zero() {
+            return Some(10_240);
+        }
+        let mut budget = ((inner.bps as f64) * rtt.as_secs_f64() * PACING_WINDOW_MULTIPLIER
+            / inner.ack_rate) as ByteCount;
+        if budget < inner.max_datagram_size {
+            budget = inner.max_datagram_size;
+        }
+        Some(budget)
     }
 
     fn on_packet_sent(
@@ -326,8 +370,50 @@ mod tests {
         let mut bs = BrutalSender::new(1_000_000, false);
         let rtt = MockRttStats::new(Duration::from_millis(100));
         bs.set_rtt_stats_provider(Box::new(rtt));
-        // cwnd = bps * rtt * 2 / ack_rate = 1e6 * 0.1 * 2 / 1.0 = 200_000
+        // cwnd = Go 字面 2×bps×rtt/ack_rate = 2×1e6×0.1 = 200_000
+        // （速率由 pacing_budget 供出的 quinn Pacer 预算单独管，bd aghxe / GH #236）
         assert_eq!(bs.congestion_window(), 200_000);
+    }
+
+    /// quinn Pacer 预算（bd aghxe）：0.8×1×BDP ⇒ 补充率 1.25×预算/srtt = bps/ack_rate。
+    #[test]
+    fn pacing_budget_yields_target_refill_rate() {
+        let mut bs = BrutalSender::new(1_000_000, false);
+        bs.set_rtt_stats_provider(Box::new(MockRttStats::new(Duration::from_millis(100))));
+        // 预算 = 0.8×1e6×0.1 = 80_000；1.25×80_000/0.1 = 1e6 = bps（无 RTT 估计依赖）
+        assert_eq!(bs.pacing_budget(), Some(80_000));
+
+        // RTT 变化不改变补充率：预算按 srtt 线性缩放，比值恒 bps。
+        bs.set_rtt_stats_provider(Box::new(MockRttStats::new(Duration::from_millis(60))));
+        let budget = bs.pacing_budget().expect("Brutal 必须供出独立 pacing 预算");
+        assert_eq!(budget, 48_000);
+        assert!((1.25 * budget as f64 / 0.06 - 1_000_000.0).abs() < 1.0, "补充率必须恒等于 bps");
+
+        // 丢泡补偿腿：ack_rate 钳 0.8 ⇒ 补充率 = bps/0.8 = 1.25×bps（Go 同语义）。
+        let acked: Vec<_> = (0..60)
+            .map(|i| AckedPacketInfo { packet_number: i, bytes_acked: 100, receive_time_ns: 0 })
+            .collect();
+        let lost: Vec<_> =
+            (0..60).map(|i| LostPacketInfo { packet_number: 200 + i, bytes_lost: 100 }).collect();
+        bs.on_congestion_event_ex(0, 1_000_000_000, &acked, &lost);
+        let budget = bs.pacing_budget().expect("Brutal 必须供出独立 pacing 预算");
+        assert!(
+            (1.25 * budget as f64 / 0.06 - 1_250_000.0).abs() < 1.0,
+            "补偿后补充率必须 = bps/ack_rate = 1.25×bps"
+        );
+    }
+
+    #[test]
+    fn pacing_budget_floors_match_cwnd() {
+        // 无 RTT：与 cwnd 同一个 10 KiB 地板。
+        let bs = BrutalSender::new(1_000_000, false);
+        assert_eq!(bs.pacing_budget(), Some(10_240));
+        // BDP 数学值 < 1 MTU：钳到 max_datagram_size。
+        let mut bs = BrutalSender::new(1, false);
+        bs.set_rtt_stats_provider(Box::new(MockRttStats::new(Duration::from_micros(1))));
+        assert_eq!(bs.pacing_budget(), Some(INITIAL_PACKET_SIZE));
+        bs.set_max_datagram_size(1400);
+        assert_eq!(bs.pacing_budget(), Some(1400));
     }
 
     #[test]

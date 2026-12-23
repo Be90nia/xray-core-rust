@@ -2,31 +2,58 @@
 //!
 //! 设计要点：
 //! - `AnytlsClient` 持有 long-lived `anytls::Client`（复用 session 池）
-//! - `dial()` 内部 `create_stream` → 协议首帧写 SOCKS5 目标 → spawn pump 桥接 `tokio::io::duplex`
-//! - `AnytlsConn` 包装 duplex client 端，天然 `impl AsyncRead + AsyncWrite + Unpin`
+//! - `dial()` 内部 `create_stream` → 协议首帧写 SOCKS5 目标 → 返回直连适配器
+//! - `AnytlsConn` 组合 `crate::session_io` 的 `SessionReader`/`SessionWriter` （在途-future
+//!   直连，无 duplex 环、无中转 pump）
 //!
-//! 选用 `tokio::io::duplex` 桥接而非手动 `impl AsyncRead`：`anytls::Session` 只暴露
-//! `async fn read/write(&self, ...)`（非 `AsyncRead` trait），在 `poll_read` 里直接 poll
-//! 它的 future 会遇到 buf 生命周期问题（future 借用 buf 无法存到 self）。`duplex + pump`
-//! 一次性桥接，代码最简。
+//! GH #204：旧实现用 `tokio::io::duplex(64KiB)` + 双向 pump 任务桥接
+//! `Session`，每流多出 64 KiB 环形缓冲、两方向 8 KiB scratch、每方向一次中转
+//! memcpy 与一次 task 唤醒。`Session` 只暴露 `async fn read/write(&self, …)`
+//! 且 future 借用 caller 的 buf（无法在 `poll_*` 里现起现熄），故用
+//! `SessionReader`/`SessionWriter` 把在途 future 存进自身字段（`HysteriaConn`
+//! 同款手法）——`Pending` 后重入同一 future，稳态零分配、零中转。
+//!
+//! FIN 语义（与旧 pump 完全一致，是池化正确性的前提）：上传方向结束时发
+//! FIN 帧 + 标记本地半关，session 才会归还 idle 池、服务端才会收到流结束。
+//! `poll_shutdown` 与 `Drop` 都兜这条路径（`Drop` 经 ctx 托管 spawn 一次短
+//! 任务——单流会话里漏发 FIN 会让服务端流与 TLS fd 挂死，s9 压测实证）。
 //!
 //! 协议参考：[anytls-go protocol.md](https://github.com/anytls/anytls-go)。
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use anytls::{
     AsyncReadWrite, DialOutFunc,
     core::{Command, Frame},
-    proxy::session::{Client as AnytlsClientInner, DEFAULT_SID},
+    proxy::session::{Client as AnytlsClientInner, DEFAULT_SID, Session},
     runtime::DefaultPaddingFactory,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::TlsConnector;
 use xray_common::net::{address::Address, destination::Destination, port::Port};
+use xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT;
+use xray_frame::{LogFacade, PluginContext};
 use xray_transport::sockopt::SocketOptions;
 
-use crate::{error::Result, socks::SocksAddr};
+use crate::{
+    error::Result,
+    session_io::{SessionReader, SessionWriter},
+    socks::SocksAddr,
+};
+
+/// 出站诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "anytls"，target `xray_frame::anytls` +
+/// mask_secrets。只在连接收尾拒发分支发射（连接级，非逐包热路径）。
+static CLIENT_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("anytls", vec![]));
 
 /// `host:port` → Destination：IP 字面量直取，其余按域名（解析下沉 dial_system）。
 /// IPv6 必须用 `[..]:port` 完整括号形态；裸 IPv6（无括号）与单边括号一律
@@ -68,9 +95,6 @@ fn server_destination(server_addr: &str) -> std::io::Result<Destination> {
     Ok(Destination::tcp(address, Port::new(port)))
 }
 
-/// anytls duplex 缓冲（64 KiB）。
-const DUPLEX_BUF_SIZE: usize = 64 * 1024;
-
 /// AnyTLS 客户端配置。
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -91,6 +115,10 @@ pub struct ClientConfig {
     /// 拨号 sockopt（mark/dialerProxy/happyEyeballs/domainStrategy 等）。
     /// 经 `dial_system` 生效；对齐 anytls-go 可注入 `SystemDialer` 语义。
     pub sockopt: SocketOptions,
+    /// 握手/首包限时：覆盖 dial_out 全程（TCP + TLS + 认证帧）与 `dial()`
+    /// 建流（含 anytls-rs 对 `open_stream` 失败的内部 3 次重试循环）。
+    /// 缺省对齐 policy `Timeouts.Handshake`（Go SessionDefault 60s 同源）。
+    pub handshake_timeout: Duration,
 }
 
 impl ClientConfig {
@@ -111,6 +139,7 @@ impl ClientConfig {
             idle_timeout: Duration::from_secs(60),
             min_idle_sessions: 0,
             sockopt: SocketOptions::default(),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -120,17 +149,29 @@ impl ClientConfig {
         self.sockopt = sockopt;
         self
     }
+
+    /// 指定握手/首包限时（测试注入短超时；生产走 60s policy 缺省）。
+    #[must_use]
+    pub fn with_handshake_timeout(mut self, handshake_timeout: Duration) -> Self {
+        self.handshake_timeout = handshake_timeout;
+        self
+    }
 }
 
 /// AnyTLS 客户端，复用 TLS 会话池。
 pub struct AnytlsClient {
     inner: AnytlsClientInner,
+    /// 托管句柄（坑约束 5）：per-dial 泵任务经 `ctx.spawn` 落 FxScope 记账。
+    ctx: Arc<PluginContext>,
+    /// 握手/首包限时（`ClientConfig::handshake_timeout`；`dial()` 建流兜底用）。
+    handshake_timeout: Duration,
 }
 
 impl AnytlsClient {
-    /// 创建客户端。`tls_config` 决定 TLS 验证策略。
+    /// 创建客户端。`tls_config` 决定 TLS 验证策略。`ctx` = 装配注入的
+    /// [`PluginContext`]（坑约束 5 异步托管唯一口）。
     #[must_use]
-    pub fn new(config: ClientConfig) -> Self {
+    pub fn new(config: ClientConfig, ctx: Arc<PluginContext>) -> Self {
         let server_addr = config.server_addr.clone();
         let sni = config.sni.clone();
         let password_sha256: [u8; 32] = Sha256::digest(config.password.as_bytes()).into();
@@ -144,6 +185,7 @@ impl AnytlsClient {
         // domainStrategy 等）生效，对齐 anytls-go 可注入 SystemDialer 语义（bd n65u）。
         let dial_padding = padding.clone();
         let dial_sockopt = config.sockopt.clone();
+        let dial_handshake_timeout = config.handshake_timeout;
         let dial_out: DialOutFunc = Box::new(move || {
             let server_addr = server_addr.clone();
             let sni = sni.clone();
@@ -152,18 +194,34 @@ impl AnytlsClient {
             let sockopt = dial_sockopt.clone();
             Box::pin(async move {
                 let dest = server_destination(&server_addr)?;
-                let tcp = xray_transport::system_dialer::dial_system(&dest, &sockopt).await?;
-                let connector = TlsConnector::from(tls_config);
-                let server_name = rustls::pki_types::ServerName::try_from(sni.clone())
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                let mut tls = connector.connect(server_name, tcp).await?;
-                let padding_len = {
-                    let factory = padding.read().await;
-                    factory.generate_record_payload_sizes(0).first().copied().unwrap_or(0) as u16
-                };
-                let auth_frame = build_auth_frame(&password_sha256, padding_len);
-                tls.write_all(&auth_frame).await?;
-                Ok(Box::new(tls) as Box<dyn AsyncReadWrite>)
+                tokio::time::timeout(dial_handshake_timeout, async {
+                    let tcp = xray_transport::system_dialer::dial_system(&dest, &sockopt).await?;
+                    let connector = TlsConnector::from(tls_config);
+                    let server_name = rustls::pki_types::ServerName::try_from(sni.clone())
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                    let mut tls = connector.connect(server_name, tcp).await?;
+                    let padding_len = {
+                        let factory = padding.read().await;
+                        factory.generate_record_payload_sizes(0).first().copied().unwrap_or(0)
+                            as u16
+                    };
+                    let auth_frame = build_auth_frame(&password_sha256, padding_len);
+                    tls.write_all(&auth_frame).await?;
+                    Ok(Box::new(tls) as Box<dyn AsyncReadWrite>)
+                })
+                .await
+                .map_err(|_| {
+                    // 对端不回应（TCP 连上但 TLS/认证无响应）→ 显式超时错误，
+                    // 禁静默重试（anytls-rs 对 open_stream 失败会内部重试，
+                    // 本限时由 dial() 外层兜底砍掉整个重试循环）。
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "anytls handshake timeout after {dial_handshake_timeout:?}: \
+                             server unresponsive"
+                        ),
+                    )
+                })?
             })
         });
 
@@ -174,14 +232,27 @@ impl AnytlsClient {
             config.idle_timeout,
             config.min_idle_sessions,
         );
-        Self { inner }
+        Self { inner, ctx, handshake_timeout: config.handshake_timeout }
     }
 
     /// 拨号到目标地址。返回的 `AnytlsConn` 实现 `AsyncRead + AsyncWrite + Unpin`。
     ///
     /// 流程：create_stream → 写 SOCKS5 目标 → spawn pump → 返回 duplex 包装。
+    /// 建流全程受 `handshake_timeout` 限时：`create_stream` 内部对 `open_stream`
+    /// 失败会静默重试 3 次（anytls-rs 0.3.x），对端不回应时整个循环挂死——
+    /// 外层超时兜底砍掉，返回显式超时错误。
     pub async fn dial(&self, target: &SocksAddr) -> Result<AnytlsConn> {
-        let stream = self.inner.create_stream().await?;
+        let stream = tokio::time::timeout(self.handshake_timeout, self.inner.create_stream())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "anytls dial timeout after {:?}: server unresponsive",
+                        self.handshake_timeout
+                    ),
+                )
+            })??;
         // 补发 cmdSYN：anytls-rs 0.3.x 单流模式不再自动发 SYN，但 sing-box/anytls-go
         // server 为多路复用语义——须收到 cmdSYN(sid=1) 才打开流，否则 Psh 被静默忽略。
         // 帧序 Settings → SYN → PSH(socks target)，对齐 protocol.md packet 1 定义。
@@ -190,10 +261,17 @@ impl AnytlsClient {
         let socks_bytes = target.encode()?;
         stream.write(&socks_bytes).await?;
 
-        let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        let pump = tokio::spawn(pump_stream(stream, server_io));
-
-        Ok(AnytlsConn { inner: client_io, _pump: pump })
+        // 直连适配器（GH #204）：reader/writer 把在途 future 存在自身字段，
+        // 无 duplex 环、无 pump 任务、无中转 memcpy。FIN 由 poll_shutdown /
+        // Drop 兜底（见 `AnytlsConn`）。
+        Ok(AnytlsConn {
+            reader: SessionReader::new(Arc::clone(&stream)),
+            writer: SessionWriter::new(Arc::clone(&stream)),
+            session: stream,
+            ctx: Arc::clone(&self.ctx),
+            finish: None,
+            finished: false,
+        })
     }
 
     /// 关闭客户端，回收所有 session 池资源。
@@ -203,100 +281,92 @@ impl AnytlsClient {
     }
 }
 
-/// AnyTLS 协议层连接，包装 `tokio::io::DuplexStream`。
+/// AnyTLS 协议层连接：`SessionReader` + `SessionWriter` 直连组合。
 ///
-/// 天然 `impl AsyncRead + AsyncWrite + Unpin`。`_pump` 字段确保桥接 task 生命周期与
-/// 连接一致——`AnytlsConn` drop 时 pump task 被 abort（`JoinHandle::drop` 自动 abort）。
+/// 天然 `impl AsyncRead + AsyncWrite + Unpin`。无中转任务/无 duplex 环——每条
+/// 流的读写都直接落在 anytls `Session` 的在途-future 适配器上（GH #204）。
 pub struct AnytlsConn {
-    inner: DuplexStream,
-    _pump: tokio::task::JoinHandle<()>,
+    reader: SessionReader,
+    writer: SessionWriter,
+    /// 会话句柄：`Drop` 兜底发 FIN（池内 session 必须归还 idle）。
+    session: Arc<Session>,
+    /// 装配 ctx：`Drop` 的 FIN 任务走托管口（坑约束 5）。
+    ctx: Arc<PluginContext>,
+    /// 在途终止 future（FIN + 本地半关），`poll_shutdown` 驱动。
+    finish: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// 终止帧已发出（防 `poll_shutdown` 完成后再被 `Drop` 重复发）。
+    finished: bool,
 }
 
 impl AsyncRead for AnytlsConn {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for AnytlsConn {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
     }
 
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    /// 上传方向结束 = 发 FIN + 标记本地半关（anytls-go Pipe 关闭语义）。
+    ///
+    /// 禁止改用 `terminate()`：它是纯本地标记（不发 FIN、不关 TLS socket、
+    /// 不唤醒阻塞在 TLS read 的 recv_loop）⇒ 服务端永远不知道流已结束，
+    /// session 也回不了 idle 池（s9 压测 fd 泄漏根因）。
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(Ok(()));
+        }
+        if this.finish.is_none() {
+            let session = Arc::clone(&this.session);
+            this.finish = Some(Box::pin(async move { send_fin(&session).await }));
+        }
+        match this.finish.as_mut().expect("finish set above").as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                this.finish = None;
+                this.finished = true;
+                Poll::Ready(Ok(()))
+            },
+        }
     }
 }
 
-/// 双向桥接 anytls `Session` 与 `tokio::io::duplex` 的 server 端。
-///
-/// 任何一端 EOF 或出错都终止。
-async fn pump_stream(session: Arc<anytls::proxy::session::Session>, server_io: DuplexStream) {
-    let (mut rd, mut wr) = tokio::io::split(server_io);
-    let session_clone = session.clone();
-    let down = async move {
-        let mut buf = vec![0u8; 8 * 1024];
-        loop {
-            match session_clone.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(e) = wr.write_all(&buf[..n]).await {
-                        tracing::debug!("pump session→duplex write error: {e}");
-                        break;
-                    }
-                },
-                Err(e) => {
-                    tracing::debug!("pump session→duplex read error: {e}");
-                    break;
-                },
-            }
+impl Drop for AnytlsConn {
+    /// 未显式 `shutdown` 就 drop（连接错误/超时收尾路径）时兜底发 FIN。
+    ///
+    /// 旧 duplex 实现靠 pump 观察到环 EOF 后补发 FIN；直连适配器没有这层，
+    /// 漏发会让服务端流与 TLS fd 挂死、池内 session 永不归还。托管 spawn 一次
+    /// 短任务（与旧 pump 同一个口）；闸关/无运行时下 spawn 失败即如实记日志。
+    fn drop(&mut self) {
+        if self.finished {
+            return;
         }
-        let _ = wr.shutdown().await;
-    };
-    let up = async move {
-        let mut buf = vec![0u8; 8 * 1024];
-        loop {
-            match rd.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(e) = session.write(&buf[..n]).await {
-                        tracing::debug!("pump duplex→session write error: {e}");
-                        break;
-                    }
-                },
-                Err(e) => {
-                    tracing::debug!("pump duplex→session read error: {e}");
-                    break;
-                },
-            }
+        let session = Arc::clone(&self.session);
+        if let Err(err) = self.ctx.spawn(async move { send_fin(&session).await }) {
+            CLIENT_LOG.debug(format!("anytls conn drop: FIN task rejected: {err}"));
         }
-        // 流结束按协议发 FIN + 标记本地半关（anytls-go Pipe 关闭语义）。禁止在此
-        // terminate()：它是纯本地标记（不发 FIN、不关 TLS socket、不唤醒阻塞在
-        // TLS read 的 recv_loop），服务端永远不知道流已结束 → 双端 TLS fd 挂死在
-        // 活跃 sessions map（s9 压测 fd +5222/min 根因）。会话 fd 的最终释放由
-        // 服务端收到 FIN 后关闭底层连接驱动（server.rs finish_session）。
-        let _ = session.write_frame(Frame::new(Command::Fin, DEFAULT_SID)).await;
-        let _ = session.mark_local_stream_closed(DEFAULT_SID).await;
-    };
-    tokio::join!(down, up);
+    }
+}
+
+/// 流级收尾：FIN 帧 + 本地半关（`poll_shutdown` 与 `Drop` 二选一，不重复发）。
+async fn send_fin(session: &Session) {
+    let _ = session.write_frame(Frame::new(Command::Fin, DEFAULT_SID)).await;
+    let _ = session.mark_local_stream_closed(DEFAULT_SID).await;
 }
 
 /// 构造 AnyTLS 认证帧（protocol.md Authentication，开销 34 字节 + padding0）：
@@ -311,6 +381,9 @@ fn build_auth_frame(password_sha256: &[u8; 32], padding_len: u16) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    fn test_ctx() -> std::sync::Arc<xray_frame::PluginContext> {
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls"))
+    }
     use super::*;
 
     /// sha256(b"test-password") 预期值（sha256sum 实算锚定，防算法被误改）。
@@ -367,5 +440,49 @@ mod tests {
         // 坏端口 / 缺端口显式报错
         assert!(server_destination("host:notaport").is_err());
         assert!(server_destination("host_without_port").is_err());
+    }
+
+    /// bd v57c：对端 accept 后不回包（TLS ClientHello 无响应）→ dial 在注入的
+    /// 短超时内返回显式超时错误（禁静默重试、禁永久挂起）。
+    // nn8os 2b 残余豁免：测试耗时断言用 std 即时读数（墙钟差），非插件能力面。
+    #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
+    #[tokio::test]
+    async fn dial_timeout_when_server_silent() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 静默对端：accept 后持有 socket 不读不写（dial_system connect 成功，
+        // TLS connect 等 ServerHello 挂住 → 注入超时触发）。整体持有 sock——
+        // into_split 后 write half 绑 `_` 会立即 drop 产生 FIN，破坏静默语义。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = listener.local_addr().unwrap();
+        xray_common::testing::spawn("dial-timeout-when-server-silent-accept", async move {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let _silent_sock = sock;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let config = ClientConfig::new(silent_addr.to_string(), "localhost", "pw", tls)
+            .with_handshake_timeout(Duration::from_millis(300));
+        let client = AnytlsClient::new(config, test_ctx());
+
+        let started = std::time::Instant::now();
+        let res = client.dial(&SocksAddr::from_socket("127.0.0.1:9".parse().unwrap())).await;
+        let elapsed = started.elapsed();
+
+        let msg = match res {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("dial against silent server must fail with timeout"),
+        };
+        assert!(msg.contains("timeout"), "error must mention timeout, got: {msg}");
+        assert!(msg.contains("server unresponsive"), "error must name the cause, got: {msg}");
+        // 触发在注入窗口（≥250ms 容忍调度抖动），而非 60s 缺省
+        assert!(elapsed >= Duration::from_millis(250), "fired too early: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "must fire at injected 300ms, took {elapsed:?}");
+        client.close().await.ok();
     }
 }

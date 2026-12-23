@@ -38,6 +38,7 @@ pub trait Drainer: Send + Sync {
 /// 基于行为种子的有限排空器。
 ///
 /// 对应 Go `drain.BehaviorSeedLimitedDrainer`。
+#[derive(Debug)]
 pub struct BehaviorSeedLimitedDrainer {
     /// 剩余排空字节数（`acknowledge_receive` 可减为负值）。
     drain_size: AtomicI64,
@@ -67,9 +68,11 @@ impl BehaviorSeedLimitedDrainer {
         max_base_drain_size: usize,
         max_rand_drain: usize,
     ) -> Self {
-        let mut dice = DeterministicDice::with_seed(behavior_seed.max(1) as u64);
-        let base_drain_size = dice.roll_int63n(max_base_drain_size as i64).max(0) as usize;
-        let rand_drain_max = (dice.roll_int63n(max_rand_drain as i64).max(0) as usize) + 1;
+        // Go `(*DeterministicDice).Roll` = `Rand.Intn`（n < 2^31 走 Int31n 分支），
+        // 不是 `Int63n`——取错分支会导致同种子的排空量错位。
+        let mut dice = DeterministicDice::with_seed(behavior_seed.max(1));
+        let base_drain_size = dice.roll(max_base_drain_size as i64).max(0) as usize;
+        let rand_drain_max = (dice.roll(max_rand_drain as i64).max(0) as usize) + 1;
         // Go's dice.Roll uses the global rand source (non-deterministic).
         let rand_drain_rolled = (rand::random::<u64>() % rand_drain_max as u64) as usize;
         let total = drain_foundation + base_drain_size + rand_drain_rolled;
@@ -101,7 +104,11 @@ impl Drainer for BehaviorSeedLimitedDrainer {
                 // All bytes read — connection was longer than expected (likely probing).
                 Ok(()) => Err(std::io::Error::other("drained connection")),
                 // Reader closed before drain complete — normal for real connections.
-                Err(e) => Err(std::io::Error::other(format!("unable to drain connection: {e}"))),
+                // 底层读错误保留为 source（对应 Go `errors.New(...).Base(err)`）。
+                Err(e) => Err(std::io::Error::other(DrainError {
+                    drain: std::io::Error::other("unable to drain connection"),
+                    original: e,
+                })),
             }
         })
     }
@@ -147,10 +154,44 @@ async fn drain_read_n(
     Ok(())
 }
 
+/// 排空失败包装：`drain` 为排空侧错误，`original` 为被排空掩盖的原始错误。
+///
+/// 对应 Go `errors.New(drainErr).Base(err)`：Display 保持 `drain: original`
+/// 文案，`source()` 暴露原始错误——调用方仍可对其 `downcast` / 哨兵分类。
+#[derive(Debug)]
+pub struct DrainError {
+    drain: std::io::Error,
+    original: std::io::Error,
+}
+
+impl DrainError {
+    /// 排空侧错误。
+    pub fn drain(&self) -> &std::io::Error {
+        &self.drain
+    }
+
+    /// 原始错误（与 `source()` 返回的是同一对象）。
+    pub fn original(&self) -> &std::io::Error {
+        &self.original
+    }
+}
+
+impl std::fmt::Display for DrainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.drain, self.original)
+    }
+}
+
+impl std::error::Error for DrainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.original)
+    }
+}
+
 /// 排空后返回原始错误（对应 Go `drain.WithError`）。
 ///
 /// 先排空 reader，再返回原始错误。排空成功（预算 ≤ 0）→ 返回原始错误；
-/// 排空失败 → 返回排空错误（包裹原始错误）。
+/// 排空失败 → 返回 [`DrainError`] 包装（Display 同旧文案，原始错误在 `source()`）。
 pub async fn with_error(
     drainer: &dyn Drainer,
     reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
@@ -158,7 +199,7 @@ pub async fn with_error(
 ) -> std::io::Error {
     match drainer.drain(reader).await {
         Ok(()) => err,
-        Err(drain_err) => std::io::Error::other(format!("{drain_err}: {err}")),
+        Err(drain_err) => std::io::Error::other(DrainError { drain: drain_err, original: err }),
     }
 }
 
@@ -195,6 +236,17 @@ mod tests {
         let d1 = BehaviorSeedLimitedDrainer::new(42, 0, 3266, 0);
         let d2 = BehaviorSeedLimitedDrainer::new(42, 0, 3266, 0);
         assert_eq!(d1.drain_size(), d2.drain_size());
+    }
+
+    #[test]
+    fn drain_size_matches_go_behavior_seed_vector() {
+        // Go 真值（v26.11.9 proxy/vmess/outbound/outbound.go 的 client 路径）：
+        // UUID 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+        //   → behaviorSeed = 1967772642352020455
+        //   → rand.NewSource(seed): Intn(3266)=1688, Intn(64)=51 ⇒ RandDrainMax=52
+        //   → DrainSize = 18 + 1688 + Rand(52) ∈ [1706, 1758)
+        let d = BehaviorSeedLimitedDrainer::new(1_967_772_642_352_020_455, 18, 3266, 64);
+        assert!((1706..1758).contains(&d.drain_size()), "drain size {}", d.drain_size());
     }
 
     #[test]
@@ -253,12 +305,13 @@ mod tests {
 
     #[tokio::test]
     async fn with_error_returns_original_when_drain_ok() {
-        // Budget ≤ 0 → drain Ok → return original error
+        // Budget ≤ 0 → drain Ok → return original error unchanged
         let drainer = BehaviorSeedLimitedDrainer::new(42, 0, 0, 0);
         let mut reader = make_reader(&[0u8; 10]);
-        let original = std::io::Error::other("auth failed");
+        let original = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "auth failed");
         let result = with_error(&drainer, &mut reader, original).await;
         assert_eq!(result.to_string(), "auth failed");
+        assert_eq!(result.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]
@@ -270,5 +323,34 @@ mod tests {
         let result = with_error(&drainer, &mut reader, original).await;
         assert!(result.to_string().contains("unable to drain"));
         assert!(result.to_string().contains("auth failed"));
+    }
+
+    #[tokio::test]
+    async fn with_error_preserves_original_as_source() {
+        let drainer = BehaviorSeedLimitedDrainer::new(42, 100, 0, 0);
+        let mut reader = make_reader(&[0u8; 10]);
+        let original = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "auth failed");
+        let result = with_error(&drainer, &mut reader, original).await;
+        let wrapped = result
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<DrainError>())
+            .expect("typed drain wrapper");
+        assert_eq!(wrapped.original().kind(), std::io::ErrorKind::PermissionDenied);
+        let source = std::error::Error::source(wrapped).expect("original is source");
+        assert_eq!(source.to_string(), "auth failed");
+    }
+
+    #[tokio::test]
+    async fn drain_failure_preserves_read_error_as_source() {
+        let drainer = BehaviorSeedLimitedDrainer::new(42, 100, 0, 0);
+        let mut reader = make_reader(&[0u8; 10]);
+        let err = drainer.drain(&mut reader).await.unwrap_err();
+        let wrapped = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<DrainError>())
+            .expect("typed drain wrapper");
+        assert_eq!(wrapped.drain().to_string(), "unable to drain connection");
+        let source = std::error::Error::source(wrapped).expect("read error is source");
+        assert_eq!(source.to_string(), "unexpected EOF during drain");
     }
 }

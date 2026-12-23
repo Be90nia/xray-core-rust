@@ -69,9 +69,20 @@ def build(idx, server_bin, client_bin):
     return P, S, si, co
 
 
-def kill():
-    subprocess.run(['cmd', '/c', 'taskkill /F /IM xray.exe'], capture_output=True, timeout=5)
-    subprocess.run(['cmd', '/c', 'taskkill /F /IM xray-go.exe'], capture_output=True, timeout=5)
+def stop_process(proc):
+    """只清理本脚本启动的进程句柄（Windows 按 PID 树 taskkill，不按映像名全局杀）。"""
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                       capture_output=True, timeout=5)
+    else:
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def run_one(idx, server_bin, client_bin, tag):
@@ -85,37 +96,46 @@ def run_one(idx, server_bin, client_bin, tag):
             "outbounds": [co]}
     scp = os.path.join(WORK, f's{idx}.json')
     ccp = os.path.join(WORK, f'c{idx}.json')
-    open(scp, 'w').write(json.dumps(scfg))
-    open(ccp, 'w').write(json.dumps(ccfg))
-    kill(); time.sleep(0.3)
-    ps = subprocess.Popen([server_bin, 'run', '-c', scp],
-                          stdout=open(os.path.join(WORK, f's{idx}.log'), 'wb'),
-                          stderr=subprocess.STDOUT)
-    time.sleep(2.5)
-    pc = subprocess.Popen([client_bin, 'run', '-c', ccp],
-                          stdout=open(os.path.join(WORK, f'c{idx}.log'), 'wb'),
-                          stderr=subprocess.STDOUT)
-    bp = os.path.join(WORK, f'b{idx}.body')
+    with open(scp, 'w') as f:
+        f.write(json.dumps(scfg))
+    with open(ccp, 'w') as f:
+        f.write(json.dumps(ccfg))
+    ps = pc = None
+    ps_log = pc_log = None
     try:
-        r = subprocess.run(['curl', '-sS', '--max-time', '20', '-x',
-                            f'socks5h://127.0.0.1:{S}',
-                            'https://www.youtube.com/', '-o', bp, '-w', 'HTTP:%{http_code}'],
-                           capture_output=True, text=True, timeout=25)
-        bs = os.path.getsize(bp) if os.path.exists(bp) else 0
-        marker = b'YouTube' in open(bp, 'rb').read(200000) if bs else False
-        flag = 'PASS' if (bs > 5000 and marker) else 'FAIL'
-        err = r.stderr.strip()[:60]
-    except Exception as e:
-        flag, bs, err = 'FAIL', 0, str(e)[:60]
-    if flag == 'FAIL':
-        for lp in (os.path.join(WORK, f's{idx}.log'), os.path.join(WORK, f'c{idx}.log')):
-            try:
-                tail = open(lp, 'rb').read()[-400:].decode(errors='replace').replace('\n', ' | ')
-                err += f' [{os.path.basename(lp)}:{tail[:200]}]'
-            except Exception:
-                pass
-    ps.terminate(); pc.terminate()
-    kill()
+        ps_log = open(os.path.join(WORK, f's{idx}.log'), 'wb')
+        ps = subprocess.Popen([server_bin, 'run', '-c', scp],
+                              stdout=ps_log, stderr=subprocess.STDOUT)
+        time.sleep(2.5)
+        pc_log = open(os.path.join(WORK, f'c{idx}.log'), 'wb')
+        pc = subprocess.Popen([client_bin, 'run', '-c', ccp],
+                              stdout=pc_log, stderr=subprocess.STDOUT)
+        bp = os.path.join(WORK, f'b{idx}.body')
+        try:
+            r = subprocess.run(['curl', '-sS', '--max-time', '20', '-x',
+                                f'socks5h://127.0.0.1:{S}',
+                                'https://www.youtube.com/', '-o', bp, '-w', 'HTTP:%{http_code}'],
+                               capture_output=True, text=True, timeout=25)
+            bs = os.path.getsize(bp) if os.path.exists(bp) else 0
+            marker = b'YouTube' in open(bp, 'rb').read(200000) if bs else False
+            flag = 'PASS' if (bs > 5000 and marker) else 'FAIL'
+            err = r.stderr.strip()[:60]
+        except Exception as e:
+            flag, bs, err = 'FAIL', 0, str(e)[:60]
+        if flag == 'FAIL':
+            for lp in (os.path.join(WORK, f's{idx}.log'), os.path.join(WORK, f'c{idx}.log')):
+                try:
+                    tail = open(lp, 'rb').read()[-400:].decode(errors='replace').replace('\n', ' | ')
+                    err += f' [{os.path.basename(lp)}:{tail[:200]}]'
+                except Exception:
+                    pass
+    finally:
+        stop_process(ps)
+        stop_process(pc)
+        if ps_log is not None:
+            ps_log.close()
+        if pc_log is not None:
+            pc_log.close()
     print(f'[{flag}] #{idx:02d} {tag:14s} {"vmess/kcp":12s} HTTP body={bs:7d}B {err}', flush=True)
     return flag
 

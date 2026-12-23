@@ -21,7 +21,7 @@ use bytes::Bytes;
 use rand::Rng;
 
 use crate::{
-    error::Result,
+    error::{Result, SplitHttpError},
     xpadding::{
         PADDING_METHOD_REPEAT_X, XPaddingConfig, XPaddingPlacement, apply_xpadding_to_request_meta,
     },
@@ -65,6 +65,93 @@ pub const PREDEFINED_SESSION_ID_TABLE: &[(&str, &str)] = &[
 #[must_use]
 pub fn lookup_predefined_session_id_table(name: &str) -> Option<&'static str> {
     PREDEFINED_SESSION_ID_TABLE.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+}
+
+/// Go `2<<30`（`infra/conf/transport_method.go:424`）= 2147483648：sessionID 空间下限。
+const GO_SESSION_ID_ROOM_FLOOR: u128 = 2u128 << 30;
+
+/// Go `roomSize`（`infra/conf/transport_method.go:523-533`）与上述下限的比较：
+/// `Σ_{k=from..=to} table_len^k >= 2<<30`。
+///
+/// Go 用 `big.Int` 精确求和（只为防溢出）；此处只需符号 ⇒ 饱和累加 + 够下限即停，
+/// 不必引入大整数。`k < 0` 的项按 Go `big.Int.Exp` 的「负指数返回 1」各贡献 1。
+/// `table_len` 由调用方保证 >= 1（Go 同款 gate：`sessionIDTable != ""`）。
+fn room_size_reaches_floor(table_len: usize, from: i32, to: i32) -> bool {
+    let (from, to) = (i64::from(from), i64::from(to));
+    if from > to {
+        return false; // Go 的 for 不进入 ⇒ Σ = 0
+    }
+    // 每项 >= 1 ⇒ 项数本身就是下界。
+    let terms = (to - from + 1) as u128;
+    let base = table_len as u128;
+    if base == 1 {
+        return terms >= GO_SESSION_ID_ROOM_FLOOR; // 1^k 与负指数项恒 1
+    }
+    if terms >= GO_SESSION_ID_ROOM_FLOOR {
+        return true;
+    }
+    // base >= 2：任一项 k >= 31 即单独越界（2^31 == 下限）。
+    if to >= 31 {
+        return true;
+    }
+    // 余下 to <= 30 ⇒ 非负指数项至多 31 个；负指数项（k < 0）各 1。
+    let mut sum = if from < 0 { (to.min(-1) - from + 1) as u128 } else { 0 };
+    let mut term: u128 = 1;
+    for k in 0..=to {
+        if k > 0 {
+            term = term.saturating_mul(base);
+        }
+        if k >= from {
+            sum = sum.saturating_add(term);
+        }
+    }
+    sum >= GO_SESSION_ID_ROOM_FLOOR
+}
+
+/// `sessionIDTable` / `sessionIDLength` 校验，镜像 Go `transport_method.go:420-433`
+/// 的三条（ASCII / roomSize / `from > 0`）。
+///
+/// 供两条配置入口共用（JSON 解析与 [`Config::from_proto`]）：原实现内联在 JSON
+/// 解析里，proto 入口据此旁路校验，非 ASCII 表会让 [`Config::generate_session_id`]
+/// 静默退化成空 session id（bd 1a2yy）。
+///
+/// roomSize 方向（bd bnt45）：Go `:422-425` 拒 **`Σ_{k=from..to} table^k < 2<<30`**
+/// —— 拒「太小」、上界无限。本仓原实现反着拒「太大」（`len(table)^to >= 2^30`），
+/// 把 `HEX` + `sessionIDLength` 8（16^8 = 4.29e9）这类常见配置拒启。现按 Go 的求和
+/// 式与方向重写；`sessionIDLength` 缺失按 Go 的零值 `{0,0}` 参与（Σ = table^0 = 1
+/// ⇒ 拒，与 Go 一致：配了 `sessionIDTable` 就必须配 `sessionIDLength`）。
+pub(crate) fn validate_session_id(table: &str, length: Option<RangeConfig>) -> std::io::Result<()> {
+    // 预定义名先解析成字面字符集（proto 侧 Go conf 已替换；此处幂等）。
+    let table = lookup_predefined_session_id_table(table).unwrap_or(table);
+    // ASCII 置于最前：Go 的顺序是 room(:422) → from(:427) → ASCII(:430)，两者皆错时
+    // 只有文案不同，此处优先报更具体的 ASCII。
+    if table.as_bytes().iter().any(|b| *b >= 0x80) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "splithttpSettings.sessionIDTable must contain only ASCII characters",
+        ));
+    }
+    // Go `:420` 整块只在 sessionIDTable 非空时执行（空表 ⇒ sessionIDLength 被忽略，
+    // `GenerateSessionID` 走 UUID）。
+    if !table.is_empty() {
+        let range = length.unwrap_or_default();
+        if !room_size_reaches_floor(table.len(), range.from, range.to) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "splithttpSettings.sessionIDTable or sessionIDLength is too small \
+                 (need sum of table^k, k in [from, to], to reach 2<<30)",
+            ));
+        }
+    }
+    let Some(len_range) = length else { return Ok(()) };
+    // Go transport_method.go:427-429：from <= 0 直接拒绝配置。
+    if len_range.from <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "splithttpSettings.sessionIDLength.from must be greater than 0",
+        ));
+    }
+    Ok(())
 }
 
 // ===== RangeConfig =====
@@ -149,10 +236,72 @@ impl XmuxConfig {
     }
 }
 
+/// **我们自己的** xmux 缺省预设（用户未提供 `xmux` 子对象时套用）。
+///
+/// 与 Go v26.7.28 `infra/conf/transport_method.go:452` 的缺省预设相比：
+/// - `hMaxRequestTimes {600,900}` / `hMaxReusableSecs {1800,3000}`：**与 Go 一致**
+/// - 连接拓扑那一维**换成我们自己的**：`maxConcurrency {1,1}`（= 每个并发请求
+///   独占一条连接，池按并发需求增长）取代 Go 的 `maxConnections {3,3}` （= 固定 3 条连接复用）。
+///
+/// 理由（bd m2mmm）：高 RTT 腿的吞吐受**连接数**封顶（每连接 ≈ snd_wnd/RTT，
+/// RFC 7323 §1.1 / RFC 9293 §3.8.6），3 条连接 = 聚合上限的 1/3；缺省跟随并发
+/// 需求后，10 并发 ⇒ 10 条连接 ⇒ 聚合吞吐回到 ws 量级。
+///
+/// 互通口径：**Go 配置面逐项不变**（键名 / 取值区间 / `maxConnections` 与
+/// `maxConcurrency` 互斥硬错 / `RangeConfig` 语义）——只有「用户什么都没写」
+/// 时的缺省不同；显式写 `maxConnections` 的用户拿到的仍是 Go 的连接数语义。
+/// 池上限取整机内存份额派生（见 `xray_frame::budget::plan::conn_budget`），
+/// 不得无界。
+///
+/// **两条配置入口共用本函数**（JSON 入口 [`crate::register::parse_splithttp_config`]、
+/// proto 入口 [`Config::from_proto`]）——禁两处漂移（bd m2mmm 收口）。
+pub(crate) fn default_xmux_config() -> XmuxConfig {
+    XmuxConfig {
+        max_concurrency: Some(RangeConfig::new(1, 1)),
+        h_max_request_times: Some(RangeConfig::new(600, 900)),
+        h_max_reusable_secs: Some(RangeConfig::new(1800, 3000)),
+        ..Default::default()
+    }
+}
+
 // ===== Config =====
 
+/// 下载侧通道配置（对应 Go `splithttp.Config.DownloadSettings` = 完整 StreamConfig）。
+///
+/// Go 侧（`transport/internet/splithttp/dialer.go:355-404`）用 `downloadSettings`
+/// 的**完整 StreamConfig** 另建一个下载侧 HTTP 客户端：
+/// - `dest2` = 它的 address/port（下载侧**自己的**拨号目标）
+/// - `tlsConfig2` / `realityConfig2` = 它的 security（下载侧自己的 TLS/REALITY）
+/// - `httpVersion2` = 它的 ALPN 推出的 HTTP 版本（下载侧可以与主通道不同，如主 h2 下载 h3）
+/// - `config2` = 它的 `splithttpSettings`（下载侧自己的 host/path/query）
+///
+/// Rust 侧承载三段，**复用既有承载面**（不另造配置体系）：
+/// - 协议段 → [`Config`]（下载侧 `splithttpSettings`）
+/// - 传输层段 → 下载侧 StreamConfig 的原始 JSON（network/security/tlsSettings/
+///   realitySettings/sockopt/finalmask），拨号时经
+///   [`xray_transport::dialer::StreamSettings::from_json`] 转成既有承载类型
+/// - 拨号目标 → `Destination`（下载侧 address/port）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadSettings {
+    /// 下载侧 splithttp 协议段（下载侧自己的 host/path/query/session id 表）。
+    pub config: Box<Config>,
+    /// 下载侧 StreamConfig 原始 JSON（= Go `downloadSettings` 的那个对象）。
+    pub stream_json: serde_json::Value,
+    /// 下载侧拨号目标（下载侧自己的 address/port）。
+    pub destination: xray_common::net::destination::Destination,
+}
+
 /// SplitHTTP 主配置。对应 proto `xray.transport.internet.splithttp.Config`。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// **xmux 缺省在 Config 层物化**（bd m2mmm 收口）：`Default::default()` 与两条
+/// 配置入口（JSON / proto）在「用户没填任何 xmux 字段」时都拿到**同一份**缺省
+/// 预设 `default_xmux_config()` ⇒ 入口之间零漂移，且 `to_proto` → `from_proto`
+/// 往返等值天然成立（缺省已是物化值，不是"往返才补"）。
+///
+/// 注意：`XmuxConfig::default()` **不带**缺省（它被 `XmuxManager::new` 的
+/// `unwrap_or_default()` 消费 ⇒ 带缺省会改池的「None=不限」语义）；物化只做在
+/// Config 层。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// HTTP `Host` header。
     pub host: String,
@@ -178,8 +327,15 @@ pub struct Config {
     pub sc_stream_up_server_secs: Option<RangeConfig>,
     /// xmux 多路复用配置。
     pub xmux: Option<XmuxConfig>,
-    /// 下载流配置（嵌套 Config，用于独立配置下行连接）。
-    pub download_settings: Option<Box<Config>>,
+    /// 下载流配置（Go `splithttp.Config.DownloadSettings` = 完整 StreamConfig）。
+    ///
+    /// Go `infra/conf/transport_method.go:295`：`DownloadSettings *StreamConfig`——
+    /// 嵌套的**完整** StreamConfig（address/port/method/security/tls/reality + 协议段）；
+    /// `dialer.go:355-404` 用它**另建**下载侧 HTTP 客户端（独立 dest/tls/host/path）。
+    ///
+    /// 仅 JSON 配置入口承载：[`Config::from_proto`] 遇 proto `downloadSettings` 报错
+    /// （传输层段无 proto→JSON 映射），`to_proto` 不写出该字段。
+    pub download_settings: Option<Box<DownloadSettings>>,
     /// 是否启用 X-Padding 混淆模式。
     pub x_padding_obfs_mode: bool,
     /// X-Padding key（混淆模式用）。
@@ -196,6 +352,11 @@ pub struct Config {
     pub session_placement: String,
     /// session key 名。
     pub session_key: String,
+    /// 服务端 h2 参数（proto `h2Params=30`；Go `http.HTTP2Config` 的 JSON blob）。
+    ///
+    /// 原样透传：消费点在 hub 侧（对应 Go `splithttp/hub.go` 把 `h2Params` unmarshal
+    /// 后塞进 `http.Server{HTTP2: ...}`）。
+    pub h2_params: Vec<u8>,
     /// seq placement（默认 `path`）。
     pub seq_placement: String,
     /// seq key 名。
@@ -216,6 +377,53 @@ pub struct Config {
     /// [`Config::generate_session_id`] 退化为 UUID。
     /// 对应 proto `sessionIDLength=29`（Go `Config.SessionIDLength`）。
     pub session_id_length: Option<RangeConfig>,
+}
+
+impl Default for Config {
+    /// **xmux 缺省在 Config 层物化**（bd m2mmm 收口）：`Config::default()` 与两条
+    /// 配置入口（JSON / proto）在「用户没填任何 xmux 字段」时都拿到**同一份**缺省
+    /// 预设 `default_xmux_config()` ⇒ 三条入口零漂移。
+    ///
+    /// 与 Go 的对应关系：Go 在 **conf 层**（`infra/conf/transport_method.go:462-467`）
+    /// 物化缺省，本仓放在 **Config 层**——同一层语义（配置对象即已解析值）。
+    ///
+    /// 注意：`XmuxConfig::default()` **不带**缺省（它被 `XmuxManager::new` 的
+    /// `unwrap_or_default()` 消费 ⇒ 带缺省会改池的「None=不限」语义）；物化只做在
+    /// Config 层。
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            path: String::new(),
+            mode: String::new(),
+            headers: HashMap::new(),
+            x_padding_bytes: None,
+            no_grpc_header: false,
+            no_sse_header: false,
+            sc_max_each_post_bytes: None,
+            sc_min_posts_interval_ms: None,
+            sc_max_buffered_posts: 0,
+            sc_stream_up_server_secs: None,
+            xmux: Some(default_xmux_config()),
+            download_settings: None,
+            x_padding_obfs_mode: false,
+            x_padding_key: String::new(),
+            x_padding_header: String::new(),
+            x_padding_placement: String::new(),
+            x_padding_method: String::new(),
+            uplink_http_method: String::new(),
+            session_placement: String::new(),
+            session_key: String::new(),
+            h2_params: Vec::new(),
+            seq_placement: String::new(),
+            seq_key: String::new(),
+            uplink_data_placement: String::new(),
+            uplink_data_key: String::new(),
+            uplink_chunk_size: None,
+            server_max_header_bytes: 0,
+            session_id_table: String::new(),
+            session_id_length: None,
+        }
+    }
 }
 
 impl Config {
@@ -262,6 +470,56 @@ impl Config {
         }
     }
 
+    /// [`Self::normalized_sc_max_each_post_bytes`] 的受校验形态：归一化结果必须
+    /// `from > 0`、`to > 0`、`from <= to`，否则返回点名字段与实际值的文案。两条配置
+    /// 入口（JSON [`crate::register::parse_splithttp_config`] / proto
+    /// [`Self::from_proto`]）与运行期消费点（[`Self::sc_max_each_post_bytes_limit`] /
+    /// [`Self::sampled_sc_max_each_post_bytes`]）共用同一判据。
+    ///
+    /// Go 配置期不校验，恶果留到运行期：出站 packet-up 拨号见 `From <= 0` 直接 panic
+    /// （`dialer.go:456-458`）；服务端把 `To` 当上限（`hub.go:188`），负值让正常载荷
+    /// 全 413，proto 倒序时出站采样（`RandBetween` 会交换，`config.go:491-496`）可超过
+    /// 服务端上限。本仓口径是 fail-visible 的配置错误，且在入口即拒。JSON 入口的倒序
+    /// 已先按 Go `ensureOrder` 交换，不在此列。
+    pub(crate) fn validated_sc_max_each_post_bytes(
+        &self,
+    ) -> std::result::Result<RangeConfig, String> {
+        let range = self.normalized_sc_max_each_post_bytes();
+        if range.from > 0 && range.to > 0 && range.from <= range.to {
+            Ok(range)
+        } else {
+            Err(format!(
+                "splithttpSettings.scMaxEachPostBytes must satisfy from > 0, to > 0 and \
+                 from <= to, got from={} to={}",
+                range.from, range.to
+            ))
+        }
+    }
+
+    /// 服务端消费口：受校验上界（Go `hub.go:188` `int(...To)`——有符号 `int` 不回绕；
+    /// `as usize` 会把负数回绕成巨大上限，等于关掉请求体上限）。
+    pub(crate) fn sc_max_each_post_bytes_limit(&self) -> Result<usize> {
+        let to = self.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?.to;
+        usize::try_from(to).map_err(|_| {
+            SplitHttpError::InvalidConfig(format!(
+                "scMaxEachPostBytes.to={to} does not fit in usize"
+            ))
+        })
+    }
+
+    /// 出站消费口：每连接采样一次（Go `dialer.go:460` `maxUploadSize := ...rand()`）
+    /// 并 checked 换算到 `usize` 域。Go dialer.go:456-458 对 `From <= 0` 是 panic，
+    /// 本仓是 typed Err。
+    pub(crate) fn sampled_sc_max_each_post_bytes(&self) -> Result<usize> {
+        let sample =
+            self.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?.rand();
+        usize::try_from(sample).map_err(|_| {
+            SplitHttpError::InvalidConfig(format!(
+                "scMaxEachPostBytes sampled {sample} does not fit in usize"
+            ))
+        })
+    }
+
     /// 两次 POST 最小间隔（毫秒）范围。None 或 `to=0` 返回默认 `30..=30`。
     #[must_use]
     pub fn normalized_sc_min_posts_interval_ms(&self) -> RangeConfig {
@@ -275,6 +533,31 @@ impl Config {
     #[must_use]
     pub fn normalized_sc_max_buffered_posts(&self) -> i64 {
         if self.sc_max_buffered_posts == 0 { 30 } else { self.sc_max_buffered_posts }
+    }
+
+    /// [`Self::normalized_sc_max_buffered_posts`] 的受校验形态：负值在配置入口即拒
+    /// （GH #571）。Go `GetNormalizedScMaxBufferedPosts` 原样放行负值，恶果留到运行期
+    /// `make(chan Packet, maxPackets)` panic（`upload_queue.go`）；本仓口径是
+    /// fail-visible 的配置错误。两条配置入口（JSON [`crate::register::parse_splithttp_config`]
+    /// / proto [`Self::from_proto`]）与运行期消费口 [`Self::sc_max_buffered_posts_limit`]
+    /// 共用本判据；0 = 未配置，归一化回落默认 30，不在此拒。
+    pub(crate) fn validated_sc_max_buffered_posts(&self) -> std::result::Result<i64, String> {
+        let posts = self.normalized_sc_max_buffered_posts();
+        if posts < 0 { Err(format!("scMaxBufferedPosts={posts} must be >= 0")) } else { Ok(posts) }
+    }
+
+    /// 服务端消费口：[`Self::normalized_sc_max_buffered_posts`] 的受校验 `usize` 形态
+    /// （同时是 ingress channel 容量与 reorder 堆上限，GH #570）。`as usize` 会把负值
+    /// 回绕成巨大容量、让 `mpsc::channel` panic（Go `make(chan Packet, -1)` 同样 panic，
+    /// `upload_queue.go:29`）；本仓是 typed Err。入口侧判据见
+    /// [`Self::validated_sc_max_buffered_posts`]，此处 `usize::try_from` 为运行期
+    /// 纵深防御（绕过配置入口直接构造 `Config` 的站点，GH #571）。
+    pub(crate) fn sc_max_buffered_posts_limit(&self) -> Result<usize> {
+        let posts =
+            self.validated_sc_max_buffered_posts().map_err(SplitHttpError::InvalidConfig)?;
+        usize::try_from(posts).map_err(|_| {
+            SplitHttpError::InvalidConfig(format!("scMaxBufferedPosts={posts} must be >= 0"))
+        })
     }
 
     /// stream-up 服务端推送周期（秒）范围。None 或 `to=0` 返回默认 `20..=80`。
@@ -440,8 +723,22 @@ impl Config {
     }
 
     /// 从 prost 生成的 proto Config 构造。
+    ///
+    /// `downloadSettings` 不在 proto 入口承载：Go（`dialer.go:337-339`、`:353`）只在
+    /// `DownloadSettings != nil` 时另建下载侧客户端，未配则回落顶层 StreamConfig——
+    /// 本函数返回 `None` 即该回退。而 [`DownloadSettings`] 需要下载侧 StreamConfig 的
+    /// 传输层段（tls/reality/sockopt）JSON，proto→JSON 序列化器尚不存在 ⇒ 配了即
+    /// fail-visible，不静默当未配（bd 1a2yy）。JSON 路径是唯一承载。
     pub fn from_proto(p: xray_proto::xray::transport::internet::splithttp::Config) -> Result<Self> {
-        Ok(Self {
+        if p.download_settings.is_some() {
+            return Err(SplitHttpError::InvalidConfig(
+                "splithttp downloadSettings is only supported via JSON config: the proto entry \
+                 has no StreamConfig transport-section (tls/reality/sockopt) mapping"
+                    .into(),
+            ));
+        }
+        let xmux = xmux_from_proto_or_default(p.xmux);
+        let cfg = Self {
             host: p.host,
             path: p.path,
             mode: p.mode,
@@ -453,16 +750,16 @@ impl Config {
             sc_min_posts_interval_ms: p.sc_min_posts_interval_ms.map(range_from_proto),
             sc_max_buffered_posts: p.sc_max_buffered_posts,
             sc_stream_up_server_secs: p.sc_stream_up_server_secs.map(range_from_proto),
-            xmux: p.xmux.map(xmux_from_proto),
-            download_settings: None, // ponytail: 切片2 接入 StreamConfig 强类型
+            xmux: Some(xmux),
+            download_settings: None,
             x_padding_obfs_mode: p.x_padding_obfs_mode,
             x_padding_key: p.x_padding_key,
             x_padding_header: p.x_padding_header,
             x_padding_placement: p.x_padding_placement,
             x_padding_method: p.x_padding_method,
             uplink_http_method: p.uplink_http_method,
-            session_placement: p.session_placement,
-            session_key: p.session_key,
+            session_placement: p.session_id_placement,
+            session_key: p.session_id_key,
             seq_placement: p.seq_placement,
             seq_key: p.seq_key,
             uplink_data_placement: p.uplink_data_placement,
@@ -471,7 +768,13 @@ impl Config {
             server_max_header_bytes: p.server_max_header_bytes,
             session_id_table: p.session_id_table,
             session_id_length: p.session_id_length.map(range_from_proto),
-        })
+            h2_params: p.h2_params,
+        };
+        validate_session_id(&cfg.session_id_table, cfg.session_id_length)?;
+        cfg.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?;
+        // GH #571：proto 入口同样拒负值（Go 原样放行、运行期 panic；本仓 fail-visible）。
+        cfg.validated_sc_max_buffered_posts().map_err(SplitHttpError::InvalidConfig)?;
+        Ok(cfg)
     }
 
     /// 转换为 prost Config。
@@ -497,8 +800,8 @@ impl Config {
             x_padding_placement: self.x_padding_placement.clone(),
             x_padding_method: self.x_padding_method.clone(),
             uplink_http_method: self.uplink_http_method.clone(),
-            session_placement: self.session_placement.clone(),
-            session_key: self.session_key.clone(),
+            session_id_placement: self.session_placement.clone(),
+            session_id_key: self.session_key.clone(),
             seq_placement: self.seq_placement.clone(),
             seq_key: self.seq_key.clone(),
             uplink_data_placement: self.uplink_data_placement.clone(),
@@ -507,6 +810,7 @@ impl Config {
             server_max_header_bytes: self.server_max_header_bytes,
             session_id_table: self.session_id_table.clone(),
             session_id_length: self.session_id_length.map(range_to_proto),
+            h2_params: self.h2_params.clone(),
         }
     }
 }
@@ -608,9 +912,10 @@ impl Config {
 
     /// 构造 XPaddingConfig。采样 padding 长度 + 根据 `x_padding_obfs_mode` 选择 placement。
     ///
-    /// `obfs_mode = false`（默认）：placement=queryInHeader, header=Referer, key=x_padding（与切片
-    /// A 行为对齐，但 length 由硬编码 0 改为随机）。 `obfs_mode = true`：placement/key/header
-    /// 来自 config 字段，空时用默认。
+    /// `obfs_mode = false`（默认）：placement=queryInHeader, header=Referer, key=x_padding
+    /// （Go `config.go:315-320` 客户端非 obfs 形态）。`obfs_mode = true`：placement/key/header
+    /// 来自 config 字段，空时用 Go 缺省 queryInHeader / x_padding / **X-Padding**
+    /// （Go `infra/conf/transport_method.go:348-358`，bd h49yy）。
     #[must_use]
     pub(crate) fn build_xpadding_config(&self, base_uri: &str) -> XPaddingConfig {
         let range = self.get_normalized_x_padding_bytes();
@@ -634,7 +939,7 @@ impl Config {
                         self.x_padding_key.clone()
                     },
                     header: if self.x_padding_header.is_empty() {
-                        "Referer".to_string()
+                        "X-Padding".to_string()
                     } else {
                         self.x_padding_header.clone()
                     },
@@ -845,6 +1150,24 @@ fn range_to_proto(r: RangeConfig) -> xray_proto::xray::transport::internet::spli
     xray_proto::xray::transport::internet::splithttp::RangeConfig { from: r.from, to: r.to }
 }
 
+/// proto 入口的 xmux 解析：proto 未给 xmux ⇒ 套用**与 JSON 入口同一份**缺省预设。
+///
+/// 与 JSON 入口（[`crate::register::parse_splithttp_config`]）同源同值：两条入口在
+/// 「用户没填任何 xmux 字段」时拿到**同一份**缺省（`default_xmux_config()`），
+/// 禁两处漂移（bd m2mmm 收口）。
+///
+/// proto 给了 xmux ⇒ **按用户值原样透传**（不与缺省合并）：Go 的
+/// `maxConnections` × `maxConcurrency` 互斥硬错语义因此不变（两侧都只在
+/// 「用户显式填了 xmux」时才可能有互斥冲突，且该判定仍留在 JSON 入口）。
+fn xmux_from_proto_or_default(
+    p: Option<xray_proto::xray::transport::internet::splithttp::XmuxConfig>,
+) -> XmuxConfig {
+    match p {
+        Some(m) => xmux_from_proto(m),
+        None => default_xmux_config(),
+    }
+}
+
 fn xmux_from_proto(m: xray_proto::xray::transport::internet::splithttp::XmuxConfig) -> XmuxConfig {
     XmuxConfig {
         max_concurrency: m.max_concurrency.map(range_from_proto),
@@ -981,6 +1304,51 @@ mod tests {
         assert_eq!((r.from, r.to), (1_000_000, 1_000_000));
     }
 
+    /// GH #572：运行期消费口与两条配置入口同判据——非法范围 typed Err（文案点名字段与
+    /// 实际值），缺省 / `1` / 正常大值给出确定的上界与采样值。
+    #[test]
+    fn sc_max_each_post_bytes_runtime_accessors_share_boundary_verdict() {
+        let config = |sc: Option<(i32, i32)>| Config {
+            sc_max_each_post_bytes: sc.map(|(from, to)| RangeConfig::new(from, to)),
+            ..Default::default()
+        };
+        for (from, to) in [(-5, -5), (-5, -1), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let cfg = config(Some((from, to)));
+            let msg = cfg.validated_sc_max_each_post_bytes().expect_err("非法范围必须 Err");
+            assert!(
+                msg.contains("scMaxEachPostBytes") && msg.contains(&format!("from={from} to={to}")),
+                "{msg}"
+            );
+            match cfg.sc_max_each_post_bytes_limit() {
+                Err(SplitHttpError::InvalidConfig(_)) => {},
+                other => panic!("from={from} to={to}: limit 应 InvalidConfig，得 {other:?}"),
+            }
+            match cfg.sampled_sc_max_each_post_bytes() {
+                Err(SplitHttpError::InvalidConfig(_)) => {},
+                other => panic!("from={from} to={to}: sample 应 InvalidConfig，得 {other:?}"),
+            }
+        }
+        for (sc, expected) in [
+            (None, 1_000_000usize),
+            (Some((0, 0)), 1_000_000),
+            (Some((500_000, 0)), 1_000_000),
+            (Some((1, 1)), 1),
+            (Some((2_000_000, 2_000_000)), 2_000_000),
+            (Some((i32::MAX, i32::MAX)), i32::MAX as usize),
+        ] {
+            let cfg = config(sc);
+            assert_eq!(cfg.sc_max_each_post_bytes_limit().expect("合法范围"), expected, "{sc:?}");
+            assert_eq!(cfg.sampled_sc_max_each_post_bytes().expect("合法范围"), expected, "{sc:?}");
+        }
+        // 区间形态：上界 = to，采样落在 [from, to] 内。
+        let cfg = config(Some((100_000, 900_000)));
+        assert_eq!(cfg.sc_max_each_post_bytes_limit().unwrap(), 900_000);
+        for _ in 0..32 {
+            let sample = cfg.sampled_sc_max_each_post_bytes().unwrap();
+            assert!((100_000..=900_000).contains(&sample), "sample={sample}");
+        }
+    }
+
     #[test]
     fn sc_min_posts_interval_ms_default_30() {
         let r = Config::default().normalized_sc_min_posts_interval_ms();
@@ -1010,6 +1378,21 @@ mod tests {
     #[test]
     fn sc_max_buffered_posts_default_30() {
         assert_eq!(Config::default().normalized_sc_max_buffered_posts(), 30);
+    }
+
+    /// GH #570：消费口受校验——0 归一为缺省 30，显式值原样；负值 typed Err，不回绕成
+    /// 巨大 channel 容量。
+    #[test]
+    fn sc_max_buffered_posts_limit_rejects_negative() {
+        let config = |n: i64| Config { sc_max_buffered_posts: n, ..Default::default() };
+        assert_eq!(config(0).sc_max_buffered_posts_limit().unwrap(), 30);
+        assert_eq!(config(4).sc_max_buffered_posts_limit().unwrap(), 4);
+        match config(-1).sc_max_buffered_posts_limit() {
+            Err(SplitHttpError::InvalidConfig(msg)) => {
+                assert!(msg.contains("scMaxBufferedPosts=-1"), "{msg}");
+            },
+            other => panic!("负值应 InvalidConfig，得 {other:?}"),
+        }
     }
 
     #[test]
@@ -1330,6 +1713,18 @@ mod tests {
     }
 
     #[test]
+    fn build_xpadding_config_obfs_defaults_match_go() {
+        // bd h49yy：Go `infra/conf/transport_method.go:348-358` 的缺省是
+        // key=x_padding / header=X-Padding / placement=queryInHeader；本仓此前 header
+        // 缺省写 Referer ⇒ obfs 模式下服务端按 X-Padding 取不到 padding ⇒ 双向 400。
+        let cfg = Config { x_padding_obfs_mode: true, ..Default::default() };
+        let placement = cfg.build_xpadding_config("https://h/ws").placement;
+        assert_eq!(placement.key, "x_padding");
+        assert_eq!(placement.header, "X-Padding");
+        assert_eq!(placement.placement, PLACEMENT_QUERY_IN_HEADER);
+    }
+
+    #[test]
     fn build_stream_request_meta_get_when_no_body() {
         let cfg = Config::default();
         let meta = cfg.build_stream_request_meta("https://example.com/ws", "sess", None).unwrap();
@@ -1434,6 +1829,42 @@ mod tests {
         assert_eq!(lookup_predefined_session_id_table("nonexistent"), None);
     }
 
+    /// bd bnt45：`room_size_reaches_floor` 与 Go `roomSize`（`transport_method.go:523-533`）
+    /// 加 `:424` 的 `2<<30` 比较逐例同判。期望列由 Go 1.25 直跑同一表达式得出。
+    #[test]
+    fn room_size_threshold_matches_go_truth_table() {
+        // (table_len, from, to, Σ >= 2<<30)
+        for (table_len, from, to, want) in [
+            (2, 31, 31, true),  // Σ = 2^31 == 下限（Go 用 `<` 比，边界放行）
+            (2, 30, 30, false), // 2^30
+            (2, 1, 31, true),   // Σ = 4294967294
+            (2, 5, 3, false),   // from > to ⇒ Σ = 0
+            (16, 8, 8, true),   // HEX + 长度 8：16^8 = 4294967296（旧实现误拒）
+            (16, 1, 8, true),
+            (16, 0, 0, false), // 无 sessionIDLength（Go 零值）⇒ Σ = 1
+            (16, 16, 16, true),
+            (1, 1, 64, false),  // 1^k 恒 1 ⇒ Σ = 64
+            (2, -5, 2, false),  // 负指数项各 1 ⇒ Σ = 12
+            (2, -5, 40, true),  // 2^40 单项越界
+            (3, 6, 6, false),   // 729
+            (3, 20, 20, true),  // 3486784401
+            (62, 6, 6, true),   // Base62 + 长度 6
+            (9, 9, 9, false),   // 387420489
+            (9, 10, 10, true),  // 3486784401
+            (5, 13, 13, false), // 1220703125
+        ] {
+            assert_eq!(
+                room_size_reaches_floor(table_len, from, to),
+                want,
+                "table_len={table_len} [{from}, {to}]"
+            );
+        }
+        // 极端区间不得让解析卡死：i32 全域项数已达下限（Go 同判真）。
+        assert!(room_size_reaches_floor(2, i32::MIN, i32::MAX));
+        // 1 字符表 + i32 全域：项数 = 2^31 == 下限 ⇒ 放行（Go 同）。
+        assert!(room_size_reaches_floor(1, 0, i32::MAX));
+    }
+
     #[test]
     fn normalized_session_id_table_resolves_predefined_passthrough_literal() {
         // 命中预设 → 返回字面值
@@ -1529,6 +1960,175 @@ mod tests {
         assert_eq!(cfg2.session_id_length, Some(RangeConfig::new(16, 32)));
         // 整 struct round-trip 不要求相等（其他字段非覆盖项不必全一致），仅断言本字段。
     }
+    /// bd 1a2yy(c)：proto 入口不再旁路 sessionIDTable 校验（非 ASCII ⇒ 拒配置）。
+    #[test]
+    fn from_proto_rejects_non_ascii_session_id_table() {
+        let p = xray_proto::xray::transport::internet::splithttp::Config {
+            session_id_table: "abc\u{00ff}".into(),
+            ..Default::default()
+        };
+        let err = Config::from_proto(p).expect_err("non-ASCII sessionIDTable must be rejected");
+        assert!(err.to_string().contains("ASCII"), "{err}");
+    }
+
+    /// bd 1a2yy(c)：proto 承载不了 downloadSettings（传输层段无 proto→JSON 映射）⇒
+    /// fail-visible；未配时 `None` 即 Go 的回落顶层语义（`dialer.go:353`）。
+    #[test]
+    fn from_proto_rejects_download_settings_but_absent_key_ok() {
+        let absent = xray_proto::xray::transport::internet::splithttp::Config::default();
+        assert_eq!(Config::from_proto(absent).expect("absent ok").download_settings, None);
+
+        let present = xray_proto::xray::transport::internet::splithttp::Config {
+            download_settings: Some(Default::default()),
+            ..Default::default()
+        };
+        let err = Config::from_proto(present).expect_err("downloadSettings must not be dropped");
+        assert!(err.to_string().contains("downloadSettings"), "{err}");
+    }
+
+    /// GH #571：proto 入口拒负 scMaxBufferedPosts（-1 / i64::MIN），0（归一化默认
+    /// 30）/ 1 / i64::MAX 合法；判据与 JSON 入口共用（validated_sc_max_buffered_posts）。
+    #[test]
+    fn from_proto_rejects_negative_sc_max_buffered_posts() {
+        for v in [-1i64, i64::MIN] {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_buffered_posts: v,
+                ..Default::default()
+            };
+            let err = Config::from_proto(p).expect_err("负值必须在入口即拒");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxBufferedPosts") && msg.contains("must be >= 0"),
+                "v={v}: {msg}"
+            );
+        }
+        for v in [0i64, 1, i64::MAX] {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_buffered_posts: v,
+                ..Default::default()
+            };
+            let cfg = Config::from_proto(p).unwrap_or_else(|e| panic!("v={v} must be ok: {e}"));
+            assert_eq!(cfg.sc_max_buffered_posts, v);
+        }
+        // 0 = 未配置 → 归一化默认 30。
+        let p = xray_proto::xray::transport::internet::splithttp::Config::default();
+        assert_eq!(Config::from_proto(p).unwrap().normalized_sc_max_buffered_posts(), 30);
+    }
+
+    /// GH #572：proto 入口对负 / 零下界 / 倒序一律 typed Err，文案点名字段与实际值。
+    ///
+    /// proto 路径没有 JSON 层的 `ensureOrder`：Go 对这些值是「接受后坏」——出站
+    /// packet-up 拨号 panic（`dialer.go:456-458`）、服务端取 `To` 当上限（`hub.go:188`；
+    /// 倒序时出站采样上界超过它 ⇒ 间歇 413）。显式拒绝是有意加固。
+    #[test]
+    fn from_proto_rejects_non_positive_or_reversed_sc_max_each_post_bytes() {
+        for (from, to) in [(-5, -5), (-5, -1), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_each_post_bytes: Some(
+                    xray_proto::xray::transport::internet::splithttp::RangeConfig { from, to },
+                ),
+                ..Default::default()
+            };
+            let err = Config::from_proto(p).expect_err("非法 scMaxEachPostBytes 必须拒");
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, SplitHttpError::InvalidConfig(_) if msg.contains("scMaxEachPostBytes")),
+                "from={from} to={to}: {err}"
+            );
+            assert!(msg.contains(&format!("from={from} to={to}")), "from={from} to={to}: {msg}");
+        }
+    }
+
+    /// GH #572：proto 入口的缺省（缺失 / `to == 0`）归一化不变，`1` 与正常大值放行。
+    #[test]
+    fn from_proto_keeps_default_and_legal_sc_max_each_post_bytes() {
+        let normalized = |sc: Option<(i32, i32)>| {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_each_post_bytes: sc.map(|(from, to)| {
+                    xray_proto::xray::transport::internet::splithttp::RangeConfig { from, to }
+                }),
+                ..Default::default()
+            };
+            let r = Config::from_proto(p)
+                .expect("合法 scMaxEachPostBytes")
+                .normalized_sc_max_each_post_bytes();
+            (r.from, r.to)
+        };
+        for sc in [None, Some((0, 0)), Some((500_000, 0))] {
+            assert_eq!(normalized(sc), (1_000_000, 1_000_000), "{sc:?}");
+        }
+        assert_eq!(normalized(Some((1, 1))), (1, 1));
+        assert_eq!(normalized(Some((2_000_000, 2_000_000))), (2_000_000, 2_000_000));
+        assert_eq!(normalized(Some((i32::MAX, i32::MAX))), (i32::MAX, i32::MAX));
+    }
+
+    /// bd m2mmm 收口（缺口 A）：**三条入口在「用户没填任何 xmux 字段」时产出同一份
+    /// 物化 xmux**——JSON 入口（[`crate::register::parse_splithttp_config`]）、
+    /// proto 入口（[`Config::from_proto`]）、[`Config::default`]。
+    ///
+    /// 禁两处漂移：proto 入口原先对 `p.xmux == None` 直接透传 `None` ⇒ 同一份配置
+    /// 从两条入口进来拿到**不同**的缺省。
+    #[test]
+    fn three_entry_points_materialize_same_default_xmux() {
+        let preset = crate::config::default_xmux_config();
+
+        // ① JSON 入口（无 splithttpSettings）。
+        let json = crate::register::parse_splithttp_config(None).expect("json entry");
+        // ② proto 入口（proto 未带 xmux）。
+        let proto =
+            Config::from_proto(xray_proto::xray::transport::internet::splithttp::Config::default())
+                .expect("proto entry");
+        // ③ `Config::default()`。
+        let default = Config::default();
+
+        assert_eq!(json.xmux.as_ref(), Some(&preset));
+        assert_eq!(proto.xmux.as_ref(), Some(&preset));
+        assert_eq!(default.xmux.as_ref(), Some(&preset));
+        assert_eq!(json.xmux, proto.xmux);
+        assert_eq!(json.xmux, default.xmux);
+    }
+
+    /// 缺省预设内容：**每并发请求独占一条连接**（`maxConcurrency {1,1}`）+
+    /// Go 一致的 `hMaxRequestTimes` / `hMaxReusableSecs`（bd m2mmm）。
+    ///
+    /// `maxConnections` 保持 `None` ⇒ 不触发 Go 的「maxConnections × maxConcurrency
+    /// 互斥」硬错（Go 缺省预设只给 maxConnections）。
+    #[test]
+    fn default_xmux_preset_is_one_connection_per_request() {
+        let xm = Config::default().xmux.expect("preset materialized");
+        assert_eq!(xm.max_concurrency, Some(RangeConfig::new(1, 1)));
+        assert!(xm.max_connections.is_none());
+        assert_eq!(xm.h_max_request_times, Some(RangeConfig::new(600, 900)));
+        assert_eq!(xm.h_max_reusable_secs, Some(RangeConfig::new(1800, 3000)));
+    }
+
+    /// proto 入口**给了** xmux ⇒ 原样透传，**不与缺省预设合并**。
+    ///
+    /// proto 是 Go conf 层已解析的**终值**（`infra/conf/transport_method.go:500-507`
+    /// 逐字段填好）⇒ 合并会把用户的显式值与我们的缺省搅在一起（且可能凭空造出
+    /// 「maxConnections × maxConcurrency」互斥）。
+    #[test]
+    fn proto_entry_with_explicit_xmux_is_verbatim_not_merged() {
+        let p = xray_proto::xray::transport::internet::splithttp::Config {
+            xmux: Some(xray_proto::xray::transport::internet::splithttp::XmuxConfig {
+                max_connections: Some(
+                    xray_proto::xray::transport::internet::splithttp::RangeConfig {
+                        from: 7,
+                        to: 9,
+                    },
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cfg = Config::from_proto(p).expect("proto entry");
+        let xm = cfg.xmux.expect("xmux present");
+        assert_eq!(xm.max_connections, Some(RangeConfig::new(7, 9)));
+        // 缺省预设**不**补进来（proto 侧是终值语义）。
+        assert!(xm.max_concurrency.is_none());
+        assert!(xm.h_max_request_times.is_none());
+    }
+
     /// yvf8：uplinkDataPlacement 客户端编码。header → `{key}-N` 分块 base64 头 +
     /// 空 body；cookie → `{key}_N`；body/auto → payload 留 body（对齐 Go
     /// config.go:330-350 FillPacketRequest + :64-96 分块编码）。

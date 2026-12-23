@@ -1,6 +1,6 @@
 //! SOCKS 服务端切片2——SOCKS5 handshake 端到端验证。
 //!
-//! 实现 [`SocksServer`]（[`InboundHandler`] trait）+ [`socks5_server_handshake`]
+//! 实现 [`SocksServer`]（[`InboundListener`] trait）+ [`socks5_server_handshake`]
 //! 函数。切片2 聚焦 handshake 流程（version/auth negotiation + 请求帧解析），
 //! 不实现 dispatch to outbound（留切片3，依赖 dispatcher + outbound manager）。
 //!
@@ -12,23 +12,23 @@ use std::{
 };
 
 use async_trait::async_trait;
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::Mutex,
-    task::JoinHandle,
 };
-use tracing::{info, warn};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
+use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
     config::{AuthType, ServerConfig},
     error::{Result, SocksError},
     protocol::{
         ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NO_MATCHING_METHOD, AUTH_NOT_REQUIRED,
-        AUTH_PASSWORD, CMD_TCP_CONNECT, CMD_UDP_ASSOCIATE, Host, SOCKS4_REQUEST_GRANTED,
-        SOCKS4_REQUEST_REJECTED, SOCKS4_VERSION, SOCKS5_VERSION, STATUS_CMD_NOT_SUPPORT,
-        STATUS_SUCCESS, SocksAddr, parse_address_port,
+        AUTH_PASSWORD, CMD_TCP_CONNECT, CMD_TOR_RESOLVE, CMD_TOR_RESOLVE_PTR, CMD_UDP_ASSOCIATE,
+        Host, SOCKS4_REQUEST_GRANTED, SOCKS4_REQUEST_REJECTED, SOCKS4_VERSION, SOCKS5_VERSION,
+        STATUS_CMD_NOT_SUPPORT, STATUS_SUCCESS, SocksAddr, parse_address_port,
     },
 };
 
@@ -36,17 +36,24 @@ use crate::{
 pub enum SocksRequest {
     /// TCP CONNECT 请求。包含目标地址。
     TcpConnect(SocksAddr),
-    /// UDP ASSOCIATE 请求。包含 relay 地址和绑定的 UDP socket。
-    UdpAssociate(SocksAddr, tokio::net::UdpSocket),
+    /// UDP ASSOCIATE 请求。
+    ///
+    /// `relay` = 回复给客户端的 BND 地址；`request` = 客户端请求帧里的目标地址
+    /// （Go `protocol.go:211-219` 两分支的判据：域名/未指定 IP 走首包锁定，
+    /// 否则钉死请求 IP:port）；`socket` = 绑定的 UDP relay。
+    UdpAssociate { relay: SocksAddr, request: SocksAddr, socket: tokio::net::UdpSocket },
 }
 
 impl std::fmt::Debug for SocksRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SocksRequest::TcpConnect(addr) => f.debug_tuple("TcpConnect").field(addr).finish(),
-            SocksRequest::UdpAssociate(addr, _) => {
-                f.debug_tuple("UdpAssociate").field(addr).field(&"<UdpSocket>").finish()
-            },
+            SocksRequest::UdpAssociate { relay, request, .. } => f
+                .debug_struct("UdpAssociate")
+                .field("relay", relay)
+                .field("request", request)
+                .field("socket", &"<UdpSocket>")
+                .finish(),
         }
     }
 }
@@ -58,13 +65,27 @@ pub struct SocksServer {
     tag: String,
     config: ServerConfig,
     /// 监听器 + accept loop 任务句柄。close 时 abort 任务取消阻塞中的 accept().
-    slot: Mutex<Option<(Arc<TcpListener>, JoinHandle<()>)>>,
+    /// 任务经 ComponentScope 托管（component 域，bd 34nb2）；scope 随 handler
+    /// drop 兜底 abort 在途任务。
+    slot: Mutex<Option<(Arc<TcpListener>, Spawned<()>)>>,
+    /// 组件自有账本（component 域三轴上限）。
+    fx: ComponentScope,
+    /// 域规范日志门面（nn8os 2b 打回处置：self.fx 的 B6 自持面同构——构造签名
+    /// 零变化 = 零触碰 arm_builders 他人面；target 钉死 `xray_frame::socks` +
+    /// mask_secrets 过 L3）。
+    log: LogFacade,
 }
 
 impl SocksServer {
     /// 构造 SOCKS 服务端。`addr` 是监听地址（如 `"127.0.0.1:1080"`）。
     pub fn new(tag: impl Into<String>, config: ServerConfig) -> Self {
-        Self { tag: tag.into(), config, slot: Mutex::new(None) }
+        Self {
+            tag: tag.into(),
+            config,
+            slot: Mutex::new(None),
+            fx: ComponentScope::new("socks"),
+            log: LogFacade::new("socks", vec![]),
+        }
     }
 
     /// 获取监听端口（start 后有效，否则返回 0）。
@@ -80,7 +101,7 @@ impl SocksServer {
 }
 
 #[async_trait]
-impl InboundHandler for SocksServer {
+impl InboundListener for SocksServer {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -98,42 +119,55 @@ impl InboundHandler for SocksServer {
         let bound = listener
             .local_addr()
             .map_err(|e| InboundError::ListenError(format!("local_addr: {e}")))?;
-        info!(tag = %self.tag, addr = %bound, "SOCKS server started");
+        self.log.info(format!("SOCKS server started tag={} addr={bound}", self.tag));
 
         // spawn accept loop — 持有 Arc<TcpListener> clone，无需访问 Mutex
         let tag = self.tag.clone();
         let config = self.config.clone();
         let listener_clone = Arc::clone(&listener);
-        let handle = tokio::spawn(async move {
+        // 任务内日志只持克隆门面（spawn 的 future 不得借用 self）；循环体内
+        // 逐连接再克隆——外层 move 捕获的绑定会被首轮内层 spawn 消耗（E0382）。
+        let log = self.log.clone();
+        // 弱引用句柄：任务体内再 spawn 只用 ScopeRef（不持 owner 强引用，破环）。
+        let conns = self.fx.downgrade();
+        let Ok(handle) = self.fx.spawn(async move {
             loop {
                 match listener_clone.accept().await {
                     Ok((mut stream, peer)) => {
                         let tag = tag.clone();
                         let config = config.clone();
-                        tokio::spawn(async move {
-                            match socks_handshake(&mut stream, &config).await {
-                                Ok(addr) => {
-                                    info!(
-                                        tag = %tag,
-                                        peer = %peer,
-                                        dest = ?addr,
-                                        "SOCKS5 handshake succeeded"
-                                    );
-                                    // 切片3: dispatch to outbound handler
-                                },
-                                Err(e) => {
-                                    warn!(tag = %tag, peer = %peer, error = %e, "handshake failed");
-                                },
-                            }
-                        });
+                        let log_conn = log.clone();
+                        // 每连接任务归 component 域（ScopeRef 弱句柄）。
+                        if conns
+                            .spawn(async move {
+                                match socks_handshake(&mut stream, &config, Some(bound)).await {
+                                    Ok(addr) => {
+                                        log_conn.info(format!(
+                                            "SOCKS5 handshake succeeded tag={tag} peer={peer} dest={addr:?}"
+                                        ));
+                                        // 切片3: dispatch to outbound handler
+                                    },
+                                    Err(e) => {
+                                        log_conn.warn(format!(
+                                            "handshake failed tag={tag} peer={peer} error={e}"
+                                        ));
+                                    },
+                                }
+                            })
+                            .is_err()
+                        {
+                            continue;
+                        }
                     },
                     Err(e) => {
-                        warn!(tag = %tag, error = %e, "accept failed");
+                        log.warn(format!("accept failed tag={tag} error={e}"));
                         break;
                     },
                 }
             }
-        });
+        }) else {
+            return Err(InboundError::ListenError("socks accept loop spawn rejected".to_string()));
+        };
 
         *self.slot.lock().await = Some((listener, handle));
         Ok(())
@@ -144,7 +178,7 @@ impl InboundHandler for SocksServer {
             // abort 取消阻塞中的 accept()，task 内 Arc<TcpListener> 随 task 结束 drop
             handle.abort();
             // _listener（我们的 Arc clone）在此 drop
-            info!(tag = %self.tag, "SOCKS server closed");
+            self.log.info(format!("SOCKS server closed tag={}", self.tag));
         }
         Ok(())
     }
@@ -157,6 +191,9 @@ impl InboundHandler for SocksServer {
 
 /// SOCKS5 服务端握手（读 VER+NMETHODS 起始）。保留为独立可用入口，
 /// `兼容既有调用方与单测；内部委托 `socks5_handshake_from_methods`。`
+///
+/// 本入口无本端地址上下文 → CONNECT 成功回复的 BND 回 `0.0.0.0:0` 占位；
+/// 生产路径用 [`socks_handshake`] 并传入本端网关地址（Go `inbound.Gateway`）。
 pub async fn socks5_server_handshake<RW>(
     stream: &mut RW,
     config: &ServerConfig,
@@ -172,14 +209,22 @@ where
             header[0]
         )));
     }
-    socks5_handshake_from_methods(stream, header[1] as usize, config).await
+    socks5_handshake_from_methods(stream, header[1] as usize, config, None).await
 }
 
 /// SOCKS 版本路由：读首字节区分 SOCKS4/4a 与 SOCKS5，转交对应握手。
 ///
 /// 这是 inbound 生产入口——服务端需同时兼容 SOCKS4/4a/5 客户端。
 /// 对应 Go `ServerSession.handshake4` / `handshake5` 的版本分发。
-pub async fn socks_handshake<RW>(stream: &mut RW, config: &ServerConfig) -> Result<SocksRequest>
+///
+/// `gateway` = 本端监听地址（Go `inbound.Gateway`，`proxyman/inbound/worker.go:114`）：
+/// Go 在 CONNECT 成功回复里回 `s.address/s.port` 即该值（`protocol.go:221`）。
+/// 调用方取不到本端地址时传 `None`（BND 回 `0.0.0.0:0` 占位）。
+pub async fn socks_handshake<RW>(
+    stream: &mut RW,
+    config: &ServerConfig,
+    gateway: Option<SocketAddr>,
+) -> Result<SocksRequest>
 where
     RW: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -189,7 +234,7 @@ where
         SOCKS5_VERSION => {
             let mut nm = [0u8; 1];
             stream.read_exact(&mut nm).await?;
-            socks5_handshake_from_methods(stream, nm[0] as usize, config).await
+            socks5_handshake_from_methods(stream, nm[0] as usize, config, gateway).await
         },
         SOCKS4_VERSION => socks4_handshake(stream, config).await,
         v => Err(SocksError::HandshakeFailed(format!("unsupported SOCKS version: {v}"))),
@@ -201,11 +246,15 @@ async fn socks5_handshake_from_methods<RW>(
     stream: &mut RW,
     nmethods: usize,
     config: &ServerConfig,
+    gateway: Option<SocketAddr>,
 ) -> Result<SocksRequest>
 where
     RW: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     if nmethods == 0 {
+        // D-10（bd hzjgv）：Go `auth5`（protocol.go:101-117）读 0 个方法后仍写
+        // `05 FF`（NO ACCEPTABLE METHODS）再报错；直接断链会让客户端无法归因。
+        let _ = stream.write_all(&[SOCKS5_VERSION, AUTH_NO_MATCHING_METHOD]).await;
         return Err(SocksError::HandshakeFailed("no auth methods offered".into()));
     }
 
@@ -229,24 +278,23 @@ where
     // 读请求帧
     let mut req_header = [0u8; 4]; // VER, CMD, RSV, ATYP
     stream.read_exact(&mut req_header).await?;
-    if req_header[0] != SOCKS5_VERSION {
-        return Err(SocksError::HandshakeFailed(format!(
-            "invalid request version: {}",
-            req_header[0]
-        )));
-    }
+    // D-11（bd hzjgv）：Go `handshake5`（protocol.go:143-160）只取第 2 字节 CMD，
+    // 不校验 VER/RSV——`VER=0x04` 的畸形请求照常放行。RFC 1928 要求 VER=5，
+    // 本实现按「与 Go 行为对齐」裁决不校验。
     let cmd = req_header[1];
-    if cmd != CMD_TCP_CONNECT && cmd != CMD_UDP_ASSOCIATE {
-        let reply = [SOCKS5_VERSION, STATUS_CMD_NOT_SUPPORT, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
-        let _ = stream.write_all(&reply).await;
+    // Go `protocol.go:168-170`：`case cmdTCPConnect, cmdTorResolve, cmdTorResolvePTR:`
+    // —— 注释原文 "We don't have a solution for Tor case now. Simply treat it as
+    // connect command."；其余 CMD（含 0x02 BIND）走 `:173-176` 的 CMD_NOT_SUPPORT。
+    if !matches!(cmd, CMD_TCP_CONNECT | CMD_UDP_ASSOCIATE | CMD_TOR_RESOLVE | CMD_TOR_RESOLVE_PTR) {
+        let _ = stream.write_all(&encode_socks5_reply(STATUS_CMD_NOT_SUPPORT, None)).await;
         return Err(SocksError::HandshakeFailed(format!(
-            "unsupported CMD: {cmd} (only CONNECT=1 and UDP_ASSOCIATE=3 supported)"
+            "unsupported CMD: {cmd} (CONNECT=1 / UDP_ASSOCIATE=3 / TorResolve=0xF0 / \
+             TorResolvePTR=0xF1)"
         )));
     }
     // UDP ASSOCIATE 需 udp_enabled（Go protocol.go:171-175）：未启用时回 CMD not supported 并拒绝
     if cmd == CMD_UDP_ASSOCIATE && !config.udp_enabled {
-        let reply = [SOCKS5_VERSION, STATUS_CMD_NOT_SUPPORT, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
-        let _ = stream.write_all(&reply).await;
+        let _ = stream.write_all(&encode_socks5_reply(STATUS_CMD_NOT_SUPPORT, None)).await;
         return Err(SocksError::HandshakeFailed("UDP is not enabled".into()));
     }
 
@@ -259,50 +307,47 @@ where
         // protocol.go:199-205）， 未配置回退 127.0.0.1（既有默认行为不变）；BND.ADDR 回
         // relay 实际地址
         let bind_ip = config_address_ip(config);
-        let relay_socket =
-            tokio::net::UdpSocket::bind((bind_ip, 0)).await.map_err(SocksError::Io)?;
+        let relay_socket = xray_transport::udp::bind_udp_no_connreset((bind_ip, 0))
+            .await
+            .map_err(SocksError::Io)?;
         let relay_addr = relay_socket.local_addr().map_err(SocksError::Io)?;
+        stream.write_all(&encode_socks5_reply(STATUS_SUCCESS, Some(relay_addr))).await?;
 
-        // 回复 [VER=5, REP=0, RSV=0, ATYP, BND.ADDR, BND.PORT]
-        let octets = match relay_addr {
-            SocketAddr::V4(v4) => v4.ip().octets(),
-            SocketAddr::V6(v6) => {
-                let mut reply = vec![SOCKS5_VERSION, STATUS_SUCCESS, 0x00, ATYP_IPV6];
-                reply.extend_from_slice(&v6.ip().octets());
-                reply.extend_from_slice(&v6.port().to_be_bytes());
-                stream.write_all(&reply).await?;
-                return Ok(SocksRequest::UdpAssociate(
-                    SocksAddr::from_socket_addr(relay_addr),
-                    relay_socket,
-                ));
-            },
-        };
-        let port_bytes = relay_addr.port().to_be_bytes();
-        stream
-            .write_all(&[
-                SOCKS5_VERSION,
-                STATUS_SUCCESS,
-                0x00,
-                ATYP_IPV4,
-                octets[0],
-                octets[1],
-                octets[2],
-                octets[3],
-                port_bytes[0],
-                port_bytes[1],
-            ])
-            .await?;
-
-        return Ok(SocksRequest::UdpAssociate(
-            SocksAddr::from_socket_addr(relay_addr),
-            relay_socket,
-        ));
+        return Ok(SocksRequest::UdpAssociate {
+            relay: SocksAddr::from_socket_addr(relay_addr),
+            request: addr,
+            socket: relay_socket,
+        });
     }
 
-    // TCP CONNECT: 回复成功 [VER=5, REP=0, RSV=0, ATYP=1, 0.0.0.0, 0]
-    stream.write_all(&[SOCKS5_VERSION, STATUS_SUCCESS, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]).await?;
+    // TCP CONNECT: BND = 本端网关（Go `writeSocks5Response(..., responseAddress, responsePort)`，
+    // protocol.go:221；responseAddress/Port = `inbound.Gateway`，server.go:108-113）
+    stream.write_all(&encode_socks5_reply(STATUS_SUCCESS, gateway)).await?;
 
     Ok(SocksRequest::TcpConnect(addr))
+}
+
+/// 编码 SOCKS5 回复 `[VER][REP][RSV=0][ATYP][BND.ADDR][BND.PORT]`
+/// （Go `writeSocks5Response`，`proxy/socks/protocol.go:317-326`）。
+///
+/// `bnd = None` 回 `0.0.0.0:0` 占位——Go 在失败帧与无本端地址上下文时正是
+/// 传 `net.AnyIP, net.Port(0)`。
+fn encode_socks5_reply(rep: u8, bnd: Option<SocketAddr>) -> Vec<u8> {
+    let mut reply = vec![SOCKS5_VERSION, rep, 0x00];
+    match bnd {
+        Some(SocketAddr::V4(v4)) => {
+            reply.push(ATYP_IPV4);
+            reply.extend_from_slice(&v4.ip().octets());
+            reply.extend_from_slice(&v4.port().to_be_bytes());
+        },
+        Some(SocketAddr::V6(v6)) => {
+            reply.push(ATYP_IPV6);
+            reply.extend_from_slice(&v6.ip().octets());
+            reply.extend_from_slice(&v6.port().to_be_bytes());
+        },
+        None => reply.extend_from_slice(&[ATYP_IPV4, 0, 0, 0, 0, 0, 0]),
+    }
+    reply
 }
 
 /// 从配置 address（IPOrDomain）提取 UDP relay 绑定 IP。
@@ -363,7 +408,7 @@ where
     let port = u16::from_be_bytes([buf[1], buf[2]]);
     let ip = Ipv4Addr::new(buf[3], buf[4], buf[5], buf[6]);
 
-    // 读 USERID，直到 NULL
+    // 读 USERID，直到 NULL（上限 [`SOCKS4_MAX_FIELD_BYTES`]，超限即拒握手）
     let _userid = read_until_null(stream).await?;
 
     // SOCKS4a：IP = 0.0.0.x（x≠0）→ 跟一个 null 结尾域名
@@ -390,7 +435,19 @@ where
     Ok(SocksRequest::TcpConnect(SocksAddr { host, port }))
 }
 
+/// SOCKS4 定长字段上限 = Go `buf.StackNew()` 的栈缓冲容量（`common/buf.Size` = 8192）。
+///
+/// Go `ReadUntilNull`（`proxy/socks/protocol.go:288`）每读一字节就检查 `b.IsFull()`，
+/// 写满即 `buffer overrun` 拒绝——USERID 与 SOCKS4a 域名共用同一上限。缺少这个界时
+/// 匿名入站只要持续灌非 NULL 字节就能让单连接无界吃 CPU/内存（bd dp2dm 实测 10s 内
+/// 12.44 CPU 秒、82MB 堆），故超限直接拒握手，不截断继续。
+const SOCKS4_MAX_FIELD_BYTES: usize = 8192;
+
 /// 读 null 结尾的字节串，返回 UTF-8 lossy 字符串（丢弃结尾 NULL）。
+///
+/// shortcut: 逐字节 `read_exact`（Go 从 `buf.Reader` 每次取整块，逐字节只是切片），
+/// 上限 [`SOCKS4_MAX_FIELD_BYTES`] 把单连接代价锁在 8192 次读以内；块读需要把多读的
+/// 字节回灌给 4a 域名/隧道，等入站侧有统一 pushback 读器时再升级。
 async fn read_until_null<RW>(stream: &mut RW) -> Result<String>
 where
     RW: AsyncReadExt + Unpin,
@@ -403,6 +460,11 @@ where
             break;
         }
         bytes.push(one[0]);
+        if bytes.len() >= SOCKS4_MAX_FIELD_BYTES {
+            return Err(SocksError::HandshakeFailed(format!(
+                "SOCKS4 field exceeds {SOCKS4_MAX_FIELD_BYTES} bytes (buffer overrun)"
+            )));
+        }
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -455,18 +517,16 @@ where
     let mut password = vec![0u8; plen];
     stream.read_exact(&mut password).await?;
 
-    let username_str = String::from_utf8_lossy(&username);
-    let password_str = String::from_utf8_lossy(&password);
-
-    let success = config.has_account(&username_str, &password_str);
+    // 按**原始字节**比较（Go `HasAccount(string, string)` = 字节序列）。
+    // 旧的 `from_utf8_lossy` 会把任意非法 UTF-8 折叠成 U+FFFD ⇒ 碰撞面（bd e4ct8b）。
+    let success = config.has_account_bytes(&username, &password);
     // 回 [VER=1, STATUS=0(success)/0xFF(failure)]（Go protocol.go:130）
     stream.write_all(&[0x01, if success { 0x00 } else { 0xFF }]).await?;
 
     if !success {
-        return Err(SocksError::AuthFailed(format!(
-            "invalid credentials for user: {}",
-            username_str
-        )));
+        // b6tt6：固定串，不回显用户名——用户名是攻击者可控字节，含换行即可在
+        // 上层 `error = %e` 落盘时伪造整行日志。Go protocol.go:130 同款不回显。
+        return Err(SocksError::AuthFailed("invalid username or password".into()));
     }
     Ok(())
 }
@@ -561,10 +621,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server =
+            xray_common::testing::spawn("handshake-noauth-ipv4-succeeds-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         socks5_client_noauth_connect(&mut client, "1.2.3.4:80").await.unwrap();
@@ -590,10 +651,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server =
+            xray_common::testing::spawn("handshake-noauth-domain-succeeds-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         socks5_client_noauth_connect(&mut client, "example.com:443").await.unwrap();
@@ -619,10 +681,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server =
+            xray_common::testing::spawn("handshake-wrong-version-rejected-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         // 发 [VER=4 (SOCKS4), NMETHODS=1, NoAuth]
@@ -638,10 +701,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server =
+            xray_common::testing::spawn("handshake-unsupported-cmd-rejected-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         // NoAuth
@@ -705,16 +769,69 @@ mod tests {
         }
     }
 
+    /// bd 86i4h 阶段2：每连接任务终局 + close 后零在途。
+    ///
+    /// `FxScope` 不暴露生命周期集条目数（`try_reap` 只回 panic/cancelled 载荷），
+    /// 故「条目随下次 spawn 出集」的判别落在进程面 e2e
+    /// （`scripts/86i4h_stage2_reap_e2e.py` 的 `live_bytes / 连接数`）与
+    /// `xray_frame::compat` 的机制单测；本测试只锁「40 条真实连接跑完不残留任务」。
+    #[tokio::test]
+    async fn conn_tasks_terminate_and_close_leaves_zero_in_flight() {
+        use std::time::Duration;
+        let server = SocksServer::new("test-reap", ServerConfig::default());
+        server.start().await.unwrap();
+        let port = server.bound_port().await;
+
+        // 40 条**完成握手**的连接：证明连接任务真的被 accept 并跑完
+        // （否则判别器空转——只数条目不数连接 = 假绿）。
+        let mut served = 0u32;
+        for _ in 0..40u32 {
+            let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)).await else { continue };
+            socks5_client_noauth_connect(&mut c, "127.0.0.1:1").await.unwrap();
+            drop(c);
+            served += 1;
+        }
+        assert_eq!(served, 40, "40 条连接必须全部完成握手（判别器前提）");
+
+        // 等连接任务全部终局（`in_flight` 只计在途；accept loop 自身占 1）。
+        for _ in 0..400 {
+            if server.fx.in_flight() <= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            server.fx.in_flight() <= 1,
+            "每连接任务必须终局，实余 {} 个在途",
+            server.fx.in_flight()
+        );
+
+        let leftover = server.fx.fx_scope().try_reap();
+        assert!(leftover.is_empty(), "连接任务不得留 panic/cancelled 载荷：{leftover:?}");
+
+        server.close().await.unwrap();
+        for _ in 0..200 {
+            if server.fx.in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.fx.in_flight(), 0, "close 后不得残留任务");
+    }
+
     #[tokio::test]
     async fn handshake_udp_associate_returns_relay_addr() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig { udp_enabled: true, ..Default::default() };
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server = xray_common::testing::spawn(
+            "handshake-udp-associate-returns-relay-addr-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         // NoAuth negotiation
@@ -744,14 +861,68 @@ mod tests {
         let result = server.await.unwrap();
         assert!(result.is_ok());
         match result.unwrap() {
-            SocksRequest::UdpAssociate(relay_addr, socket) => {
+            SocksRequest::UdpAssociate { relay: relay_addr, request, socket } => {
                 assert_eq!(
                     relay_addr.host,
                     crate::protocol::Host::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1))
                 );
                 assert_eq!(relay_addr.port, relay_port);
+                // 请求地址 0.0.0.0:0 = 未指定 → 上层走首包锁定分支（Go protocol.go:211-219）
+                assert!(
+                    matches!(request.host, Host::Ipv4(ip) if ip.is_unspecified()),
+                    "unspecified request addr must be carried verbatim: {request:?}"
+                );
                 // Socket should be bound and usable
                 assert!(socket.local_addr().is_ok());
+            },
+            other => panic!("expected UdpAssociate, got {other:?}"),
+        }
+    }
+
+    /// bd jzre9：ASSOCIATE 请求帧里的**显式**目标地址（IP:port）必须原样透传，
+    /// 上层据此钉死 expectedRemote（Go `protocol.go:211-219` 第二分支）。
+    #[tokio::test]
+    async fn handshake_udp_associate_carries_explicit_request_addr() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig { udp_enabled: true, ..Default::default() };
+
+        let server = xray_common::testing::spawn(
+            "handshake-udp-associate-carries-request-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            },
+        );
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        // UDP ASSOCIATE，DST = 10.1.2.3:4567（显式指定来源地址）
+        client
+            .write_all(&[
+                SOCKS5_VERSION,
+                CMD_UDP_ASSOCIATE,
+                0x00,
+                ATYP_IPV4,
+                10,
+                1,
+                2,
+                3,
+                0x11,
+                0xD7,
+            ])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], STATUS_SUCCESS);
+
+        match server.await.unwrap().unwrap() {
+            SocksRequest::UdpAssociate { request, .. } => {
+                assert_eq!(request.host, Host::Ipv4(std::net::Ipv4Addr::new(10, 1, 2, 3)));
+                assert_eq!(request.port, 4567);
             },
             other => panic!("expected UdpAssociate, got {other:?}"),
         }
@@ -773,10 +944,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks_handshake(&mut sock, &config).await
-        });
+        let server = xray_common::testing::spawn(
+            "socks4-handshake-ipv4-connect-succeeds-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks_handshake(&mut sock, &config, None).await
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         socks4_client_connect(&mut client, [1, 2, 3, 4], 8080, "").await;
@@ -806,10 +980,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks_handshake(&mut sock, &config).await
-        });
+        let server = xray_common::testing::spawn(
+            "socks4a-handshake-domain-connect-succeeds-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks_handshake(&mut sock, &config, None).await
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         // SOCKS4a: DSTIP = 0.0.0.1 标记域名模式
@@ -845,10 +1022,13 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let config = ServerConfig::default();
-            let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                socks_handshake(&mut sock, &config).await
-            });
+            let server = xray_common::testing::spawn(
+                "socks-handshake-routes-socks5-and-socks4-accept",
+                async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    socks_handshake(&mut sock, &config, None).await
+                },
+            );
             let mut client = TcpStream::connect(addr).await.unwrap();
             socks5_client_noauth_connect(&mut client, "5.6.7.8:9999").await.unwrap();
             let r = server.await.unwrap().unwrap();
@@ -859,10 +1039,13 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let config = ServerConfig::default();
-            let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                socks_handshake(&mut sock, &config).await
-            });
+            let server = xray_common::testing::spawn(
+                "socks-handshake-routes-socks5-and-socks4-accept",
+                async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    socks_handshake(&mut sock, &config, None).await
+                },
+            );
             let mut client = TcpStream::connect(addr).await.unwrap();
             socks4_client_connect(&mut client, [9, 9, 9, 9], 53, "user").await;
             let mut reply = [0u8; 8];
@@ -890,10 +1073,13 @@ mod tests {
         let mut config = ServerConfig { auth_type: AuthType::Password, ..Default::default() };
         config.accounts.insert("u".into(), "p".into());
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server = xray_common::testing::spawn(
+            "handshake-noauth-method-rejected-when-password-confi-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         // 客户端只声明 NoAuth（0x00）——配置密码时必须回 0xFF 拒绝
@@ -918,10 +1104,13 @@ mod tests {
         let mut config = ServerConfig { auth_type: AuthType::Password, ..Default::default() };
         config.accounts.insert("u".into(), "p".into());
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server = xray_common::testing::spawn(
+            "handshake-password-auth-still-succeeds-when-configur-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.write_all(&[SOCKS5_VERSION, 1, AUTH_PASSWORD]).await.unwrap();
@@ -945,6 +1134,52 @@ mod tests {
         assert!(matches!(result.unwrap(), SocksRequest::TcpConnect(_)));
     }
 
+    /// b6tt6：认证失败不得回显攻击者可控用户名——上层 `error = %e` 落盘时，
+    /// 含换行的用户名可伪造整行日志。端到端走真实 TcpStream + 真实握手。
+    #[tokio::test]
+    async fn auth_failure_error_does_not_echo_username() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = ServerConfig { auth_type: AuthType::Password, ..Default::default() };
+        config.accounts.insert("u".into(), "p".into());
+
+        let server = xray_common::testing::spawn(
+            "auth-failure-error-does-not-echo-username-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            },
+        );
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 1, AUTH_PASSWORD]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[1], AUTH_PASSWORD);
+
+        // 用户名含 LF / CR / ESC（伪造日志行 + 终端转义），密码错 → 认证失败
+        let user = b"admin\nINFO forged line\r\x1b[31m";
+        let mut auth = vec![0x01, user.len() as u8];
+        auth.extend_from_slice(user);
+        auth.extend_from_slice(&[1, b'x']);
+        client.write_all(&auth).await.unwrap();
+        let mut auth_resp = [0u8; 2];
+        client.read_exact(&mut auth_resp).await.unwrap();
+        assert_eq!(auth_resp, [0x01, 0xFF]);
+
+        let err = server.await.unwrap().expect_err("auth must fail for wrong password");
+        // 日志侧 `error = %e` 取 Display：渲染结果含换行/控制字符即可伪造行
+        let rendered = err.to_string();
+        assert!(
+            !rendered.chars().any(char::is_control),
+            "auth error must not embed control chars (log injection): {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("forged line"),
+            "auth error must not echo attacker-controlled username: {rendered:?}"
+        );
+    }
+
     #[tokio::test]
     async fn socks4_rejected_when_password_configured() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -952,14 +1187,17 @@ mod tests {
         let mut config = ServerConfig { auth_type: AuthType::Password, ..Default::default() };
         config.accounts.insert("u".into(), "p".into());
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let r = socks_handshake(&mut sock, &config).await;
-            // 拒绝后服务端仍有未读请求字节，立即 drop 会发 RST 吞掉在途拒绝帧——
-            // 留时间让客户端读完（Windows loopback RST 竞态，见 v49 教训）
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            r
-        });
+        let server = xray_common::testing::spawn(
+            "socks4-rejected-when-password-configured-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let r = socks_handshake(&mut sock, &config, None).await;
+                // 拒绝后服务端仍有未读请求字节，立即 drop 会发 RST 吞掉在途拒绝帧——
+                // 留时间让客户端读完（Windows loopback RST 竞态，见 v49 教训）
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                r
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         socks4_client_connect(&mut client, [1, 2, 3, 4], 8080, "u").await;
@@ -971,20 +1209,50 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// bd dp2dm：USERID 无 NULL 终止符持续灌数据必须在 8KB 上限被拒（对齐 Go
+    /// `ReadUntilNull` 的 `buffer overrun`），不得无界吃 CPU/内存。
+    #[tokio::test]
+    async fn socks4_userid_without_terminator_rejected_at_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig::default();
+
+        let server = xray_common::testing::spawn("socks4-userid-cap-accept", async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let r = socks4_handshake(&mut sock, &config).await;
+            // drop 前留时间让对端收 RST/FIN（Windows loopback 竞态，见 v49 教训）
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            r
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // VER=4 + CMD=CONNECT + DSTPORT(80) + DSTIP(127.0.0.1)，随后 USERID 永不给 NULL
+        client.write_all(&[0x04, 0x01, 0, 80, 127, 0, 0, 1]).await.unwrap();
+        // 服务端到上限即断链：写入中途失败属预期形态，故忽略错误
+        let flood = vec![b'u'; SOCKS4_MAX_FIELD_BYTES + 16];
+        let _ = client.write_all(&flood).await;
+
+        let err =
+            format!("{:?}", server.await.unwrap().expect_err("overlong USERID must be rejected"));
+        assert!(err.contains("buffer overrun"), "got: {err}");
+    }
+
     #[tokio::test]
     async fn udp_associate_rejected_when_udp_disabled() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = ServerConfig::default(); // udp_enabled: false（默认）
-
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let r = socks5_server_handshake(&mut sock, &config).await;
-            // 拒绝后服务端仍有未读地址字节，立即 drop 会发 RST 吞掉在途拒绝帧——
-            // 留时间让客户端读完（Windows loopback RST 竞态，见 v49 教训）
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            r
-        });
+        let server = xray_common::testing::spawn(
+            "udp-associate-rejected-when-udp-disabled-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let r = socks5_server_handshake(&mut sock, &config).await;
+                // 拒绝后服务端仍有未读地址字节，立即 drop 会发 RST 吞掉在途拒绝帧——
+                // 留时间让客户端读完（Windows loopback RST 竞态，见 v49 教训）
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                r
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
@@ -1027,10 +1295,13 @@ mod tests {
             ..Default::default()
         };
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            socks5_server_handshake(&mut sock, &config).await
-        });
+        let server = xray_common::testing::spawn(
+            "udp-associate-binds-configured-address-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            },
+        );
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
@@ -1047,7 +1318,7 @@ mod tests {
         assert_eq!(&reply[4..8], &configured, "BND.ADDR must be the configured address");
 
         match server.await.unwrap().unwrap() {
-            SocksRequest::UdpAssociate(relay_addr, socket) => {
+            SocksRequest::UdpAssociate { relay: relay_addr, socket, .. } => {
                 assert_eq!(relay_addr.host, Host::Ipv4(std::net::Ipv4Addr::from(configured)));
                 assert_eq!(
                     socket.local_addr().unwrap().ip(),
@@ -1056,5 +1327,210 @@ mod tests {
             },
             other => panic!("expected UdpAssociate, got {other:?}"),
         }
+    }
+
+    // ===== bd hzjgv：握手/回复对齐 Go v26.9.9（parity-s2-parser D-9/D-10/D-11/D-12）=====
+
+    /// D-10（Go `proxy/socks/protocol.go:101-117`）：`nmethods=0` 时 Go 仍在
+    /// 回复里写 `05 FF`（NO ACCEPTABLE METHODS）再断链；Rust 旧版在写回复前
+    /// 就早退 → 客户端拿到静默断链，错误归因困难。
+    #[tokio::test]
+    async fn handshake_zero_methods_gets_05ff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig::default();
+
+        let server =
+            xray_common::testing::spawn("handshake-zero-methods-gets-05ff-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks5_server_handshake(&mut sock, &config).await
+            });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 0]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(
+            resp,
+            [SOCKS5_VERSION, AUTH_NO_MATCHING_METHOD],
+            "nmethods=0 必须先回 05 FF（Go auth5）"
+        );
+
+        assert!(server.await.unwrap().is_err(), "零方法协商仍须失败");
+    }
+
+    /// D-9（Go `protocol.go:221` + `server.go:108-113`）：CONNECT 成功回复的
+    /// BND = 本端网关（`inbound.Gateway` = 监听地址:端口），不是 `0.0.0.0:0`。
+    /// 严格按 BND 回连的链式代理/扫描器会连到 0.0.0.0:0（不可用）。
+    #[tokio::test]
+    async fn connect_reply_bnd_is_local_gateway() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig::default();
+
+        let server =
+            xray_common::testing::spawn("connect-reply-bnd-is-local-gateway-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // 本端地址 = `inbound_local()` 的同类取法（accept 返回的是 peer，不是本端）
+                let local = sock.local_addr().unwrap();
+                socks_handshake(&mut sock, &config, Some(local)).await
+            });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [SOCKS5_VERSION, AUTH_NOT_REQUIRED]);
+        client
+            .write_all(&[SOCKS5_VERSION, CMD_TCP_CONNECT, 0x00, ATYP_IPV4, 1, 2, 3, 4, 0, 80])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], STATUS_SUCCESS);
+        assert_eq!(reply[3], ATYP_IPV4, "IPv4 网关须回 ATYP=1");
+        // BND 必须等于本端监听地址族/端口，且不得是全零占位
+        let addr_v4 = match addr {
+            std::net::SocketAddr::V4(v4) => v4,
+            other => panic!("test listener must be IPv4, got {other}"),
+        };
+        assert!(reply[4..10].iter().any(|b| *b != 0), "BND 不得全零: {reply:?}");
+        assert_eq!(&reply[4..8], &addr_v4.ip().octets(), "BND.ADDR 必须是本端地址");
+        assert_eq!(
+            u16::from_be_bytes([reply[8], reply[9]]),
+            addr_v4.port(),
+            "BND.PORT 必须是本端端口（Go 回 inbound.Gateway.Port）"
+        );
+
+        assert!(server.await.unwrap().is_ok(), "CONNECT 必须成功");
+    }
+
+    /// D-11（Go `protocol.go:143-160`）：`handshake5` 只取请求帧第 2 字节
+    /// （CMD），**不校验 VER/RSV**。Rust 旧版对 VER≠5 直接断链（不回 REP）。
+    #[tokio::test]
+    async fn request_version_byte_not_validated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig::default();
+
+        let server =
+            xray_common::testing::spawn("request-version-byte-not-validated-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks_handshake(&mut sock, &config, None).await
+            });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        // VER=0x04（畸形）+ CMD=CONNECT + RSV=0 + IPv4 1.2.3.4:21301
+        client
+            .write_all(&[0x04, CMD_TCP_CONNECT, 0x00, ATYP_IPV4, 1, 2, 3, 4, 0x53, 0x35])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], STATUS_SUCCESS, "Go 不校验请求 VER，须照常成功");
+
+        assert!(matches!(server.await.unwrap().unwrap(), SocksRequest::TcpConnect(_)));
+    }
+
+    /// D-S2（bd rbd9l）：Go `protocol.go:168-170` 把 CMD=0xF0（TorResolve）/
+    /// 0xF1（TorResolvePTR）与 CONNECT 并列——注释原文 "We don't have a solution
+    /// for Tor case now. Simply treat it as connect command."；其余不支持的 CMD
+    /// （0x02 BIND）仍回 `05 07 00 01 00000000 0000` 并断链（`:173-176`）。
+    #[tokio::test]
+    async fn tor_resolve_cmds_treated_as_connect_bind_still_rejected() {
+        for (cmd, must_succeed) in [
+            (CMD_TOR_RESOLVE, true),
+            (CMD_TOR_RESOLVE_PTR, true),
+            (crate::protocol::CMD_TCP_BIND, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = ServerConfig::default();
+
+            let server = xray_common::testing::spawn(
+                "tor-resolve-cmds-treated-as-connect-accept",
+                async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let local = sock.local_addr().unwrap();
+                    let r = socks_handshake(&mut sock, &config, Some(local)).await;
+                    if r.is_err() {
+                        // 拒绝后仍有未读请求字节：立即 drop 会 RST 吞掉在途拒绝帧
+                        // （Windows loopback 竞态，见 v49 教训）
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    r
+                },
+            );
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).await.unwrap();
+            client
+                .write_all(&[SOCKS5_VERSION, cmd, 0x00, ATYP_IPV4, 1, 2, 3, 4, 0, 80])
+                .await
+                .unwrap();
+            let mut reply = [0u8; 10];
+            client.read_exact(&mut reply).await.unwrap();
+
+            let result = server.await.unwrap();
+            if must_succeed {
+                assert_eq!(reply[1], STATUS_SUCCESS, "CMD=0x{cmd:02X} 须当 CONNECT 处理");
+                match result.unwrap() {
+                    SocksRequest::TcpConnect(a) => {
+                        assert_eq!(a.host, Host::Ipv4(std::net::Ipv4Addr::new(1, 2, 3, 4)));
+                        assert_eq!(a.port, 80);
+                    },
+                    other => panic!("expected TcpConnect, got {other:?}"),
+                }
+            } else {
+                assert_eq!(reply[1], STATUS_CMD_NOT_SUPPORT, "CMD=0x{cmd:02X} 须拒绝");
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    /// D-12（Go `common/protocol/address.go:204-222`）：`ATYP=Domain` + `LEN=0`
+    /// Go 判 `invalid domain name` 并直接断链（零回复字节，parity P14 实测）。
+    /// Rust 旧版把空域名当合法 → 回 success 并触发一轮系统 DNS（资源放大面）。
+    #[tokio::test]
+    async fn empty_domain_rejected_without_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig::default();
+
+        let server =
+            xray_common::testing::spawn("empty-domain-rejected-without-reply-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks_handshake(&mut sock, &config, None).await
+            });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 1, AUTH_NOT_REQUIRED]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [SOCKS5_VERSION, AUTH_NOT_REQUIRED]);
+        // ATYP=Domain + LEN=0 + port(21301)：Go 必须拒（P14：零字节 + 断链）
+        client
+            .write_all(&[SOCKS5_VERSION, CMD_TCP_CONNECT, 0x00, ATYP_DOMAIN, 0, 0x53, 0x35])
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 16];
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(1), client.read(&mut buf))
+            .await
+        {
+            Ok(Ok(n)) => n,
+            // 未读的 port 字节会触发 RST——与 EOF 同义：没有任何回复字节
+            Ok(Err(_)) => 0,
+            Err(_) => panic!("空域名必须拒并断链，不能挂着不回"),
+        };
+        assert_eq!(n, 0, "空域名不得回 success 帧: {:?}", &buf[..n]);
+
+        let err = server.await.unwrap().expect_err("空域名必须拒");
+        assert!(matches!(err, SocksError::InvalidFrame(_)), "应为帧错误: {err}");
     }
 }

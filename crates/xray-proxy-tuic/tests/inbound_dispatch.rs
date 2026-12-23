@@ -10,7 +10,7 @@
 //! ```
 
 #![cfg(test)]
-
+#![cfg_attr(test, allow(clippy::disallowed_macros))] // 测试脚手架：直印进度；spawn 走 xray_common::testing（L3 闸不豁免）
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
@@ -22,7 +22,7 @@ use xray_app_dispatcher::{
     OutboundHandlerManager as _,
     default::{DialBridge, SimpleOhm},
 };
-use xray_features::inbound::InboundHandler as _;
+use xray_features::inbound::InboundListener as _;
 use xray_proxy_tuic::{
     client::TuicClient, inbound::TuicInboundConfig, pool::QuinnConnectionPool, protocol::Address,
 };
@@ -30,10 +30,10 @@ use xray_proxy_tuic::{
 async fn start_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-echo-accept-loop", async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { break };
-            tokio::spawn(async move {
+            xray_common::testing::spawn("tuic-echo-conn", async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match sock.read(&mut buf).await {

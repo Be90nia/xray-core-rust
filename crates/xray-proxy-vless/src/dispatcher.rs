@@ -18,17 +18,18 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use xray_app_dispatcher::default::DialFn;
+use xray_app_dispatcher::{default::DialFn, udp_session::XudpWireConn};
 use xray_common::{
     net::{address::Address, destination::Destination, network::Network, port::Port},
     uuid::UUID,
 };
+use xray_frame::{LogFacade, deadline::Budget, scope::ComponentScope};
 use xray_transport::{
     connection::Connection,
     dialer::{StreamSettings, dial},
@@ -38,6 +39,12 @@ use crate::{
     encoding::{VERSION, VlessCommand, client::encode_request_header, empty_addons},
     encryption::vision_conn::VisionConn,
 };
+
+/// 预拨号诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
+/// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
+/// 无效），迁移为唯一关红路径。域 = "vless"，target `xray_frame::vless` +
+/// mask_secrets。只在拨号失败分支发射（200ms 周期重试路径，非数据面热路径）。
+static PRECONN_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("vless", vec![]));
 
 /// VLESS outbound 配置。
 #[derive(Debug, Clone)]
@@ -52,7 +59,13 @@ pub struct VlessOutboundConfig {
     pub stream_settings: Option<StreamSettings>,
     /// Flow 标识（如 `xtls-rprx-vision`）。空串表示无 flow。
     /// 对应 Go `infra/conf` outbound user 的 `flow` 字段。
+    ///
+    /// 配置面写 `xtls-rprx-vision-udp443` 时由 `crate::normalize_outbound_flow`
+    /// 归一成本值（= `xtls-rprx-vision`）并把差异记进 [`Self::allow_udp443`]。
     pub flow: String,
+    /// `flow` 曾带 `-udp443` 后缀（Go `proxy/vless/outbound/outbound.go:246-251`
+    /// `allowUDP443`）：允许 UDP/443 通过（Go 侧随后转 mux 承载）。
+    pub allow_udp443: bool,
     /// 加密方式（默认 `none`，对应 VLESS 无加密；其他值交给 encryption 层）。
     pub encryption: String,
     /// ENC 解析后参数（Go `infra/conf/vless.go:333-370` 出站 encryption 校验结果）。
@@ -89,6 +102,7 @@ impl VlessOutboundConfig {
             server_port,
             stream_settings: None,
             flow: String::new(),
+            allow_udp443: false,
             encryption: "none".to_string(),
             enc_params: None,
             level: 0,
@@ -109,9 +123,24 @@ impl VlessOutboundConfig {
     }
 
     /// 设置 flow（builder 风格）。
+    ///
+    /// 归一化规则单份住在 [`crate::normalize_outbound_flow`]：`xtls-rprx-vision-udp443`
+    /// → 上 wire 的 [`crate::FLOW_XRV`] + `allow_udp443 = true`（Go
+    /// outbound.go:246-251）。白名单外的值本 builder 原样保留（builder 无错误面），
+    /// 由配置解析面拒启。
     #[must_use]
     pub fn with_flow(mut self, flow: impl Into<String>) -> Self {
-        self.flow = flow.into();
+        let flow = flow.into();
+        match crate::normalize_outbound_flow(&flow) {
+            Ok((wire, allow_udp443)) => {
+                self.allow_udp443 = allow_udp443;
+                self.flow = wire.to_string();
+            },
+            Err(_) => {
+                self.allow_udp443 = false;
+                self.flow = flow;
+            },
+        }
         self
     }
 
@@ -193,35 +222,44 @@ const ENC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 消费时检查过期（worker 排队延迟可致交付即过期）。
 struct PreConns {
     ttl: Duration,
-    tx: tokio::sync::mpsc::Sender<(Box<dyn Connection>, Instant)>,
-    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Box<dyn Connection>, Instant)>>,
+    tx: async_channel::Sender<(Box<dyn Connection>, Instant)>,
+    rx: async_channel::Receiver<(Box<dyn Connection>, Instant)>,
 }
 
 impl PreConns {
     fn new(ttl: Duration) -> Self {
-        // tokio mpsc 无 rendezvous 模式（capacity=0 panic），capacity=1 是最
-        // 贴近 Go unbuffered chan（outbound.go:161）的等价：空闲稳态 = 缓冲
-        // 1 条 + testpre 个 worker 各挂 1 条阻塞在 send —— 同样零新拨号；
-        // 消费时缓冲即刻有货（Go rendezvous 由队头 sender 秒交付）。
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        Self { ttl, tx, rx: tokio::sync::Mutex::new(rx) }
+        // MPMC 有界通道（Go unbuffered chan 的 capacity=1 等价：缓冲 1 条 + 空闲
+        // worker 各挂 1 条阻塞在 send，同样零新拨号）。tokio mpsc 的 Receiver 非
+        // Sync，多消费者只能 `Mutex<Receiver>` 锁跨 recv().await，等待者被串行化。
+        let (tx, rx) = async_channel::bounded(1);
+        Self { ttl, tx, rx }
     }
 
     /// 入池：满则阻塞直到消费者腾位（Go worker 空闲时休息在此）。
     /// 消费端已全部下线（handler 释放）时返回 Err，worker 随之退出。
+    // 713x6 台账：tokio 虚拟钟预算面——池条目时戳与 TTL 判定同钟族（pop 侧
+    // `duration_since` 同源），禁换 std/Clock（713x6：tokio 一律不迁）；
+    // `PreConns` 纯结构无 ctx 字段，改注入面需动 pub 通道类型契约。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tokio 虚拟钟预算面：条目时戳与消费侧 TTL 判定同钟族（713x6：tokio 一律不迁）"
+    )]
     async fn push(
         &self,
         conn: Box<dyn Connection>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<(Box<dyn Connection>, Instant)>> {
+    ) -> Result<(), async_channel::SendError<(Box<dyn Connection>, Instant)>> {
         self.tx.send((conn, Instant::now())).await
     }
 
     /// 取一条未过期预连接；过期条目丢弃后继续等（Go 消费循环
     /// `<-h.preConns` 同语义）。全部 worker 退出后返回 None → 调用方自拨。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tokio 虚拟钟预算面：与 push 侧条目时戳同钟族（713x6：tokio 一律不迁）"
+    )]
     async fn pop(&self) -> Option<Box<dyn Connection>> {
-        let mut rx = self.rx.lock().await;
         loop {
-            let (conn, at) = rx.recv().await?;
+            let (conn, at) = self.rx.recv().await.ok()?;
             if Instant::now().duration_since(at) <= self.ttl {
                 return Some(conn);
             }
@@ -232,25 +270,36 @@ impl PreConns {
 /// testpre 预拨号 worker（对应 Go `initpre.Do` 起的 `testpre` 个 goroutine）：
 /// 循环拨服务器 → 入池（池满阻塞等消费腾位，空闲零新拨号）→ sleep 200ms
 /// （Go TODO: customize & randomize）。拨号失败记日志重试（Go LogWarning +
-/// continue）。任务随 handler 存活（Go 同为无退出循环），handler 释放后
-/// push 报 Err 退出（Go 是 goroutine 挂在 chan 上泄漏，此处更干净）。
-fn spawn_preconn_workers(config: Arc<VlessOutboundConfig>, pool: Arc<PreConns>, count: u32) {
+/// continue）。任务归调用方传入的 [`ComponentScope`] 托管（B6，bd t975：scope 由
+/// dial 闭包自持、与 handler 同生命周期；闭包释放即 abort 在途拨号收摊，
+/// 语义对齐原 push-Err 自退出；scope 不接 close，闸关不可达）。
+fn spawn_preconn_workers(
+    fx: &ComponentScope,
+    config: Arc<VlessOutboundConfig>,
+    pool: Arc<PreConns>,
+    count: u32,
+) {
     for _ in 0..count {
         let config = Arc::clone(&config);
         let pool = Arc::clone(&pool);
-        tokio::spawn(async move {
-            loop {
-                match dial_server_conn(&config).await {
-                    Ok(conn) => {
-                        if pool.push(conn).await.is_err() {
-                            break; // handler 已释放，收摊
-                        }
-                    },
-                    Err(e) => tracing::debug!(error = %e, "vless pre-connect failed"),
+        if fx
+            .spawn(async move {
+                loop {
+                    match dial_server_conn(&config).await {
+                        Ok(conn) => {
+                            if pool.push(conn).await.is_err() {
+                                break; // handler 已释放，收摊
+                            }
+                        },
+                        Err(e) => PRECONN_LOG.debug(format!("vless pre-connect failed error={e}")),
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        });
+            })
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -361,11 +410,16 @@ pub fn make_dial_fn_with_handshake_timeout(
         let pre_conns = (config.testpre > 0 && config.reverse.is_none())
             .then(|| Arc::new(PreConns::new(Duration::from_secs(120))));
         let preconn_once = Arc::new(std::sync::Once::new());
+        // B6（bd t975）：preconn worker 托管 scope——闭包自持（与 dial fn 同生命
+        // 周期，handler 释放即随闭包丢弃并 abort 在途拨号收摊）；拒发（bd 4l6c6）
+        // 走 typed 消费 + 留痕计数，不 panic。
+        let preconn_fx = ComponentScope::new("xray_proxy_vless::preconn");
         Arc::new(move |dest: &Destination| {
             let config = Arc::clone(&config);
             let enc_client = enc_client.clone();
             let pre_conns = pre_conns.clone();
             let preconn_once = Arc::clone(&preconn_once);
+            let preconn_fx = preconn_fx.clone();
             let target_addr = dest.address().clone();
             let target_port = dest.port();
             // 命令决策先于拨号：反向域名未装配 reverse / 非法端口在此报错，不开 socket。
@@ -376,7 +430,9 @@ pub fn make_dial_fn_with_handshake_timeout(
                     let pool = Arc::clone(pool);
                     let cfg = Arc::clone(&config);
                     let count = cfg.testpre;
-                    preconn_once.call_once(move || spawn_preconn_workers(cfg, pool, count));
+                    let fx_workers = preconn_fx.clone();
+                    preconn_once
+                        .call_once(move || spawn_preconn_workers(&fx_workers, cfg, pool, count));
                 }
                 establish_conn(
                     config,
@@ -416,12 +472,16 @@ async fn establish_conn(
     target_port: Port,
     handshake_timeout: std::time::Duration,
 ) -> Result<Box<dyn Connection>, String> {
-    let is_udp = command == VlessCommand::Udp;
-    // Go outbound.go:303-306 把 XRV flow 的 UDP 转 mux（v1.mux.cool）——Rust mux
-    // 未实现；且 Go 服务端本就拒 XRV+UDP（inbound.go:556 "doesn't support UDP"）。
-    // 早失败给可诊断错误，而不是静默按 TCP 发。
-    if is_udp && config.flow == crate::FLOW_XRV {
-        return Err(format!("{} doesn't support UDP", crate::FLOW_XRV));
+    // Go outbound.go:246-258 + 303-306：XRV 的 UDP 一律转 mux 承载
+    // （命令= Mux、地址固定 `v1.mux.cool`、端口 666）；`-udp443` 只是「放行
+    // UDP/443」的配置门，不是「不走 mux」。UDP/443 的拒绝在请求头之前发生
+    // （Go 同序：拒了就不建 mux）。
+    let udp_via_mux = command == VlessCommand::Udp && config.flow == crate::FLOW_XRV;
+    if udp_via_mux
+        && !config.allow_udp443
+        && crate::encryption::vision::is_udp443(target_port.value(), true)
+    {
+        return Err("XTLS rejected UDP/443 traffic".to_string());
     }
     // 1. 取连接：testpre 池命中（免 TCP 握手）→ 用预连接。Go testpre>0 时
     //    消费端阻塞等池（outbound.go:174-183 `<-h.preConns`），从不自拨； worker 与消费者同
@@ -440,8 +500,18 @@ async fn establish_conn(
     //     之前执行 `h.encryption.Handshake(conn)`，用加密层 (CommonConn/XorConn)
     //     包装原始连接。timeout 包裹全程：服务端黑洞（accept 后不回握手响应）
     //     时本条拨号超时报错，连接不悬挂。
+    // DIRECT 之后的明文透传指令（bd tgf3v）：ENC 组合才建。装到 ENC 层（供其停止
+    // 帧化）+ vision 层（在既有 DIRECT 点翻转），两侧各持一个 Arc 克隆。
+    let splice_directives = config
+        .enc_params
+        .as_ref()
+        .map(|_| std::sync::Arc::new(crate::encryption::SpliceDirectives::default()));
     if let Some(client) = enc_client {
-        let enc_conn = match tokio::time::timeout(handshake_timeout, client.handshake(conn)).await {
+        let mut enc_conn = match Budget::tokio()
+            .deadline(handshake_timeout)
+            .timeout(client.handshake(conn))
+            .await
+        {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => return Err(format!("vless enc handshake: {e}")),
             Err(_) => {
@@ -450,6 +520,9 @@ async fn establish_conn(
                 ));
             },
         };
+        if let Some(directives) = splice_directives.as_ref() {
+            enc_conn.set_splice_directives(std::sync::Arc::clone(directives));
+        }
         conn = Box::new(crate::encryption::EncConnectionAdapter::new(enc_conn));
     }
 
@@ -459,6 +532,9 @@ async fn establish_conn(
     // Mux/Rvs 携带固定域名，不写 address/port（`needs_address`）。
     let mut addons = empty_addons();
     addons.flow = config.flow.clone();
+    // mux 承载的 UDP（Go outbound.go:303-306 同一处改写）：命令换 Mux，wire 上
+    // 不写 address/port（解码端补 `v1.mux.cool`），真实目标随 mux 帧走。
+    let command = if udp_via_mux { VlessCommand::Mux } else { command };
     let (address, port) = if command.needs_address() {
         (Some(&target_addr), Some(target_port.value()))
     } else {
@@ -473,14 +549,18 @@ async fn establish_conn(
     //     才 flush；dial 阶段同步等待会让上行首包发不出去 → 双向互等 →
     //     服务端超时断开。vision 首块 uuid padding 尤甚，见 #9/#15/#32）。
     conn = Box::new(crate::encoding::client::ResponseHeaderReader::new(conn, VERSION));
-    // 3. flow=xtls-rprx-vision（encryption=none）：请求头写出后即包装 VisionConn——padding
-    //    从业务数据开始（对齐 Go outbound VisionWriter/ VisionReader 的包装时机，首块 padding
-    //    携带本账号 uuid）。 ENC(mlkem768)+vision 组合走 CommonConn，见 bd 4lf/byo。
-    if config.flow == crate::FLOW_XRV && config.encryption == "none" {
+    // 3. flow=xtls-rprx-vision：请求头写出后即包装 VisionConn（padding 从业务数据
+    //    开始，首块携带本账号 uuid）。判据只取 flow：Go outbound.go:379-380 与 inbound.go:605-613
+    //    对 XRV 都无条件包 vision，与 encryption 无关；曾按 `encryption == "none"` 跳过该层 → 下行
+    //    vision 块头泄漏到应用层（bd ci3uy）。
+    if config.flow == crate::FLOW_XRV {
         let uuid_bytes = config.user_uuid.as_bytes().to_vec();
         // testseed：账户本地 padding 参数注入（对应 Go EncodeBodyAddons →
         // NewVisionWriter(account.Testseed)；不上 wire，len<4 时 builder 内兜底默认）。
         let mut vision = VisionConn::new(conn, uuid_bytes).with_padding_seed(&config.testseed);
+        if let Some(directives) = splice_directives.clone() {
+            vision = vision.with_splice_directives(directives);
+        }
         // Go 行为：postRequest 等 500ms 拿首块 client data,若拿不到就手动
         // 发一个空 content 的 padding 块（mb[0]=nil → VisionWriter 强制
         // XtlsPadding(None, CommandPaddingContinue) → 首块只有 uuid + 随机
@@ -499,147 +579,26 @@ async fn establish_conn(
     // UDP：长度前缀分帧（Go EncodeBodyAddons UDP → MultiLengthPacketWriter /
     // DecodeBodyAddons UDP → LengthPacketReader）。write 边界≈packet 边界，
     // read 剥 2B BE 前缀——inbound `handle_udp_relay` 消费同一 wire 格式。
-    if is_udp {
-        conn = Box::new(VlessUdpFramedConn::new(conn));
+    // wire 侧同时做 XUDP 帧 ↔ 裸载荷转换（bd t0ls1，目标 = 请求头目标）。
+    //
+    // mux 承载的 UDP **不**经此层：mux 帧线格式与 XUDP 帧逐字节同构
+    // （`[2B len][2B sid][status][opt][?net+addr][2B dataLen][data]`，Go
+    // `common/xudp.PacketWriter` 就是往 mux 会话里写 XUDP 帧），而本层输入的
+    // link 表示正是 XUDP 帧 ⇒ 直接透传（Go 的 PacketWriter/Reader 在此处是恒等
+    // 变换，因为它拿到的 link 是裸载荷）。
+    if command == VlessCommand::Udp {
+        conn = Box::new(VlessUdpFramedConn::new(
+            conn,
+            Destination::udp(target_addr.clone(), target_port),
+        ));
     }
     // conn 现在是 "已握手完成的 TCP"，bridge_link_with_stream 直接用
     Ok(conn)
 }
 
-/// VLESS UDP 长度前缀分帧连接：`poll_write` 每次调用 = 一个 UDP 包
-/// （wire 帧 `[2B BE len][payload]`），`poll_read` 剥前缀按包交付。
-///
-/// 对应 Go `proxy/vless/encoding/addons.go:66-69`（EncodeBodyAddons UDP →
-/// `MultiLengthPacketWriter`）与 :80-82（DecodeBodyAddons UDP →
-/// `LengthPacketReader`）；inbound `handle_udp_relay` 的
-/// `read_length_packet`/`write_length_packet` 消费同一 wire 格式。
-struct VlessUdpFramedConn {
-    inner: Box<dyn Connection>,
-    /// 读侧缓冲：`rview == 0` 时为原始 wire 字节（攒帧），`rview > 0` 时
-    /// `rbuf[..rview]` 为当前包尚未交付的 payload。
-    rbuf: Vec<u8>,
-    rview: usize,
-    /// 待写完的帧（UDP 帧不可分，部分写时缓存剩余）
-    wpending: Vec<u8>,
-    wpos: usize,
-}
-
-impl VlessUdpFramedConn {
-    fn new(inner: Box<dyn Connection>) -> Self {
-        Self { inner, rbuf: Vec::new(), rview: 0, wpending: Vec::new(), wpos: 0 }
-    }
-}
-
-impl AsyncWrite for VlessUdpFramedConn {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        // 先排干 pending 帧（UDP 帧不可分）
-        while this.wpos < this.wpending.len() {
-            let n = std::task::ready!(
-                Pin::new(&mut *this.inner).poll_write(cx, &this.wpending[this.wpos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "vless udp: frame write stalled",
-                )));
-            }
-            this.wpos += n;
-        }
-        // 构帧 [2B BE len][payload]。len 前缀 u16 上限截断（Go 对超限包跳过；
-        // UDP relay 实际包 ≤ MTU，截断保下游帧不损坏）。
-        let chunk = &buf[..buf.len().min(usize::from(u16::MAX))];
-        let mut frame = Vec::with_capacity(chunk.len() + 2);
-        frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-        frame.extend_from_slice(chunk);
-        this.wpending = frame;
-        this.wpos = 0;
-        while this.wpos < this.wpending.len() {
-            let n = std::task::ready!(
-                Pin::new(&mut *this.inner).poll_write(cx, &this.wpending[this.wpos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "vless udp: frame write stalled",
-                )));
-            }
-            this.wpos += n;
-        }
-        Poll::Ready(Ok(chunk.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-impl AsyncRead for VlessUdpFramedConn {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        loop {
-            // 当前包有未交付 payload → 先交付（ReadBuf 满时保留剩余，不丢数据）
-            if this.rview > 0 {
-                let n = this.rview.min(buf.remaining());
-                buf.put_slice(&this.rbuf[..n]);
-                this.rbuf.drain(..n);
-                this.rview -= n;
-                return Poll::Ready(Ok(()));
-            }
-            // 攒帧：够帧头且够 payload → 剥前缀进入交付阶段
-            if this.rbuf.len() >= 2 {
-                let len = usize::from(u16::from_be_bytes([this.rbuf[0], this.rbuf[1]]));
-                if this.rbuf.len() >= 2 + len {
-                    this.rbuf.drain(..2);
-                    this.rview = len;
-                    continue;
-                }
-            }
-            // 不足一帧 → 从 inner 补读
-            let mut tmp = [0u8; 8192];
-            let mut rb = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut *this.inner).poll_read(cx, &mut rb)? {
-                Poll::Ready(()) => {
-                    let filled = rb.filled();
-                    if filled.is_empty() {
-                        return if this.rbuf.is_empty() {
-                            Poll::Ready(Ok(())) // EOF：干净关闭
-                        } else {
-                            Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "vless udp: truncated frame",
-                            )))
-                        };
-                    }
-                    this.rbuf.extend_from_slice(filled);
-                },
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-impl Connection for VlessUdpFramedConn {
-    fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
-        self.inner.remote_addr()
-    }
-
-    fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        self.inner.local_addr()
-    }
-}
+/// VLESS UDP 长度前缀分帧连接的共用实现（[`XudpWireConn`]）：wire 帧格式
+/// `[2B BE len][裸载荷]`，见 `xray-app-dispatcher::udp_session`。
+type VlessUdpFramedConn = XudpWireConn<Box<dyn Connection>>;
 
 /// 判断错误是否为 0-RTT 票据拒绝（[`crate::encryption::TICKET_REJECTED_MSG`]）。
 fn is_ticket_rejected(e: &io::Error) -> bool {
@@ -751,47 +710,86 @@ mod tests {
     /// bd cjwc G6（Go outbound.go:190）：dial 拒绝退避 5 次。dial_system 带内部
     /// 16s connect timeout 污染虚拟时钟 → 真实时钟断言 sleep 阶梯下界
     /// （末次失败不再延迟：0+200+400+600=1200ms）+ 最终返回错误。
+    ///
+    /// 目标端口取 0（**永不可占用**：`bind(0)` 的语义是「分配临时端口」，没有
+    /// 任何 socket 能 listen 在 0 上），不用「绑定后立即释放的临时端口」——bd
+    /// u4n98：释放的端口在 1.2s 重试窗内可被并发用例/进程重新绑定（Linux 端口
+    /// rover 顺序分配；实测 4 线程并发 `bind(0)`，50 ms 窗口命中释放端口的比例
+    /// 3%），一旦被监听则 connect 成功、`dial_server_conn` 返回 Ok ⇒ 假红（现场
+    /// 红行是 `dial to closed listener must fail`，错误文本为空即 r=Ok）。
     #[tokio::test]
     async fn dial_server_conn_backs_off_five_times() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // 立即关闭 → connect 全拒
-
         let cfg = VlessOutboundConfig::new(
             UUID::new(),
             Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
-            Port::new(port),
+            Port::new(0),
         );
         let start = std::time::Instant::now();
-        let r = dial_server_conn(&cfg).await;
+        // 兜底（真挂死能被发现）：上界取产品自身的重试最坏值——5 次尝试各受
+        // sysdial 的 DEFAULT_DIAL_TIMEOUT(16s) 约束，加 1200ms 阶梯；超时即判
+        // 挂死，用例失败而不是把 CI 作业拖到 timeout-minutes。这里刻意不设
+        // 「贴近期望值」的墙钟上界：停顿/高负载把 1.2s 拉长任意倍数是环境噪声，
+        // 拿它当缺陷信号只会制造假红。
+        let r = tokio::time::timeout(std::time::Duration::from_secs(90), dial_server_conn(&cfg))
+            .await
+            .expect("dial_server_conn hung: 5 × 16s dial timeout + 1200ms ladder exhausted");
         let elapsed = start.elapsed();
 
-        assert!(r.is_err(), "dial to closed listener must fail: {}", r.err().unwrap_or_default());
+        assert!(r.is_err(), "dial to port 0 must fail: {}", r.err().unwrap_or_default());
         assert!(
             elapsed >= std::time::Duration::from_millis(1200),
             "5 attempts need the 1200ms backoff ladder, got {elapsed:?}"
         );
-        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
     }
 
-    /// VLESS UDP 分帧（bd 1wq8）：write 边界=包边界，wire = `[2B BE len][payload]`，
-    /// 读侧剥前缀按包交付（对齐 Go MultiLengthPacketWriter/LengthPacketReader）。
+    /// 构造一帧 XUDP（link 侧表示）：`[meta][2B len][payload]`。
+    fn xudp_frame(payload: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        xray_xudp::packet::FrameMetadata::new_udp(
+            Address::from_ipv4_bytes([8, 8, 8, 8]),
+            Port::new(53),
+            [3u8; 8],
+        )
+        .write_to(&mut f)
+        .unwrap();
+        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// 把一段字节流里的 XUDP 帧全部拆出载荷（断言 link 侧表示）。
+    fn decode_xudp(payload: &[u8]) -> Vec<Vec<u8>> {
+        use std::io::Cursor;
+        let mut cursor = Cursor::new(payload);
+        let mut pr = xray_xudp::packet::PacketReader::new(&mut cursor);
+        let mut got = Vec::new();
+        while let Ok(Some(pkt)) = pr.read_packet() {
+            got.push(pkt.data().to_vec());
+        }
+        got
+    }
+
+    /// VLESS UDP 分帧（bd 1wq8 / t0ls1）：link 侧 XUDP 帧 → wire 裸载荷
+    /// `[2B BE len][payload]`；读侧 wire 裸载荷 → link 侧 XUDP 帧。
     #[tokio::test]
     async fn vless_udp_framed_conn_roundtrip() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (client_side, mut server_side) = tokio::io::duplex(4096);
-        let mut framed = VlessUdpFramedConn::new(Box::new(
-            xray_transport::connection::DuplexConnection::new(client_side),
-        ));
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(53), Network::UDP);
+        let (client_side, mut server_side) = tokio::io::duplex(8192);
+        let mut framed = VlessUdpFramedConn::new(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            dest.clone(),
+        );
 
         let p1 = b"hello".to_vec();
         let p2 = vec![7u8; 300];
-        framed.write_all(&p1).await.unwrap();
-        framed.write_all(&p2).await.unwrap();
+        framed.write_all(&xudp_frame(&p1)).await.unwrap();
+        framed.write_all(&xudp_frame(&p2)).await.unwrap();
         framed.flush().await.unwrap();
 
-        // wire 断言：每帧 [2B BE len][payload]，帧间无分隔
+        // wire 断言：每帧 [2B BE len][裸载荷]（**不带** XUDP 帧头），帧间无分隔
         framed.shutdown().await.unwrap();
         let mut wire = Vec::new();
         server_side.read_to_end(&mut wire).await.unwrap();
@@ -804,53 +802,106 @@ mod tests {
         }
         assert_eq!(off, wire.len(), "no trailing bytes");
 
-        // 读侧：wire 喂回 framed，read() 单次调用按包交付
-        let (mut feed_tx, feed_rx) = tokio::io::duplex(4096);
-        let mut reader = VlessUdpFramedConn::new(Box::new(
-            xray_transport::connection::DuplexConnection::new(feed_rx),
-        ));
+        // 读侧：wire 裸载荷喂回，read 交付 link 侧 XUDP 帧
+        let (mut feed_tx, feed_rx) = tokio::io::duplex(8192);
+        let mut reader = VlessUdpFramedConn::new(
+            Box::new(xray_transport::connection::DuplexConnection::new(feed_rx)),
+            dest,
+        );
         feed_tx.write_all(&wire).await.unwrap();
         feed_tx.shutdown().await.unwrap();
 
-        let mut buf = [0u8; 1024];
-        let n = reader.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], &p1[..]);
-        let n = reader.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], &p2[..]);
-        let n = reader.read(&mut buf).await.unwrap();
-        assert_eq!(n, 0, "EOF after last packet");
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert_eq!(decode_xudp(&got), vec![p1, p2], "读侧必须交付 XUDP 帧且载荷逐字节一致");
     }
 
-    /// XRV flow + UDP 目的地：mux 未实现 → 早失败（Go outbound.go:303-306 转 mux /
-    /// inbound.go:556 服务端拒——不允许静默按 TCP 发）。
+    /// XRV flow + UDP：转 mux 承载（Go outbound.go:303-306）——请求头命令改
+    /// `Mux`（wire 上不写 addr/port，服务端解码补 `v1.mux.cool`）。
+    ///
+    /// 帧透传面由端到端用例覆盖（`xray-core` `integration_vless_xrv_udp_over_mux`
+    /// + Go 互通台），此处只钉 wire 形态：真实目标（8.8.8.8:53）**不**进请求头。
     #[tokio::test]
-    async fn establish_conn_rejects_xrv_udp() {
-        let uuid = UUID::new();
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    async fn make_dial_fn_xrv_udp_encodes_mux_command() {
+        use tokio::net::TcpListener;
+        use xray_proto::xray::proxy::vless::Account as ProtoAccount;
+
+        use crate::{
+            MemoryAccount, MemoryUser, MemoryValidator, Validator as _,
+            encoding::server::decode_request_header,
+        };
+
+        let test_uuid = UUID::parse("b831381d-6324-4d53-ad4f-8cda48b30811").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let validator = MemoryValidator::new();
+        let mut proto_account = ProtoAccount::default();
+        proto_account.id = "b831381d-6324-4d53-ad4f-8cda48b30811".to_string();
+        let account = MemoryAccount::from_proto_account(&proto_account).unwrap();
+        validator.add(MemoryUser::new("u", 0, account)).unwrap();
+
+        let server = xray_common::testing::spawn("make-dial-fn-xrv-udp-mux", async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let decoded =
+                decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
+            crate::encoding::server::encode_response_header(&mut sock, VERSION, &empty_addons())
+                .await
+                .unwrap();
+            (
+                decoded.command,
+                decoded.address.map(|a| a.to_string()),
+                decoded.port,
+                decoded.addons.flow,
+            )
+        });
+
         let cfg = Arc::new(
             VlessOutboundConfig::new(
-                uuid,
+                test_uuid,
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(addr.port()),
+            )
+            .with_flow(crate::FLOW_XRV),
+        );
+        let dial = make_dial_fn(cfg);
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(53), Network::UDP);
+        let _conn = dial(&dest).await.expect("XRV+UDP must dial (mux 承载)");
+
+        let (command, address, port, flow) = server.await.unwrap();
+        assert_eq!(command, VlessCommand::Mux, "XRV+UDP 必须发 Mux 命令（Go outbound.go:303-306）");
+        assert_eq!(address.as_deref(), Some("v1.mux.cool"), "Mux 命令的服务端解码地址");
+        assert_eq!(port, None, "Mux 命令 wire 上不写 port（真实目标只随帧走）");
+        assert_eq!(flow, crate::FLOW_XRV);
+    }
+
+    /// UDP/443 且未配 `-udp443`：请求头之前拒（Go outbound.go:253-254）。
+    #[tokio::test]
+    async fn establish_conn_rejects_udp443_without_allow() {
+        let cfg = Arc::new(
+            VlessOutboundConfig::new(
+                UUID::new(),
                 Address::from_ipv4_bytes([127, 0, 0, 1]),
                 Port::new(443),
             )
             .with_flow(crate::FLOW_XRV),
         );
-        let dest =
-            Destination::new(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(53), Network::UDP);
         let err = match establish_conn(
             cfg,
             None,
             None,
             VlessCommand::Udp,
-            dest.address().clone(),
-            dest.port(),
+            Address::from_ipv4_bytes([8, 8, 8, 8]),
+            Port::new(443),
             std::time::Duration::from_secs(1),
         )
         .await
         {
             Err(e) => e,
-            Ok(_) => panic!("XRV+UDP must be rejected"),
+            Ok(_) => panic!("UDP/443 without -udp443 must be rejected"),
         };
-        assert!(err.contains("doesn't support UDP"), "got: {err}");
+        assert_eq!(err, "XTLS rejected UDP/443 traffic");
     }
 
     /// 读一个 Vision padding 块：`[uuid(16, 仅首块)][command(1)][content_len(2 BE)]
@@ -926,19 +977,26 @@ mod tests {
         let account = MemoryAccount::from_proto_account(&proto_account).unwrap();
         validator.add(MemoryUser::new("u", 0, account)).unwrap();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let decoded =
-                decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
-            // 回响应头（version + addon_len）
-            crate::encoding::server::encode_response_header(&mut sock, VERSION, &empty_addons())
+        let server = xray_common::testing::spawn(
+            "make-dial-fn-sends-flow-in-request-header-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let decoded =
+                    decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
+                // 回响应头（version + addon_len）
+                crate::encoding::server::encode_response_header(
+                    &mut sock,
+                    VERSION,
+                    &empty_addons(),
+                )
                 .await
                 .unwrap();
-            // drain 剩余（如果有）
-            let mut buf = [0u8; 64];
-            let _ = sock.read(&mut buf).await;
-            decoded.addons.flow
-        });
+                // drain 剩余（如果有）
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await;
+                decoded.addons.flow
+            },
+        );
 
         // client：make_dial_fn（flow=xtls-rprx-vision）
         let cfg = Arc::new(
@@ -956,6 +1014,66 @@ mod tests {
 
         let flow = server.await.unwrap();
         assert_eq!(flow, "xtls-rprx-vision", "flow must reach server request header");
+    }
+
+    /// k873k G-2：`flow: "xtls-rprx-vision-udp443"` 是 Go 合法配置（`infra/conf/
+    /// vless.go:331`），必须能拨通，且**上 wire 的 flow 被截成 XRV**
+    /// （`proxy/vless/outbound/outbound.go:250` `Flow[:16]`）＋ `allow_udp443` 置位。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    async fn make_dial_fn_accepts_flow_udp443_and_truncates_on_wire() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use xray_proto::xray::proxy::vless::Account as ProtoAccount;
+
+        use crate::{
+            MemoryAccount, MemoryUser, MemoryValidator, Validator as _,
+            encoding::server::decode_request_header,
+        };
+
+        let test_uuid = UUID::parse("b831381d-6324-4d53-ad4f-8cda48b30811").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let validator = MemoryValidator::new();
+        let mut proto_account = ProtoAccount::default();
+        proto_account.id = "b831381d-6324-4d53-ad4f-8cda48b30811".to_string();
+        let account = MemoryAccount::from_proto_account(&proto_account).unwrap();
+        validator.add(MemoryUser::new("u", 0, account)).unwrap();
+
+        let server = xray_common::testing::spawn("make-dial-fn-udp443-flow", async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let decoded =
+                decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
+            crate::encoding::server::encode_response_header(&mut sock, VERSION, &empty_addons())
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            decoded.addons.flow
+        });
+
+        let cfg = Arc::new(
+            VlessOutboundConfig::new(
+                test_uuid,
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(addr.port()),
+            )
+            .with_flow(crate::FLOW_XRV_UDP443),
+        );
+        assert!(cfg.allow_udp443, "-udp443 记进 allow_udp443");
+        assert_eq!(cfg.flow, crate::FLOW_XRV, "配置内存态即归一为 XRV");
+        let dial = make_dial_fn(cfg);
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(80));
+        let mut conn = dial(&dest).await.expect("Go 合法 flow 必须能拨通");
+        let _ = conn.write_all(b"x").await;
+
+        assert_eq!(
+            server.await.unwrap(),
+            crate::FLOW_XRV,
+            "wire 上的 flow 必须是截断后的 XRV（Go outbound.go:250）"
+        );
     }
 
     /// flow=XRV 时 make_dial_fn 返回的连接必须已包 VisionConn。线上形态：
@@ -989,27 +1107,31 @@ mod tests {
         let account = MemoryAccount::from_proto_account(&proto_account).unwrap();
         validator.add(MemoryUser::new("u", 0, account)).unwrap();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
-            // 注：此处不回 VLESS 响应头——本测试只验证上行 wire 形态，client
-            // 不读；若先写响应头，client 关闭时接收队列有未读数据 → Windows
-            // 以 RST 代 FIN → server 后续 read_exact 以 10053 中断。
-            // 首块：uuid-only padding
-            let (uuid1, cmd1, content1, _) = read_vision_block(&mut sock, true).await;
-            assert_eq!(
-                uuid1.as_deref(),
-                Some(server_uuid.as_slice()),
-                "first block must start with user uuid"
-            );
-            assert_eq!(cmd1, COMMAND_PADDING_CONTINUE, "data frame command");
-            assert!(content1.is_empty(), "uuid-only block carries no content");
-            // 第二块：业务 payload（uuid 写一次后不再出现）
-            let (uuid2, cmd2, content2, _) = read_vision_block(&mut sock, false).await;
-            assert!(uuid2.is_none(), "uuid must be written exactly once");
-            assert_eq!(cmd2, COMMAND_PADDING_CONTINUE, "data frame command");
-            content2
-        });
+        let server = xray_common::testing::spawn(
+            "make-dial-fn-wraps-conn-with-vision-when-flow-xrv-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ =
+                    decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
+                // 注：此处不回 VLESS 响应头——本测试只验证上行 wire 形态，client
+                // 不读；若先写响应头，client 关闭时接收队列有未读数据 → Windows
+                // 以 RST 代 FIN → server 后续 read_exact 以 10053 中断。
+                // 首块：uuid-only padding
+                let (uuid1, cmd1, content1, _) = read_vision_block(&mut sock, true).await;
+                assert_eq!(
+                    uuid1.as_deref(),
+                    Some(server_uuid.as_slice()),
+                    "first block must start with user uuid"
+                );
+                assert_eq!(cmd1, COMMAND_PADDING_CONTINUE, "data frame command");
+                assert!(content1.is_empty(), "uuid-only block carries no content");
+                // 第二块：业务 payload（uuid 写一次后不再出现）
+                let (uuid2, cmd2, content2, _) = read_vision_block(&mut sock, false).await;
+                assert!(uuid2.is_none(), "uuid must be written exactly once");
+                assert_eq!(cmd2, COMMAND_PADDING_CONTINUE, "data frame command");
+                content2
+            },
+        );
 
         // client：make_dial_fn（flow=xtls-rprx-vision）
         let cfg = Arc::new(
@@ -1067,42 +1189,50 @@ mod tests {
         // 「响应头 + vision padding 块（echo 业务内容）」
         let payload: Vec<u8> = b"inner-clienthello".to_vec();
         let server_payload = payload.clone();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
-            // 首块：uuid-only padding（此时尚未回响应头——dial 必须已先行返回）
-            let (uuid1, cmd1, content1, _) = read_vision_block(&mut sock, true).await;
-            assert_eq!(
-                uuid1.as_deref(),
-                Some(server_uuid.as_slice()),
-                "server must see uuid-prefixed block"
-            );
-            assert_eq!(cmd1, COMMAND_PADDING_CONTINUE);
-            assert!(content1.is_empty());
-            // 业务块：client 首个 payload
-            let (uuid2, _, content2, _) = read_vision_block(&mut sock, false).await;
-            assert!(uuid2.is_none());
-            assert_eq!(content2, server_payload, "server must receive the business payload");
-            // 首块下行数据触发响应头 flush（Go SetFlushNext 语义）
-            crate::encoding::server::encode_response_header(&mut sock, VERSION, &empty_addons())
+        let server = xray_common::testing::spawn(
+            "vision-dial-returns-before-deferred-response-header-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ =
+                    decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
+                // 首块：uuid-only padding（此时尚未回响应头——dial 必须已先行返回）
+                let (uuid1, cmd1, content1, _) = read_vision_block(&mut sock, true).await;
+                assert_eq!(
+                    uuid1.as_deref(),
+                    Some(server_uuid.as_slice()),
+                    "server must see uuid-prefixed block"
+                );
+                assert_eq!(cmd1, COMMAND_PADDING_CONTINUE);
+                assert!(content1.is_empty());
+                // 业务块：client 首个 payload
+                let (uuid2, _, content2, _) = read_vision_block(&mut sock, false).await;
+                assert!(uuid2.is_none());
+                assert_eq!(content2, server_payload, "server must receive the business payload");
+                // 首块下行数据触发响应头 flush（Go SetFlushNext 语义）
+                crate::encoding::server::encode_response_header(
+                    &mut sock,
+                    VERSION,
+                    &empty_addons(),
+                )
                 .await
                 .unwrap();
-            let mut uuid_opt = Some(server_uuid.clone());
-            let mut rng = rand::rngs::StdRng::from_os_rng();
-            let mut block = Vec::new();
-            xtls_padding(
-                Some(&content2),
-                COMMAND_PADDING_CONTINUE,
-                &mut uuid_opt,
-                false,
-                &crate::encryption::vision::DEFAULT_PADDING_SEED,
-                &mut rng,
-                &mut block,
-            );
-            sock.write_all(&block).await.unwrap();
-            sock.flush().await.unwrap();
-            content2
-        });
+                let mut uuid_opt = Some(server_uuid.clone());
+                let mut rng = rand::rngs::StdRng::from_os_rng();
+                let mut block = Vec::new();
+                xtls_padding(
+                    Some(&content2),
+                    COMMAND_PADDING_CONTINUE,
+                    &mut uuid_opt,
+                    false,
+                    &crate::encryption::vision::DEFAULT_PADDING_SEED,
+                    &mut rng,
+                    &mut block,
+                );
+                sock.write_all(&block).await.unwrap();
+                sock.flush().await.unwrap();
+                content2
+            },
+        );
 
         let cfg = Arc::new(
             VlessOutboundConfig::new(
@@ -1366,9 +1496,15 @@ mod tests {
 
         // 第 1 条入缓冲即完成；第 2 条挂起（Go worker 休息在 send 上）。
         let p1 = Arc::clone(&pool);
-        let push1 = tokio::spawn(async move { p1.push(mk_nop_conn()).await });
+        let push1 =
+            xray_common::testing::spawn("preconn-push-blocks-until-consumer-arrives", async move {
+                p1.push(mk_nop_conn()).await
+            });
         let p2 = Arc::clone(&pool);
-        let push2 = tokio::spawn(async move { p2.push(mk_nop_conn()).await });
+        let push2 =
+            xray_common::testing::spawn("preconn-push-blocks-until-consumer-arrives", async move {
+                p2.push(mk_nop_conn()).await
+            });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(push1.is_finished(), "first push fills the buffer slot");
         assert!(
@@ -1389,11 +1525,13 @@ mod tests {
         let pool = Arc::new(PreConns::new(Duration::from_millis(5)));
         // 第一条挂起在 send 上，50ms（> ttl）后交付即过期 → 弃。
         let p1 = Arc::clone(&pool);
-        tokio::spawn(async move { p1.push(mk_nop_conn()).await });
+        xray_common::testing::spawn("preconn-expired-entry-skipped", async move {
+            p1.push(mk_nop_conn()).await
+        });
         tokio::time::sleep(Duration::from_millis(50)).await;
         // 第二条在消费等待中 push（未过期）→ 被交付。
         let p2 = Arc::clone(&pool);
-        let second = tokio::spawn(async move {
+        let second = xray_common::testing::spawn("preconn-expired-entry-skipped", async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             p2.push(mk_nop_conn()).await
         });
@@ -1527,7 +1665,7 @@ mod tests {
             reverse_ohm: Some(Arc::clone(&ohm)),
             ..Default::default()
         };
-        tokio::spawn(async move {
+        xray_common::testing::spawn("vless-reverse-portal-bridge-roundtrip", async move {
             let _ = crate::inbound::server::serve_vless(
                 listener,
                 ohm,
@@ -1535,6 +1673,7 @@ mod tests {
                 None,
                 None,
                 Some(opts),
+                std::sync::Arc::new(xray_frame::PluginContext::for_plugin("vless")),
             )
             .await;
         });

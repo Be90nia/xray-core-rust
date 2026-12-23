@@ -12,12 +12,32 @@
 //! 不实现 `AsyncRead`/`AsyncWrite` trait（Pin 复杂，SS chunk 天然是分帧语义）。
 //! 提供 `write_chunk`/`read_chunk`/`flush`/`shutdown` 四个 async 方法，桥接时用循环。
 
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     config::MemoryAccount,
     error::{Result, SsError},
 };
+
+/// 单 chunk 载荷上限（Go `MaxPacketSize` = 65535，SIP022 §3.2：2B BE u16 长度域）。
+///
+/// 这是**发送方自选、接收方按长度域收**的 wire 参数，非「与 Go 实发逐字节一致」：
+/// - Go **读侧**接受 payload `1..=65535`（ss2022 `StreamReader`：`payloadLen == 0 ||
+///   > MaxPacketSize` 才拒，缓冲按 `MaxPacketSize+tag` 预置；legacy
+///   `AuthenticationReader` 对 `> buf.Size` 走堆分配路径，同样收到 65535）；
+/// - Go **写侧**生产实发 ≤8192（`buf.Copy` 源缓冲 = `buf.Size`=8192，legacy 写侧 `totalSize >
+///   buf.Size` 直接报错）。
+///
+/// 因此本仓写侧按协议上限分块（k16um C1）：每 64KB 载荷从 ~16 帧降到 ~1 帧，
+/// size 段 AEAD 与写系统调用同步降一个量级（mdurk strace：本仓 write 帧
+/// 8191.6B/次 vs sing-box 65331.8B/次）。读侧不设上限（`try_open_chunk_body`
+/// 按 u16 长度域收帧），Go 8KB 帧与本仓 64KB 帧双向互认。
+///
+/// ⚠️ 直挂连接的写侧实发上限是 [`SSStream::wire_chunk_payload_cap`]（= 本值 − tag）：
+/// Go legacy 读侧在 `uint16` 里做 `明文长度 + Overhead`，`≥ 65536` 回绕成 0 →
+/// 整条流报认证失败。本值只是长度域字段语义上限，不是互通上限。
+const MAX_CHUNK_PAYLOAD: usize = 65535;
 
 /// SS 流式 AEAD 读写器（**读/写双方向独立 AEAD+nonce**）。
 ///
@@ -51,7 +71,13 @@ pub struct SSStream<C> {
     plain_prefix: Vec<u8>,
     /// 写路径复用缓冲：单 chunk（sealed_size+sealed_payload）拼此缓冲单次写出，
     /// 避免每 chunk 两个中间 Vec + 两次 write（size 段 ~18B 单独成包）。
+    /// 原地 seal 路径（[`Self::write_chunk_in_place`]）下只放 sealed size 段
+    /// （2B + tag），载荷密文留在调用方缓冲里。
     write_buf: Vec<u8>,
+    /// 读路径跨帧复用 wire 缓冲（size + payload chunk 共用）：read_exact 恒整段
+    /// 覆写且 error 路径不消费内容，resize 幂等复用 = 稳态每帧 0 分配 0 清零；
+    /// 明文按 [`Self::read_chunk`] 契约仍每次交出独立 `Vec`。
+    read_scratch: Vec<u8>,
 }
 
 /// SS-2022 响应头分阶段解析（读侧 lazy rekey，缓冲版）。
@@ -137,6 +163,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
             response_rekey: None,
             response_rekey_2022: None,
             write_buf: Vec::new(),
+            read_scratch: Vec::new(),
             pending_payload: None,
             pending_server_2022: None,
             pending_client_2022: None,
@@ -197,6 +224,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
             pending_client_2022: None,
             plain_prefix: Vec::new(),
             write_buf: Vec::new(),
+            read_scratch: Vec::new(),
         }
     }
 
@@ -205,8 +233,8 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
     /// plaintext 通常是一段应用层数据（HTTP 请求、TLS record 等）。
     /// 客户端的**第一个** `write_chunk` 应传 addr+port（SS 地址格式），作为首帧。
     ///
-    /// 超过单块上限时自动分块（对应 Go `AuthenticationWriter.writeStream` 按
-    /// `buf.Size(8192) - tag - 2` 分块），调用方无需关心大小。
+    /// 超过单块上限时自动分块（按 [`Self::max_chunk_payload`] = Go `MaxPacketSize`
+    /// 65535 分块，k16um C1），调用方无需关心大小。
     /// 空输入不产生任何 chunk（size=0 是流结束标记，不能由本方法发出）。
     ///
     /// # Errors
@@ -221,61 +249,23 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         // variable chunk，超出 u16 varHeaderLen 容量的尾段才走常规 body chunk。
         if self.pending_client_2022.is_some() {
             let rest = self.emit_pending_client_2022(plaintext).await?;
-            let max_payload = 8192 - self.tag_size - 2;
+            let max_payload = self.max_chunk_payload();
             for part in rest.chunks(max_payload.max(1)) {
                 self.write_single_chunk(part).await?;
             }
             return Ok(());
         }
-        // SS-2022 服务端响应懒写头（sing `serverConn.writeResponse`，service.go:261）：
-        // [resp_salt][AEAD(fixed: type=1|epoch|echo_salt|payload_len)][AEAD(首段数据)]。
-        // 响应握手 chunk **无 2B size 前缀**（sing Writer.WriteChunk 直 seal，客户端
-        // Reader.ReadWithLength 定长读），fixed 用 nonce [0]、首段数据 [1]；之后
-        // body 才走 [2B size+tag][payload+tag] 常规 chunk（nonce [2] 起）。
+        // SS-2022 服务端响应懒写头（sing `serverConn.writeResponse`，service.go:261）。
+        // 封装原语见 [`Self::build_server_2022_header`]（直挂连接共用同一份）。
         let mut rest = plaintext;
-        if let Some(p) = self.pending_server_2022.take() {
-            let salt: Vec<u8> = (0..p.kind.salt_size()).map(|_| rand::random::<u8>()).collect();
-            let subkey = crate::ss2022::derive_session_subkey(&p.psk, &salt, p.kind);
-            let aead = crate::ss2022::key::build_aead(p.kind, &subkey)
-                .map_err(|e| SsError::InitDecode(e.to_string()))?;
-            self.tag_size = aead.tag_size();
-            self.write_nonce = vec![0xFFu8; aead.nonce_size()];
-            self.write_aead = std::sync::Arc::from(aead);
-            let first_len = plaintext.len().min(8192 - self.tag_size - 2);
-            let epoch = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| SsError::GetCipher(e.to_string()))?
-                .as_secs();
-            let mut fixed = Vec::with_capacity(11 + p.request_salt.len());
-            fixed.push(1u8); // HeaderTypeServer
-            fixed.extend_from_slice(&epoch.to_be_bytes());
-            fixed.extend_from_slice(&p.request_salt);
-            fixed.extend_from_slice(
-                &u16::try_from(first_len)
-                    .map_err(|_| SsError::InsufficientData(first_len))?
-                    .to_be_bytes(),
-            );
+        if self.pending_server_2022.is_some() {
+            let (head, first_len) = self.build_server_2022_header(plaintext)?;
             // 新版 Go 客户端(v26.9.30 ReadTCPResponse)单次 Read 要求
             // salt+加密头(+首段) ≥91B 原子到达——必须单次 write_all 单帧写出。
-            increment_nonce_bytes(&mut self.write_nonce);
-            let sealed_fixed = self
-                .write_aead
-                .seal(&self.write_nonce, &[], &fixed)
-                .map_err(|e| SsError::AeadSeal(e.to_string()))?;
-            increment_nonce_bytes(&mut self.write_nonce);
-            let sealed_first = self
-                .write_aead
-                .seal(&self.write_nonce, &[], &plaintext[..first_len])
-                .map_err(|e| SsError::AeadSeal(e.to_string()))?;
-            let mut head = Vec::with_capacity(salt.len() + 64 + sealed_first.len());
-            head.extend_from_slice(&salt);
-            head.extend_from_slice(&sealed_fixed);
-            head.extend_from_slice(&sealed_first);
             self.inner.write_all(&head).await?;
             rest = &plaintext[first_len..];
         }
-        // 8192 = Go buf.Size；tag_size+2 是 size chunk 的 wire 开销。
-        let max_payload = 8192 - self.tag_size - 2;
+        let max_payload = self.max_chunk_payload();
         for part in rest.chunks(max_payload.max(1)) {
             self.write_single_chunk(part).await?;
         }
@@ -304,6 +294,194 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         Ok(())
     }
 
+    /// **同步**构造 SS-2022 响应首写字节（**不落线**），返回 (wire 字节, 并入首段
+    /// chunk 的 payload 字节数)；无待发状态返回 `(空, 0)`。
+    ///
+    /// wire（sing `serverConn.writeResponse`，service.go:261）：
+    /// `[resp_salt][AEAD(fixed: type=1|epoch|echo_salt|payload_len)][AEAD(首段数据)]`。
+    /// 响应握手 chunk **无 2B size 前缀**（sing Writer.WriteChunk 直 seal，客户端
+    /// Reader.ReadWithLength 定长读），fixed 用 nonce [0]、首段数据 [1]；之后
+    /// body 才走 [2B size+tag][payload+tag] 常规 chunk（nonce [2] 起）。
+    ///
+    /// 与 [`Self::write_chunk`] 的服务端分支同源同一份封装——直挂连接
+    /// （[`crate::conn::SsStreamConn`]）在 poll 侧调用它落线，响应头字节与旧泵逐字节一致。
+    /// 响应头**必须在首写时发出**：客户端 `drive_2022_rekey` 先读 salt、再按 fixed
+    /// header 的 payloadLen 定位首段数据，漏发即整条响应流解不出。
+    ///
+    /// # Errors
+    /// - [`SsError::InitDecode`]：响应 subkey 派生失败。
+    /// - [`SsError::AeadSeal`]：AEAD 加密失败。
+    /// - [`SsError::InsufficientData`]：首段超出 u16 长度域。
+    pub(crate) fn build_server_2022_header(
+        &mut self,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, usize)> {
+        let Some(p) = self.pending_server_2022.take() else { return Ok((Vec::new(), 0)) };
+        let salt: Vec<u8> = (0..p.kind.salt_size()).map(|_| rand::random::<u8>()).collect();
+        let subkey = crate::ss2022::derive_session_subkey(&p.psk, &salt, p.kind);
+        let aead = crate::ss2022::key::build_aead(p.kind, &subkey)
+            .map_err(|e| SsError::InitDecode(e.to_string()))?;
+        self.tag_size = aead.tag_size();
+        self.write_nonce = vec![0xFFu8; aead.nonce_size()];
+        self.write_aead = std::sync::Arc::from(aead);
+        let first_len = plaintext.len().min(self.max_chunk_payload());
+        // SS2022 响应 fixed 头 epoch 为协议 wire 字段（sing writeResponse 对齐）。
+        let epoch = xray_frame::compat::clock()
+            .now_system()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| SsError::GetCipher(e.to_string()))?
+            .as_secs();
+        let mut fixed = Vec::with_capacity(11 + p.request_salt.len());
+        fixed.push(1u8); // HeaderTypeServer
+        fixed.extend_from_slice(&epoch.to_be_bytes());
+        fixed.extend_from_slice(&p.request_salt);
+        fixed.extend_from_slice(
+            &u16::try_from(first_len)
+                .map_err(|_| SsError::InsufficientData(first_len))?
+                .to_be_bytes(),
+        );
+        increment_nonce_bytes(&mut self.write_nonce);
+        let sealed_fixed = self
+            .write_aead
+            .seal(&self.write_nonce, &[], &fixed)
+            .map_err(|e| SsError::AeadSeal(e.to_string()))?;
+        increment_nonce_bytes(&mut self.write_nonce);
+        let sealed_first = self
+            .write_aead
+            .seal(&self.write_nonce, &[], &plaintext[..first_len])
+            .map_err(|e| SsError::AeadSeal(e.to_string()))?;
+        let mut head = Vec::with_capacity(salt.len() + 64 + sealed_first.len());
+        head.extend_from_slice(&salt);
+        head.extend_from_slice(&sealed_fixed);
+        head.extend_from_slice(&sealed_first);
+        Ok((head, first_len))
+    }
+
+    /// 原地 seal 写一个 chunk：载荷**零拷贝**（明文被就地覆写为密文）。
+    ///
+    /// 调用方缓冲里的明文段 `[start, end)` 原地加密，tag 写入缓冲尾部 headroom
+    /// （`xray_buf::buffer::Buffer::seal_window`），随后
+    /// `[sealed_size][ciphertext][tag]` 用一次向量写（`write_two_segments`）落线：
+    /// 用户态不再搬载荷，底层不支持 vectored 时退化为两次顺序写、**字节序不变**。
+    ///
+    /// 前置与退化：
+    /// - 缓冲尾部 headroom ≥ `tag_size` 且 `len ≤ u16::MAX` 才走原地路径，否则回退
+    ///   [`Self::write_chunk`] 的拷贝路径（pump 按块上限读入，稳态不触达）；
+    /// - SS-2022 握手首写（`pending_client_2022`／`pending_server_2022`）要先算长度再拼
+    ///   prefix，同样回退拷贝路径（每连接一次，非稳态）。
+    ///
+    /// nonce 推进次序与 [`Self::write_chunk`] **完全一致**（size 段先、payload 段后）；
+    /// AEAD 失败时载荷一字节未改（原地 seal 的失败不污染不变量）。
+    ///
+    /// # Errors
+    /// - [`SsError::AeadSeal`]：AEAD 加密失败。
+    /// - [`SsError::Io`]：底层写失败。
+    pub async fn write_chunk_in_place(&mut self, buf: &mut xray_buf::buffer::Buffer) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        // shortcut: 非池化来源/超块缓冲直接传进来时回退拷贝路径；出现第二类调用方
+        // （非 pump 的裸 slice 生产者）时升级为「分块原位 seal」。
+        let fits = buf.rear_headroom() >= self.tag_size && buf.len() <= u16::MAX as usize;
+        if !fits || self.pending_client_2022.is_some() || self.pending_server_2022.is_some() {
+            return self.write_chunk(buf.bytes()).await;
+        }
+
+        // ①② seal（与直挂连接的同步 seal 路径同源同一份代码 ⇒ wire 字节不可能漂移）。
+        self.seal_chunk_in_place(buf)?;
+
+        // ③ 两段向量写：[sealed_size][ciphertext+tag]（同一分配内连续，无拼装）。
+        xray_buf::writer::write_two_segments(&mut self.inner, &self.write_buf, buf.bytes())
+            .await
+            .map_err(|e| SsError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// **同步**原地 seal 一个 chunk（**不落线**）：size 段进 `write_buf`，
+    /// 载荷密文+tag 覆写进 `buf`（尾部 tag 区）。
+    ///
+    /// 与 [`Self::write_chunk_in_place`] 的 ①② 步同源同一份代码——直挂连接
+    /// （[`crate::conn::SsStreamConn`]）在 poll 侧调用它落线，wire 字节与旧泵逐字节一致。
+    ///
+    /// 调用前置条件（与 `write_chunk_in_place` 的 `fits` 同）：`buf` 尾部 headroom
+    /// ≥ tag_size 且 `buf.len() ≤ u16::MAX`。
+    ///
+    /// # Errors
+    /// - [`SsError::AeadSeal`]：AEAD 加密失败。
+    /// - [`SsError::InsufficientData`]：载荷超出 u16 长度域或尾部 headroom 不足。
+    pub(crate) fn seal_chunk_in_place(&mut self, buf: &mut xray_buf::buffer::Buffer) -> Result<()> {
+        let tag_size = self.tag_size;
+
+        // ① size 段：2B 明文原地 seal 进复用缓冲（tag 紧随其后），nonce 先推进。
+        increment_nonce_bytes(&mut self.write_nonce);
+        let plain_size =
+            u16::try_from(buf.len()).map_err(|_| SsError::InsufficientData(buf.len()))?;
+        self.write_buf.clear();
+        self.write_buf.resize(2 + tag_size, 0);
+        self.write_buf[..2].copy_from_slice(&plain_size.to_be_bytes());
+        let (size_plain, size_tag) = self.write_buf.split_at_mut(2);
+        self.write_aead
+            .seal_in_place_with_tag(
+                &self.write_nonce,
+                &[],
+                size_plain,
+                xray_crypto::aead::uninit_mut(size_tag),
+            )
+            .map_err(|e| SsError::AeadSeal(e.to_string()))?;
+
+        // ② payload 段：调用方缓冲原地 seal（密文覆写明文，tag 落尾部 headroom）。
+        increment_nonce_bytes(&mut self.write_nonce);
+        let payload_len = buf.len();
+        {
+            let window = buf.seal_window(tag_size).ok_or(SsError::InsufficientData(payload_len))?;
+            self.write_aead
+                .seal_in_place_with_tag(&self.write_nonce, &[], window.payload, window.tag)
+                .map_err(|e| SsError::AeadSeal(e.to_string()))?;
+        }
+        // seal_window 只借出视图、不推进 end：tag 写完必须显式提交。
+        buf.advance_write(tag_size);
+        Ok(())
+    }
+
+    /// 最近一次 [`Self::seal_chunk_in_place`] 产出的 **size 段**（密文 2B + tag）。
+    ///
+    /// 直挂连接用它作两段写的第一段（与旧泵 `write_two_segments(&write_buf, body)` 同序）。
+    pub(crate) fn sealed_size_chunk(&self) -> &[u8] {
+        &self.write_buf
+    }
+
+    /// 单块 wire 开销：size/payload 两段的 AEAD tag 字节数。
+    ///
+    /// 原地 seal（[`Self::write_chunk_in_place`]）要求调用方缓冲尾部至少留这么多
+    /// headroom，因此 pump 读入量 = `capacity - tag_size()`。
+    #[must_use]
+    pub fn tag_size(&self) -> usize {
+        self.tag_size
+    }
+
+    /// 单 chunk 载荷上限：`MAX_CHUNK_PAYLOAD`（Go `MaxPacketSize`，SIP022 u16
+    /// 长度域上限）。读侧（本仓与 Go）按长度域收任意 1..=65535 帧，改此值不破互通。
+    ///
+    /// ⚠️ 这只**长度域字段语义上限**，不是互通上限：Go legacy 读侧
+    /// `crypto.AEADChunkSizeParser.Decode` 把明文长度加 `Overhead()` 后仍放在
+    /// `uint16` 里，`载荷 + tag ≥ 65536` 时**回绕成 0** → 对端整条流报
+    /// `cipher: message authentication failed`（实测：65520 载荷帧必红，65519 正常）。
+    /// 真实落线路径取 [`Self::wire_chunk_payload_cap`]。
+    #[must_use]
+    pub fn max_chunk_payload(&self) -> usize {
+        MAX_CHUNK_PAYLOAD
+    }
+
+    /// 互通安全的单帧载荷上限 = `max_chunk_payload() − tag_size`（tag=16 ⇒ 65519）。
+    ///
+    /// Go legacy 读侧的 `uint16` 回绕（见 [`Self::max_chunk_payload`]）决定了
+    /// `载荷 + tag` 不得超过 `u16::MAX`；SS-2022 读侧用 `int` 相加不受限，统一取
+    /// 小值不损失互通性。
+    #[must_use]
+    pub fn wire_chunk_payload_cap(&self) -> usize {
+        self.max_chunk_payload().saturating_sub(self.tag_size)
+    }
+
     /// 写一个 raw chunk（直接 seal，无 size prefix）。
     ///
     /// 用于 SS-2022 header chunk（fixed-header + variable-header），
@@ -330,10 +508,16 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         self.pending_client_2022 = Some(PendingClient2022 { prefix, fixed_plain, addr_port });
     }
 
-    /// 是否存在未发客户端请求头（pump 据此决定空闲兜底 flush / 定时 flush）。
+    /// 是否存在未发客户端请求头（直挂连接据此在首写/首个 poll 立刻发出）。
     #[must_use]
     pub fn has_pending_client_2022(&self) -> bool {
         self.pending_client_2022.is_some()
+    }
+
+    /// 是否存在未发服务端响应头（直挂连接据此在**首写**时先发响应头）。
+    #[must_use]
+    pub(crate) fn has_pending_server_2022(&self) -> bool {
+        self.pending_server_2022.is_some()
     }
 
     /// 无首段数据时兜底发出请求头（padding 1..900 满足 SIP022 §3.1.4
@@ -356,7 +540,26 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
     ///
     /// padding 策略对齐 Go：payload < 900 → 随机 1..=900；否则 0。
     async fn emit_pending_client_2022(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
-        let Some(p) = self.pending_client_2022.take() else { return Ok(payload.to_vec()) };
+        if self.pending_client_2022.is_none() {
+            return Ok(payload.to_vec());
+        }
+        let (wire, used) = self.build_client_2022_header(payload)?;
+        self.inner.write_all(&wire).await?;
+        Ok(payload[used..].to_vec())
+    }
+
+    /// **同步**构造 SS-2022 请求首写字节（**不落线**）：`[prefix][sealed fixed][sealed
+    /// var(addr_port + padLen + padding + 首段 payload)]`，返回 (wire 字节, 并入 var
+    /// chunk 的 payload 字节数)。无待发状态返回 `(空, 0)`。
+    ///
+    /// 与 [`Self::emit_pending_client_2022`] 同源同一份封装——直挂连接
+    /// （[`crate::conn::SsStreamConn`]）在 poll 侧调用它落线，请求头字节与旧泵逐字节一致。
+    ///
+    /// # Errors
+    /// - [`SsError::AeadSeal`]：AEAD 加密失败。
+    /// - [`SsError::InsufficientData`]：var chunk 超出 u16 长度域。
+    pub(crate) fn build_client_2022_header(&mut self, payload: &[u8]) -> Result<(Vec<u8>, usize)> {
+        let Some(p) = self.pending_client_2022.take() else { return Ok((Vec::new(), 0)) };
         let padding_len: usize = if payload.len() < crate::ss2022::packet::MAX_PADDING_LENGTH {
             rand::random::<u16>() as usize % crate::ss2022::packet::MAX_PADDING_LENGTH + 1
         } else {
@@ -396,8 +599,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         self.write_buf.extend_from_slice(&p.prefix);
         self.write_buf.extend_from_slice(&sealed_fixed);
         self.write_buf.extend_from_slice(&sealed_var);
-        self.inner.write_all(&self.write_buf).await?;
-        Ok(payload[first..].to_vec())
+        Ok((self.write_buf.clone(), first))
     }
 
     /// flush 底层连接。
@@ -446,6 +648,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
             pending_client_2022: None,
             plain_prefix: Vec::new(),
             write_buf: Vec::new(),
+            read_scratch: Vec::new(),
         }
     }
 
@@ -476,10 +679,12 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
             self.rekey_for_response(&account).await?;
         }
 
-        // 读 size chunk（2 + tag_size = 18B for AES-GCM/ChaCha20）
+        // 读 size chunk（2 + tag_size = 18B for AES-GCM/ChaCha20）——wire 进
+        // 跨帧复用 scratch：read_exact 恒整段覆写、error 路径不消费内容，
+        // 免每帧分配与清零
         let size_wire_len = 2 + self.tag_size;
-        let mut size_buf = vec![0u8; size_wire_len];
-        match self.inner.read_exact(&mut size_buf).await {
+        self.read_scratch.resize(size_wire_len, 0);
+        match self.inner.read_exact(&mut self.read_scratch).await {
             Ok(_) => {},
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(SsError::from(e)),
@@ -489,7 +694,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         increment_nonce_bytes(&mut self.read_nonce);
         let size_plain = self
             .read_aead
-            .open_in_place(&self.read_nonce, &[], &mut size_buf)
+            .open_in_place(&self.read_nonce, &[], &mut self.read_scratch)
             .map_err(|e| SsError::AeadOpen(e.to_string()))?;
         if size_plain.len() < 2 {
             return Err(SsError::InsufficientData(size_plain.len()));
@@ -502,37 +707,44 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         }
 
         // 读 payload chunk：wire = payload_len (ciphertext) + tag_size
+        //（同一 scratch：resize 幂等——稳态等长零写入，增长仅清零增量）
         let wire_len = payload_len + self.tag_size;
-        let mut payload_buf = vec![0u8; wire_len];
-        self.inner.read_exact(&mut payload_buf).await?;
+        self.read_scratch.resize(wire_len, 0);
+        self.inner.read_exact(&mut self.read_scratch).await?;
 
-        // open payload（原地解密：明文 = wire 缓冲前缀，truncate 后整缓冲移交）
+        // open payload（原地解密：明文 = scratch 前缀；read_chunk 契约每次交出
+        // 独立 Vec，拷出——稳态每帧 1 次分配（无清零）替代旧 2 分配 + 2 全量清零）
         increment_nonce_bytes(&mut self.read_nonce);
         let plaintext_len = self
             .read_aead
-            .open_in_place(&self.read_nonce, &[], &mut payload_buf)
+            .open_in_place(&self.read_nonce, &[], &mut self.read_scratch)
             .map_err(|e| SsError::AeadOpen(e.to_string()))?
             .len();
-        payload_buf.truncate(plaintext_len);
+        let mut payload = Vec::with_capacity(plaintext_len);
+        payload.extend_from_slice(&self.read_scratch[..plaintext_len]);
 
-        Ok(Some(payload_buf))
+        Ok(Some(payload))
     }
 
     /// 从应用层缓冲 `pending` 解出一个完整 SS chunk（`try_open_chunk` 返回态）。
     ///
-    /// - `NeedMore`：数据不足（不推进 nonce、不改缓冲语义之外的状态）
-    /// - `Message`：解出一帧明文（nonce 推进，wire 字节从 pending drain）
+    /// - `NeedMore`：数据不足（不推进 nonce、不消费缓冲）
+    /// - `Message`：解出一帧明文（nonce 推进，wire 字节从 pending 头部切走）
     /// - `End`：0 长度 chunk = 流结束标记
     ///
     /// 与 [`Self::read_chunk`] 的区别：读来源是调用方维护的缓冲而非直接 IO，
     /// 使 pump 层可以用 cancel-safe 的单次底层 read 喂数据（`Box<dyn Connection>`
     ///     `无 TcpStream::readable）。半帧状态存 `Self::pending_payload`。`
-    pub fn try_open_chunk(&mut self, pending: &mut Vec<u8>) -> Result<ChunkOut> {
+    ///
+    /// 拷贝账：wire 段由 `BytesMut::split_to` O(1) 切出，`open_in_place` 原地解密后
+    /// `freeze` 直接交付——每帧 0 分配 0 拷贝（旧实现 `drain(..n).collect()` +
+    /// `open` 的中间 Vec = 每帧 4 分配 4 拷贝）。
+    pub fn try_open_chunk(&mut self, pending: &mut BytesMut) -> Result<ChunkOut> {
         if !self.plain_prefix.is_empty() {
-            return Ok(ChunkOut::Message(std::mem::take(&mut self.plain_prefix)));
+            return Ok(ChunkOut::Message(Bytes::from(std::mem::take(&mut self.plain_prefix))));
         }
         // SS-2022 响应分阶段 rekey（缓冲版）—— sing clientConn.readResponse。
-        // 必须在 legacy rekey 前推进：salt 已 drained 字节不可恢复，状态机需顺序消费。
+        // 必须在 legacy rekey 前推进：salt 等被切走的字节不可恢复，状态机需顺序消费。
         if self.response_rekey_2022.is_some() {
             return self.drive_2022_rekey(pending);
         }
@@ -543,7 +755,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
                 self.response_rekey = Some(account);
                 return Ok(ChunkOut::NeedMore);
             }
-            let iv: Vec<u8> = pending.drain(..iv_size).collect();
+            let iv = pending.split_to(iv_size);
             let aead =
                 account.cipher.create_aead(&account.key, &iv)?.ok_or(SsError::UnsupportedCipher)?;
             self.tag_size = aead.tag_size();
@@ -551,47 +763,11 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
             self.read_aead = std::sync::Arc::from(aead);
         }
 
-        // 半帧恢复：size chunk 已解，直接等 payload
-        let wire_len = if let Some(n) = self.pending_payload {
-            n
-        } else {
-            let size_wire_len = 2 + self.tag_size;
-            if pending.len() < size_wire_len {
-                return Ok(ChunkOut::NeedMore);
-            }
-            let size_buf: Vec<u8> = pending.drain(..size_wire_len).collect();
-            increment_nonce_bytes(&mut self.read_nonce);
-            let size_plain = self
-                .read_aead
-                .open(&self.read_nonce, &[], &size_buf)
-                .map_err(|e| SsError::AeadOpen(e.to_string()))?;
-            if size_plain.len() < 2 {
-                return Err(SsError::InsufficientData(size_plain.len()));
-            }
-            let payload_len = u16::from_be_bytes([size_plain[0], size_plain[1]]) as usize;
-            if payload_len == 0 {
-                return Ok(ChunkOut::End);
-            }
-            let wire = payload_len + self.tag_size;
-            self.pending_payload = Some(wire);
-            wire
-        };
-
-        if pending.len() < wire_len {
-            return Ok(ChunkOut::NeedMore);
-        }
-        let payload_buf: Vec<u8> = pending.drain(..wire_len).collect();
-        self.pending_payload = None;
-        increment_nonce_bytes(&mut self.read_nonce);
-        let plaintext = self
-            .read_aead
-            .open(&self.read_nonce, &[], &payload_buf)
-            .map_err(|e| SsError::AeadOpen(e.to_string()))?;
-        Ok(ChunkOut::Message(plaintext))
+        self.try_open_chunk_body(pending)
     }
 
     /// SS-2022 响应 rekey 状态机：salt → fixed → var（sing `readResponse` 缓冲版）。
-    fn drive_2022_rekey(&mut self, pending: &mut Vec<u8>) -> Result<ChunkOut> {
+    fn drive_2022_rekey(&mut self, pending: &mut BytesMut) -> Result<ChunkOut> {
         // 循环推进各阶段；任一阶段需更多字节 → NeedMore（状态保留）。
         // rekey 完成 → 退出落到下面的 half-frame / body loop。
         while let Some(stage) = self.response_rekey_2022.take() {
@@ -603,7 +779,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
                             Some(Rekey2022::Salt { psk, kind, request_salt });
                         return Ok(ChunkOut::NeedMore);
                     }
-                    let salt: Vec<u8> = pending.drain(..salt_size).collect();
+                    let salt = pending.split_to(salt_size);
                     let subkey = crate::ss2022::derive_session_subkey(&psk, &salt, kind);
                     let aead = crate::ss2022::key::build_aead(kind, &subkey)
                         .map_err(|e| SsError::InitDecode(e.to_string()))?;
@@ -621,11 +797,11 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
                             Some(Rekey2022::Fixed { fixed_plain, request_salt });
                         return Ok(ChunkOut::NeedMore);
                     }
-                    let buf: Vec<u8> = pending.drain(..wire).collect();
+                    let mut buf = pending.split_to(wire);
                     increment_nonce_bytes(&mut self.read_nonce);
                     let plain = self
                         .read_aead
-                        .open(&self.read_nonce, &[], &buf)
+                        .open_in_place(&self.read_nonce, &[], buf.as_mut())
                         .map_err(|e| SsError::AeadOpen(e.to_string()))?;
                     if plain.len() != fixed_plain {
                         return Err(SsError::InsufficientData(plain.len()));
@@ -637,7 +813,8 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
                     }
                     let epoch =
                         u64::from_be_bytes(plain[1..9].try_into().expect("epoch slice is 8 bytes"));
-                    let now = std::time::SystemTime::now()
+                    let now = xray_frame::compat::clock()
+                        .now_system()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|e| SsError::GetCipher(e.to_string()))?
                         .as_secs();
@@ -681,24 +858,26 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
                         self.response_rekey_2022 = Some(Rekey2022::Var { var_len });
                         return Ok(ChunkOut::NeedMore);
                     }
-                    let buf: Vec<u8> = pending.drain(..wire).collect();
+                    let mut buf = pending.split_to(wire);
                     increment_nonce_bytes(&mut self.read_nonce);
-                    let plain = self
+                    let plaintext_len = self
                         .read_aead
-                        .open(&self.read_nonce, &[], &buf)
-                        .map_err(|e| SsError::AeadOpen(e.to_string()))?;
-                    return Ok(ChunkOut::Message(plain));
+                        .open_in_place(&self.read_nonce, &[], buf.as_mut())
+                        .map_err(|e| SsError::AeadOpen(e.to_string()))?
+                        .len();
+                    buf.truncate(plaintext_len);
+                    return Ok(ChunkOut::Message(buf.freeze()));
                 },
             }
         }
-        // rekey 完成；进入正常 body 解帧（沿用下方 half-frame + size/payload 路径）。
-        // 重新进入 try_open_chunk 本体后半（跳过本轮 rekey 块直接到 body loop）。
-        // 这里通过递归调用 try_open_chunk 自身避免代码重复；pending 不含被本函数消耗字节。
+        // rekey 完成；进入正常 body 解帧（half-frame + size/payload 路径）。
+        // 复用 `try_open_chunk_body` 避免与 `try_open_chunk` 本体重复；
+        // pending 不含被本函数切走的字节。
         self.try_open_chunk_body(pending)
     }
 
     /// `try_open_chunk` 的 size/payload 解帧主体（在 SS-2022 rekey 完成后调用）。
-    fn try_open_chunk_body(&mut self, pending: &mut Vec<u8>) -> Result<ChunkOut> {
+    fn try_open_chunk_body(&mut self, pending: &mut BytesMut) -> Result<ChunkOut> {
         let wire_len = if let Some(n) = self.pending_payload {
             n
         } else {
@@ -706,11 +885,11 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
             if pending.len() < size_wire_len {
                 return Ok(ChunkOut::NeedMore);
             }
-            let size_buf: Vec<u8> = pending.drain(..size_wire_len).collect();
+            let mut size_buf = pending.split_to(size_wire_len);
             increment_nonce_bytes(&mut self.read_nonce);
             let size_plain = self
                 .read_aead
-                .open(&self.read_nonce, &[], &size_buf)
+                .open_in_place(&self.read_nonce, &[], size_buf.as_mut())
                 .map_err(|e| SsError::AeadOpen(e.to_string()))?;
             if size_plain.len() < 2 {
                 return Err(SsError::InsufficientData(size_plain.len()));
@@ -727,29 +906,16 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
         if pending.len() < wire_len {
             return Ok(ChunkOut::NeedMore);
         }
-        let payload_buf: Vec<u8> = pending.drain(..wire_len).collect();
+        let mut payload_buf = pending.split_to(wire_len);
         self.pending_payload = None;
         increment_nonce_bytes(&mut self.read_nonce);
-        let plaintext = self
+        let plaintext_len = self
             .read_aead
-            .open(&self.read_nonce, &[], &payload_buf)
-            .map_err(|e| SsError::AeadOpen(e.to_string()))?;
-        Ok(ChunkOut::Message(plaintext))
-    }
-
-    /// 读一个 raw chunk（直接 open，无 size prefix），指定 wire 长度。
-    ///
-    /// 用于 SS-2022 响应的 header chunk（fixed + variable），
-    /// 对应 Go `shadowaead.Reader.ReadWithLength`。
-    pub async fn read_raw_chunk(&mut self, wire_len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; wire_len];
-        self.inner.read_exact(&mut buf).await?;
-        increment_nonce_bytes(&mut self.read_nonce);
-        let plaintext = self
-            .read_aead
-            .open(&self.read_nonce, &[], &buf)
-            .map_err(|e| SsError::AeadOpen(e.to_string()))?;
-        Ok(plaintext)
+            .open_in_place(&self.read_nonce, &[], payload_buf.as_mut())
+            .map_err(|e| SsError::AeadOpen(e.to_string()))?
+            .len();
+        payload_buf.truncate(plaintext_len);
+        Ok(ChunkOut::Message(payload_buf.freeze()))
     }
 
     /// 获取底层连接的不可变引用。
@@ -866,8 +1032,8 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
 pub enum ChunkOut {
     /// 缓冲数据不足，等待更多 wire 字节。
     NeedMore,
-    /// 解出一帧明文。
-    Message(Vec<u8>),
+    /// 解出一帧明文（零拷贝：借用/接管调用方缓冲切出的密文段）。
+    Message(Bytes),
     /// 0 长度 chunk = 流结束标记。
     End,
 }
@@ -1022,13 +1188,105 @@ mod tests {
         assert_eq!(received.as_deref(), Some(payload.as_slice()));
     }
 
-    /// 单块上限 = 8192 - tag(16) - 2 = 8174。跨块 payload 自动分块，读侧多 chunk 重组。
-    /// 注意：duplex 缓冲仅 8KB，写端 20KB 会阻塞，读端必须 spawn 并发收。
+    /// 原地 seal 写路径必须与「明文另拷一块再 `cipher.seal`」的旧路径**逐字节相同**
+    /// ——wire 一字节不变，nonce 推进次序（size 段 [0..]、payload 段 [1,0..]）一致。
+    #[tokio::test]
+    async fn write_chunk_in_place_wire_identical_to_seal() {
+        let account = make_account(CipherType::Aes256Gcm, "test-password");
+        let iv = random_iv(&account);
+        let payload: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+
+        // 旧路径：write_chunk（seal_into 落到复用缓冲）
+        let (copy_half, mut copy_wire) = duplex(64 * 1024);
+        let mut copy_stream = SSStream::new_client(copy_half, &account, &iv).expect("client");
+        copy_stream.write_chunk(&payload).await.expect("write_chunk");
+        copy_stream.flush().await.expect("flush");
+
+        // 新路径：原地 seal（池化 Buffer 尾部留 tag headroom）
+        let (in_place_half, mut in_place_wire) = duplex(64 * 1024);
+        let mut in_place_stream =
+            SSStream::new_client(in_place_half, &account, &iv).expect("client");
+        let mut buf = xray_buf::buffer::Buffer::new_pooled(8192);
+        assert_eq!(buf.write_from(&payload), payload.len(), "明文落进池化块");
+        in_place_stream.write_chunk_in_place(&mut buf).await.expect("in-place seal");
+        in_place_stream.flush().await.expect("flush");
+
+        // 期望值：直接按 wire 次序（首帧 size 段 → payload 段）用 cipher.seal 算出
+        let aead = account
+            .cipher
+            .create_aead(&account.key, &iv)
+            .expect("aead init")
+            .expect("cipher present");
+        let mut nonce = vec![0xFFu8; aead.nonce_size()];
+        increment_nonce_bytes(&mut nonce);
+        let mut expected = aead
+            .seal(&nonce, &[], &u16::try_from(payload.len()).unwrap().to_be_bytes())
+            .expect("size");
+        increment_nonce_bytes(&mut nonce);
+        expected.extend_from_slice(&aead.seal(&nonce, &[], &payload).expect("payload"));
+
+        let mut copy_bytes = vec![0u8; expected.len()];
+        copy_wire.read_exact(&mut copy_bytes).await.expect("read copy wire");
+        let mut in_place_bytes = vec![0u8; expected.len()];
+        in_place_wire.read_exact(&mut in_place_bytes).await.expect("read in-place wire");
+
+        assert_eq!(copy_bytes, expected, "write_chunk 与 cipher.seal 逐字节对拍");
+        assert_eq!(in_place_bytes, expected, "原地 seal 与 cipher.seal 逐字节对拍");
+        assert_eq!(in_place_bytes, copy_bytes, "原地 seal 与 write_chunk wire 逐字节相同");
+    }
+
+    /// 半帧（size 已解、payload 未齐）**不得推进** payload 的 nonce：
+    /// 两次 NeedMore 之间 nonce 冻结，补齐后恰好再推进一次即解出明文。
+    #[tokio::test]
+    async fn try_open_chunk_half_frame_does_not_advance_nonce() {
+        let account = make_account(CipherType::Aes128Gcm, "test-password");
+        let iv = random_iv(&account);
+        let payload = b"half-frame payload bytes";
+
+        // 先按正常写路径产出一帧完整 wire
+        let (write_half, mut wire_rd) = duplex(8 * 1024);
+        let mut writer = SSStream::new_client(write_half, &account, &iv).expect("client");
+        writer.write_chunk(payload).await.expect("write");
+        writer.flush().await.expect("flush");
+        let mut wire = vec![0u8; 2 + 16 + payload.len() + 16];
+        wire_rd.read_exact(&mut wire).await.expect("read wire");
+
+        let (read_half, _keep_alive) = duplex(8 * 1024);
+        let mut reader = SSStream::new_client(read_half, &account, &iv).expect("client");
+        let mut pending = BytesMut::new();
+        let size_wire = 2 + 16;
+
+        // ① 只有 size 段：payload nonce 不得推进（半帧状态记下 wire 长度）
+        pending.extend_from_slice(&wire[..size_wire]);
+        assert!(
+            matches!(reader.try_open_chunk(&mut pending), Ok(ChunkOut::NeedMore)),
+            "size 段已解、payload 未到必须 NeedMore"
+        );
+        let nonce_after_size = reader.read_nonce.clone();
+
+        // ② payload 只到一部分（tag 未齐）：仍 NeedMore，nonce 冻结
+        pending.extend_from_slice(&wire[size_wire..size_wire + 5]);
+        assert!(matches!(reader.try_open_chunk(&mut pending), Ok(ChunkOut::NeedMore)));
+        assert_eq!(reader.read_nonce, nonce_after_size, "半帧期间 payload nonce 不得推进");
+
+        // ③ 补齐剩余：解出明文（nonce 恰好推进一次），wire 字节全消费
+        pending.extend_from_slice(&wire[size_wire + 5..]);
+        match reader.try_open_chunk(&mut pending) {
+            Ok(ChunkOut::Message(pt)) => assert_eq!(pt.as_ref(), payload),
+            Ok(_) => panic!("补齐后必须解出明文"),
+            Err(e) => panic!("补齐后解帧失败: {e}"),
+        }
+        assert!(pending.is_empty(), "wire 字节必须全部消费");
+    }
+
+    /// 单块上限 = `MAX_CHUNK_PAYLOAD`（65535，Go `MaxPacketSize`）。跨块 payload
+    /// 自动分块，读侧多 chunk 重组。150000 = 3 块（65535 + 65535 + 18930）。
+    /// 注意：duplex 缓冲仅 8KB，写端大 payload 会阻塞，读端必须 spawn 并发收。
     #[tokio::test]
     async fn multi_chunk_split_roundtrip() {
         let (mut client, mut server) = roundtrip_pair(CipherType::Aes128Gcm).await;
 
-        let reader = tokio::spawn(async move {
+        let reader = xray_common::testing::spawn("multi-chunk-split-roundtrip", async move {
             let mut received = Vec::new();
             for _ in 0..3 {
                 let chunk = server.read_chunk().await.expect("read").expect("chunk");
@@ -1037,12 +1295,29 @@ mod tests {
             received
         });
 
-        // 20000 = 3 块（8174 + 8174 + 3652）
-        let payload = vec![0xCDu8; 20_000];
+        // 150000 = 3 块（65535 + 65535 + 18930），验证跨块重组与尾块边界
+        let payload = vec![0xCDu8; 150_000];
         client.write_chunk(&payload).await.expect("write");
         client.flush().await.expect("flush");
 
         assert_eq!(reader.await.expect("reader task"), payload);
+    }
+
+    /// 单帧恰为上限（65535 payload）：u16 长度域满值边界。写侧不得拒绝 65535，
+    /// 读侧必须整帧重组（Go `StreamWriter.WriteChunk` 同值合法，`MaxPacketSize`）。
+    #[tokio::test]
+    async fn max_payload_single_chunk_roundtrip() {
+        let (mut client, mut server) = roundtrip_pair(CipherType::Aes128Gcm).await;
+
+        let payload = vec![0x5Au8; MAX_CHUNK_PAYLOAD];
+        let writer = xray_common::testing::spawn("max-payload-write", async move {
+            client.write_chunk(&payload).await.expect("write");
+            client.flush().await.expect("flush");
+        });
+        let got = server.read_chunk().await.expect("read").expect("chunk");
+        writer.await.expect("writer task");
+        assert_eq!(got.len(), MAX_CHUNK_PAYLOAD, "65535 payload 必须整帧交付");
+        assert!(got.iter().all(|&b| b == 0x5A), "载荷内容逐字节一致");
     }
 
     #[tokio::test]
@@ -1192,7 +1467,7 @@ mod tests {
     /// （sing protocol.go:380 `bytes.Compare(echo, request) > 0 → ErrBadRequestSalt`）。
     #[test]
     fn response_rekey_2022_rejects_greater_echo_salt() {
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::time::UNIX_EPOCH;
 
         use crate::ss2022::CipherKind2022;
 
@@ -1206,14 +1481,15 @@ mod tests {
         // server 侧构造响应 wire：resp_salt || AEAD(fixed: type=1|ts|echo|len=0)
         let subkey = crate::ss2022::derive_session_subkey(&psk, &resp_salt, kind);
         let server_aead = crate::ss2022::key::build_aead(kind, &subkey).unwrap();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now =
+            xray_frame::compat::clock().now_system().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let mut fixed_plain = Vec::with_capacity(11 + 16);
         fixed_plain.push(1u8);
         fixed_plain.extend_from_slice(&now.to_be_bytes());
         fixed_plain.extend_from_slice(&echo_salt);
         fixed_plain.extend_from_slice(&0u16.to_be_bytes());
         let sealed = server_aead.seal(&[0u8; 12], &[], &fixed_plain).unwrap();
-        let mut wire = resp_salt.to_vec();
+        let mut wire = BytesMut::from(resp_salt.as_slice());
         wire.extend_from_slice(&sealed);
 
         // client：占位 aead + mark rekey，直接驱动缓冲状态机
@@ -1233,7 +1509,7 @@ mod tests {
     /// 对照：echo salt **等于** 请求 salt 时 rekey 正常完成（返回 var chunk 消息）。
     #[test]
     fn response_rekey_2022_accepts_equal_echo_salt() {
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::time::UNIX_EPOCH;
 
         use crate::ss2022::CipherKind2022;
 
@@ -1244,14 +1520,15 @@ mod tests {
 
         let subkey = crate::ss2022::derive_session_subkey(&psk, &resp_salt, kind);
         let server_aead = crate::ss2022::key::build_aead(kind, &subkey).unwrap();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now =
+            xray_frame::compat::clock().now_system().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let mut fixed_plain = Vec::with_capacity(11 + 16);
         fixed_plain.push(1u8);
         fixed_plain.extend_from_slice(&now.to_be_bytes());
         fixed_plain.extend_from_slice(&request_salt);
         fixed_plain.extend_from_slice(&0u16.to_be_bytes());
         let sealed = server_aead.seal(&[0u8; 12], &[], &fixed_plain).unwrap();
-        let mut wire = resp_salt.to_vec();
+        let mut wire = BytesMut::from(resp_salt.as_slice());
         wire.extend_from_slice(&sealed);
 
         let client_aead = crate::ss2022::key::build_aead(kind, &[0u8; 16]).unwrap();
@@ -1282,7 +1559,7 @@ mod tests {
         let (client_half, mut peer) = tokio::io::duplex(128 * 1024);
         let mut stream = SSStream::new_client(client_half, &account, &iv).expect("client");
 
-        // 小 chunk（1 块）+ 大 payload（8174+8174+3652 = 3 块），共 4 chunk。
+        // 小 chunk（1 块）+ 大 payload（≤65535 = 1 块，不再按 8KB 劈），共 2 chunk。
         let small = b"exact wire bytes check payload";
         let big = vec![0xEEu8; 20_000];
         stream.write_chunk(small).await.expect("write small");
@@ -1295,8 +1572,7 @@ mod tests {
 
         // 独立推导 expected：aead 独立实例，nonce 手动推进。
         let aead = account.cipher.create_aead(&account.key, &iv).expect("aead").expect("aead");
-        let tag_size = aead.tag_size();
-        let max_payload = 8192 - tag_size - 2;
+        let max_payload = MAX_CHUNK_PAYLOAD;
         let mut nonce = vec![0xFFu8; 12];
         let mut expected = Vec::new();
         for part in [small.as_slice(), big.as_slice()] {

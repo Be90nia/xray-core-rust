@@ -2,7 +2,7 @@
 //!
 //! ## 切片边界（P6-5 切片2）
 //!
-//! 实现 [`OutboundHandler`] trait，内部调 [`xray_transport::system_dialer::dial_system`]
+//! 实现 [`FeatureOutboundDialer`] trait，内部调 [`xray_transport::system_dialer::dial_system`]
 //! 验证 TCP 拨号端到端可用。桥接 `transport::Link`（link.reader/writer ↔ Connection）
 //! 与 Domain DNS 解析留切片3。
 
@@ -14,7 +14,7 @@ use xray_app_proxyman::{
     outbound::proxy_outbound::{OutboundDialer, ProxyOutbound},
 };
 use xray_common::{net::destination::Destination, session::Session};
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer as FeatureOutboundDialer, OutboundError};
 use xray_transport::{
     bridge::bridge_link_with_stream_full_default, build_proxy_header, link::Link,
     sockopt::SocketOptions, system_dialer::dial_system,
@@ -27,7 +27,7 @@ use crate::{
 
 /// Freedom 出站 Handler。
 ///
-/// 持有配置 + tag，实现 [`OutboundHandler`]。dial 方法通过 [`dial_system`] 建立到
+/// 持有配置 + tag，实现 [`FeatureOutboundDialer`]。dial 方法通过 [`dial_system`] 建立到
 /// `destination` 的直连 TCP 连接。
 pub struct FreedomHandler {
     tag: String,
@@ -128,14 +128,19 @@ impl FreedomHandler {
     ///
     /// 对应 Go `Process` 中 `blockedDest != nil` 分支——不拨号，drain input→Discard，
     /// 超时后 Interrupt + Close，防探测。
-    async fn blackhole(&self, link: Link, rule: &FinalRule) -> Result<(), ProxymanError> {
-        crate::config::blackhole_link(link, &self.tag, rule).await;
+    async fn blackhole(
+        &self,
+        link: Link,
+        rule: &FinalRule,
+        dest: &Destination,
+    ) -> Result<(), ProxymanError> {
+        crate::config::blackhole_link(link, &self.tag, rule, dest).await;
         Ok(())
     }
 }
 
 #[async_trait]
-impl OutboundHandler for FreedomHandler {
+impl FeatureOutboundDialer for FreedomHandler {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -151,11 +156,10 @@ impl OutboundHandler for FreedomHandler {
     ) -> Result<(), OutboundError> {
         // FinalRule 预检：解析仅服务 Block 判定，不改写拨号目标（#6058）。
         if self.check_blocked_resolved(destination, session).await?.is_some() {
-            tracing::info!(
-                tag = %self.tag,
-                dest = ?destination,
-                "freedom: connection blocked by final rule"
-            );
+            crate::FREEDOM_LOG.info(format!(
+                "freedom: connection blocked by final rule tag={} dest={:?}",
+                self.tag, destination
+            ));
             return Err(OutboundError::ConnectionFailed(
                 "freedom: destination blocked by final rule".to_string(),
             ));
@@ -171,7 +175,7 @@ impl OutboundHandler for FreedomHandler {
         let _conn = dial_system(destination, &sockopt)
             .await
             .map_err(|e| OutboundError::ConnectionFailed(format!("dial_system failed: {e}")))?;
-        tracing::debug!(tag = %self.tag, "freedom dial succeeded");
+        crate::FREEDOM_LOG.debug(format!("freedom dial succeeded tag={}", self.tag));
         Ok(())
     }
 
@@ -203,13 +207,41 @@ impl ProxyOutbound for FreedomHandler {
             .await
             .map_err(|e| ProxymanError::OutboundProcessFailed(e.to_string()))?
         {
-            return self.blackhole(link, &rule).await;
+            return self.blackhole(link, &rule, dest).await;
         }
 
         // 拨号恒用原始目标（#6058：Go :339 dialer.Dial(destination)，域名由 dialer 解析）。
         let mut conn = dialer.dial(dest).await.map_err(|e| {
             ProxymanError::OutboundProcessFailed(format!("freedom dial failed: {e}"))
         })?;
+        // Go freedom.go:380-386：域名目标拨号后按实际远端地址二次复查 final rule
+        // （预检可能解析失败或拨号层选了另一个 IP）；命中 Block 关连接并黑洞。
+        if dest.address().is_domain() {
+            let default_rule = self.resolve_default_rule(session);
+            if default_rule.is_some() || !self.final_rules.is_empty() {
+                if let Ok(Some(remote)) = conn.remote_addr() {
+                    let remote_dest = Destination::new(
+                        match remote.ip() {
+                            std::net::IpAddr::V4(v4) => {
+                                xray_common::net::address::Address::IPv4(v4)
+                            },
+                            std::net::IpAddr::V6(v6) => {
+                                xray_common::net::address::Address::IPv6(v6)
+                            },
+                        },
+                        xray_common::net::port::Port::new(remote.port()),
+                        xray_common::net::network::Network::TCP,
+                    );
+                    if let Some(rule) = self
+                        .match_final_rule(&remote_dest, default_rule.as_ref())
+                        .filter(|r| r.action == RuleAction::Block)
+                    {
+                        drop(conn);
+                        return self.blackhole(link, &rule, &remote_dest).await;
+                    }
+                }
+            }
+        }
 
         // PROXY protocol：在拨号连接上写入 PROXY header（v1/v2）。
         // 对应 Go `proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)`。
@@ -222,29 +254,34 @@ impl ProxyOutbound for FreedomHandler {
                 if !header.is_empty() {
                     use tokio::io::AsyncWriteExt;
                     if let Err(e) = conn.as_mut().write_all(&header).await {
-                        tracing::warn!(tag = %self.tag, error = %e, "freedom: PROXY protocol write failed");
+                        crate::FREEDOM_LOG.warn(format!(
+                            "freedom: PROXY protocol write failed tag={} error={e}",
+                            self.tag
+                        ));
                         return Err(ProxymanError::OutboundProcessFailed(format!(
                             "PROXY protocol write failed: {e}"
                         )));
                     }
-                    tracing::debug!(
-                        tag = %self.tag,
-                        version = self.config.proxy_protocol,
-                        "freedom: PROXY protocol header written"
-                    );
+                    crate::FREEDOM_LOG.debug(format!(
+                        "freedom: PROXY protocol header written tag={} version={}",
+                        self.tag, self.config.proxy_protocol
+                    ));
                 }
             } else {
-                tracing::debug!(
-                    tag = %self.tag,
-                    "freedom: PROXY protocol enabled but src/dst addr unavailable, skipping"
-                );
+                crate::FREEDOM_LOG.debug(format!(
+                    "freedom: PROXY protocol enabled but src/dst addr unavailable, skipping tag={}",
+                    self.tag
+                ));
             }
         }
         // Fragment 配置存在时 dial 后包 writer（对齐 Go :410-418 FragmentWriter）；
         // noises 是 UDP 路径特性（Go NoisePacketWriter 只包 UDP PacketWriter），
         // TCP 路径不注入。
         let conn: Box<dyn xray_transport::connection::Connection> = match &self.config.fragment {
-            Some(fragment) => Box::new(FragmentConnection::new(conn, fragment.clone())),
+            Some(fragment) => {
+                crate::config::log_fragment(fragment);
+                Box::new(FragmentConnection::new(conn, fragment.clone()))
+            },
             None => conn,
         };
 
@@ -305,10 +342,11 @@ mod tests {
         // 启动本地 TCP 服务器（接受连接后立即关闭）
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            // 接受一个连接即可（dial_system 建立后 drop，服务器端 accept 到后关闭）
-            let _ = listener.accept().await;
-        });
+        let server_task =
+            xray_common::testing::spawn("dial-to-local-tcp-server-succeeds-accept", async move {
+                // 接受一个连接即可（dial_system 建立后 drop，服务器端 accept 到后关闭）
+                let _ = listener.accept().await;
+            });
 
         let h = FreedomHandler::new("test", Config::default()).expect("valid config");
         let dest = make_ip_dest("127.0.0.1", addr.port());
@@ -330,9 +368,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
+        let server_task = xray_common::testing::spawn(
+            "dial-to-domain-resolves-at-dial-layer-and-dials-accept",
+            async move {
+                let _ = listener.accept().await;
+            },
+        );
 
         let config = Config {
             domain_strategy: crate::config::DomainStrategy::UseIPv4 as i32,
@@ -388,15 +429,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let server_task = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            // 简单 echo：读一个字节写回
-            let mut buf = [0u8; 1];
-            use tokio::io::AsyncReadExt;
-            if sock.read_exact(&mut buf).await.is_ok() {
-                let _ = sock.write_all(&buf).await;
-            }
-        });
+        let server_task =
+            xray_common::testing::spawn("dial-and-write-to-echo-server-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // 简单 echo：读一个字节写回
+                let mut buf = [0u8; 1];
+                use tokio::io::AsyncReadExt;
+                if sock.read_exact(&mut buf).await.is_ok() {
+                    let _ = sock.write_all(&buf).await;
+                }
+            });
 
         // 用 handler.dial 验证拨号（Connection 在 handler 内 drop）
         let h = FreedomHandler::new("echo-test", Config::default()).expect("valid config");
@@ -447,9 +489,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
+        let server_task = xray_common::testing::spawn(
+            "dial-domain-without-rules-skips-precheck-resolution-accept",
+            async move {
+                let _ = listener.accept().await;
+            },
+        );
 
         let config = Config {
             domain_strategy: crate::config::DomainStrategy::UseIPv4 as i32,
@@ -491,9 +536,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
+        let server_task = xray_common::testing::spawn(
+            "dial-domain-with-rules-prechecks-then-dials-accept",
+            async move {
+                let _ = listener.accept().await;
+            },
+        );
 
         let rule = crate::config::FinalRuleConfig::from_json(
             &serde_json::json!({"action": "allow", "port": "53"}),
@@ -540,9 +588,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
+        let server_task = xray_common::testing::spawn(
+            "dial-allowed-by-zero-prefix-rule-over-default-block--accept",
+            async move {
+                let _ = listener.accept().await;
+            },
+        );
 
         let rule = crate::config::FinalRuleConfig::from_json(
             &serde_json::json!({"action": "allow", "ip": ["0.0.0.0/0"]}),

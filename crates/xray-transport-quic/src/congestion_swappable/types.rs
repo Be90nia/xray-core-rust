@@ -89,6 +89,15 @@ pub trait CongestionControl: Send + Sync {
     /// 拥塞窗口（bytes，对应 Go `GetCongestionWindow`）。
     fn congestion_window(&self) -> ByteCount;
 
+    /// quinn Pacer 的独立速率预算（bytes；经 `Controller::pacing_window` 钩子供出，
+    /// bd aghxe / GH #236）。缺省 None：CUBIC/BBR 等没有独立 pacing 预算，桥接层
+    /// `pacing_window()` 返回 None，quinn 侧 `unwrap_or(window())` 与钩子引入前
+    /// 逐字节一致；BrutalSender 覆写为 0.8×1×BDP（quinn 补充率 1.25×预算/srtt
+    /// ⇒ 线上速率恰为 bps/ack_rate，Go pacer 同值）。
+    fn pacing_budget(&self) -> Option<ByteCount> {
+        None
+    }
+
     /// 包发送事件（对应 Go `OnPacketSent`）。
     #[allow(clippy::too_many_arguments)] // Go OnPacketSent 五参签名直译，trait 契约不改
     fn on_packet_sent(

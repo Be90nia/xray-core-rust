@@ -31,6 +31,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
     sync::mpsc,
 };
+use xray_frame::{deadline::Budget, scope::ComponentScope};
 
 use super::{
     super::AsyncIo,
@@ -39,6 +40,8 @@ use super::{
     protocol,
 };
 
+// hot-log 归口（能力收敛方案 §2 面 4）: xmc 伪装桥读循环内每包失败记录
+// —— 经 crate::HOT_LOG 栈缓冲门面（先过滤后格式化，级别未命中零格式化零分配）
 type DynIo = Box<dyn AsyncIo>;
 
 /// 共享密钥长度（AES-128 key，同时也是 IV）。
@@ -57,6 +60,20 @@ const CONFIGURATION_KEEP_ALIVE: i32 = 0x04;
 const PACKET_CHANNEL: &str = "xmc:data";
 const MAX_PACKET_DATA: usize = 24 * 1024;
 const KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
+
+/// 编码泵 → 加密写泵队列深度（bd f0j08）。
+///
+/// Go `packetStream.Write` 在 `writeMu` 下**同步**写（`packet_stream.go:103-127`），
+/// 队列深度为 0、一次只有一包在途；tokio 有界 mpsc 最小容量 1，等价「一包在途 +
+/// 一包排队」= 每连接最多 2×24KiB 用户态缓冲。队列满时编码泵阻塞在
+/// [`mpsc::Sender::send`]，其上游 `pipe_r.read` 随即停读 → DuplexStream 8KiB
+/// 缓冲填满 → 代理写方 `write_all` 阻塞（背压传导），慢 peer 下不再堆积。
+const PIPE_QUEUE_DEPTH: usize = 1;
+
+/// 数据面发送队列（深度与理由见 [`PIPE_QUEUE_DEPTH`]）。
+fn packet_channel() -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+    mpsc::channel(PIPE_QUEUE_DEPTH)
+}
 
 /// nextState=1 status 探测的伪装应答原文（vanilla 26.1.2 服务端原文，对应 Go
 /// `server.go` `statusResponse`——单包主动探测不可区分 vanilla MC）。
@@ -485,12 +502,17 @@ where
     let enc_shared = protocol::read_bytes(&mut cursor)?;
     let enc_verify = protocol::read_bytes(&mut cursor)?;
 
-    // 5. RSA 解密 + verifyToken 校验（明文流上，与 Go 顺序一致）
+    // 5. RSA 解密 + verifyToken 校验（明文流上，与 Go 顺序一致）。
+    //
+    // 走带 rng 的盲化解密（bd 2emrf）：Go 是 `rsa.DecryptPKCS1v15(rand.Reader, ...)`，
+    // 那个 `rand.Reader` 就是盲化源；`RsaPrivateKey::decrypt` 的 `Option::None` 路径
+    // 无盲化 ⇒ 私钥由口令派生，直接把口令暴露在时序侧信道下。这里两步都必须在
+    // token/口令校验**之前**完成（与 Go 同序），因此盲化是这两次运算唯一的防护。
     let shared_secret = rsa_private_key
-        .decrypt(rsa::Pkcs1v15Encrypt, &enc_shared)
+        .decrypt_blinded(&mut rsa::rand_core::OsRng, rsa::Pkcs1v15Encrypt, &enc_shared)
         .map_err(|e| io::Error::other(format!("rsa decrypt shared: {e}")))?;
     let decrypted_verify = rsa_private_key
-        .decrypt(rsa::Pkcs1v15Encrypt, &enc_verify)
+        .decrypt_blinded(&mut rsa::rand_core::OsRng, rsa::Pkcs1v15Encrypt, &enc_verify)
         .map_err(|e| io::Error::other(format!("rsa decrypt verify: {e}")))?;
 
     if decrypted_verify.len() < 4 || decrypted_verify[..4] != verify_token {
@@ -601,12 +623,44 @@ async fn handshake_phase(
         Ok::<_, io::Error>((dec_reader, ww, enc))
     };
 
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, phase).await {
+    match Budget::tokio().deadline(HANDSHAKE_TIMEOUT).timeout(phase).await {
         Ok(r) => r,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("xmc handshake timeout after {HANDSHAKE_TIMEOUT:?}"),
         )),
+    }
+}
+
+/// pipe → raw 分块编码泵：代理字节读出，≤24KiB 分块装进 xmc:data custom payload
+/// 包（对应 Go packetStream.Write）。队列满即阻塞读（背压，见 [`PIPE_QUEUE_DEPTH`]）。
+async fn run_encode_pump<R: AsyncRead + Unpin>(
+    mut pipe_r: R,
+    tx: mpsc::Sender<Vec<u8>>,
+    local_cp_id: i32,
+) {
+    let mut buf = vec![0u8; MAX_PACKET_DATA];
+    loop {
+        match pipe_r.read(&mut buf).await {
+            Ok(0) => break,
+            Err(e) => {
+                // 桥数据腿死亡 = xmc 隧道功能失效，一次性留痕（循环随即终止，
+                // 无刷屏面）；DEBUG 在生产默认 warn 门下不可见（bd u0pe2 ①）。
+                crate::hot_log!(
+                    tracing::Level::WARN,
+                    "error={e} xmc bridge proxy-side read failed"
+                );
+                break;
+            },
+            Ok(n) => match encode_custom_payload(local_cp_id, &buf[..n]) {
+                Ok(pkt) => {
+                    if tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                },
+                Err(_) => break,
+            },
+        }
     }
 }
 
@@ -623,14 +677,18 @@ pub(super) async fn tcp_bridge(
             // Go 侧握手错误从 Read/Write 冒泡给代理调用方记录；Rust bridge 代为
             // 记录后断开 pipe（对端读到 EOF）。拒绝类事件（密码错/非白名单/探测）
             // 由此可观测，不再静默。
-            tracing::warn!(error = %e, is_client, "xmc handshake failed");
+            crate::LOG.warn(format!("error={e} is_client={is_client} xmc handshake failed"));
             return;
         },
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = packet_channel();
 
     // 唯一写者任务：明文 MC 包字节 → CFB8 加密 → raw（对应 Go cryptoStream 写侧）。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（xmc 加密写泵）；数据面泵：寿命 = 该连接 pipe 两端（EOF 即加密写泵自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+    )]
     tokio::spawn(async move {
         let mut ww = ww;
         while let Some(mut pkt) = rx.recv().await {
@@ -652,44 +710,50 @@ pub(super) async fn tcp_bridge(
         CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD
     };
 
-    let (mut pipe_r, mut pipe_w) = tokio::io::split(pipe);
+    let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
 
     // pipe → raw：代理字节读出，≤24KiB 分块装进 xmc:data custom payload 包
     // （对应 Go packetStream.Write）。
     let tx_data = tx.clone();
     let tx_ka = tx.clone();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（pipe→raw 分块编码泵）；数据面泵：寿命 = 该连接 pipe 两端（EOF 即分块编码泵自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+    )]
     tokio::spawn(async move {
-        let mut buf = vec![0u8; MAX_PACKET_DATA];
-        loop {
-            match pipe_r.read(&mut buf).await {
-                Ok(0) => break,
-                Err(e) => {
-                    tracing::debug!(error = %e, "xmc bridge proxy-side read failed");
-                    break;
-                },
-                Ok(n) => match encode_custom_payload(local_cp_id, &buf[..n]) {
-                    Ok(pkt) => {
-                        if tx_data.send(pkt).is_err() {
-                            break;
-                        }
-                    },
-                    Err(_) => break,
-                },
-            }
-        }
+        run_encode_pump(pipe_r, tx_data, local_cp_id).await;
     });
+
+    // §3.5.6 ①类托管口（bd fsdbw）：服务端 keepalive tick 的账本（寿命 = 本会话）。
+    // owner 交给下面的 raw→pipe 读泵（其退出 = 数据面终止）；keeper 任务体只持 tx
+    // ⇒ 无自引用环。client 路径无 keepalive 任务，账本随同一读泵空转归零。
+    let keepalive_scope = ComponentScope::new("xray_frame::transport::finalmask:xmc-keepalive");
+    // 服务端 keep alive 循环：每 15s 发递增 id（对应 Go keepAliveLoop，仅 server）。
+    if !is_client {
+        spawn_server_keepalive(&keepalive_scope, tx_ka);
+    }
 
     // raw → pipe：解密读 MC 包循环，xmc:data payload 写回 pipe（对应 Go
     // packetStream.Read）；keep alive 客户端回显，其余包吞掉。任务退出（drop
     // pipe_w / tx）即向对端传导断连。
     let tx_read = tx;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（raw→pipe 解密读泵）；数据面泵：寿命 = 该连接 pipe 两端（EOF 即解密读泵自终），坑约束⑫ 数据面零改动红线，不迁托管口。另持本会话 keepalive 账本 owner（账本归零即 abort 该 tick）"
+    )]
     tokio::spawn(async move {
+        let _keepalive_scope = keepalive_scope;
         let tx = tx_read;
         loop {
             let (id, data) = match read_packet_async(&mut dec_reader).await {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::debug!(error = %e, "xmc packet stream read failed");
+                    // 解密读泵死亡 = xmc 数据面失效，一次性留痕（循环随即 break）；
+                    // DEBUG 在生产默认 warn 门下不可见（bd u0pe2 ①）。
+                    crate::hot_log!(
+                        tracing::Level::WARN,
+                        "error={e} xmc packet stream read failed"
+                    );
                     break;
                 },
             };
@@ -710,10 +774,11 @@ pub(super) async fn tcp_bridge(
                     break;
                 }
             } else if id == CONFIGURATION_KEEP_ALIVE && is_client {
-                // 客户端收到 keep alive 原样回写（对应 Go packetStream.Read 回显）。
+                // 客户端收到 keep alive 原样回写（对应 Go packetStream.Read 回显；
+                // 队列满时等待，与 Go 在 writeMu 上阻塞同构）。
                 match encode_packet(CONFIGURATION_KEEP_ALIVE, &data) {
                     Ok(pkt) => {
-                        if tx.send(pkt).is_err() {
+                        if tx.send(pkt).await.is_err() {
                             break;
                         }
                     },
@@ -722,11 +787,15 @@ pub(super) async fn tcp_bridge(
             }
         }
     });
+}
 
-    // 服务端 keep alive 循环：每 15s 发递增 id（对应 Go keepAliveLoop，仅 server）。
-    if !is_client {
-        tokio::spawn(async move {
-            let tx = tx_ka;
+/// 服务端 keepalive tick（对应 Go `keepAliveLoop`）：每 15s 发递增 id。
+///
+/// §3.5.6 ①类托管（bd fsdbw）：寿命 = 本会话，任务体只持发送端（不持账本 owner
+/// ⇒ 无自引用环）。闸关（构造期不可达）时 fail-visible 留痕。
+fn spawn_server_keepalive(scope: &ComponentScope, tx: mpsc::Sender<Vec<u8>>) {
+    if scope
+        .spawn(async move {
             let mut id: i64 = 0;
             loop {
                 tokio::time::sleep(KEEP_ALIVE_PERIOD).await;
@@ -737,20 +806,50 @@ pub(super) async fn tcp_bridge(
                 }
                 match encode_packet(CONFIGURATION_KEEP_ALIVE, &p) {
                     Ok(pkt) => {
-                        if tx.send(pkt).is_err() {
+                        if tx.send(pkt).await.is_err() {
                             break;
                         }
                     },
                     Err(_) => break,
                 }
             }
-        });
+        })
+        .is_err()
+    {
+        crate::LOG.warn("xmc: keepalive scope closed — server keepalive disabled");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::super::Tcpmask, *};
+
+    /// §3.5.6 ①类托管（bd fsdbw）：keepalive tick 住会话账本、任务体不持 owner；
+    /// 账本最后一份强引用归零 ⇒ tick 被 abort（不再发包）。
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_tick_is_hosted_and_aborts_with_ledger() {
+        let (tx, mut rx) = packet_channel();
+        let scope = ComponentScope::new("xmc-keepalive-test");
+        spawn_server_keepalive(&scope, tx);
+        assert_eq!(scope.in_flight(), 1, "keepalive tick 入托管账本");
+        assert_eq!(scope.live_refs(), 1, "任务体不持 owner ⇒ 无自引用环");
+
+        // 先让 tick 跑一轮注册 sleep（虚拟时间此刻为 0），否则 advance 后注册的
+        // 定时器落在未来，永不到点。
+        tokio::task::yield_now().await;
+        tokio::time::advance(KEEP_ALIVE_PERIOD).await;
+        tokio::task::yield_now().await;
+        let mut sent = 0;
+        while rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert!(sent >= 1, "周期到点发出 keepalive，实际 {sent}");
+
+        drop(scope);
+        tokio::time::advance(KEEP_ALIVE_PERIOD * 3).await;
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err(), "账本归零 ⇒ tick 已 abort，不再发包");
+    }
 
     fn test_config() -> Config {
         let password = "super-secure-shared-key-12345";
@@ -820,6 +919,7 @@ mod tests {
         };
         // server echo 任务后台跑：io.copy 等待 EOF，而 bridge 读侧任务在连接不断开时
         // 不会退出（与真实 TCP 场景一致——进程退出才拆线），join 它会假死。
+        #[allow(clippy::disallowed_methods, reason = "测试：xmc echo 任务")]
         tokio::spawn(async move {
             let _ = tokio::io::copy(&mut sr, &mut sw).await;
         });
@@ -828,9 +928,10 @@ mod tests {
             .expect("full pipeline should complete well under 2 minutes");
     }
 
-    /// 写方向不饿死（bd hjkf 同族复核）：xmc 数据面本就是「每方向各自独立 task +
-    /// 无界通道」，app 不读时回程只堆在回程 task 里，不传染写方向——无需改造成
-    /// fragment 的 spawn 形态。阶梯 16K/64K/256K/512K 写-后-读。
+    /// 写方向不饿死（bd hjkf 同族复核）：xmc 数据面是「每方向各自独立 task +
+    /// 写方向有界队列（深度见 [`PIPE_QUEUE_DEPTH`]）」，app 不读时回程只堆在回程
+    /// task 里，不传染写方向——无需改造成 fragment 的 spawn 形态。阶梯
+    /// 16K/64K/256K/512K 写-后-读。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_side_survives_unread_echo_ladder() {
         let config = test_config();
@@ -840,6 +941,7 @@ mod tests {
             let wrapped_client: DynIo = config.wrap_conn_client(Box::new(client_raw)).unwrap();
             let wrapped_server: DynIo = config.wrap_conn_server(Box::new(server_raw)).unwrap();
             let (mut sr, mut sw) = tokio::io::split(wrapped_server);
+            #[allow(clippy::disallowed_methods, reason = "测试：xmc echo 任务（饿死阶梯）")]
             let _echo = tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut sr, &mut sw).await;
             });
@@ -860,6 +962,41 @@ mod tests {
                 .expect("echo read ok");
             assert_eq!(got, payload, "{size}B: echo corrupted");
         }
+    }
+
+    /// 慢 peer（下游不读）时编码泵被背压阻塞、用户态缓冲有界（bd f0j08）。
+    ///
+    /// 判别器：无界队列会把 1MiB 全吞进队列（`write_all` 不阻塞即返回）；有界队列
+    /// 只容 ~2 包在途，其余字节留在 pipe 里 → `write_all` 必须阻塞。
+    #[tokio::test]
+    async fn encode_pump_backpressures_on_slow_consumer() {
+        let (mut pipe_w, pipe_r) = tokio::io::duplex(UDP_SIZE * 2);
+        let (tx, mut rx) = packet_channel();
+        #[allow(clippy::disallowed_methods, reason = "测试：xmc 编码泵任务")]
+        let pump = tokio::spawn(run_encode_pump(
+            pipe_r,
+            tx.clone(),
+            CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD,
+        ));
+
+        // 下游永不读：1MiB 远超 pipe 缓冲（2×UDP_SIZE）+ 队列容量。
+        let payload = vec![0u8; 1 << 20];
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(300), pipe_w.write_all(&payload)).await;
+        assert!(
+            blocked.is_err(),
+            "慢 peer 下 writer 必须被阻塞（有界队列背压）；实际无阻塞吞下 1MiB"
+        );
+
+        assert_eq!(tx.max_capacity(), PIPE_QUEUE_DEPTH, "队列深度必须是有界常量");
+        assert_eq!(tx.capacity(), 0, "队列应已饱和（无可再塞槽位）");
+        let mut queued = 0usize;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        // 绝对上界（不随实现常量放大）：一包排队 + 一包在途 = 2。
+        assert!((1..=2).contains(&queued), "用户态排队包数超界（≤2）：{queued}");
+        pump.abort();
     }
 
     /// 恒时比较语义锁：相等 true / 等长异字节 false / 长度不等 false（对应 Go

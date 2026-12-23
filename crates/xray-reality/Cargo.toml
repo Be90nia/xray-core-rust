@@ -20,7 +20,7 @@ hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
 # X25519 ECDH 派生 auth_key（纯 Rust，无 C 依赖）
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # REALITY 握手（watfaq-rustls patch 后 rustls 即 watfaq fork）
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -43,3 +43,6 @@ ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
 xray-proxy-vless = { path = "../xray-proxy-vless" }
 base64 = "0.22"
 hex = "0.4"
+# bd 5lmcm 握手窗验收：`#[tokio::test(start_paused = true)]` 虚拟时钟（tokio
+# `full` 不含 test-util）。仅测试构建生效。
+tokio = { workspace = true, features = ["test-util"] }

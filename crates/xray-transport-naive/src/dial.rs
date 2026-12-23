@@ -15,7 +15,10 @@
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -42,21 +45,37 @@ use crate::{
 /// Chrome 桌面 UA（对齐 naiveproxy 默认 extra headers 场景）。
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
-/// 建立 naive 隧道（CONNECT authority-form 指向 `target_host:target_port`）。
+/// 一条 h2 连接的归属句柄：`sender` 句柄 + conn driver 任务。
 ///
-/// # Errors
-/// TCP/TLS/h2 握手失败或 CONNECT 非 200 时返回 `Err(String)`。
-pub async fn dial_naive(
-    config: &NaiveConfig,
-    target_host: &str,
-    target_port: u16,
-) -> Result<Box<dyn Connection>, String> {
+/// driver 的 `JoinHandle` 归本结构所有：H2Slot 的显式 Drop 实现调用 abort()
+/// （实现事实，非契约保证），h2 任务与底层 TCP/TLS socket 一同释放。`alive` 标记由
+/// driver 结束时清零，池据此丢弃已死连接。
+struct H2Slot {
+    sender: http2::SendRequest<NeverEndingBody>,
+    driver: tokio::task::JoinHandle<()>,
+    alive: Arc<AtomicBool>,
+}
+
+impl H2Slot {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for H2Slot {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// 建立一条新的 TCP → btls TLS → hyper h2 连接，driver 归 [`H2Slot`] 所有。
+async fn open_h2(config: &NaiveConfig, sockopt: &SocketOptions) -> Result<H2Slot, String> {
     let server_dest = Destination::new(
         Address::Domain(config.host.clone()),
         Port::new(config.port),
         Network::TCP,
     );
-    let tcp = dial_system(&server_dest, &SocketOptions::default())
+    let tcp = dial_system(&server_dest, sockopt)
         .await
         .map_err(|e| format!("naive tcp dial {}: {e}", config.host))?;
     // 回接证书验证（Xray-core-rust-pz6c）：naive 连接真实公网站点，默认完整
@@ -82,8 +101,9 @@ pub async fn dial_naive(
     .map_err(|e| format!("naive tls handshake (sni={}): {e}", config.sni))?;
     // bd wz2b N2：hyper client h2 缺省流窗 2MB/连窗 5MB/send 1MB，naiveh2 下载钉
     // 2MB/RTT（169ms≈11.8MB/s 理论上限）。16/32MB + send 16MB 对齐 splithttp
-    // dialer.rs 同批同值。
-    let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
+    // dialer.rs 同批同值。池化后连窗由该连接上的全部 CONNECT 流共享（总预算不再
+    // 随隧道数线性放大）。
+    let (sender, conn) = http2::Builder::new(TokioExecutor::new())
         .initial_stream_window_size(16 * 1024 * 1024)
         .initial_connection_window_size(32 * 1024 * 1024)
         .max_send_buf_size(16 * 1024 * 1024)
@@ -91,15 +111,33 @@ pub async fn dial_naive(
         .await
         .map_err(|e| format!("naive h2 handshake: {e}"))?;
 
-    // h2 连接驱动：hyper 的 conn future 必须被持续 poll（后台任务 1）。
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_task = Arc::clone(&alive);
+    // h2 连接驱动：hyper 的 conn future 必须被持续 poll。JoinHandle 归 H2Slot
+    // 所有、释放时显式 abort（池/单隧道关闭时连带释放 socket），因此不需托管口。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（§3.5.6）：数据面连接任务（h2 conn driver），JoinHandle 由 H2Slot 持有，H2Slot 释放（隧道/池关闭）时显式 abort，寿命严格不超过其所属连接"
+    )]
     let driver = tokio::spawn(async move {
         if let Err(e) = conn.await {
-            tracing::debug!(target: "naive", error = %e, "h2 connection driver ended");
+            crate::LOG.debug(format!("error={e} h2 connection driver ended"));
         }
+        alive_task.store(false, Ordering::Release);
     });
+    Ok(H2Slot { sender, driver, alive })
+}
 
-    let authority = format!("{target_host}:{target_port}");
-    let req = build_connect_request(&authority, config)?;
+/// 在既有 h2 连接上发 CONNECT 并取回升级后的双向流。
+///
+/// `sender.clone()` 只共享连接句柄，不影响连接寿命（连接由 [`H2Slot`] 持有）。
+async fn connect_stream(
+    slot: &H2Slot,
+    authority: &str,
+    config: &NaiveConfig,
+) -> Result<(Upgraded, bool), String> {
+    let mut sender = slot.sender.clone();
+    let req = build_connect_request(authority, config)?;
     let resp =
         sender.send_request(req).await.map_err(|e| format!("naive CONNECT {authority}: {e}"))?;
     if resp.status() != StatusCode::OK {
@@ -107,7 +145,6 @@ pub async fn dial_naive(
     }
     // 响应含 padding 头 → 服务端支持 kVariant1，双向首 8 帧帧化
     let padded = resp.headers().contains_key("padding");
-
     // hyper 对 CONNECT 200：双向流经 OnUpgrade 交付（响应 body 恒为空）。
     let on_upgrade = resp
         .extensions()
@@ -115,23 +152,128 @@ pub async fn dial_naive(
         .cloned()
         .ok_or_else(|| format!("naive CONNECT {authority}: no upgrade extension"))?;
     drop(resp);
-
-    // SendRequest 保活到 driver 结束（后台任务 2）：drop 它即通知 hyper
-    // 优雅关闭整条 h2 连接（graceful GOAWAY 会终止活跃 CONNECT 流）。
-    tokio::spawn(async move {
-        let _keep_alive = sender;
-        let _ = driver.await;
-    });
-
     let upgraded =
         on_upgrade.await.map_err(|e| format!("naive CONNECT {authority}: upgrade failed: {e}"))?;
+    Ok((upgraded, padded))
+}
+
+fn build_tunnel(
+    upgraded: Upgraded,
+    padded: bool,
+    guard: Option<Arc<H2Slot>>,
+) -> Box<dyn Connection> {
     let (rd, wr) = tokio::io::split(UpgradeConn(Arc::new(Mutex::new(TokioIo::new(upgraded)))));
     let tunnel = NaiveConn {
         reader: PaddingReader::new(rd, padded),
         writer: PaddingWriter::new(wr, padded),
+        _guard: guard,
     };
-    tracing::debug!(target: "naive", %authority, padded, "naive tunnel established");
-    Ok(Box::new(tunnel))
+    Box::new(tunnel)
+}
+
+/// 建立 naive 隧道（CONNECT authority-form 指向 `target_host:target_port`）。
+///
+/// 单隧道形态：h2 连接与 driver 的生命周期绑定本隧道（`NaiveConn` 持
+/// `H2Slot`，由 H2Slot 的 Drop 实现显式 abort driver 并关闭底层 socket）。
+/// 复用多路复用见 `NaiveH2Pool`（生产 `make_naive_dial_fn` 路径）。
+///
+/// `sockopt` = 出站 `streamSettings.sockopt`（GH #728）：server TCP 拨号必须走
+/// 它而不是默认值——keepalive/缓冲/mark/dialerProxy/domainStrategy 全在系统
+/// 拨号层消费。
+///
+/// # Errors
+/// TCP/TLS/h2 握手失败或 CONNECT 非 200 时返回 `Err(String)`。
+pub async fn dial_naive(
+    config: &NaiveConfig,
+    target_host: &str,
+    target_port: u16,
+    sockopt: &SocketOptions,
+) -> Result<Box<dyn Connection>, String> {
+    let slot = Arc::new(open_h2(config, sockopt).await?);
+    let authority = format!("{target_host}:{target_port}");
+    let (upgraded, padded) = connect_stream(&slot, &authority, config).await?;
+    crate::LOG.debug(format!("authority={authority} padded={padded} naive tunnel established"));
+    Ok(build_tunnel(upgraded, padded, Some(slot)))
+}
+
+/// 每个 naive 出站 handler 一份的 H2 连接池：同一 server/凭据/TLS/socket 策略
+/// 的多条隧道复用一条 h2 连接（多路复用），总连接数与缓冲预算不随隧道数放大。
+///
+/// 池由持有它的 `DialFn` 独占：不同 handler（不同凭据/TLS/sockopt）天然不共享；
+/// `DialFn`/handler 关闭（Instance close）即 drop 池 ⇒ 连接 slot 释放 ⇒ H2Slot
+/// 显式 abort driver + socket 回收。
+///
+/// shortcut: 无空闲 TTL 驱逐——连接活到出站 handler 关闭（池 drop abort driver）；
+/// 若需长期空闲回收再按最后一条流结束计时。
+pub struct NaiveH2Pool {
+    slot: tokio::sync::Mutex<Option<Arc<H2Slot>>>,
+    creating: AtomicBool,
+}
+
+impl Default for NaiveH2Pool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NaiveH2Pool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { slot: tokio::sync::Mutex::new(None), creating: AtomicBool::new(false) }
+    }
+
+    /// 复用存活 h2 连接发一条 CONNECT；连接不存在或 driver 已结束则重建一条。
+    ///
+    /// # Errors
+    /// TCP/TLS/h2 握手失败或 CONNECT 非 200 时返回 `Err(String)`。
+    pub async fn dial(
+        &self,
+        config: &NaiveConfig,
+        target_host: &str,
+        target_port: u16,
+        sockopt: &SocketOptions,
+    ) -> Result<Box<dyn Connection>, String> {
+        loop {
+            let slot = { self.slot.lock().await.clone() };
+            let slot = if let Some(slot) = slot.filter(|s| s.is_alive()) {
+                slot
+            } else if self
+                .creating
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // 本调用独占重建；不持任何锁跨 await（创建期间其他 caller 让出等待）。
+                let fresh = match open_h2(config, sockopt).await {
+                    Ok(fresh) => Arc::new(fresh),
+                    Err(e) => {
+                        self.creating.store(false, Ordering::Release);
+                        return Err(e);
+                    },
+                };
+                {
+                    let mut guard = self.slot.lock().await;
+                    *guard = Some(Arc::clone(&fresh));
+                }
+                self.creating.store(false, Ordering::Release);
+                fresh
+            } else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let authority = format!("{target_host}:{target_port}");
+            let (upgraded, padded) = connect_stream(&slot, &authority, config).await?;
+            crate::LOG
+                .debug(format!("authority={authority} padded={padded} naive tunnel established"));
+            // guard=None：隧道 drop 只关本条 CONNECT 流，共享连接由池持有。
+            return Ok(build_tunnel(upgraded, padded, None));
+        }
+    }
+
+    /// 当前是否持有一条存活 h2 连接（测试观测口）。
+    #[cfg(test)]
+    pub(crate) fn has_live_connection(&self) -> bool {
+        self.slot.try_lock().is_ok_and(|g| g.as_ref().is_some_and(|s| s.is_alive()))
+    }
 }
 
 /// 永不出数据也不结束的 CONNECT 请求 body。
@@ -391,11 +533,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PaddingWriter<W> {
 pub struct NaiveConn<R, W> {
     reader: PaddingReader<R>,
     writer: PaddingWriter<W>,
+    /// 单隧道形态的连接归属（Drop 实现显式 abort h2 driver）；池化复用形态为 None。
+    _guard: Option<Arc<H2Slot>>,
 }
 impl<R, W> NaiveConn<R, W> {
     /// 从 padding reader/writer 组合（入站 mock 直连路径复用）。
     pub fn new(reader: PaddingReader<R>, writer: PaddingWriter<W>) -> Self {
-        Self { reader, writer }
+        Self { reader, writer, _guard: None }
     }
 }
 impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for NaiveConn<R, W> {
@@ -454,6 +598,7 @@ mod tests {
             (0..12).map(|i| vec![b'a' + i; 700 + (i as usize) * 13]).collect();
         let expected: Vec<u8> = chunks.concat();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：padding 写任务")]
         let writer_task = tokio::spawn(async move {
             let mut w = PaddingWriter::new(client, true);
             for c in &chunks {

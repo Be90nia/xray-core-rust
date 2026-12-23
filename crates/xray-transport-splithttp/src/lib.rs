@@ -36,17 +36,48 @@
 // 断言扁平化属测试便利；生产代码禁令不受影响。
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
-pub mod batched_upload;
-pub mod browser_client;
+/// T3.2a 日志统一入口：域规范 target = `xray_frame::transport::splithttp`（热路径豁免清单见
+/// reports/framework-audit-2026-10-24/T3.2a-log-transport-cli.md）。
+pub(crate) static LOG: std::sync::LazyLock<xray_frame::logging::LogFacade> =
+    std::sync::LazyLock::new(|| {
+        xray_frame::logging::LogFacade::new("transport::splithttp", vec![])
+    });
+
+/// 面 4 热路径日志门面（能力收敛方案 §2 面 4）：栈缓冲零分配，先过滤后格式化
+/// ——级别未命中时零格式化零堆分配。显式级别判定（订阅者兴趣），禁 env 存在性
+/// 开关（P7LM 教训：env 存在即生效的假开关）。原 "splithttp"/"splithttp-h3"
+/// 双 target 统一归口（h3 语义由消息文本自述承载，target 变更已登记 W6 报告）。
+pub(crate) static HOT_LOG: xray_frame::logging::HotLog =
+    xray_frame::logging::HotLog::with_target("xray_frame::transport::splithttp");
+
+/// 热路径日志宏：DEBUG 走 [`xray_frame::logging::HotLog::debug_fmt`]（内部栈
+/// 缓冲）；其余级别经 [`xray_frame::logging::HotBuf`] 栈缓冲发射。字段以
+/// key=value 拼入 message（与 LOG 慢路径既有风格一致）。
+macro_rules! hot_log {
+    (DEBUG, $($arg:tt)*) => {
+        crate::HOT_LOG.debug_fmt(format_args!($($arg)*))
+    };
+    ($level:expr, $($arg:tt)*) => {
+        if crate::HOT_LOG.enabled($level) {
+            let mut buf = xray_frame::logging::HotBuf::<256>::new();
+            buf.write_fmt(format_args!($($arg)*));
+            crate::HOT_LOG.log($level, &buf);
+        }
+    };
+}
+pub(crate) use hot_log;
+
 pub mod client;
 pub mod config;
 pub mod connection;
 pub mod dialer;
 pub mod error;
-pub mod h1_conn;
+pub(crate) mod flow_window;
+pub(crate) mod h2_params;
 pub mod h3_client;
 pub mod hub;
 pub mod mux;
+pub mod pool_stream;
 pub mod register;
 pub mod transport;
 pub mod upload_queue;
@@ -60,5 +91,8 @@ pub use config::{
     PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER,
 };
 pub use error::{Result, SplitHttpError};
+#[cfg(not(unix))]
 pub use register::{register_dialer, register_listener};
+#[cfg(unix)]
+pub use register::{register_dialer, register_listener, register_unix_listener};
 pub use upload_queue::{Packet, UploadQueue};

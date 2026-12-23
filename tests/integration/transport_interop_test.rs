@@ -59,11 +59,27 @@ async fn start_echo() -> std::net::SocketAddr {
     addr
 }
 
-async fn pick_free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").await.expect("pick port");
-    let port = probe.local_addr().expect("probe addr").port();
-    drop(probe);
-    port
+/// 端口探测 TOCTOU 加固（机制同 crates/xray-core/src/functions.rs）：bind(:0)→drop
+/// →被测实例再 bind 之间端口可能被并行测试/其他进程抢占（Windows os error
+/// 10048 / Unix os error 98）——start 失败且为地址占用时整组换新端口重试至多 5 次。
+async fn start_full_retrying(
+    n_ports: usize,
+    build: impl Fn(&[u16]) -> BuiltConfig,
+) -> (
+    Vec<u16>,
+    std::sync::Arc<xray_core::Instance>,
+    std::sync::Arc<xray_app_dispatcher::default::SimpleOhm>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    for _ in 0..5 {
+        let ports = xray_common::testing::pick_free_ports(n_ports).await;
+        match start_full(&build(&ports)).await {
+            Ok((inst, ohm, handles)) => return (ports, inst, ohm, handles),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("instance start: {e:?}"),
+        }
+    }
+    panic!("instance start: EADDRINUSE persisted across 5 port retries");
 }
 
 async fn socks5_echo_round_trip(proxy_port: u16, echo_port: u16, payload: &[u8]) {
@@ -97,7 +113,7 @@ fn vless_inbound(port: u16, tag: &str) -> BuiltInbound {
                 .into_bytes(),
         },
         tag: tag.into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -130,7 +146,7 @@ fn vmess_inbound(port: u16, tag: &str) -> BuiltInbound {
                 .into_bytes(),
         },
         tag: tag.into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -176,7 +192,7 @@ fn socks_inbound(port: u16) -> BuiltInbound {
     BuiltInbound {
         entry: BuiltEntry { kind: "socks".into(), data: vec![] },
         tag: "socks-in".into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -188,27 +204,34 @@ fn socks_inbound(port: u16) -> BuiltInbound {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_transport_via_vless_e2e() {
     let echo_addr = start_echo().await;
-    let vless_port = pick_free_port().await;
-    let socks_port = pick_free_port().await;
 
     let ws_settings: serde_json::Value = serde_json::from_str(
         r#"{"network":"ws","security":"none","wsSettings":{"path":"/vmess-ws-transport"}}"#,
     )
     .unwrap();
 
-    let mut server_cfg = BuiltConfig::default();
-    server_cfg.inbounds.push(vless_inbound(vless_port, "vless-ws-in"));
-    server_cfg.outbounds.push(freedom_outbound());
-    server_cfg.inbounds[0].stream_settings_json = Some(ws_settings.clone());
-
-    let (_si, _so, sh) = start_full(&server_cfg).await.expect("vless-ws server");
+    // 端口探测 TOCTOU 加固：占用时换端口重试（server/client 各自独立）。
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-ws-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(ws_settings.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
     tokio::time::sleep(READY_DELAY).await;
 
-    let mut client_cfg = BuiltConfig::default();
-    client_cfg.inbounds.push(socks_inbound(socks_port));
-    client_cfg.outbounds.push(vless_outbound(vless_port, ws_settings));
-
-    let (_ci, _co, ch) = start_full(&client_cfg).await.expect("vless-ws client");
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, ws_settings.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
     tokio::time::sleep(READY_DELAY).await;
 
     socks5_echo_round_trip(socks_port, echo_addr.port(), b"hello ws").await;
@@ -223,27 +246,34 @@ async fn websocket_transport_via_vless_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_transport_via_vless_e2e() {
     let echo_addr = start_echo().await;
-    let vless_port = pick_free_port().await;
-    let socks_port = pick_free_port().await;
 
     let grpc_settings: serde_json::Value = serde_json::from_str(
         r#"{"network":"grpc","security":"none","grpcSettings":{"serviceName":"GunService"}}"#,
     )
     .unwrap();
 
-    let mut server_cfg = BuiltConfig::default();
-    server_cfg.inbounds.push(vless_inbound(vless_port, "vless-grpc-in"));
-    server_cfg.outbounds.push(freedom_outbound());
-    server_cfg.inbounds[0].stream_settings_json = Some(grpc_settings.clone());
-
-    let (_si, _so, sh) = start_full(&server_cfg).await.expect("vless-grpc server");
+    // 端口探测 TOCTOU 加固：占用时换端口重试（server/client 各自独立）。
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-grpc-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(grpc_settings.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
-    let mut client_cfg = BuiltConfig::default();
-    client_cfg.inbounds.push(socks_inbound(socks_port));
-    client_cfg.outbounds.push(vless_outbound(vless_port, grpc_settings));
-
-    let (_ci, _co, ch) = start_full(&client_cfg).await.expect("vless-grpc client");
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, grpc_settings.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
     socks5_echo_round_trip(socks_port, echo_addr.port(), b"hello grpc").await;
@@ -258,25 +288,32 @@ async fn grpc_transport_via_vless_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kcp_transport_via_vless_e2e() {
     let echo_addr = start_echo().await;
-    let vless_port = pick_free_port().await;
-    let socks_port = pick_free_port().await;
 
     let kcp_settings: serde_json::Value =
         serde_json::from_str(r#"{"network":"kcp","security":"none","kcpSettings":{}}"#).unwrap();
 
-    let mut server_cfg = BuiltConfig::default();
-    server_cfg.inbounds.push(vless_inbound(vless_port, "vless-kcp-in"));
-    server_cfg.outbounds.push(freedom_outbound());
-    server_cfg.inbounds[0].stream_settings_json = Some(kcp_settings.clone());
-
-    let (_si, _so, sh) = start_full(&server_cfg).await.expect("vless-kcp server");
+    // 端口探测 TOCTOU 加固：占用时换端口重试（server/client 各自独立）。
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-kcp-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(kcp_settings.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
-    let mut client_cfg = BuiltConfig::default();
-    client_cfg.inbounds.push(socks_inbound(socks_port));
-    client_cfg.outbounds.push(vless_outbound(vless_port, kcp_settings));
-
-    let (_ci, _co, ch) = start_full(&client_cfg).await.expect("vless-kcp client");
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, kcp_settings.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
     socks5_echo_round_trip(socks_port, echo_addr.port(), b"hello kcp").await;
@@ -291,8 +328,6 @@ async fn kcp_transport_via_vless_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_transport_via_vmess_e2e() {
     let echo_addr = start_echo().await;
-    let vmess_port = pick_free_port().await;
-    let socks_port = pick_free_port().await;
 
     let (cert_pem, key_pem) =
         xray_tls::certificate::generate_self_signed_cert(&["localhost"]).expect("gen cert");
@@ -305,19 +340,28 @@ async fn tls_transport_via_vmess_e2e() {
     )
     .unwrap();
 
-    let mut server_cfg = BuiltConfig::default();
-    server_cfg.inbounds.push(vmess_inbound(vmess_port, "vmess-tls-in"));
-    server_cfg.outbounds.push(freedom_outbound());
-    server_cfg.inbounds[0].stream_settings_json = Some(server_tls);
-
-    let (_si, _so, sh) = start_full(&server_cfg).await.expect("vmess-tls server");
+    // 端口探测 TOCTOU 加固：占用时换端口重试（server/client 各自独立）。
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vmess_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vmess_inbound(vmess_port, "vmess-tls-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(server_tls.clone());
+        server_cfg
+    })
+    .await;
+    let vmess_port = sports[0];
     tokio::time::sleep(READY_DELAY).await;
 
-    let mut client_cfg = BuiltConfig::default();
-    client_cfg.inbounds.push(socks_inbound(socks_port));
-    client_cfg.outbounds.push(vmess_outbound(vmess_port, client_tls));
-
-    let (_ci, _co, ch) = start_full(&client_cfg).await.expect("vmess-tls client");
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vmess_outbound(vmess_port, client_tls.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
     tokio::time::sleep(READY_DELAY).await;
 
     socks5_echo_round_trip(socks_port, echo_addr.port(), b"hello tls").await;
@@ -337,13 +381,13 @@ async fn reality_transport_via_vless_e2e() {
     use x25519_dalek::{PublicKey, StaticSecret};
 
     let echo_addr = start_echo().await;
-    let vless_port = pick_free_port().await;
-    let socks_port = pick_free_port().await;
 
     // rustls ring crypto provider（REALITY watfaq fallback 路径必需）。
     ensure_crypto_provider();
 
-    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
     let server_public = PublicKey::from(&server_secret);
     let priv_key_b64 =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
@@ -369,22 +413,189 @@ async fn reality_transport_via_vless_e2e() {
     ))
     .unwrap();
 
-    let mut server_cfg = BuiltConfig::default();
-    server_cfg.inbounds.push(vless_inbound(vless_port, "vless-reality-in"));
-    server_cfg.outbounds.push(freedom_outbound());
-    server_cfg.inbounds[0].stream_settings_json = Some(server_reality);
-
-    let (_si, _so, sh) = start_full(&server_cfg).await.expect("vless-reality server");
+    // 端口探测 TOCTOU 加固：占用时换端口重试（server/client 各自独立）。
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-reality-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(server_reality.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
-    let mut client_cfg = BuiltConfig::default();
-    client_cfg.inbounds.push(socks_inbound(socks_port));
-    client_cfg.outbounds.push(vless_outbound(vless_port, client_reality));
-
-    let (_ci, _co, ch) = start_full(&client_cfg).await.expect("vless-reality client");
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, client_reality.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
     tokio::time::sleep(TRANSPORT_WARMUP).await;
 
     socks5_echo_round_trip(socks_port, echo_addr.port(), b"hello reality").await;
+
+    for h in sh.iter().chain(ch.iter()) {
+        h.abort();
+    }
+}
+
+// --- Tests 6-8: REALITY + XHTTP mode dispatch（bd jf0f1） --------------------
+// 服务端 inbound 的 `xhttpSettings.mode` 钉死，客户端 vless outbound 走
+// reality+xhttp。修前 REALITY 拨号固定 `dial_reality_stream_one`（stream-one），
+// 显式 mode 被无视：服务端钉 packet-up 时，客户端的无 session GET 命中 hub 的
+// 第一道 mode 闸（handler.rs，Go hub.go:152-158）直接 400 ⇒ 场景 a 必失败。
+// reality 客户端指纹统一 `randomizednoalpn`（避开 btls transcript 已知问题，同
+// Test 5 注记）。
+
+/// 起一对 xhttp+reality 实例（服务端 mode 钉死 + 客户端 mode 可显式可省）跑 socks5 echo。
+///
+/// `client_mode = None` ⇒ 客户端不写 mode（走 auto 推断）。
+async fn reality_xhttp_echo(server_mode: &str, client_mode: Option<&str>, payload: &[u8]) {
+    use base64::Engine;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let echo_addr = start_echo().await;
+    ensure_crypto_provider();
+
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
+    let server_public = PublicKey::from(&server_secret);
+    let priv_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
+    let pub_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.to_bytes());
+    let short_id_hex = "0123456789abcdef";
+
+    let server_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"privateKey":"{priv_key_b64}","shortIds":["{short_id_hex}"],"serverNames":["localhost"],"dest":"127.0.0.1:{}"}},"xhttpSettings":{{"path":"/xh","mode":"{server_mode}"}}}}"#,
+        echo_addr.port()
+    ))
+    .unwrap();
+
+    let client_mode_field = match client_mode {
+        Some(m) => format!(r#","mode":"{m}""#),
+        None => String::new(),
+    };
+    let client_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"serverName":"localhost","publicKey":"{pub_key_b64}","shortId":"{short_id_hex}","fingerprint":"randomizednoalpn"}},"xhttpSettings":{{"path":"/xh"{client_mode_field}}}}}"#
+    ))
+    .unwrap();
+
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-xhttp-reality-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(server_reality.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, client_reality.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    socks5_echo_round_trip(socks_port, echo_addr.port(), payload).await;
+
+    for h in sh.iter().chain(ch.iter()) {
+        h.abort();
+    }
+}
+
+/// 显式 mode `packet-up`（两侧同值）——修前 REALITY 无视该 mode 恒走 stream-one，
+/// 服务端 mode 闸回 400。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_packet_up_mode_e2e() {
+    reality_xhttp_echo("packet-up", Some("packet-up"), b"hello xhttp reality packet-up").await;
+}
+
+/// 显式 mode `stream-one`（两侧同值）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_stream_one_mode_e2e() {
+    reality_xhttp_echo("stream-one", Some("stream-one"), b"hello xhttp reality stream-one").await;
+}
+
+/// 客户端不写 mode（auto）——REALITY 的 auto 语义 = stream-one（Go dialer.go:333-340）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_auto_mode_e2e() {
+    reality_xhttp_echo("stream-one", None, b"hello xhttp reality auto").await;
+}
+
+/// REALITY + `downloadSettings` + auto：Go 的 auto 语义推到 `stream-up`，下载侧
+/// 走自己的 reality 客户端（`downloadSettings.realitySettings`）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_download_settings_auto_mode_e2e() {
+    use base64::Engine;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let echo_addr = start_echo().await;
+    ensure_crypto_provider();
+
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
+    let server_public = PublicKey::from(&server_secret);
+    let priv_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
+    let pub_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.to_bytes());
+    let short_id_hex = "0123456789abcdef";
+
+    let server_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"privateKey":"{priv_key_b64}","shortIds":["{short_id_hex}"],"serverNames":["localhost"],"dest":"127.0.0.1:{}"}},"xhttpSettings":{{"path":"/xh","mode":"stream-up"}}}}"#,
+        echo_addr.port()
+    ))
+    .unwrap();
+
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-xhttp-reality-ds-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(server_reality.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    let client_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"serverName":"localhost","publicKey":"{pub_key_b64}","shortId":"{short_id_hex}","fingerprint":"randomizednoalpn"}},"xhttpSettings":{{"path":"/xh","downloadSettings":{{"address":"127.0.0.1","port":{vless_port},"network":"xhttp","security":"reality","realitySettings":{{"serverName":"localhost","publicKey":"{pub_key_b64}","shortId":"{short_id_hex}","fingerprint":"randomizednoalpn"}},"splithttpSettings":{{"path":"/xh"}}}}}}}}"#
+    ))
+    .unwrap();
+
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, client_reality.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    socks5_echo_round_trip(
+        socks_port,
+        echo_addr.port(),
+        b"hello xhttp reality downloadSettings stream-up",
+    )
+    .await;
 
     for h in sh.iter().chain(ch.iter()) {
         h.abort();

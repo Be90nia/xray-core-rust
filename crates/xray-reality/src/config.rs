@@ -21,6 +21,23 @@ pub const X25519_KEY_LEN: usize = 32;
 /// ML-DSA-65 种子长度（Go `mldsa65.NewKeyFromSeed(*[32]byte)`）。
 pub const MLDSA65_SEED_LEN: usize = 32;
 
+/// 服务端 `mldsa65Seed` + **rustls** acceptor 的拒启文案（两处解析点共用：
+/// xray-core reality 入站 + splithttp reality 入站；bd b62b5 能力矩阵）。
+///
+/// 能力矩阵（Go xtls/reality 在握手状态机内签名，G3 意见书要求按后端能力
+/// fail-visible）：
+/// - `serverAcceptor = "btls"`：**支持**——REALITY hooks 在 ServerHello 出站 捕获 + Certificate
+///   消息原位签名（`server::MldsaServerHooks`），Go 同窗口；
+/// - rustls（默认）：**拒启**——`ResolvesServerCert::resolve()` 在 ServerHello
+///   之前定证书，签名输入（含 SH 字节）不可得；接受配置却静默省略扩展会让 配了 `mldsa65Verify`
+///   的客户端全量拒连（fail-open 反面），故配置期显式拒。
+pub const MLDSA65_SEED_UNSUPPORTED: &str = "reality: mldsa65Seed requires serverAcceptor \"btls\" \
+     (ML-DSA-65 signing must cover the ServerHello bytes and land in the certificate — the \
+     default rustls acceptor fixes the certificate before ServerHello exists, while the btls \
+     acceptor signs it in-handshake via the REALITY hooks); set \"serverAcceptor\": \"btls\", \
+     or remove mldsa65Seed to start — if your clients also set mldsa65Verify, drop it there \
+     too or they will reject this server; alternatively run the REALITY server on Go Xray";
+
 /// REALITY ShortId（固定 8 字节）。
 ///
 /// 对应 Go 端 `*[8]byte`，Rust 端用 newtype 包装以便类型安全区分 `Vec<u8>`。
@@ -48,6 +65,10 @@ impl AsRef<[u8; SHORT_ID_LEN]> for ShortId {
 /// fallback 限速配置。
 ///
 /// 对应 Go `reality.LimitFallback`，与 proto `LimitFallback` 同构。
+///
+/// ⚠️ Go 自己也**不消费**这两个字段：`reality/config.go:45-54` 只是把值拷进
+/// `reality.Config`，全仓无运行时读者（无 `.LimitFallbackUpload`/`Download` 消费点）。
+/// 故本仓接受配置但不生效（对齐 Go），解析点显式告警。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LimitFallback {
     /// 启用限速前的字节数。

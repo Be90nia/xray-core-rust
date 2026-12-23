@@ -11,7 +11,8 @@
 //! - 发送 `try_send`：`salt || XOR(contents)` 后 `try_send_to`
 //! - 接收 `poll_recv`：`recv_from` → 剥 salt + XOR 回明文 → 写入 quinn 缓冲； 长度 ≤ salt
 //!   的短包丢弃继续读（对齐 Go `headerManagerConn.ReadFrom` 的 drop-and-continue
-//!   语义，finalmask.go:134-137）
+//!   语义，finalmask.go:134-137）；`WouldBlock` 之外的接收错误原样上抛（对齐 Go
+//!   `salamanderConn.ReadFrom`/`geckoConn.ReadFrom` 的全错误传播，不重试）
 //!
 //! GSO/GRO/ECN 不透传：`max_transmit_segments`/`max_receive_segments` 保持默认 1，
 //! quinn 不会构造多段 Transmit；`may_fragment()==true` 使 quinn 关闭路径 MTU 探测
@@ -33,32 +34,63 @@ use quinn::{
     udp::{RecvMeta, Transmit},
 };
 use tokio::net::UdpSocket;
-use xray_transport::finalmask::{salamander::SalamanderObfuscator, salamander_gecko::GeckoConfig};
+use xray_transport::finalmask::{
+    UdpmaskManager, salamander::SalamanderObfuscator, salamander_gecko::GeckoConfig,
+};
 
-/// 单个 wire datagram 缓冲上限：QUIC `max_udp_payload_size` 上限 64KiB + salt。
-const MAX_WIRE_DATAGRAM: usize = 64 * 1024 + 8;
+/// 单个 wire datagram 缓冲上限：QUIC `max_udp_payload_size` 上限 64KiB + salt
+/// （单一事实源 [`crate::config::MAX_WIRE_DATAGRAM_BYTES`]）。
+const MAX_WIRE_DATAGRAM: usize = crate::config::MAX_WIRE_DATAGRAM_BYTES;
+
+/// Salamander 每端点常驻 scratch 账面（字节/端点；GH #230）：收发各一条
+/// `MAX_WIRE_DATAGRAM`（`Mutex<Vec<u8>>` 固定分配，bind 即占）。
+pub const SALAMANDER_ENDPOINT_BOOKED_BYTES: usize = 2 * MAX_WIRE_DATAGRAM;
 
 /// salamander salt 长度（对齐 Go `smSaltLen`；仅用于短包判定文档）。
 #[allow(dead_code)] // Go smSaltLen 文档锚点，短包判定注释引用
 const SALT_LEN: usize = 8;
 
-/// Hysteria QUIC 路径的 UDP 混淆配置（对应 Go `udpmaskManager` 包裹的 mask，
-/// 当前支持 salamander 与其 Gecko 分片子模式）。
+/// Hysteria QUIC 路径的 UDP 掩码配置（对应 Go `udpmaskManager` 包裹的 mask 链）。
+///
+/// GH #251：`Chain` 承载通用 finalmask UDP 链（`udphop` / 多条目 / 其它类型）；
+/// 单条目 `salamander`（含 Gecko 分片）保留专用零分配快路径。
 #[derive(Clone)]
 pub enum UdpObfs {
     /// Salamander XOR（对应 Go `salamander.Config`）。
     Salamander(Arc<SalamanderObfuscator>),
     /// Gecko 分片模式（对应 Go `salamander.GeckoConfig`，`packetSize` 配置切换）。
     Gecko(GeckoConfig),
+    /// 通用 finalmask UDP 链（[`UdpmaskManager`]，与 Go `FinalMask.DialUDP/
+    /// ListenPacket` 同源；wrapper 顺序 = `udp[]` 配置顺序，`masks[0]` 最外层）。
+    Chain(Arc<UdpmaskManager>),
 }
 
-/// 手动 Debug（`SalamanderObfuscator` 未实现 Debug；只打印变体名与 Gecko 参数）。
+/// 手动 Debug（`SalamanderObfuscator` / `UdpmaskManager` 未实现 Debug；只打印变体名）。
 impl std::fmt::Debug for UdpObfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UdpObfs::Salamander(_) => f.write_str("Salamander(..)"),
             UdpObfs::Gecko(cfg) => f.debug_tuple("Gecko").field(cfg).finish(),
+            UdpObfs::Chain(_) => f.write_str("Chain(..)"),
         }
+    }
+}
+
+/// 每端点 finalmask 混淆的**常驻账面上界**（字节/端点；GH #230）。
+///
+/// 未配置混淆 ⇒ 0（不记）。各变体取实现常量派生的有界队列/scratch 上界——预算门
+/// （`xray-core::memory_budget`）按本函数登记 caps 栏，禁另立算术：
+/// - Salamander：[`SALAMANDER_ENDPOINT_BOOKED_BYTES`]（收发两条固定 scratch）；
+/// - Gecko：`gecko_socket::ENDPOINT_QUEUE_BOOKED_BYTES`（收/发各 128 条有界队列， 不含 [GH #237](https://github.com/Be90nia/xray-core-rust/issues/237)
+///   未强制的重组表）；
+/// - Chain：`masked_socket::BRIDGE_BOOKED_BYTES`（收/发各 64 条桥接队列）。
+#[must_use]
+pub fn obfs_endpoint_booked_bytes(obfs: Option<&UdpObfs>) -> usize {
+    match obfs {
+        None => 0,
+        Some(UdpObfs::Salamander(_)) => SALAMANDER_ENDPOINT_BOOKED_BYTES,
+        Some(UdpObfs::Gecko(_)) => crate::gecko_socket::ENDPOINT_QUEUE_BOOKED_BYTES,
+        Some(UdpObfs::Chain(_)) => crate::masked_socket::BRIDGE_BOOKED_BYTES,
     }
 }
 
@@ -66,7 +98,8 @@ impl UdpObfs {
     /// client 侧构造 quinn endpoint（socket 已包混淆，等价 `Endpoint::client`）。
     ///
     /// # Errors
-    /// socket bind 失败 / 混淆参数非法（Gecko 的 PSK 与分片参数在 bind 时校验）。
+    /// socket bind 失败 / 混淆参数非法（Gecko 的 PSK 与分片参数在 bind 时校验 /
+    /// 链里含 client-only 以外的不可用组合）。
     pub async fn client_endpoint(
         &self,
         bind_addr: SocketAddr,
@@ -79,13 +112,17 @@ impl UdpObfs {
             UdpObfs::Gecko(cfg) => crate::gecko_socket::GeckoSocket::bind(cfg, bind_addr, sockopt)
                 .await?
                 .client_endpoint(),
+            UdpObfs::Chain(manager) => {
+                crate::masked_socket::client_endpoint(manager, bind_addr, sockopt).await
+            },
         }
     }
 
     /// server 侧构造 quinn endpoint（socket 已包混淆，等价 `Endpoint::server`）。
     ///
     /// # Errors
-    /// 同 [`UdpObfs::client_endpoint`]。
+    /// 同 [`UdpObfs::client_endpoint`]；链里含 client-only 掩码（`udphop`）时
+    /// 配置期即 Err（不静默退化成明文、不丢配置）。
     pub async fn server_endpoint(
         &self,
         server_config: quinn::ServerConfig,
@@ -99,6 +136,10 @@ impl UdpObfs {
             UdpObfs::Gecko(cfg) => crate::gecko_socket::GeckoSocket::bind(cfg, bind_addr, sockopt)
                 .await?
                 .server_endpoint(server_config),
+            UdpObfs::Chain(manager) => {
+                crate::masked_socket::server_endpoint(manager, server_config, bind_addr, sockopt)
+                    .await
+            },
         }
     }
 }
@@ -202,37 +243,71 @@ impl AsyncUdpSocket for SalamanderSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            // 就绪注册（WouldBlock 时挂 waker，Pending 返回）
-            match self.io.poll_recv_ready(cx) {
-                Poll::Ready(Ok(())) => {},
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-            // try_recv_from 内部即 try_io(READABLE)，WouldBlock 时正确清除就绪状态。
-            // 收到包：剥 salt+XOR 写入 quinn 缓冲；短包（≤ salt）丢弃继续读。
-            let decoded = {
-                let mut raw = self.recv_scratch.lock();
-                self.io.try_recv_from(&mut raw[..]).map(|(n, addr)| {
-                    let payload = self.obfs.deobfuscate(&raw[..n], &mut bufs[0]);
-                    (payload, addr)
-                })
-            };
-            match decoded {
-                Ok((payload, addr)) if payload > 0 => {
-                    meta[0] =
-                        RecvMeta { addr, len: payload, stride: payload, ecn: None, dst_ip: None };
-                    return Poll::Ready(Ok(1));
-                },
-                Ok(_) => continue, // Short packet (≤ salt) dropped, keep reading
-                Err(_) => continue, /* WouldBlock → hang waker; other IO errors retry same as
-                                     * quinn tokio impl */
-            }
-        }
+        recv_loop(&*self.io, &self.obfs, &self.recv_scratch, cx, bufs, meta)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
+    }
+}
+
+/// 收包源：生产实现是 tokio [`UdpSocket`]，测试用可注入错误的假 socket。
+///
+/// 契约与 tokio 一致：`try_recv_raw` 返 `WouldBlock` 时必须清就绪位，其后的
+/// `poll_recv_ready` 注册 waker 并返 `Pending`。
+trait RecvSource {
+    fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn try_recv_raw(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+}
+
+impl RecvSource for UdpSocket {
+    fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        UdpSocket::poll_recv_ready(self, cx)
+    }
+
+    fn try_recv_raw(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.try_recv_from(buf)
+    }
+}
+
+/// [`SalamanderSocket::poll_recv`] 的全部逻辑（抽出来以便注入错误的单测）。
+fn recv_loop<S: RecvSource + ?Sized>(
+    io: &S,
+    obfs: &SalamanderObfuscator,
+    recv_scratch: &Mutex<Vec<u8>>,
+    cx: &mut Context<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+) -> Poll<io::Result<usize>> {
+    loop {
+        // 就绪注册（WouldBlock 时挂 waker，Pending 返回）
+        match io.poll_recv_ready(cx) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        // try_recv_raw 内部即 try_io(READABLE)，WouldBlock 时正确清除就绪状态。
+        // 收到包：剥 salt+XOR 写入 quinn 缓冲；短包（≤ salt）丢弃继续读。
+        let decoded = {
+            let mut raw = recv_scratch.lock();
+            io.try_recv_raw(&mut raw[..]).map(|(n, addr)| {
+                let payload = obfs.deobfuscate(&raw[..n], &mut bufs[0]);
+                (payload, addr)
+            })
+        };
+        match decoded {
+            Ok((payload, addr)) if payload > 0 => {
+                meta[0] = RecvMeta { addr, len: payload, stride: payload, ecn: None, dst_ip: None };
+                return Poll::Ready(Ok(1));
+            },
+            Ok(_) => continue, // Short packet (≤ salt) dropped, keep reading
+            // WouldBlock 已由底层 `try_io` 清就绪：下一轮 `poll_recv_ready` 挂 waker 后
+            // Pending。其它错误（ConnectionReset / 致命 socket 错误）向上抛——就绪位
+            // 可能仍置位，在此重试即自旋；是否致命由 quinn 侧判定（对齐 Go
+            // `salamanderConn.ReadFrom`/`geckoConn.ReadFrom` 的全错误上抛）。
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Poll::Ready(Err(e)),
+        }
     }
 }
 
@@ -271,73 +346,86 @@ impl std::fmt::Debug for WritablePoller {
     }
 }
 
-/// 从 `streamSettings.finalmask` JSON 提取 UDP 混淆配置（hysteria QUIC 路径）。
+/// 从 `streamSettings.finalmask` JSON 提取 UDP 掩码配置（hysteria QUIC 路径）。
 ///
-/// 对应 Go `infra/conf`：`finalmask.udp[]` 每项 `{"type", "settings"}`，
-/// `type == "salamander"` → `Salamander.Build()`（transport_finalmask.go:638-652）：
-/// `settings.packetSize` 缺省/`To == 0` → [`UdpObfs::Salamander`]；
-/// `To > 0` → Gecko 分片模式 [`UdpObfs::Gecko`]（校验 `From > 0 && To <= 2048`）。
+/// 对应 Go `dialer.go:127` / `hub.go:322`：**整条** `finalmask.udp[]` 链经
+/// `FinalMask.DialUDP/ListenPacket` 包在 socket 上（wrapper 顺序 = 配置顺序）。
 ///
+/// 分派规则（GH #251）：
 /// - 无 `finalmask` / 无 `udp` 数组 / 空数组 → `Ok(None)`（不包装，行为不变）
-/// - `settings.password`（≥4 字节，两种模式同要求）提前构造校验
-/// - 其它 mask type：报错（不静默丢配置，与 `parse_finalmask_udp_chain` 策略一致）
+/// - **单条目 `salamander`** → 专用零分配快路径： `packetSize` 缺省/`To == 0` →
+///   [`UdpObfs::Salamander`]； `To > 0` → Gecko 分片模式 [`UdpObfs::Gecko`]（校验 `From > 0 && To
+///   <= 2048`）
+/// - **其余一切**（单 `udphop` / 多条目链 / `noise` / `header-custom` …）→
+///   [`UdpObfs::Chain`]，由通用 [`xray_transport::finalmask::build_udpmask_manager_from_json`] 构造
+///   [`UdpmaskManager`]（与 Go `udpmaskLoader` 同一支持矩阵与顺序）。
+///
+/// **支持矩阵**（显式）：`Chain` 路支持通用 Manager 的全部类型
+/// （`mkcp-legacy` / `salamander`(plain) / `noise` / `sudoku` / `xdns` / `xicmp` /
+/// `realm` / `header-custom` / `filter` / `udphop`），但：
+/// - `salamander` 带 `packetSize`（Gecko）**只在单条目**时支持；多条目链里出现 Gecko 由通用 builder
+///   显式拒绝（"gecko mode is not supported by this build"） ——不静默降级成 plain salamander（wire
+///   不同）。
+/// - `udphop` 是 client-only：服务端 endpoint 构造期由 `wrap_packet_conn_server` 返回 `udphop:
+///   client only`（配置期拒起）。
 ///
 /// # Errors
-/// `InvalidInput`：未知 type / packetSize 非法 / 多条目 / PSK 过短。
+/// `InvalidInput`：未知 type / packetSize 非法 / PSK 过短 / 链内不可用组合。
 pub fn parse_udp_obfs(finalmask_json: Option<&serde_json::Value>) -> io::Result<Option<UdpObfs>> {
     let Some(v) = finalmask_json else { return Ok(None) };
     let Some(udp) = v.get("udp").and_then(|u| u.as_array()) else {
         return Ok(None);
     };
-    let mut result: Option<UdpObfs> = None;
-    for entry in udp {
-        let ty = entry.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-        if ty != "salamander" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "hysteria finalmask: unsupported udp mask type {ty:?} \
-                     (supported: salamander)"
-                ),
-            ));
-        }
-        let settings = entry.get("settings").cloned().unwrap_or_default();
-        let password = settings.get("password").and_then(|p| p.as_str()).unwrap_or_default();
-        // PSK 校验（Go Build 两种模式共享 SalamanderObfuscator 前置条件 ≥4B）
-        let obfs = SalamanderObfuscator::new(password.as_bytes()).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("hysteria finalmask salamander: {e}"),
-            )
-        })?;
-        let kind = match packet_size_range(settings.get("packetSize"))? {
-            // Go transport_finalmask.go:639：`To > 0` 才切 Gecko；To <= 0（含缺省/""）
-            // 短路回 plain salamander，不做区间校验
-            Some((from, to)) if to > 0 => {
-                // Go transport_finalmask.go:640-642
-                if from <= 0 || to > 2048 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "hysteria finalmask: gecko: invalid min/max packet size",
-                    ));
-                }
-                UdpObfs::Gecko(GeckoConfig {
-                    password: password.to_owned(),
-                    min_packet_size: from as u32,
-                    max_packet_size: to as u32,
-                })
-            },
-            _ => UdpObfs::Salamander(Arc::new(obfs)),
-        };
-        if result.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "hysteria finalmask: multiple salamander entries unsupported",
-            ));
-        }
-        result = Some(kind);
+    if udp.is_empty() {
+        return Ok(None);
     }
-    Ok(result)
+    // 单条目 salamander：保留专用 socket（salamander XOR / Gecko 分片）。
+    if udp.len() == 1 {
+        if let Some(obfs) = parse_single_salamander(&udp[0])? {
+            return Ok(Some(obfs));
+        }
+    }
+    // 其余走通用 finalmask 链（Go `udpmaskLoader`：类型矩阵与 wrap 顺序同源）。
+    let manager =
+        xray_transport::finalmask::build_udpmask_manager_from_json(Some(v)).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria finalmask: {e}"))
+        })?;
+    Ok(Some(UdpObfs::Chain(Arc::new(manager))))
+}
+
+/// 单条 `salamander` → 专用 socket；`type != "salamander"` 返回 `Ok(None)`
+/// （交给通用链解析），salamander 自身参数非法仍报错。
+fn parse_single_salamander(entry: &serde_json::Value) -> io::Result<Option<UdpObfs>> {
+    let ty = entry.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+    if ty != "salamander" {
+        return Ok(None);
+    }
+    let settings = entry.get("settings").cloned().unwrap_or_default();
+    let password = settings.get("password").and_then(|p| p.as_str()).unwrap_or_default();
+    // PSK 校验（Go Build 两种模式共享 SalamanderObfuscator 前置条件 ≥4B）
+    let obfs = SalamanderObfuscator::new(password.as_bytes()).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria finalmask salamander: {e}"))
+    })?;
+    let kind = match packet_size_range(settings.get("packetSize"))? {
+        // Go transport_finalmask.go:639：`To > 0` 才切 Gecko；To <= 0（含缺省/""）
+        // 短路回 plain salamander，不做区间校验
+        Some((from, to)) if to > 0 => {
+            // Go transport_finalmask.go:640-642
+            if from <= 0 || to > 2048 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "hysteria finalmask: gecko: invalid min/max packet size",
+                ));
+            }
+            UdpObfs::Gecko(GeckoConfig {
+                password: password.to_owned(),
+                min_packet_size: from as u32,
+                max_packet_size: to as u32,
+            })
+        },
+        _ => UdpObfs::Salamander(Arc::new(obfs)),
+    };
+    Ok(Some(kind))
 }
 
 /// Go `Int32Range`（common.go:316-341 + ParseRangeString）：仅接受整数或
@@ -391,6 +479,12 @@ fn invalid_range(s: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        task::Waker,
+    };
+
     use super::*;
 
     fn noop_cx() -> Context<'static> {
@@ -524,6 +618,118 @@ mod tests {
         }
     }
 
+    /// 按脚本返错误的假收包源，模拟 tokio 就绪语义（仅 WouldBlock 清就绪）。
+    struct ScriptedSource {
+        script: Mutex<VecDeque<io::Result<usize>>>,
+        ready: AtomicBool,
+        try_calls: AtomicUsize,
+        waker_registrations: AtomicUsize,
+        last_waker: Mutex<Option<Waker>>,
+    }
+
+    impl ScriptedSource {
+        fn new(script: Vec<io::Result<usize>>) -> Self {
+            Self {
+                script: Mutex::new(script.into()),
+                ready: AtomicBool::new(true),
+                try_calls: AtomicUsize::new(0),
+                waker_registrations: AtomicUsize::new(0),
+                last_waker: Mutex::new(None),
+            }
+        }
+
+        fn poll_once(
+            &self,
+            obfs: &SalamanderObfuscator,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<usize>> {
+            let mut buf = vec![0u8; 1500];
+            let mut iovs = [IoSliceMut::new(&mut buf)];
+            let mut metas = [RecvMeta::default()];
+            let scratch = Mutex::new(vec![0u8; MAX_WIRE_DATAGRAM]);
+            recv_loop(self, obfs, &scratch, cx, &mut iovs, &mut metas)
+        }
+    }
+
+    impl RecvSource for ScriptedSource {
+        fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.ready.load(Ordering::SeqCst) {
+                return Poll::Ready(Ok(()));
+            }
+            self.waker_registrations.fetch_add(1, Ordering::SeqCst);
+            *self.last_waker.lock() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn try_recv_raw(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            self.try_calls.fetch_add(1, Ordering::SeqCst);
+            let next = self
+                .script
+                .lock()
+                .pop_front()
+                .unwrap_or(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+            // tokio try_io 语义：仅 WouldBlock 清就绪；其它错误保持就绪位（自旋前提）
+            if matches!(&next, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                self.ready.store(false, Ordering::SeqCst);
+            }
+            next.map(|n| (n, SocketAddr::from(([127, 0, 0, 1], 1))))
+        }
+    }
+
+    /// 记录 wake 次数的 waker（断言挂上的是本次 poll 的 waker）。
+    #[derive(Default)]
+    struct CountingWaker {
+        wakes: AtomicUsize,
+    }
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// WouldBlock：底层清就绪 → 下一轮注册 waker 并 Pending（不丢 waker、不自旋）。
+    #[test]
+    fn poll_recv_would_block_registers_waker_then_pending() {
+        let src = ScriptedSource::new(vec![Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+        let counter = Arc::new(CountingWaker::default());
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(src.poll_once(&test_obfs(), &mut cx).is_pending());
+        assert_eq!(src.try_calls.load(Ordering::SeqCst), 1, "WouldBlock 后不得再读底层");
+        assert_eq!(src.waker_registrations.load(Ordering::SeqCst), 1, "必须注册 waker");
+        assert!(
+            src.last_waker.lock().as_ref().is_some_and(|w| w.will_wake(&waker)),
+            "注册的 waker 必须来自本次 poll 的 cx"
+        );
+        assert_eq!(counter.wakes.load(Ordering::SeqCst), 0);
+    }
+
+    /// 非 WouldBlock 错误原样向上抛一次，不重试（修前 `Err(_) => continue` 会再读一次）。
+    #[test]
+    fn poll_recv_propagates_terminal_socket_errors() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            // 第二项 WouldBlock：让修前的 continue 收敛到 Pending 而不是死循环
+            let src = ScriptedSource::new(vec![
+                Err(io::Error::new(kind, "injected")),
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            ]);
+            let mut cx = noop_cx();
+
+            match src.poll_once(&test_obfs(), &mut cx) {
+                Poll::Ready(Err(e)) => assert_eq!(e.kind(), kind),
+                other => panic!("{kind:?}: 期望 Ready(Err)，实际 {other:?}"),
+            }
+            assert_eq!(src.try_calls.load(Ordering::SeqCst), 1, "{kind:?}: 终态错误不得重试");
+        }
+    }
+
     #[test]
     fn parse_udp_obfs_none_cases() {
         assert!(parse_udp_obfs(None).unwrap().is_none());
@@ -593,9 +799,9 @@ mod tests {
 
     #[test]
     fn parse_udp_obfs_rejects_bad_config() {
-        // 未知 type
+        // 未知 type（通用 builder 同样是显式 Err，不静默丢 mask）
         let v: serde_json::Value =
-            serde_json::from_str(r#"{"udp":[{"type":"noise","settings":{}}]}"#).unwrap();
+            serde_json::from_str(r#"{"udp":[{"type":"bogus","settings":{}}]}"#).unwrap();
         assert!(parse_udp_obfs(Some(&v)).is_err());
         // PSK 过短（< 4 字节）
         let v: serde_json::Value =
@@ -616,11 +822,34 @@ mod tests {
             .unwrap();
             assert!(parse_udp_obfs(Some(&v)).is_err(), "ps={ps}");
         }
-        // 多条 salamander
+        // 多条目链里的 Gecko：显式拒绝（通用 builder 不实现 gecko，禁静默降级成 plain）
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"udp":[{"type":"salamander","settings":{"password":"obfs-secret-1","packetSize":"512-1200"}},{"type":"mkcp-legacy","settings":{}}]}"#,
+        )
+        .unwrap();
+        let err = parse_udp_obfs(Some(&v)).unwrap_err();
+        assert!(err.to_string().contains("gecko"), "实际: {err}");
+    }
+
+    /// GH #251：`finalmask.udp[{type:"udphop"}]`（单条目、非 salamander）必须被接受
+    /// 并走通用链——此前 hysteria 专属解析器只认 salamander，整条配置被拒。
+    #[test]
+    fn parse_udp_obfs_single_udphop_builds_chain() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"udp":[{"type":"udphop","settings":{"mode":"intervalremote","interval":30,"remotePorts":[443,8443]}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(parse_udp_obfs(Some(&v)).unwrap(), Some(UdpObfs::Chain(_))));
+    }
+
+    /// GH #251：多条 `salamander` 链（Go 合法：逐层 XOR，wire 与单条不同）不再被拒，
+    /// 且按配置顺序构成链（masks[0] 最外层）。
+    #[test]
+    fn parse_udp_obfs_multi_entry_chain() {
         let v: serde_json::Value = serde_json::from_str(
             r#"{"udp":[{"type":"salamander","settings":{"password":"obfs-secret-1"}},{"type":"salamander","settings":{"password":"obfs-secret-2"}}]}"#,
         )
         .unwrap();
-        assert!(parse_udp_obfs(Some(&v)).is_err());
+        assert!(matches!(parse_udp_obfs(Some(&v)).unwrap(), Some(UdpObfs::Chain(_))));
     }
 }

@@ -10,13 +10,14 @@
 //! - **TCP packed**：6-bit group 编码（下行优化、服务端写、客户端读）
 
 mod codec;
+mod go_rand;
 mod table;
 
 use std::{io, sync::Arc};
 
 use async_trait::async_trait;
 use codec::{Codec, PackedDecoder, PackedEncoder, decode_bytes};
-use table::{Layout, get_tables};
+use table::{Layout, Table, get_tables};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{AsyncIo, Tcpmask, UDP_SIZE, UdpIo, Udpmask};
@@ -36,6 +37,12 @@ pub struct SudokuConfig {
     pub padding_min: u32,
     /// padding 概率上限 [0, 100]。
     pub padding_max: u32,
+}
+
+/// 按配置取表集合（两个 mask 入口共用；customTable/customTables 回退语义见
+/// [`get_tables`]，漏传 `custom_table` 会让配 customTable 的一侧落 entropy layout）。
+fn sudoku_tables(config: &SudokuConfig) -> Result<Vec<Arc<Table>>, String> {
+    get_tables(&config.password, &config.ascii, &config.custom_tables, &config.custom_table)
 }
 
 /// 规范化 padding 概率（对应 Go `normalizedPadding`）。
@@ -61,8 +68,8 @@ impl Udpmask for SudokuConfig {
                 "sudoku udp mask must be the innermost mask in chain",
             ));
         }
-        let tables = get_tables(&self.password, &self.ascii, &self.custom_tables)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tables =
+            sudoku_tables(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let (p_min, p_max) = normalized_padding(self);
         Ok(Box::new(SudokuUdpConn::new(raw, tables, p_min, p_max)))
     }
@@ -85,6 +92,10 @@ impl Tcpmask for SudokuConfig {
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
         // Client：pipe→inner 走 pure 编码，inner→pipe 走 packed 解码
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——sudoku client bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
+        )]
         tokio::spawn(tcp_bridge(raw, server, config, true));
         Ok(Box::new(client))
     }
@@ -93,6 +104,10 @@ impl Tcpmask for SudokuConfig {
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
         // Server：pipe→inner 走 packed 编码，inner→pipe 走 pure 解码
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——sudoku server bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
+        )]
         tokio::spawn(tcp_bridge(raw, server, config, false));
         Ok(Box::new(client))
     }
@@ -111,9 +126,13 @@ async fn tcp_bridge(
     let (mut inner_r, mut inner_w) = tokio::io::split(inner);
     let (mut pipe_r, mut pipe_w) = tokio::io::split(pipe);
 
-    let tables = match get_tables(&config.password, &config.ascii, &config.custom_tables) {
+    let tables = match sudoku_tables(&config) {
         Ok(t) => t,
-        Err(_) => return,
+        Err(e) => {
+            // 静默 return 会让 mask 完全不通且无痕（bd 08wkx-e）。
+            crate::hot_log!(tracing::Level::ERROR, "error={e} sudoku: table build failed");
+            return;
+        },
     };
     let (p_min, p_max) = normalized_padding(&config);
 
@@ -124,6 +143,10 @@ async fn tcp_bridge(
     // 对端不读 pipe 时只有本方向阻塞，不传染写方向（bd hjkf：单 task `select!` +
     // 分支体内 await 会整体饿死写方向）。解码状态只服务本方向，随 task 一起搬走。
     let layouts: Vec<Layout> = tables.iter().map(|t| t.layout.clone()).collect();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（inner→pipe 解码方向）；数据面泵：寿命 = 该连接 pipe 两端（EOF 即解码方向自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+    )]
     let back = tokio::spawn(async move {
         let mut packed_dec = PackedDecoder::default();
         let mut pure_table_index = 0usize;
@@ -156,7 +179,13 @@ async fn tcp_bridge(
                                 break;
                             }
                         },
-                        Err(_) => break,
+                        Err(e) => {
+                            crate::hot_log!(
+                                tracing::Level::ERROR,
+                                "error={e} sudoku: decode failed, closing tcp mask bridge"
+                            );
+                            break;
+                        },
                     }
                 },
             }
@@ -181,7 +210,13 @@ async fn tcp_bridge(
                             break;
                         }
                     },
-                    Err(_) => break,
+                    Err(e) => {
+                        crate::hot_log!(
+                            tracing::Level::ERROR,
+                            "error={e} sudoku: encode failed, closing tcp mask bridge"
+                        );
+                        break;
+                    },
                 }
             },
         }
@@ -219,9 +254,16 @@ impl UdpIo for SudokuUdpConn {
     async fn send_to(&self, buf: &[u8], addr: std::net::SocketAddr) -> io::Result<usize> {
         // UDP 编码每个 datagram 都从头开始（Go conn_udp.go 同语义）
         let mut codec = Codec::new(self.tables.clone(), self.p_min, self.p_max);
-        let encoded =
-            codec.encode(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        // 编码失败时静默 drop（Go 同样返回 0, nil）
+        let encoded = codec.encode(buf).map_err(|e| {
+            // Go `conn_udp.go:78` 在编码失败时 LogError 后丢包；这里保留 Err 返回但先可见
+            // （bd 08wkx-e：静默失败在这条路径上排查成本最高）。
+            crate::hot_log!(
+                tracing::Level::ERROR,
+                "error={e} addr={addr} size={} sudoku: drop packet (encode failed)",
+                buf.len()
+            );
+            io::Error::new(io::ErrorKind::InvalidData, e)
+        })?;
         self.inner.send_to(&encoded, addr).await
     }
 
@@ -240,13 +282,26 @@ impl UdpIo for SudokuUdpConn {
             ) {
                 Ok((hint_buf, decoded)) => {
                     if !hint_buf.is_empty() || decoded.len() > buf.len() {
-                        // 不完整或超长，drop（Go 同样 continue）
+                        // 不完整或超长，drop（Go 同样 continue，但会 LogError，bd 08wkx-e）
+                        crate::hot_log!(
+                            tracing::Level::ERROR,
+                            "addr={addr} size={n} hints={} decoded={} sudoku: drop packet (incomplete or oversize)",
+                            hint_buf.len(),
+                            decoded.len()
+                        );
                         continue;
                     }
                     buf[..decoded.len()].copy_from_slice(&decoded);
                     return Ok((decoded.len(), addr));
                 },
-                Err(_) => continue, // 解码错误，drop packet
+                Err(e) => {
+                    // 解码错误（Go `conn_udp.go:54-56` LogErrorInner 后 continue）
+                    crate::hot_log!(
+                        tracing::Level::ERROR,
+                        "error={e} addr={addr} size={n} sudoku: drop packet (decode failed)"
+                    );
+                    continue;
+                },
             }
         }
     }
@@ -272,6 +327,40 @@ mod tests {
         assert_eq!(normalized_padding(&c), (100, 100));
         let c = SudokuConfig { padding_min: 50, padding_max: 30, ..Default::default() };
         assert_eq!(normalized_padding(&c), (50, 50));
+    }
+
+    #[test]
+    fn custom_table_field_feeds_tables_when_custom_tables_empty() {
+        // Go `normalizedCustomPatterns`：customTables 为空时回退单个 customTable
+        // （table.go:161-166）。此前 Rust 只传 customTables ⇒ 配 customTable 时落
+        // entropy layout，与 Go 对端**双向解出垃圾字节且双方都不报错**（bd 7q5de F1）。
+        let single = SudokuConfig {
+            password: "pw".into(),
+            custom_table: "xxppvvvv".into(),
+            ..Default::default()
+        };
+        let tables = sudoku_tables(&single).expect("tables");
+        assert!(
+            matches!(tables[0].layout, Layout::Custom(_)),
+            "customTable 必须选中 custom layout"
+        );
+        // 与 customTables=["xxppvvvv"] 必须落到**同一种表**（同 password 同 pattern）。
+        //
+        // 注意：这里不能断言 `Arc::ptr_eq`。`get_tables` 的插入是
+        // `cache.entry(key).or_insert(...)` —— 并发同 key 时先插入者赢，后到者仍返回
+        // 自己构建的那份 Arc，于是「两个写法返回同一 Arc」在并行测试下**必然偶发失败**
+        // （内容一致、只是身份不同）。契约是「选中 custom layout 且两张表同构」，按此断言。
+        let listed = SudokuConfig { custom_tables: vec!["xxppvvvv".into()], ..single.clone() };
+        let listed_tables = sudoku_tables(&listed).expect("tables");
+        assert!(
+            matches!(listed_tables[0].layout, Layout::Custom(_)),
+            "customTables 必须选中 custom layout"
+        );
+        assert_eq!(
+            tables[0].layout.hint_mask(),
+            listed_tables[0].layout.hint_mask(),
+            "两种写法必须落到同一张表（同一 custom 布局）"
+        );
     }
 
     #[tokio::test]
@@ -396,6 +485,7 @@ mod tests {
                 config.wrap_conn_server(Box::new(server_raw)).unwrap();
 
             let (mut sr, mut sw) = tokio::io::split(wrapped_server);
+            #[allow(clippy::disallowed_methods, reason = "测试：sudoku echo 任务")]
             let echo = tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut sr, &mut sw).await;
             });

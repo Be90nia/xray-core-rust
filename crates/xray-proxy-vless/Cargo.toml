@@ -11,9 +11,25 @@ xray-features = { path = "../xray-features" }
 xray-proto = { path = "../xray-proto" }
 xray-buf = { path = "../xray-buf" }
 xray-transport = { path = "../xray-transport" }
+# 入站 TLS acceptor 后端二选一（rustls / btls，bd mdpl2）——`InboundTlsAcceptor` 的
+# 家在 xray-tls（btls 服务端装配只在那里），生产面必须生产依赖。
+xray-tls = { path = "../xray-tls" }
 xray-app-dispatcher = { path = "../xray-app-dispatcher" }
+# P2 批次 B 插件化：L1/L4 面来自装配框架（src/plugin.rs impl xray_frame::Plugin
+# 是生产代码——cargo 模型下必须生产依赖；xray-frame 不依赖协议 crate，无环）。
+xray-frame = { path = "../xray-frame" }
+# B6（bd t975）：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
+# path 形态同 xray-app-dns（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# 713x6：Clock 契约（ctx.clock() 注入面）。path 形态同 wireguard（bd 9zxyl 先例，
+# udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# PreConns 预连接池（bd auf6h）：多消费者各自挂 recv ⇒ 需 MPMC 有界通道；
+# tokio mpsc 的 Receiver 非 Sync，只能 Mutex 包着锁跨 await（等待者串行化）。
+# 版本与 xray-transport 的 xdns DoH worker 队列同款（Cargo.lock 已在，不新增 crate）。
+async-channel = "2"
 tracing = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
@@ -23,13 +39,16 @@ prost = { workspace = true }
 # VLESS encryption（对齐 xray-reality + xray-crypto 的 RustCrypto 生态版本）
 ml-kem = { version = "0.3", features = ["getrandom"] }
 blake3 = "1.8"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 aes-gcm = "0.11.0-rc.4"
 chacha20poly1305 = "0.11.0-rc.3"
 # CTR stream (relay chain hash32 + XorConn) — 与 xray-crypto 对齐
 aes = "0.9"
 ctr = "0.10"
 base64 = "0.22"
+# plugin.rs 段路由解析（settings → VlessFace，同规 xray-core parse_vless_config /
+# build_vless_validator / build_vless_decryption / build_vless_fallbacks）。
+serde_json = { workspace = true }
 
 [dev-dependencies]
 xray-xudp = { path = "../xray-xudp" }

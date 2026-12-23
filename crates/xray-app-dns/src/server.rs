@@ -15,12 +15,14 @@
 //! - Go `init()` 全局注册：Rust 无副作用全局。
 
 use std::{
+    borrow::Cow,
     net::IpAddr,
     sync::{Arc, OnceLock},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use xray_features::{Feature, dns::DnsError as FeaturesDnsError};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     config::{IpOption, QueryStrategy, to_net_ip},
@@ -68,17 +70,39 @@ pub struct DnsServiceConfig {
     pub domain_matcher: Option<Box<dyn xray_geodata::matcher::domain::DomainMatcher>>,
     /// 匹配信息（rule_id → client 索引）。对应 Go `DNS.matcherInfos`。
     pub matcher_infos: Vec<DomainMatcherInfo>,
+    /// Lua 调度脚本配置路径/源码标识（空/None = 未启用）。对应 Go
+    /// `Config.Script`：非空时 `DnsService::new` 准备脚本快照，`start` 初始化
+    /// 运行时，查询经脚本而非 nameserver 编排。
+    pub script: Option<String>,
 }
+
+/// 域名匹配器 + 伴生索引 `(matcher, matcher_infos)`。
+type MatcherSlot =
+    (Option<Box<dyn xray_geodata::matcher::domain::DomainMatcher>>, Vec<DomainMatcherInfo>);
 
 /// 顶层 DNS 服务。对应 Go `DNS` struct。
 pub struct DnsService {
     cfg: DnsServiceConfig,
-    /// 域名匹配器（option，对应 Go `domainMatcher geodata.DomainMatcher`）。
+    /// 实例所属 DNS 脚本运行时（脚本配置非空时由 `DnsService::new` 准备；
+    /// 生命周期随 feature start/close，无进程全局状态）。
+    script: Option<Arc<crate::script::ScriptRuntime>>,
+    /// 实例托管 scope（P1-11）：构造即建（零 spawn）；`Feature::start` 经
+    /// `Server::start_managed_tasks` 逐 NS 注单并 spawn cleanup 托管任务。
+    /// component 域 `ComponentScope`（bd 34nb2 残余）：停机闸 = `Feature::close`
+    /// （`close_gate`）；`Instance::close` / `close_async` 负责 `drain` 排空在途
+    /// （GH #709），不再依赖调用方记着手动 `scope().drain()`。
+    fx: ComponentScope,
+    /// 域名匹配器 + 伴生索引 `(matcher, matcher_infos)`。
+    ///
     /// ponytail: 当前 `StaticHosts` 内部已持有 matcher，此处保留独立 matcher
     /// 仅为 `sort_clients` 用，等 xray-geodata 暴露 `build_many` API 后接入。
-    matcher: Mutex<Option<Box<dyn xray_geodata::matcher::domain::DomainMatcher>>>,
-    /// 域名匹配信息列表（matcher rule_id → DomainMatcherInfo）。
-    matcher_infos: Mutex<Vec<DomainMatcherInfo>>,
+    ///
+    /// 两者必须同步生效（`set_matcher` 同一次写入），故同锁保护：此前是两把独立
+    /// `Mutex`，每查询两次全局加锁且锁序隐式（O23）。
+    matcher: Mutex<MatcherSlot>,
+    /// 本实例的 DNS 上游查询 dialer（GH #286/#198）：装配层在 dispatcher 就绪后
+    /// 注入，随本服务绑定到各 client 的查询作用域，多实例互不覆盖。
+    query_dialer: RwLock<Option<Arc<dyn crate::dial::QueryDialer>>>,
 }
 
 impl DnsService {
@@ -87,7 +111,79 @@ impl DnsService {
     pub fn new(mut cfg: DnsServiceConfig) -> Self {
         let domain_matcher = cfg.domain_matcher.take();
         let matcher_infos = std::mem::take(&mut cfg.matcher_infos);
-        Self { cfg, matcher: Mutex::new(domain_matcher), matcher_infos: Mutex::new(matcher_infos) }
+        let script = cfg
+            .script
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::new(crate::script::ScriptRuntime::new(s)));
+        Self {
+            cfg,
+            script,
+            fx: ComponentScope::new("xray_app_dns::service"),
+            matcher: Mutex::new((domain_matcher, matcher_infos)),
+            query_dialer: RwLock::new(None),
+        }
+    }
+
+    /// 绑定本实例的 DNS 上游查询 dialer（装配层 dispatcher 就绪后调用）。
+    ///
+    /// 随本服务各 client 的查询作用域生效（`Some/None` 均权威），多实例各走
+    /// 自己的 dispatcher；不触碰进程级兼容槽（GH #286/#198）。
+    pub fn set_query_dialer(&self, dialer: Option<Arc<dyn crate::dial::QueryDialer>>) {
+        *self.query_dialer.write() = dialer.clone();
+        for client in &self.cfg.clients {
+            client.bind_query_dialer(dialer.clone());
+        }
+    }
+
+    /// 本实例绑定的查询 dialer（测试/诊断观测面）。
+    #[must_use]
+    pub fn query_dialer(&self) -> Option<Arc<dyn crate::dial::QueryDialer>> {
+        self.query_dialer.read().clone()
+    }
+
+    /// 实例托管 scope 观察面（宿主/测试用）：`Instance::close` 路径会自动排空；
+    /// 测试收尾仍可显式 `scope().drain(timeout).await` 后断言 `in_flight() == 0`。
+    /// close 语义留在 `Feature::close`。形态对齐 xray-frame 装配根 `Framework::scope()`。
+    #[must_use]
+    pub fn scope(&self) -> &ComponentScope {
+        &self.fx
+    }
+
+    /// GH #267：本 DNS 服务是否包含需要实例级 FakeDNSEngine 的 nameserver
+    /// （配置了 `servers: ["fakedns"]`）。装配层据此做依赖校验（缺 fakeDns
+    /// feature 即拒启）并绑定同一 `Arc`。
+    #[must_use]
+    pub fn requires_fake_dns(&self) -> bool {
+        self.cfg.clients.iter().any(|c| c.server.fake_dns_slot().is_some())
+    }
+
+    /// GH #267：当前 fakedns nameserver 槽已绑定的引擎（装配测试校验与
+    /// dispatcher 桥为同一 `Arc` 用）。
+    #[must_use]
+    pub fn bound_fake_dns_engine(
+        &self,
+    ) -> Option<Arc<dyn crate::nameserver::fakedns::FakeDnsEngine>> {
+        self.cfg.clients.iter().find_map(|c| c.server.fake_dns_slot()).and_then(|s| s.get())
+    }
+
+    /// GH #267：把实例 `FakeDnsFeature` 的引擎绑定进本服务所有 fakedns nameserver
+    /// 槽（与 dispatcher 桥同一 `Arc`）。槽已绑定则报错不覆盖（防第二实例/二次
+    /// 绑定改掉本实例引擎）。
+    pub fn bind_fake_dns_engine(
+        &self,
+        engine: Arc<dyn crate::nameserver::fakedns::FakeDnsEngine>,
+    ) -> Result<(), DnsError> {
+        for client in &self.cfg.clients {
+            if let Some(slot) = client.server.fake_dns_slot() {
+                slot.bind(Arc::clone(&engine)).map_err(|_| {
+                    DnsError::Features(FeaturesDnsError::Other(
+                        "fake dns engine already bound for this DNS service".to_string(),
+                    ))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// 注入域名匹配器（用于 `sort_clients`）。
@@ -99,8 +195,7 @@ impl DnsService {
         matcher: Box<dyn xray_geodata::matcher::domain::DomainMatcher>,
         infos: Vec<DomainMatcherInfo>,
     ) {
-        *self.matcher.lock() = Some(matcher);
-        *self.matcher_infos.lock() = infos;
+        *self.matcher.lock() = (Some(matcher), infos);
     }
 
     /// 客户端数量。
@@ -145,35 +240,48 @@ impl DnsService {
         let mut ordered: Vec<Arc<Client>> = Vec::with_capacity(self.cfg.clients.len());
         let mut used = vec![false; self.cfg.clients.len()];
         let mut has_match = false;
+        // finalQuery 提前返回：命中标记先记下，日志在**锁外**发（O23）。
+        let mut matched_final = false;
 
-        // 优先：matcher 命中。
-        let matcher_opt = self.matcher.lock();
-        let infos = self.matcher_infos.lock();
-        if let Some(matcher) = matcher_opt.as_ref() {
-            let mut matches = matcher.match_domain(&domain.to_lowercase());
-            matches.sort_unstable();
-            for rule_id in matches {
-                let id = rule_id as usize;
-                if id >= infos.len() {
-                    continue;
-                }
-                let info = &infos[id];
-                let idx = usize::from(info.client_idx);
-                if idx >= self.cfg.clients.len() || used[idx] {
-                    continue;
-                }
-                used[idx] = true;
-                ordered.push(Arc::clone(&self.cfg.clients[idx]));
-                has_match = true;
-                if self.cfg.clients[idx].final_query {
-                    // Go dns.go:293 — finalQuery 提前返回前输出 logDecision。
-                    emit_decision(&ordered);
-                    return ordered;
+        // 优先：matcher 命中（matcher + infos 同锁，单次加锁）。
+        {
+            let guard = self.matcher.lock();
+            let (matcher, infos) = &*guard;
+            if let Some(matcher) = matcher {
+                // DNS 名通常已是小写 → 免构造规范化副本（O23：省 1 次 String）。
+                let lowered = if domain.chars().any(char::is_uppercase) {
+                    Cow::Owned(domain.to_lowercase())
+                } else {
+                    Cow::Borrowed(domain)
+                };
+                let mut matches = matcher.match_domain(&lowered);
+                matches.sort_unstable();
+                for rule_id in matches {
+                    let id = rule_id as usize;
+                    if id >= infos.len() {
+                        continue;
+                    }
+                    let info = &infos[id];
+                    let idx = usize::from(info.client_idx);
+                    if idx >= self.cfg.clients.len() || used[idx] {
+                        continue;
+                    }
+                    used[idx] = true;
+                    ordered.push(Arc::clone(&self.cfg.clients[idx]));
+                    has_match = true;
+                    if self.cfg.clients[idx].final_query {
+                        // Go dns.go:293 — finalQuery 提前返回前输出 logDecision。
+                        matched_final = true;
+                        break;
+                    }
                 }
             }
         }
-        drop(matcher_opt);
-        drop(infos);
+
+        if matched_final {
+            emit_decision(&ordered);
+            return ordered;
+        }
 
         // Fallback：按顺序遍历。
         if !(self.cfg.disable_fallback || (self.cfg.disable_fallback_if_match && has_match)) {
@@ -262,6 +370,12 @@ impl DnsService {
             },
         }
 
+        // Go dns.go:274-278：脚本引擎接管 nameserver 查询（先于 sortClients /
+        // parallel/serial 编排；hosts 命中与域名替换仍走上面）。
+        if let Some(script) = &self.script {
+            return self.script_lookup(script, &ns_domain, effective).await;
+        }
+
         // Nameservers 查询（hosts 域名替换后的尾域名也走这里）。
         let clients = self.sort_clients(&ns_domain);
         if clients.is_empty() {
@@ -269,7 +383,7 @@ impl DnsService {
         }
 
         if self.cfg.enable_parallel_query {
-            parallel_query(&clients, &ns_domain, effective).await
+            parallel_query(&clients, &ns_domain, effective, &self.fx).await
         } else {
             serial_query(&clients, &ns_domain, effective).await
         }
@@ -283,6 +397,65 @@ impl DnsService {
 impl Feature for DnsService {
     fn feature_name(&self) -> &'static str {
         "dns"
+    }
+
+    /// 启动期注册（P1-11）：cleanup 托管任务统一在此 spawn——配置期
+    /// （`DnsAppConfig::build`/`DnsService::new`）零 spawn。脚本运行时先初始化
+    /// （执行顶层 + 校验 `HandleDNSQuery`，Go `DNS.Start` 顺序），再逐 NS 经
+    /// `Server::start_managed_tasks` 注单实例 scope。
+    fn start(&self) -> xray_features::Result<()> {
+        if let Some(script) = &self.script {
+            script.start(&self.cfg.clients).map_err(|e| {
+                xray_features::FeatureError::StartFailed { name: "dns", message: e.to_string() }
+            })?;
+        }
+        for client in &self.cfg.clients {
+            client.server.start_managed_tasks(&self.fx);
+        }
+        Ok(())
+    }
+
+    /// 停机闸（P1-11）：关闭 spawn——cleanup 不再新增、serveStale pull 与
+    /// DoH h2 conn 拒新（调用方留痕/错误归类）。在途排空由所属 Instance 关闭路径
+    /// 统一执行（`Instance::close` / `close_async` 排空 [`DnsService::scope`] 至归零）。
+    fn close(&self) -> xray_features::Result<()> {
+        if let Some(script) = &self.script {
+            script.close();
+        }
+        for client in &self.cfg.clients {
+            client.server.close();
+        }
+        self.fx.close_gate();
+        Ok(())
+    }
+}
+
+impl DnsService {
+    /// 脚本查询路径：在实例 scope 内托管执行（close/drain 可观测并可排空）。
+    /// 对应 Go `DNS.LookupIP` 的 `return s.script.query(domain, option)` 分支。
+    async fn script_lookup(
+        &self,
+        script: &Arc<crate::script::ScriptRuntime>,
+        domain: &str,
+        option: IpOption,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let script = Arc::clone(script);
+        let domain_owned = domain.to_string();
+        let fut = async move {
+            let result = script.query(&domain_owned, option).await;
+            let _ = tx.send(result);
+        };
+        self.fx.spawn(fut).map_err(|e| {
+            DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                "DNS script runtime is unavailable: {e}"
+            )))
+        })?;
+        rx.await.map_err(|_| {
+            DnsError::Features(xray_features::dns::DnsError::Other(
+                "DNS script task was cancelled".into(),
+            ))
+        })?
     }
 }
 
@@ -393,13 +566,24 @@ enum ClientOutcome {
     Pending,
 }
 
+/// `parallel_query` 返回/被丢弃时取消非缓存任务（Go 语义：无 cache 客户端的
+/// 查询 ctx 随调用方取消；cache-enabled 客户端走 WithoutCancel，不监听本信号）。
+struct CancelOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 #[allow(clippy::type_complexity)] // 签名类型即业务语义，抽 type alias 反而更晦涩
 async fn parallel_query(
     clients: &[Arc<Client>],
     domain: &str,
     option: IpOption,
+    fx: &ComponentScope,
 ) -> Result<(Vec<IpAddr>, u32), DnsError> {
-    use tokio::task::JoinSet;
+    use tokio::sync::{mpsc, watch};
 
     let (groups, _group_of) = make_groups(clients);
     if groups.is_empty() {
@@ -407,7 +591,10 @@ async fn parallel_query(
     }
 
     let domain_owned = domain.to_string();
-    let mut set: JoinSet<(usize, Result<(Vec<IpAddr>, u32), DnsError>)> = JoinSet::new();
+    let (tx, mut rx) =
+        mpsc::channel::<(usize, Result<(Vec<IpAddr>, u32), DnsError>)>(clients.len());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _cancel_guard = CancelOnDrop(cancel_tx);
 
     // 每个 client 的结果（Pending=未到，Success/Failure=已到）；raw_errs 与
     // outcomes 索引对齐，尾部 merge_query_errors 走 errRNF 优先级
@@ -428,16 +615,39 @@ async fn parallel_query(
         }
         let c = Arc::clone(client);
         let d = domain_owned.clone();
-        set.spawn(async move { (i, c.query_ip(&d, option).await) });
+        let tx_task = tx.clone();
+        let cache_enabled = !client.server.is_disable_cache();
+        let mut cancel_rx = cancel_rx.clone();
+        // Go dns.go:489-512 asyncQueryAll：每 client 一条独立查询；cache-enabled
+        // 客户端用 `WithoutCancel + timeoutMs*2` 作为预算（胜出后继续暖缓存），
+        // 无 cache 客户端跟随调用方取消。任务入实例托管 scope（禁裸 untracked spawn）。
+        let spawned = fx.spawn(async move {
+            let result = if cache_enabled {
+                match tokio::time::timeout(c.timeout.saturating_mul(2), c.query_ip(&d, option))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(DnsError::Features(xray_features::dns::DnsError::Timeout)),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|cancel| *cancel) => return,
+                    r = c.query_ip(&d, option) => r,
+                }
+            };
+            let _ = tx_task.send((i, result)).await;
+        });
+        if spawned.is_err() {
+            // 实例 scope 已关（停机中）：拒绝新查询，按失败完成该下标，
+            // 由组推进/错误聚合走既有 fail-visible 路径（不挂起等待）。
+            outcomes[i] = ClientOutcome::Failure;
+        }
     }
+    drop(tx);
 
     let mut next_group = 0usize;
-    while let Some(joined) = set.join_next().await {
-        let (idx, outcome) = match joined {
-            Ok(v) => v,
-            // 任务 panic（JoinError）：下标不可得，由排空后的兜底统一归类。
-            Err(_) => continue,
-        };
+    while let Some((idx, outcome)) = rx.recv().await {
         match &outcome {
             Ok((ips, ttl)) if !ips.is_empty() => {
                 outcomes[idx] = ClientOutcome::Success(ips.clone(), *ttl);
@@ -457,13 +667,12 @@ async fn parallel_query(
         if let Some(r) =
             advance_groups(&outcomes, &raw_errs, &groups, clients, &domain_owned, &mut next_group)
         {
-            set.abort_all();
             return Ok(r);
         }
     }
 
-    // JoinSet 排空后仍 Pending 的下标 = 任务 panic/abort（JoinError 分支拿不到
-    // 下标）。视为完成（失败）：Go asyncQueryAll 保证每 client 至少一条结果，
+    // 通道关闭后仍 Pending 的下标 = 任务 panic（无结果发送）/被 scope 拒发。
+    // 视为完成（失败）：Go asyncQueryAll 保证每 client 至少一条结果，
     // 否则组内 pending 永真、组内成功永不消费（bd 5vfd）。
     for o in outcomes.iter_mut() {
         if matches!(o, ClientOutcome::Pending) {
@@ -530,7 +739,8 @@ fn group_pending(outcomes: &[ClientOutcome], g: Group) -> bool {
 // ── 错误聚合 + 决策日志（Go dns.go:339-361 mergeQueryErrors + dns.go:330-337 logDecision）──
 
 /// 浅克隆 `DnsError`（`parallel_query` 收集 N 个独立 client 错误时需要复制所有权）。
-fn clone_dns_err(e: &DnsError) -> DnsError {
+/// GH #264：`pub(crate)` —— singleflight 共享结果同样需要复制错误面。
+pub(crate) fn clone_dns_err(e: &DnsError) -> DnsError {
     match e {
         DnsError::RecordNotFound => DnsError::RecordNotFound,
         DnsError::EmptyResponse => DnsError::EmptyResponse,
@@ -546,10 +756,10 @@ fn clone_dns_err(e: &DnsError) -> DnsError {
         },
         DnsError::NoFakeDnsEngine => DnsError::NoFakeDnsEngine,
         DnsError::Features(f) => DnsError::Features(f.clone()),
-        DnsError::NotImplemented(s) => DnsError::NotImplemented(s),
         DnsError::WireFormat(s) => DnsError::WireFormat(s.clone()),
         DnsError::SkipDnsServer(s) => DnsError::SkipDnsServer(s.clone()),
         DnsError::SystemResolve(s) => DnsError::SystemResolve(s.clone()),
+        DnsError::HostsLoad(e) => DnsError::HostsLoad(e.clone()),
     }
 }
 
@@ -647,10 +857,12 @@ pub fn check_routes() -> (bool, bool) {
 fn probe_routes() -> (bool, bool) {
     // Go: net.Dial("udp4", "192.33.4.12:53") —— 创建 UDP socket 并 connect。
     // Rust std: UdpSocket::bind → connect。connect 不发送数据，仅检查路由可达性。
-    let ipv4 =
-        std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.33.4.12:53")).is_ok();
-    let ipv6 =
-        std::net::UdpSocket::bind("[::]:0").and_then(|s| s.connect("[2001:500:2::c]:53")).is_ok();
+    let ipv4 = xray_transport::udp::bind_std_udp_no_connreset("0.0.0.0:0")
+        .and_then(|s| s.connect("192.33.4.12:53"))
+        .is_ok();
+    let ipv6 = xray_transport::udp::bind_std_udp_no_connreset("[::]:0")
+        .and_then(|s| s.connect("[2001:500:2::c]:53"))
+        .is_ok();
     (ipv4, ipv6)
 }
 
@@ -658,9 +870,11 @@ fn probe_routes() -> (bool, bool) {
 mod tests {
     use std::{future::Future, net::Ipv4Addr, pin::Pin, time::Duration};
 
+    use xray_common::net::destination::Destination;
+
     use super::*;
     use crate::{
-        config::QueryStrategy,
+        config::{IpOption, QueryStrategy},
         hosts::HostMapping,
         nameserver::{NameServerConfig, Server},
     };
@@ -793,11 +1007,93 @@ mod tests {
             use_system_hosts: false,
             domain_matcher: None,
             matcher_infos: Vec::new(),
+            script: None,
         })
     }
 
     fn make_service(clients: Vec<Arc<Client>>, hosts: Vec<HostMapping>) -> DnsService {
         make_service_cfg(clients, hosts, false)
+    }
+
+    /// 记录拨号目标的假查询 dialer：全部立即失败（测试只关心命中归属）。
+    #[derive(Default)]
+    struct RecordingQueryDialer {
+        dests: parking_lot::Mutex<Vec<Destination>>,
+    }
+
+    impl crate::dial::QueryDialer for RecordingQueryDialer {
+        fn dial_tcp(
+            &self,
+            dest: &Destination,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<crate::dial::DnsStream>> + Send + '_>>
+        {
+            self.dests.lock().push(dest.clone());
+            Box::pin(async { Err(std::io::Error::other("recording dialer (tcp)")) })
+        }
+
+        fn dial_udp(
+            &self,
+            dest: &Destination,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = std::io::Result<Box<dyn crate::dial::UdpPacketSession>>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.dests.lock().push(dest.clone());
+            Box::pin(async { Err(std::io::Error::other("recording dialer (udp)")) })
+        }
+    }
+
+    fn service_with_udp_ns(parallel: bool) -> DnsService {
+        let (server, ns_cfg) = crate::nameserver::new_server_with_config(
+            "udp://127.0.0.1:9",
+            NameServerConfig { timeout_ms: 300, ..NameServerConfig::default() },
+        )
+        .expect("udp nameserver config");
+        let client = Arc::new(Client::new(ns_cfg, IpOption::all(), server).expect("client"));
+        make_service_cfg(vec![client], Vec::new(), parallel)
+    }
+
+    /// GH #286/#198：查询 dialer 归 DnsService 实例所有——两实例并发查询各走
+    /// 自己的 dialer；销毁 A 后 B 仍走自己的（若走进程级槽会退化成直连）。
+    /// 并行查询路径（JoinSet::spawn）同样不丢作用域。
+    #[tokio::test]
+    async fn dns_query_dialer_is_per_service_instance() {
+        let svc_a = service_with_udp_ns(true);
+        let svc_b = service_with_udp_ns(true);
+        let a = Arc::new(RecordingQueryDialer::default());
+        let b = Arc::new(RecordingQueryDialer::default());
+        svc_a.set_query_dialer(Some(Arc::clone(&a) as Arc<dyn crate::dial::QueryDialer>));
+        svc_b.set_query_dialer(Some(Arc::clone(&b) as Arc<dyn crate::dial::QueryDialer>));
+
+        let (_ra, _rb) = tokio::join!(
+            svc_a.lookup_ip("a.example", IpOption::all()),
+            svc_b.lookup_ip("b.example", IpOption::all()),
+        );
+        let a_calls = a.dests.lock().len();
+        let b_calls = b.dests.lock().len();
+        assert!(a_calls >= 1, "A 的查询必须经 A 自己的 dialer");
+        assert!(b_calls >= 1, "B 的查询必须经 B 自己的 dialer");
+        assert!(a.dests.lock().iter().all(|d| d.port().value() == 9));
+        assert!(b.dests.lock().iter().all(|d| d.port().value() == 9));
+
+        // 交错再查一次：增量仍各归各家。
+        let _ = svc_a.lookup_ip("a2.example", IpOption::all()).await;
+        let b_before = b.dests.lock().len();
+        let _ = svc_b.lookup_ip("b2.example", IpOption::all()).await;
+        assert!(b.dests.lock().len() > b_before, "B 仍走 B 的 dialer");
+
+        // 关闭/销毁 A（关停其 scope 并释放服务）后 B 的查询路由不受影响。
+        let _ = <DnsService as Feature>::close(&svc_a);
+        drop(svc_a);
+        let b_before = b.dests.lock().len();
+        let _ = svc_b.lookup_ip("b3.example", IpOption::all()).await;
+        assert!(
+            b.dests.lock().len() > b_before,
+            "A 销毁后 B 的查询仍必须经 B 自己的 dialer（不得被清槽打回直连）"
+        );
     }
 
     #[test]
@@ -973,6 +1269,61 @@ mod tests {
             Err(DnsError::EmptyResponse) => {},
             other => panic!("expected EmptyResponse, got {other:?}"),
         }
+    }
+
+    /// GH #256：命中空静态 hosts（ips/proxied_domain 均空）→ EmptyResponse，
+    /// 且**不得**调用任何 nameserver 上游。
+    #[tokio::test]
+    async fn lookup_ip_matched_empty_hosts_skips_nameservers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingServer(Arc<AtomicUsize>);
+        impl Server for CountingServer {
+            fn name(&self) -> &str {
+                "counting"
+            }
+
+            fn is_disable_cache(&self) -> bool {
+                false
+            }
+
+            fn query_ip<'a>(
+                &'a self,
+                _domain: &'a str,
+                _option: IpOption,
+            ) -> Pin<Box<dyn Future<Output = Result<(Vec<IpAddr>, u32), DnsError>> + Send + 'a>>
+            {
+                let calls = Arc::clone(&self.0);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))], 60))
+                })
+            }
+        }
+        let shared = Arc::new(AtomicUsize::new(0));
+        let ns = NameServerConfig { tag: "counting".to_string(), ..Default::default() };
+        let client = Arc::new(
+            Client::new(ns, IpOption::all(), Box::new(CountingServer(Arc::clone(&shared))))
+                .unwrap(),
+        );
+        let svc = make_service(
+            vec![client],
+            vec![HostMapping {
+                domain: "blocked.test".to_string(),
+                ips: Vec::new(),
+                proxied_domain: String::new(),
+                matcher_rules: Vec::new(),
+            }],
+        );
+        match svc.lookup_ip("blocked.test", IpOption::all()).await {
+            Err(DnsError::EmptyResponse) => {},
+            other => panic!("expected EmptyResponse, got {other:?}"),
+        }
+        assert_eq!(shared.load(Ordering::SeqCst), 0, "empty hosts must not query upstream");
+        // 未命中域名仍走 nameserver。
+        let (ips, _) = svc.lookup_ip("other.test", IpOption::all()).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]);
+        assert_eq!(shared.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1184,7 +1535,8 @@ mod tests {
             assert_eq!(group_of[j], 0);
         }
         // 跑并行查询：应返回最快者（b，10ms）。
-        let (ips, _ttl) = parallel_query(&clients, "x.com", IpOption::all()).await.unwrap();
+        let fx = ComponentScope::new("dns-parallel-test");
+        let (ips, _ttl) = parallel_query(&clients, "x.com", IpOption::all(), &fx).await.unwrap();
         assert_eq!(ips, vec![ip_b], "组内 race 应返回最快完成的 client (b)");
     }
 
@@ -1213,7 +1565,8 @@ mod tests {
         assert_eq!(groups[2].end, 4);
         assert_eq!(group_of, vec![0, 0, 1, 1, 2]);
         // 跑并行查询：group0+1 全失败 → 推进到 group2 → 返回成功 IP。
-        let (ips, _ttl) = parallel_query(&clients, "x.com", IpOption::all()).await.unwrap();
+        let fx = ComponentScope::new("dns-parallel-test");
+        let (ips, _ttl) = parallel_query(&clients, "x.com", IpOption::all(), &fx).await.unwrap();
         assert_eq!(ips, vec![success_ip], "组间串行：前组全败 → 后组成功");
     }
 
@@ -1237,7 +1590,8 @@ mod tests {
         );
         // 同 policy_id（默认 0）→ 同组。
         let no_fake = IpOption { ipv4_enable: true, ipv6_enable: true, fake_enable: false };
-        let (ips, _ttl) = parallel_query(&[fake_client, real], "x.com", no_fake)
+        let fx = ComponentScope::new("dns-parallel-test");
+        let (ips, _ttl) = parallel_query(&[fake_client, real], "x.com", no_fake, &fx)
             .await
             .expect("FakeDNS 同步写 err 后，组内真 server 的成功应可消费");
         assert_eq!(ips, vec![IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9))]);
@@ -1275,10 +1629,192 @@ mod tests {
             false,
             vec![IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4))],
         );
-        let (ips, _ttl) = parallel_query(&[panic_client, real], "x.com", IpOption::all())
+        let fx = ComponentScope::new("dns-parallel-test");
+        let (ips, _ttl) = parallel_query(&[panic_client, real], "x.com", IpOption::all(), &fx)
             .await
             .expect("panic 任务视为失败完成后，组内成功应返回");
         assert_eq!(ips, vec![IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4))]);
+    }
+
+    /// GH #82 / cvln8：parallel_query 胜出后不得取消 cache-enabled 输家——
+    /// 按 Go asyncQueryAll（dns.go:506-509）语义，慢者在托管 scope 里以
+    /// `timeoutMs*2` 有界跑完并填充自己的缓存；随后从其缓存命中同结果、不再打上游。
+    #[tokio::test]
+    async fn parallel_query_cache_enabled_loser_finishes_and_warms_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            cache_controller::CacheController,
+            dnscommon::{IpRecord, rcode},
+            nameserver::cached::{CachedNameserver, QueryOutcome},
+        };
+
+        struct SlowCachedServer {
+            name: String,
+            cache: Arc<CacheController>,
+            delay: Duration,
+            ips: Vec<IpAddr>,
+            queries: Arc<AtomicUsize>,
+        }
+
+        impl CachedNameserver for SlowCachedServer {
+            fn cache_controller(&self) -> &CacheController {
+                &self.cache
+            }
+
+            async fn send_query(&self, _fqdn: &str, _option: IpOption) -> QueryOutcome {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                let expire = self.cache.clock().now_instant() + Duration::from_secs(60);
+                QueryOutcome {
+                    rec_v4: Some(IpRecord {
+                        req_id: 0,
+                        ips: self.ips.clone(),
+                        expire,
+                        rcode: rcode::NO_ERROR,
+                    }),
+                    rec_v6: None,
+                    errors: Vec::new(),
+                }
+            }
+        }
+
+        impl Server for Arc<SlowCachedServer> {
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            fn is_disable_cache(&self) -> bool {
+                self.cache.disable_cache
+            }
+
+            fn query_ip<'a>(
+                &'a self,
+                domain: &'a str,
+                option: IpOption,
+            ) -> Pin<Box<dyn Future<Output = Result<(Vec<IpAddr>, u32), DnsError>> + Send + 'a>>
+            {
+                Box::pin(crate::nameserver::cached::query_ip(self.clone(), domain, option))
+            }
+        }
+
+        let fast_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let slow_ip = IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2));
+        let cache = Arc::new(CacheController::new("slow", false, false, 0, 0));
+        let slow_queries = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(SlowCachedServer {
+            name: "slow".to_string(),
+            cache: Arc::clone(&cache),
+            delay: Duration::from_millis(150),
+            ips: vec![slow_ip],
+            queries: Arc::clone(&slow_queries),
+        });
+        let slow_ns =
+            NameServerConfig { tag: "slow".into(), timeout_ms: 500, ..Default::default() };
+        let slow_client =
+            Arc::new(Client::new(slow_ns, IpOption::all(), Box::new(slow.clone())).unwrap());
+        let fast = make_delayed_client("fast", 0, vec![fast_ip], Duration::from_millis(5));
+        let svc = make_service_cfg(vec![fast, slow_client], Vec::new(), true);
+        let v4_only = IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: false };
+
+        // 快者先胜出：结果正确，且此时慢者尚未完成（150ms）。
+        let (ips, _) = tokio::time::timeout(
+            Duration::from_millis(100),
+            svc.lookup_ip("warm.example", v4_only),
+        )
+        .await
+        .expect("fast winner must return before slow loser finishes")
+        .expect("lookup must succeed");
+        assert_eq!(ips, vec![fast_ip]);
+
+        // 胜出后慢者继续在托管 scope 跑完，并把自己的正确结果写进缓存。
+        let rec = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(rec) = cache.find_records("warm.example.") {
+                    break rec;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cache-enabled loser must warm its cache after winner returns");
+        let a = rec.a.as_ref().expect("IPv4 record must be cached");
+        assert_eq!(a.ips, vec![slow_ip], "slow cache must hold the slow server's correct answer");
+        assert_eq!(slow_queries.load(Ordering::SeqCst), 1);
+
+        // 再次查询直接命中慢者缓存（结果正确、不重复打上游）。
+        let (from_cache, _) = slow.query_ip("warm.example", v4_only).await.unwrap();
+        assert_eq!(from_cache, vec![slow_ip]);
+        assert_eq!(slow_queries.load(Ordering::SeqCst), 1, "second query must be a cache hit");
+    }
+
+    /// GH #82 / cvln8：无 cache 的输家仍随胜出取消（不跑完、不暖缓存）。
+    #[tokio::test]
+    async fn parallel_query_cache_disabled_loser_is_cancelled_on_winner() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CancelledProbe(Arc<AtomicBool>);
+        impl Drop for CancelledProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct DisabledCacheSlow {
+            cancelled: Arc<AtomicBool>,
+        }
+        impl Server for DisabledCacheSlow {
+            fn name(&self) -> &str {
+                "slow-nocache"
+            }
+
+            fn is_disable_cache(&self) -> bool {
+                true
+            }
+
+            fn query_ip<'a>(
+                &'a self,
+                _domain: &'a str,
+                _option: IpOption,
+            ) -> Pin<Box<dyn Future<Output = Result<(Vec<IpAddr>, u32), DnsError>> + Send + 'a>>
+            {
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    let _probe = CancelledProbe(cancelled);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok((vec![IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))], 60))
+                })
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let ns = NameServerConfig { tag: "slow-nocache".into(), ..Default::default() };
+        let slow_client = Arc::new(
+            Client::new(
+                ns,
+                IpOption::all(),
+                Box::new(DisabledCacheSlow { cancelled: Arc::clone(&cancelled) }),
+            )
+            .unwrap(),
+        );
+        let fast = make_delayed_client(
+            "fast",
+            0,
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            Duration::from_millis(5),
+        );
+        let svc = make_service_cfg(vec![fast, slow_client], Vec::new(), true);
+        let (ips, _) = svc.lookup_ip("cancel.example", IpOption::all()).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+
+        // 取消信号经 watch 传到任务；给调度一轮让 select 丢弃慢查询 future。
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !cancelled.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cache-disabled loser must be cancelled on winner");
     }
 
     // ---- merge_query_errors / log_decision 单元测试 ----
@@ -1655,5 +2191,34 @@ mod tests {
         // 实际 debug! 输出由 tracing subscriber 决定；这里只验证不 panic 且
         // 函数签名可被外部 crate 调用（pub fn）。
         log_decision("example.com", &["google", "cloudflare"]);
+    }
+
+    /// P1-11 生命周期验收：③配置期零 spawn → 启动期逐 NS 注册 cleanup 托管
+    /// 任务 → ②停机排空 in_flight 归零（expect_body_idle）→ ①scope 关闭后再
+    /// start：spawn 拒新（留痕不 panic 不新增）。
+    #[tokio::test]
+    async fn managed_lifecycle_config_no_spawn_then_start_then_drain() {
+        let json = r#"{"servers":[{"address":"8.8.8.8","port":53}]}"#;
+        let cfg: crate::jsonconf::DnsAppConfig = serde_json::from_str(json).unwrap();
+        let svc = DnsService::new(cfg.build().unwrap());
+
+        // ③ 配置期（DnsAppConfig::build / DnsService::new）零 spawn。
+        assert_eq!(svc.scope().in_flight(), 0, "config phase must not spawn cleanup");
+
+        // 启动期注册：每 NS 一条 cleanup 托管任务入实例 scope。
+        svc.start().unwrap();
+        assert!(
+            svc.scope().in_flight() >= 1,
+            "instance start must register cleanup tasks into fx scope"
+        );
+
+        // ② 停机排空：abort + join 至在途归零。
+        let _ = svc.scope().drain(std::time::Duration::from_secs(5)).await;
+        assert_eq!(svc.scope().in_flight(), 0, "drain must zero in-flight tasks");
+
+        // ① scope 已关：再 start 拒新，留痕不 panic、不新增。
+        assert!(svc.scope().fx_scope().is_closed());
+        svc.start().unwrap();
+        assert_eq!(svc.scope().in_flight(), 0, "closed scope must not gain new tasks");
     }
 }

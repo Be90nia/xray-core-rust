@@ -18,13 +18,18 @@ parking_lot = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
-smoltcp = { workspace = true }
+# async：smoltcp per-socket waker 注册面（fc9sa，对齐 xray-proxy-wireguard 的 jgan9 阶段二）。
+smoltcp = { workspace = true, features = ["async"] }
 async-trait = { workspace = true }
+
+# P2 插件化：L1/L4 面来自装配框架（src/plugin.rs impl xray_frame::Plugin 是生产
+# 代码——cargo 模型下必须生产依赖；xray-frame 不依赖协议 crate，无环，拍板 P2.1）。
+xray-frame = { path = "../xray-frame" }
 
 # tun-rs 无 android/ios target（DeviceBuilder/Layer/if_index 未导出；移动端
 # 生态 = Android VpnService / iOS NEPacketTunnelProvider 宿主注入流量）。
-# 依赖按平台门控，android/ios 走 src/device_stub.rs（保持 TunDevice 类型
-# 签名可编译，create/recv/send 返回 Unsupported）。
+# 依赖按平台门控，android/ios 走 src/device_stub.rs（接管宿主注入的 TUN fd：
+# Android 裸 IP 包；iOS utun 剥/垫 4 字节地址族头。env 未注入即显式报错）。
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tun-rs = { workspace = true }
 
@@ -39,5 +44,15 @@ windows-sys = { workspace = true, features = [
   "Win32_Security_Authorization",
   "Win32_System_SystemInformation",
   "Win32_System_Rpc",
+  # 票 1qmer B-8：IPv6 能力探测读 HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters
+  # 的 DisabledComponents（Go `ipv6Off()`，tun_windows.go:105-111）。
+  "Win32_System_Registry",
+  # weak host send 守卫（票 172ew ④）：`MIB_IPINTERFACE_ROW` 的 WeakHostSend /
+  # ForwardingEnabled 字段定义挂在 WinSock feature 下（IpHelper mod 的 cfg 门）。
+  "Win32_Networking_WinSock",
 ] }
 uuid = { workspace = true }
+
+[dev-dependencies]
+# 真机自检 example（examples/tun_win_live.rs）需要把 `TUN_LOG` 的告警打到控制台。
+tracing-subscriber = { workspace = true }

@@ -99,6 +99,7 @@ path = "integration/fingerprint_matrix_test.rs"
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 xray-common = { path = "../crates/xray-common" }
+xray-frame = { path = "../crates/xray-frame" }
 xray-proxy-vmess = { path = "../crates/xray-proxy-vmess" }
 xray-proxy-vless = { path = "../crates/xray-proxy-vless" }
 xray-proxy-trojan = { path = "../crates/xray-proxy-trojan" }
@@ -108,6 +109,8 @@ xray-mux = { path = "../crates/xray-mux" }
 xray-app-dispatcher = { path = "../crates/xray-app-dispatcher" }
 xray-transport = { path = "../crates/xray-transport" }
 xray-buf = { path = "../crates/xray-buf" }
+# SS-2022 的 try_open_chunk 以 bytes::BytesMut 为缓冲（租用 API 面），集成测试需直接构造。
+bytes = { workspace = true }
 xray-proto = { path = "../crates/xray-proto", features = ["grpc-client"] }
 # bd jezb：proxyman command 操作 TypedMessage 的 value 是 protobuf 编码（AddUserOperation）。
 prost = { workspace = true }
@@ -127,7 +130,7 @@ xray-app-dns = { path = "../crates/xray-app-dns" }
 xray-conf = { path = "../crates/xray-conf" }
 xray-proxy-wireguard = { path = "../crates/xray-proxy-wireguard" }
 base64 = "0.22"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 rand = "0.8"
 hex = "0.4"
 boringtun = { workspace = true }

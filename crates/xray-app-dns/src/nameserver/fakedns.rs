@@ -2,7 +2,7 @@
 //!
 //! 对应 Go `app/dns/nameserver_fakedns.go`。
 
-use std::{future::Future, net::IpAddr, pin::Pin};
+use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc};
 
 use xray_common::net::address::Address;
 
@@ -66,74 +66,111 @@ impl FakeDnsEngine for HolderMulti {
     }
 }
 
-/// DNS 侧共享引擎（bd 9vu4）。对应 Go `nameserver.go:70-79` 经
-/// `RequireFeatures` 取到的全局唯一 `FakeDNSEngine`。
+/// 实例级 FakeDNS 引擎槽（GH #267）。对应 Go `nameserver.go:70-79` 经
+/// `RequireFeatures` 从所属 Instance 取到的唯一 `FakeDNSEngine`。
 ///
-/// 查询时优先取 fakeDns app 经 [`crate::fakedns::set_shared_multi`] 注册的
-/// [`HolderMulti`]（与 dispatcher 嗅探同引擎同池）；无 fakeDns app 配置时
-/// 退回 `new_default` 兼容实例，保持旧行为。
-pub struct SharedFakeDnsEngine {
-    fallback: Holder,
+/// 生产装配：`new_server_with_config("fakedns")` 创建槽并随 `FakeDnsServer`
+/// 持有；`Instance::new_from_built` 在 feature 创建后校验 provider 并把
+/// `FakeDnsFeature` 的同一 `Arc<HolderMulti>` 绑进槽（与 dispatcher 桥同实例）。
+///
+/// 未绑定查询 fail-closed（空结果，不分配任何未登记 fake IP）；不再有私有
+/// `Holder` 兜底（那会让反查/嗅探丢失原始域名）。
+#[derive(Default)]
+pub struct FakeDnsEngineSlot {
+    engine: std::sync::OnceLock<Arc<dyn FakeDnsEngine>>,
 }
 
-impl SharedFakeDnsEngine {
-    /// 以兼容兜底实例构造。
+impl FakeDnsEngineSlot {
+    /// 空槽（装配期绑定前）。
     #[must_use]
-    pub fn new(fallback: Holder) -> Self {
-        Self { fallback }
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// 绑定引擎（只允许一次；二次绑定返回错误值不覆盖）。同一槽内引擎不可替换，
+    /// 实例间槽互不相干（GH #267：另一实例绑定不改本实例引擎）。
+    pub fn bind(&self, engine: Arc<dyn FakeDnsEngine>) -> Result<(), Arc<dyn FakeDnsEngine>> {
+        self.engine.set(engine)
+    }
+
+    /// 已绑定引擎（测试/诊断用）。
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<dyn FakeDnsEngine>> {
+        self.engine.get().cloned()
     }
 }
 
-impl FakeDnsEngine for SharedFakeDnsEngine {
+impl FakeDnsEngine for FakeDnsEngineSlot {
     fn get_fake_ip_for_domain(&self, domain: &str) -> Vec<IpAddr> {
-        match crate::fakedns::shared_multi() {
-            Some(m) => HolderMulti::get_fake_ip_for_domain(&m, domain),
-            None => Holder::get_fake_ip_for_domain(&self.fallback, domain),
+        match self.engine.get() {
+            Some(e) => e.get_fake_ip_for_domain(domain),
+            None => Vec::new(),
         }
     }
 
     fn get_fake_ip_for_domain_3(&self, domain: &str, ipv4: bool, ipv6: bool) -> Vec<IpAddr> {
-        match crate::fakedns::shared_multi() {
-            Some(m) => HolderMulti::get_fake_ip_for_domain_3(&m, domain, ipv4, ipv6),
-            None => Holder::get_fake_ip_for_domain_3(&self.fallback, domain, ipv4, ipv6),
+        match self.engine.get() {
+            Some(e) => e.get_fake_ip_for_domain_3(domain, ipv4, ipv6),
+            None => Vec::new(),
         }
     }
 
     fn get_domain_from_fake_dns(&self, ip: IpAddr) -> Option<String> {
-        match crate::fakedns::shared_multi() {
-            Some(m) => HolderMulti::get_domain_from_fake_dns(&m, ip),
-            None => Holder::get_domain_from_fake_dns(&self.fallback, ip),
-        }
+        self.engine.get()?.get_domain_from_fake_dns(ip)
     }
 
     fn is_ip_in_pool(&self, ip: IpAddr) -> bool {
-        match crate::fakedns::shared_multi() {
-            Some(m) => HolderMulti::is_ip_in_pool(&m, ip),
-            None => Holder::is_ip_in_pool(&self.fallback, ip),
+        self.engine.get().is_some_and(|e| e.is_ip_in_pool(ip))
+    }
+}
+
+enum FakeDnsEngineRef {
+    Engine(Arc<dyn FakeDnsEngine>),
+    Slot(Arc<FakeDnsEngineSlot>),
+}
+
+impl FakeDnsEngineRef {
+    fn get_fake_ip_for_domain_3(&self, domain: &str, ipv4: bool, ipv6: bool) -> Vec<IpAddr> {
+        match self {
+            Self::Engine(e) => e.get_fake_ip_for_domain_3(domain, ipv4, ipv6),
+            Self::Slot(s) => s.get_fake_ip_for_domain_3(domain, ipv4, ipv6),
         }
     }
 }
 
 /// FakeDNS 名称服务器。对应 Go `FakeDNSServer`。
-pub struct FakeDnsServer<E: FakeDnsEngine> {
-    engine: E,
+pub struct FakeDnsServer {
+    engine: FakeDnsEngineRef,
 }
 
-impl<E: FakeDnsEngine> FakeDnsServer<E> {
-    /// 构造。对应 Go `NewFakeDNSServer`。
+impl FakeDnsServer {
+    /// 构造（直接持有引擎；测试/程序化装配）。对应 Go `NewFakeDNSServer`。
     #[must_use]
-    pub fn new(engine: E) -> Self {
-        Self { engine }
+    pub fn new<E: FakeDnsEngine + 'static>(engine: E) -> Self {
+        Self { engine: FakeDnsEngineRef::Engine(Arc::new(engine)) }
+    }
+
+    /// 以实例级槽构造（生产装配路径，引擎由 Instance 依赖校验后绑定）。
+    #[must_use]
+    pub fn from_slot(slot: Arc<FakeDnsEngineSlot>) -> Self {
+        Self { engine: FakeDnsEngineRef::Slot(slot) }
     }
 }
 
-impl<E: FakeDnsEngine> Server for FakeDnsServer<E> {
+impl Server for FakeDnsServer {
     fn name(&self) -> &str {
         "FakeDNS"
     }
 
     fn is_disable_cache(&self) -> bool {
         true
+    }
+
+    fn fake_dns_slot(&self) -> Option<Arc<FakeDnsEngineSlot>> {
+        match &self.engine {
+            FakeDnsEngineRef::Slot(slot) => Some(Arc::clone(slot)),
+            FakeDnsEngineRef::Engine(_) => None,
+        }
     }
 
     fn query_ip<'a>(
@@ -216,16 +253,10 @@ mod tests {
         assert!(!h.is_ip_in_pool(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
-    /// 共享槽是进程级全局：两条 e2e 须串行（parking_lot TEST_LOCK 惯例）。
-    static SLOT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
-    /// bd 9vu4 验收：DNS 侧 fakedns server 发的 fake IP 来自共享池
-    /// （fakeDns app 配置的 198.18.0.0/15，而非 new_default 的 240.0.0.0/4），
-    /// 且能被共享引擎（dispatcher 同引擎）反查命中。
+    /// GH #267：DNS 侧 fakedns server 的引擎由实例绑定的槽提供（198.18.0.0/15
+    /// 而非私有 240/4 兜底），且与 dispatcher 同引擎可反查。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // 测试全局槽位锁刻意跨 await 串行化（无争用场景）
-    async fn factory_serves_shared_engine_and_reverse_resolves() {
-        let _slot_guard = SLOT_LOCK.lock();
+    async fn factory_serves_bound_engine_and_reverse_resolves() {
         let multi = std::sync::Arc::new(
             HolderMulti::new(vec![FakeDnsPool {
                 ip_pool: "198.18.0.0/15".to_string(),
@@ -233,39 +264,39 @@ mod tests {
             }])
             .unwrap(),
         );
-        crate::fakedns::set_shared_multi(Some(multi.clone()));
-
         let (server, _) =
             crate::nameserver::new_server_with_config("fakedns", Default::default()).unwrap();
-        let (ips, ttl) = server.query_ip("example.com", IpOption::all()).await.unwrap();
+        let slot = server.fake_dns_slot().expect("production fakedns server must expose a slot");
+        let engine: std::sync::Arc<dyn FakeDnsEngine> = multi.clone();
+        assert!(slot.bind(std::sync::Arc::clone(&engine)).is_ok(), "first bind must succeed");
 
+        let (ips, ttl) = server.query_ip("example.com", IpOption::all()).await.unwrap();
         assert_eq!(ttl, 1);
         assert!(
             multi.is_ip_in_pool(ips[0]),
-            "must come from the shared 198.18.0.0/15 pool, got {ips:?}"
+            "must come from the bound 198.18.0.0/15 pool, got {ips:?}"
         );
-        // dispatcher 侧同引擎反查命中。
         assert_eq!(
             multi.get_domain_from_fake_dns(ips[0]).as_deref(),
             Some("example.com"),
-            "shared pool must reverse-resolve the DNS-side fake IP"
+            "same engine must reverse-resolve the DNS-side fake IP"
         );
-
-        crate::fakedns::set_shared_multi(None);
+        // 槽绑定后不可被替换（另一引擎绑定失败，原引擎不变）。
+        let other = std::sync::Arc::new(Holder::new_default().unwrap());
+        assert!(slot.bind(other).is_err(), "second bind must fail, not replace the engine");
+        let (ips_after, _) = server.query_ip("example.com", IpOption::all()).await.unwrap();
+        assert!(multi.is_ip_in_pool(ips_after[0]), "bound engine must remain unchanged");
     }
 
-    /// 无 fakeDns app（共享槽空）时保持 `new_default` 兼容行为。
+    /// GH #267：未绑定槽 fail-closed（不分配任何未登记 fake IP），不再有私有
+    /// `new_default` 兜底。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // 测试全局槽位锁刻意跨 await 串行化（无争用场景）
-    async fn factory_falls_back_to_new_default_without_shared_engine() {
-        let _slot_guard = SLOT_LOCK.lock();
-        crate::fakedns::set_shared_multi(None);
+    async fn unbound_slot_does_not_allocate_untracked_fake_ips() {
         let (server, _) =
             crate::nameserver::new_server_with_config("fakedns", Default::default()).unwrap();
-        let (ips, _) = server.query_ip("example.com", IpOption::all()).await.unwrap();
-        assert!(
-            matches!(ips[0], IpAddr::V4(v) if (240..=255).contains(&v.octets()[0])),
-            "fallback must serve the default 240.0.0.0/4 pool, got {ips:?}"
-        );
+        match server.query_ip("example.com", IpOption::all()).await {
+            Err(DnsError::EmptyResponse) => {},
+            other => panic!("unbound fakedns must fail closed, got {other:?}"),
+        }
     }
 }

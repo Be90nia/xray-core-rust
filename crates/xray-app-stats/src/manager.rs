@@ -29,22 +29,40 @@ pub struct Manager {
     online_maps: RwLock<HashMap<String, Arc<dyn OnlineMap>>>,
     channels: RwLock<HashMap<String, Arc<dyn Channel>>>,
     running: AtomicBool,
+    /// 每类注册表条目上界（`None` = 无上限，对齐 Go）。
+    ///
+    /// Go `app/stats` 的 `RegisterCounter`/`RegisterOnlineMap`/`RegisterChannel`
+    /// **只在重名时报错，没有条目上界**。本仓此前硬编码 1024（三类各一份），而
+    /// counter 池按 inbound/outbound/user 三方按用户数线性增长 ⇒ 约 512 用户即
+    /// 触顶，之后所有新计数器被拒且调用方 `.ok()` 吞错 ⇒ 计数**永久静默停在 0**
+    /// （bd 441no）。缺省改回 Go 语义（无上限）；需要封顶的装配方经
+    /// [`Manager::with_registry_limit`] 显式给出，触顶走
+    /// [`ManagerError::CapacityExceeded`] + warn 一次（fail-visible，不再静默）。
+    registry_limit: Option<usize>,
+    /// 触顶 warn 只打一次（判据：首次拒绝由 `swap` 抢到）。
+    capacity_warned: AtomicBool,
 }
-
-/// 每种注册表最大条目数。
-const MAX_REGISTRY_ENTRIES: usize = 1024;
 
 impl Manager {
     /// 新建空 Manager。对应 Go `NewManager(ctx, config) (*Manager, error)`。
     ///
     /// Go 中 `ctx` 未使用，`config` 也是空（proto 只有 `Config{}`），均省略。
+    /// 条目上界缺省**无上限**（Go 语义，见 `registry_limit` 字段的说明）。
     #[must_use]
     pub fn new() -> Self {
+        Self::with_registry_limit(None)
+    }
+
+    /// 指定每类注册表条目上界（`None` = 无上限 = Go 语义）。
+    #[must_use]
+    pub fn with_registry_limit(registry_limit: Option<usize>) -> Self {
         Self {
             counters: RwLock::new(HashMap::new()),
             online_maps: RwLock::new(HashMap::new()),
             channels: RwLock::new(HashMap::new()),
             running: AtomicBool::new(false),
+            registry_limit,
+            capacity_warned: AtomicBool::new(false),
         }
     }
 
@@ -54,6 +72,23 @@ impl Manager {
         let m = Self::new();
         m.running.store(true, Ordering::SeqCst);
         m
+    }
+
+    /// 触顶判定：已达上界 ⇒ warn 一次 + `CapacityExceeded`（绝不静默拒绝）。
+    fn check_capacity(&self, len: usize, kind: &'static str) -> Result<(), ManagerError> {
+        let Some(limit) = self.registry_limit else {
+            return Ok(());
+        };
+        if len < limit {
+            return Ok(());
+        }
+        if !self.capacity_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "stats {kind} registry reached its configured limit ({limit}): further entries \
+                 are rejected and their counters will stay absent — raise the limit or unset it"
+            );
+        }
+        Err(ManagerError::CapacityExceeded { kind, limit })
     }
 }
 
@@ -74,12 +109,23 @@ impl ManagerTrait for Manager {
                 name: name.to_string(),
             });
         }
-        if counters.len() >= MAX_REGISTRY_ENTRIES {
-            return Err(ManagerError::AlreadyRegistered {
-                kind: "Counter",
-                name: format!("__capacity_exceeded_{MAX_REGISTRY_ENTRIES}"),
-            });
+        self.check_capacity(counters.len(), "Counter")?;
+        tracing::debug!("create new counter {name}");
+        let c: Arc<dyn Counter> = Arc::new(StatsCounter::new());
+        counters.insert(name.to_string(), Arc::clone(&c));
+        Ok(c)
+    }
+
+    /// 取或注册 counter（gh #359）：查与建在同一写锁内，并发同键全部拿到同一
+    /// 实例——旧「先 `get_counter` 后 `register_counter`」会让输家拿到
+    /// `AlreadyRegistered` 错误而不是共享对象。触顶判定与 `register_counter`
+    /// 同口径（封顶不得被该入口绕过）。
+    fn get_or_register_counter(&self, name: &str) -> Result<Arc<dyn Counter>, ManagerError> {
+        let mut counters = self.counters.write();
+        if let Some(c) = counters.get(name) {
+            return Ok(Arc::clone(c));
         }
+        self.check_capacity(counters.len(), "Counter")?;
         tracing::debug!("create new counter {name}");
         let c: Arc<dyn Counter> = Arc::new(StatsCounter::new());
         counters.insert(name.to_string(), Arc::clone(&c));
@@ -117,12 +163,20 @@ impl ManagerTrait for Manager {
                 name: name.to_string(),
             });
         }
-        if maps.len() >= MAX_REGISTRY_ENTRIES {
-            return Err(ManagerError::AlreadyRegistered {
-                kind: "OnlineMap",
-                name: format!("__capacity_exceeded_{MAX_REGISTRY_ENTRIES}"),
-            });
+        self.check_capacity(maps.len(), "OnlineMap")?;
+        tracing::debug!("create new OnlineMap {name}");
+        let om: Arc<dyn OnlineMap> = Arc::new(StatsOnlineMap::new());
+        maps.insert(name.to_string(), Arc::clone(&om));
+        Ok(om)
+    }
+
+    /// 取或注册 OnlineMap，语义同 `Manager::get_or_register_counter`。
+    fn get_or_register_online_map(&self, name: &str) -> Result<Arc<dyn OnlineMap>, ManagerError> {
+        let mut maps = self.online_maps.write();
+        if let Some(om) = maps.get(name) {
+            return Ok(Arc::clone(om));
         }
+        self.check_capacity(maps.len(), "OnlineMap")?;
         tracing::debug!("create new OnlineMap {name}");
         let om: Arc<dyn OnlineMap> = Arc::new(StatsOnlineMap::new());
         maps.insert(name.to_string(), Arc::clone(&om));
@@ -160,16 +214,29 @@ impl ManagerTrait for Manager {
                 name: name.to_string(),
             });
         }
-        if channels.len() >= MAX_REGISTRY_ENTRIES {
-            return Err(ManagerError::AlreadyRegistered {
-                kind: "Channel",
-                name: format!("__capacity_exceeded_{MAX_REGISTRY_ENTRIES}"),
-            });
-        }
+        self.check_capacity(channels.len(), "Channel")?;
         tracing::debug!("create new channel {name}");
         let c: Arc<dyn Channel> = Arc::new(StatsChannel::new(ChannelConfig::default()));
         if self.running.load(Ordering::SeqCst) {
-            c.start().map_err(|_| ManagerError::NotImplemented)?;
+            c.start().map_err(|e| ManagerError::ChannelStart(e.to_string()))?;
+        }
+        channels.insert(name.to_string(), Arc::clone(&c));
+        Ok(c)
+    }
+
+    /// 取或注册 Channel，语义同 `Manager::get_or_register_counter`；运行态下
+    /// 先 `start` 再落库（对应 Go `"Start before publishing so no goroutine can
+    /// observe an unstarted channel."`）。
+    fn get_or_register_channel(&self, name: &str) -> Result<Arc<dyn Channel>, ManagerError> {
+        let mut channels = self.channels.write();
+        if let Some(c) = channels.get(name) {
+            return Ok(Arc::clone(c));
+        }
+        self.check_capacity(channels.len(), "Channel")?;
+        tracing::debug!("create new channel {name}");
+        let c: Arc<dyn Channel> = Arc::new(StatsChannel::new(ChannelConfig::default()));
+        if self.running.load(Ordering::SeqCst) {
+            c.start().map_err(|e| ManagerError::ChannelStart(e.to_string()))?;
         }
         channels.insert(name.to_string(), Arc::clone(&c));
         Ok(c)
@@ -210,8 +277,8 @@ impl Manager {
         self.running.store(true, Ordering::SeqCst);
         let channels = self.channels.read();
         for c in channels.values() {
-            // Channel::start 失败映射为 NotImplemented（Go 等价行为）
-            c.start().map_err(|_| ManagerError::NotImplemented)?;
+            // Channel::start 失败：Go `Channel.Start()` 返回 error（不是「未实现」）。
+            c.start().map_err(|e| ManagerError::ChannelStart(e.to_string()))?;
         }
         Ok(())
     }
@@ -263,6 +330,37 @@ mod tests {
             Err(e) => panic!("expected AlreadyRegistered, got {e:?}"),
             Ok(_) => panic!("expected Err"),
         }
+    }
+
+    /// bd 441no：缺省无条目上界（Go 语义）——旧实现硬编码 1024，多用户节点过线
+    /// 之后新计数器被静默拒绝。这里越过旧阈值证明不再有天花板。
+    #[test]
+    fn default_registry_has_no_capacity_ceiling() {
+        let m = Manager::new();
+        for i in 0..1100 {
+            m.register_counter(&format!("user>>>u{i}>>>traffic>>>uplink")).expect("no ceiling");
+        }
+        assert!(m.get_counter("user>>>u1099>>>traffic>>>uplink").is_some());
+    }
+
+    /// 显式封顶时触顶必须 fail-visible：返回 `CapacityExceeded`（不是「已注册」），
+    /// 且不落库（后续 get 仍 None）。
+    #[test]
+    fn explicit_registry_limit_rejects_visibly() {
+        let m = Manager::with_registry_limit(Some(2));
+        m.register_counter("a").unwrap();
+        m.register_counter("b").unwrap();
+        match m.register_counter("c") {
+            Err(ManagerError::CapacityExceeded { kind, limit }) => {
+                assert_eq!(kind, "Counter");
+                assert_eq!(limit, 2);
+            },
+            Err(e) => panic!("expected CapacityExceeded, got {e:?}"),
+            Ok(_) => panic!("expected Err"),
+        }
+        assert!(m.get_counter("c").is_none(), "触顶条目不得落库");
+        // 上界按注册表各算：online map 不受 counter 计数影响。
+        m.register_online_map("u").expect("separate registry");
     }
 
     #[test]
@@ -487,6 +585,55 @@ mod tests {
     #[test]
     fn default_is_not_running() {
         let _m = Manager::default();
+    }
+
+    /// gh #359：N 线程同键取或注册必须共享**同一实例**且无人拿到 `Err`。
+    /// 旧「先 `get_*` 后 `register_*`」两段式会让并发输家拿到 `AlreadyRegistered`。
+    fn concurrent_get_or_register<F, T>(name: &str, call: F)
+    where
+        F: Fn(&Manager, &str) -> Result<Arc<T>, ManagerError> + Copy + Send + 'static,
+        T: ?Sized + Send + Sync + 'static,
+    {
+        const THREADS: usize = 8;
+        let m = Arc::new(Manager::new());
+        // 屏障让所有线程同时进入临界区，最大化「先读后写」的撞车概率。
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let m = Arc::clone(&m);
+            let barrier = Arc::clone(&barrier);
+            let name = name.to_string();
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "并发语义测试用多 OS 线程同时进临界区（无异步面可压）；按 clippy.toml 指引逐处登记"
+            )]
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                call(m.as_ref(), &name).expect("并发同键不得出现 AlreadyRegistered")
+            }));
+        }
+        barrier.wait();
+        let got: Vec<Arc<T>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for c in &got {
+            assert!(Arc::ptr_eq(c, &got[0]), "所有并发调用方共享同一实例");
+        }
+    }
+
+    #[test]
+    fn concurrent_get_or_register_counter_shares_one_instance() {
+        concurrent_get_or_register("user>>>u>>>traffic>>>uplink", |m, n| {
+            m.get_or_register_counter(n)
+        });
+    }
+
+    #[test]
+    fn concurrent_get_or_register_online_map_shares_one_instance() {
+        concurrent_get_or_register("user>>>u>>>online", |m, n| m.get_or_register_online_map(n));
+    }
+
+    #[test]
+    fn concurrent_get_or_register_channel_shares_one_instance() {
+        concurrent_get_or_register("stats", |m, n| m.get_or_register_channel(n));
     }
 
     #[test]

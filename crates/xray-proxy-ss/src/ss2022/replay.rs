@@ -37,7 +37,7 @@ impl SaltReplayFilter {
         Self {
             interval,
             state: Mutex::new(ReplayState {
-                last_clean: std::time::Instant::now(),
+                last_clean: xray_frame::compat::clock().now_instant(),
                 pool_a: HashMap::new(),
                 pool_b: HashMap::new(),
             }),
@@ -47,7 +47,7 @@ impl SaltReplayFilter {
     /// 检查 salt 是否为新值。`true` = 新（已注册），`false` = 窗口内重放。
     #[must_use]
     pub fn check(&self, salt: &[u8]) -> bool {
-        let now = std::time::Instant::now();
+        let now = xray_frame::compat::clock().now_instant();
         let st = &mut *self.state.lock();
         // Go MapFilter：到期轮换（B=A，A=新表）——条目存活 1~2 × interval
         if now.duration_since(st.last_clean) >= self.interval {

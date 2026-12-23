@@ -62,6 +62,9 @@ pub struct CommonConn<C> {
     /// 首写时取出拼接后清空）。
     pre_write: Option<Vec<u8>>,
     closed: bool,
+    /// DIRECT 之后的明文透传指令（vision 翻转、本层消费，bd tgf3v）。
+    /// `None` = 未安装（非 ENC 组合 / 未包装 vision）⇒ 行为与安装前逐字节一致。
+    splice: Option<std::sync::Arc<super::SpliceDirectives>>,
 }
 
 impl<C> CommonConn<C> {
@@ -98,6 +101,7 @@ where
             write_buf: Vec::with_capacity(16 + TLS_RECORD_HEADER_LEN + MAX_SEGMENT + TAG_LEN),
             write_pending: None,
             closed: false,
+            splice: None,
         }
     }
 
@@ -125,6 +129,7 @@ where
             write_buf: Vec::with_capacity(16 + TLS_RECORD_HEADER_LEN + MAX_SEGMENT + TAG_LEN),
             write_pending: None,
             closed: false,
+            splice: None,
         }
     }
 
@@ -154,6 +159,7 @@ where
             write_buf: Vec::with_capacity(16 + TLS_RECORD_HEADER_LEN + MAX_SEGMENT + TAG_LEN),
             write_pending: None,
             closed: false,
+            splice: None,
         }
     }
 }
@@ -173,8 +179,10 @@ where
             // 16B 随机数，以其为 context 建立（恰好 16B，不属于任何 record）。
             if this.peer_aead.is_none() {
                 while this.raw_buf.len() - this.raw_pos < 16 {
-                    let mut tmp = [0u8; 4096];
-                    let mut rb = ReadBuf::new(&mut tmp);
+                    // 直读 raw_buf 余量（0-RTT 阶段 raw_buf 仅数 KiB，余量恒非空），
+                    // 免 4KB 栈清零与 extend 回拼拷贝
+                    let spare = this.raw_buf.spare_capacity_mut();
+                    let mut rb = ReadBuf::uninit(spare);
                     match Pin::new(&mut this.conn).poll_read(cx, &mut rb) {
                         Poll::Ready(Ok(())) => {
                             let n = rb.filled().len();
@@ -184,7 +192,8 @@ where
                                     "EOF before 0-RTT server random",
                                 )));
                             }
-                            this.raw_buf.extend_from_slice(&tmp[..n]);
+                            // SAFETY: poll_read 契约保证 filled 前缀已被底层实现写入（初始化）
+                            unsafe { this.raw_buf.set_len(this.raw_buf.len() + n) };
                         },
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Pending => return Poll::Pending,
@@ -211,6 +220,20 @@ where
                     this.decrypted_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
+            }
+
+            // 2'. DIRECT 之后：payload 走 **ENC 之上** 的连接（对齐 Go
+            //     `UnwrapRawConn` 的 readV 读腿，proxy/proxy.go:733-757）。仅读侧收到
+            //     对端 DIRECT 才翻转；已解密的残余明文已在步骤 1 交付。
+            //     翻转即弃残留窗口：raw_buf 里只可能是「对端发完 DIRECT 就不再续写」的
+            //     半条 record（Go 同款清空，common.go 的 rawInput 亦被清），留着会让后续
+            //     透传字节被当成 record 头误解析。
+            if this.splice.as_ref().is_some_and(|d| d.raw_read()) {
+                if !this.raw_buf.is_empty() {
+                    this.raw_buf.clear();
+                    this.raw_pos = 0;
+                }
+                return Pin::new(&mut this.conn).poll_read(cx, buf);
             }
 
             // 2. 尝试从 raw_buf 窗口提取完整 record
@@ -285,9 +308,29 @@ where
                     continue; // 回到步骤 1 返回明文
                 }
             }
-            // 3. raw_buf 不足，从底层读
-            let mut tmp = [0u8; 16_384];
-            let mut rb = ReadBuf::new(&mut tmp);
+            // 3. raw_buf 不足，从底层读——直读 raw_buf 余量（免 16KB 栈 memset 与
+            // extend 回拼）；余量为空时按单 record 上限扩容（total 可达
+            // 5 + TLS_PAYLOAD_MAX = 16645 > 16KiB 初始容量）
+            //
+            // 已消费前缀必须回收（bd h10vg）：raw_buf 只在 `raw_pos == len` 时整清，
+            // 而持续成流时尾部几乎总留着半条 record ⇒ 整清永不触发，`raw_pos` 之前
+            // 的死区只增不减；余量一旦耗尽就只能 `reserve` 翻倍，容量随**累计流量**
+            // 无限增长（200 MiB 上行实测常驻 258 MiB 且永不回落）。死区过半时整体
+            // 前移（每次搬 ≤ 半缓冲，摊还 O(1)/byte），容量随即回到「半条 record +
+            // 一次读」量级。
+            let need = TLS_RECORD_HEADER_LEN + TLS_PAYLOAD_MAX as usize;
+            if this.raw_buf.spare_capacity_mut().len() < need {
+                if this.raw_pos > 0 && this.raw_pos * 2 >= this.raw_buf.len() {
+                    this.raw_buf.copy_within(this.raw_pos.., 0);
+                    this.raw_buf.truncate(this.raw_buf.len() - this.raw_pos);
+                    this.raw_pos = 0;
+                }
+                if this.raw_buf.spare_capacity_mut().len() < need {
+                    this.raw_buf.reserve(need);
+                }
+            }
+            let spare = this.raw_buf.spare_capacity_mut();
+            let mut rb = ReadBuf::uninit(spare);
             match Pin::new(&mut this.conn).poll_read(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
@@ -301,7 +344,8 @@ where
                             "truncated record at EOF",
                         )));
                     }
-                    this.raw_buf.extend_from_slice(&tmp[..n]);
+                    // SAFETY: poll_read 契约保证 filled 前缀已被底层实现写入（初始化）
+                    unsafe { this.raw_buf.set_len(this.raw_buf.len() + n) };
                 },
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
@@ -363,6 +407,14 @@ where
                 }
             }
 
+            // 2'. DIRECT 之后：payload 直写 **ENC 之上** 的连接（Go VisionWriter 切
+            //     `buf.NewWriter(UnwrapRawConn(conn))` 的等价形态，proxy/proxy.go:346-350）。
+            //     能走到这里说明 in-flight 帧已在步骤 1 发完——vision 只在自家 DIRECT 帧
+            //     flush 确认后才翻转写位，故帧边界不会被打断。
+            if this.splice.as_ref().is_some_and(|d| d.raw_write()) {
+                return Pin::new(&mut this.conn).poll_write(cx, buf);
+            }
+
             // 2. 构造新段（全部写入常驻 write_buf 复用，零堆分配——Go 池化等价物）
             let n = buf.len().min(MAX_SEGMENT);
             if n == 0 {
@@ -414,6 +466,10 @@ impl<C> super::EncryptionConn for CommonConn<C>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + Sync,
 {
+    fn set_splice_directives(&mut self, directives: std::sync::Arc<super::SpliceDirectives>) {
+        self.splice = Some(directives);
+    }
+
     fn close(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
             use tokio::io::AsyncWriteExt;
@@ -488,6 +544,60 @@ mod tests {
         assert_eq!(got, payload);
     }
 
+    /// bd h10vg 回归：持续成流时 `raw_buf` 的已消费前缀必须回收。
+    ///
+    /// 复现形态 = 生产读块（8 KiB）读一条**连续**记录流：整清条件 `raw_pos == len`
+    /// 因尾部半条 record 而永不成立，若只靠 `reserve` 扩容，容量随累计流量增长
+    /// （200 MiB 上行实测常驻 258 MiB）。判据 = 读完 512 KiB 后容量仍在同一量级。
+    #[tokio::test]
+    async fn raw_buf_capacity_stays_bounded_on_continuous_stream() {
+        const READ_BLOCK: usize = 8 * 1024; // = 生产 SingleReader 缺省读块
+        const TOTAL: usize = 512 * 1024;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut conn_a = CommonConn::new(
+            client_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let mut conn_b = CommonConn::new(
+            server_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let capacity_after = conn_b.raw_buf.capacity();
+
+        let payload: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+        let expect = payload.clone();
+        let writer = async {
+            conn_a.write_all(&payload).await.unwrap();
+            conn_a.flush().await.unwrap();
+        };
+        let reader = async {
+            let mut got = vec![0u8; TOTAL];
+            let mut off = 0;
+            while off < TOTAL {
+                let end = (off + READ_BLOCK).min(TOTAL);
+                let n = conn_b.read(&mut got[off..end]).await.unwrap();
+                assert!(n > 0, "读到 EOF 但还差 {} 字节", TOTAL - off);
+                off += n;
+            }
+            got
+        };
+        let ((), got) = tokio::join!(writer, reader);
+
+        assert_eq!(got, expect, "载荷必须逐字节一致");
+        let grown = conn_b.raw_buf.capacity();
+        assert!(
+            grown <= capacity_after * 4,
+            "raw_buf 容量随流量增长（已消费前缀未回收）：{capacity_after} → {grown}"
+        );
+    }
+
     /// ChaCha20 路径 round-trip（验证非 AES 分支）。
     #[tokio::test]
     async fn round_trip_chacha() {
@@ -554,6 +664,60 @@ mod tests {
     /// MaxNonce 耗尽边界（票 8jp6，Go common.go:134-141）：双向 nonce 各自钉在
     /// MAX_NONCE，首个记录须以旧钥（回绕 nonce 0）解开并以该记录换派生新 AEAD；
     /// 读侧若无轮换，open 以 nonce=MaxNonce 校验 tag 必败。轮换后新 AEAD 继续互通。
+    /// bd tgf3v：DIRECT 之后的透传指令——读/写两侧**各自独立**生效；未翻位时仍严格
+    /// 帧化（写 = TLS record 头 + tag，读 = 明文当 record 解必报错），翻位后字节原样
+    /// 过线。透传是「ENC 之上」语义（Go `UnwrapRawConn`），不是解码失败后的兜底。
+    #[tokio::test]
+    async fn splice_directives_bypass_framing_per_direction() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::encryption::{EncryptionConn as _, SpliceDirectives};
+
+        let (local_io, mut peer) = tokio::io::duplex(64 * 1024);
+        let key = b"united-key".to_vec();
+        let mut conn = CommonConn::new(
+            local_io,
+            Aead::new(b"ctx", &key, true),
+            Aead::new(b"ctx", &key, true),
+            true,
+            key.clone(),
+        );
+        let directives = std::sync::Arc::new(SpliceDirectives::default());
+        conn.set_splice_directives(std::sync::Arc::clone(&directives));
+
+        // 写侧未翻位：走 ENC 帧化（首 3 字节恒为 TLS record 头 0x17 0x03 0x03）。
+        conn.write_all(b"abc").await.unwrap();
+        conn.flush().await.unwrap();
+        let mut header = [0u8; TLS_RECORD_HEADER_LEN];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..3], &[23, 3, 3], "未翻位必须仍是 ENC record");
+        let body = usize::from(header[3]) << 8 | usize::from(header[4]);
+        let mut rest = vec![0u8; body];
+        peer.read_exact(&mut rest).await.unwrap();
+        assert_eq!(body, 3 + TAG_LEN, "record 体 = 明文 + AEAD tag");
+
+        // 写侧翻位：payload 原样落到 inner（ENC 之上）。
+        directives.engage_write();
+        let plain = b"plain-payload";
+        conn.write_all(plain).await.unwrap();
+        conn.flush().await.unwrap();
+        let mut got = vec![0u8; plain.len()];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, plain, "翻位后必须逐字节原样");
+
+        // 读侧未翻位：对端明文被当 record 头解析 ⇒ InvalidData（不是静默吞错）。
+        peer.write_all(b"not-a-record").await.unwrap();
+        let mut buf = [0u8; 32];
+        let err = conn.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 读侧翻位（独立于写侧）：残留窗口被清空，后续字节原样读出。
+        directives.engage_read();
+        peer.write_all(b"read-plain").await.unwrap();
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"read-plain");
+    }
+
     #[tokio::test]
     async fn round_trip_rotates_at_max_nonce() {
         use crate::encryption::aead::MAX_NONCE;

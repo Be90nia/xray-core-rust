@@ -61,6 +61,10 @@ impl Tcpmask for FragmentConfig {
     fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——fragment client bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
+        )]
         tokio::spawn(fragment_bridge(raw, server, config, false));
         Ok(Box::new(client))
     }
@@ -68,6 +72,10 @@ impl Tcpmask for FragmentConfig {
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——fragment server bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
+        )]
         tokio::spawn(fragment_bridge(raw, server, config, true));
         Ok(Box::new(client))
     }
@@ -87,6 +95,10 @@ async fn fragment_bridge(
 ) {
     let (mut inner_r, mut inner_w) = tokio::io::split(inner);
     let (mut pipe_r, mut pipe_w) = tokio::io::split(pipe);
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（inner↔pipe 回程拷贝）；数据面泵：寿命 = 该连接 pipe 两端（EOF 即回程拷贝自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+    )]
     let back = tokio::spawn(async move {
         // 读侧结束/出错 → 关掉 pipe 写侧，让对端读到 EOF（错误按流结束传播）。
         let _ = tokio::io::copy(&mut inner_r, &mut pipe_w).await;
@@ -264,6 +276,7 @@ mod tests {
         };
         let (inner_client, mut inner_peer) = tokio::io::duplex(1 << 20);
         let mut app = config.wrap_conn_client(Box::new(inner_client)).unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：分片 echo 任务")]
         let echo = tokio::spawn(async move {
             let mut buf = vec![0u8; 16384];
             loop {

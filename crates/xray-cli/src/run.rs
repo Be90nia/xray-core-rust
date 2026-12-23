@@ -28,6 +28,7 @@ use std::{
 };
 
 use clap::Args;
+use xray_frame::limits::DomainLimits;
 
 use crate::error::{CliError, Result};
 
@@ -37,14 +38,91 @@ use crate::error::{CliError, Result};
 /// 9tk4：`default_directive` 由配置 `log.loglevel` 推导（见 `loglevel_directive`），
 /// 使直连 tracing 日志受 loglevel 单一事实源门控；工具子命令传固定 "info"。
 pub fn init_tracing(default_directive: &str) {
+    let _ = tracing::subscriber::set_global_default(build_subscriber(
+        default_directive,
+        std::io::stderr,
+    ));
+}
+
+/// 生产订阅者构造（writer 泛型：测试沿用同一条装配代码）。
+///
+/// 落盘前统一过掩码 writer：bd kyy50（S-10）——裸 `tracing::*!` 事件
+/// （含 `LogFacade` / `HotLog` 的 tracing 通道）不经 udf
+/// `ChannelRegistry::emit`，此前完全绕过掩码。
+fn build_subscriber<W>(default_directive: &str, writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
     use tracing_subscriber::{EnvFilter, fmt};
-    let _ = fmt()
+    fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_directive)),
         )
         .with_target(false)
-        .with_writer(std::io::stderr)
-        .try_init();
+        .with_writer(MaskingMakeWriter::new(writer))
+        .finish()
+}
+
+/// 掩码 writer 工厂：包装任意 `tracing_subscriber::fmt::MakeWriter`，令每行
+/// 落盘前过掩码表。
+struct MaskingMakeWriter<M>(M);
+
+impl<M> MaskingMakeWriter<M> {
+    fn new(inner: M) -> Self {
+        Self(inner)
+    }
+}
+
+impl<'a, M> tracing_subscriber::fmt::MakeWriter<'a> for MaskingMakeWriter<M>
+where
+    M: tracing_subscriber::fmt::MakeWriter<'a>,
+{
+    type Writer = MaskingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        MaskingWriter { inner: self.0.make_writer(), pending: Vec::new() }
+    }
+}
+
+/// 逐行掩码的 writer：整行成型（遇 `\n`）后才替换，避免一次事件被拆成多次
+/// `write` 时半掩；无换行尾巴在 [`Drop`] 兜底落盘。
+struct MaskingWriter<W: std::io::Write> {
+    inner: W,
+    pending: Vec<u8>,
+}
+
+impl<W: std::io::Write> MaskingWriter<W> {
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let text = String::from_utf8_lossy(&pending);
+        self.inner.write_all(xray_common::log::mask_text(&text).as_bytes())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for MaskingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        while let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=pos).collect();
+            let text = String::from_utf8_lossy(&line);
+            self.inner.write_all(xray_common::log::mask_text(&text).as_bytes())?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_pending()?;
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write> Drop for MaskingWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.flush_pending();
+    }
 }
 
 /// 配置 `log.loglevel` → tracing EnvFilter 指令。
@@ -101,6 +179,19 @@ const CONFIG_EXTENSIONS: &[&str] = &["json", "jsonc", "toml", "yaml", "yml"];
 const DEFAULT_CONFIG_FILES: &[&str] =
     &["config.json", "config.jsonc", "config.toml", "config.yaml", "config.yml"];
 
+/// 启动入口的 scope 上限校验（#744）：库侧原因 → CLI 干净错误行。
+///
+/// 独立成函数使 Err 通道可单测（fake 一个库侧 `Err`，不 set env——单测进程内
+/// 并行跑，改 env 会污染其他用例）。
+fn check_scope_limits(limits: std::result::Result<DomainLimits, String>) -> Result<DomainLimits> {
+    limits.map_err(|reason| {
+        CliError::InvalidConfig(format!(
+            "XRAY_FRAME_SCOPE_LIMITS 非法（期望 域.轴=正整数[,域.轴=正整数]；域 = \
+             arm/conn/component，轴 = max_concurrency/max_pending/max_tracked）：{reason}"
+        ))
+    })
+}
+
 /// 执行 `xray run` 命令。
 ///
 /// 切片2 完整启动链路：`load_first_config` → `Config::build` → `start_from_built`
@@ -109,6 +200,12 @@ pub async fn execute(args: RunArgs) -> Result<()> {
     if args.dump {
         return dump_config(&args);
     }
+
+    // 启动入口先校验 scope 三轴上限配置（#744 fail-closed）：非法 ⇒ **干净报错
+    // 退出**（非零退出码 + 一行错误，**无 panic 回溯**）。库侧 `domain_limits()`
+    // 的 panic 只是**内部不变量守卫**（启动入口已校验；走到那里仍非法 = 调用方
+    // 绕过了入口）。
+    let scope_limits = check_scope_limits(xray_frame::limits::DomainLimits::try_from_env())?;
 
     // 注意:Go `xray run` 不向 stdout 打印版本信息(仅通过 log 系统)。
     // Rust 此前 print_version 到 stdout 会污染 V2RayN 等 GUI 客户端的
@@ -134,6 +231,23 @@ pub async fn execute(args: RunArgs) -> Result<()> {
     // tracing 日志与 Go loglevel 单一事实源对齐；未配 log 节时默认 warn，
     // 对齐 Go infra/conf/log.go 默认 Warning（此前固定 "info" 绕过 loglevel）。
     init_tracing(loglevel_directive(&config));
+    // R2（评审 B3）：arm 域当前**混账**——accept/serve 泵 + 每连接任务 + 插件
+    // 长驻任务（如 vmess 清理循环）同账，分账归 bd 34nb2。操作员设了并发闸时
+    // 值过小会被长驻任务饿死连接 ⇒ 启动期落一条 WARN 点名该约束（subscriber
+    // 已就绪，与 037f 同位——不静默丢）。
+    // 第 4 轮复验补：component 域同病——transport accept 泵 / supervise 长驻任务
+    // 与每连接握手任务同账，并发闸 = 1 时连接永久排队（无拒绝、无日志、客户端
+    // 超时）⇒ 同样启动期点名。
+    if scope_limits.arm.concurrency.is_some() {
+        tracing::warn!(
+            "arm.max_concurrency 已设置：arm 域当前混账（accept/serve 泵 + 每连接任务 + 插件长驻任务同账，分账归 bd 34nb2），值过小会被长驻任务饿死连接（有效并发 = N − 臂上长驻任务数）；建议不设或给足余量"
+        );
+    }
+    if scope_limits.component.concurrency.is_some() {
+        tracing::warn!(
+            "component.max_concurrency 已设置：component 域当前混账（transport accept 泵 / supervise 等长驻任务与每连接握手任务同账，分账归 bd 34nb2），值过小会使新连接永久排队（无拒绝日志、客户端超时）；建议不设或给足余量"
+        );
+    }
     // 票 037f：Go env 家族里 Rust 未实现的 flag（browser.dialer / tun.fd）被
     // 设置时启动期 warn 指名（subscriber 已就绪，不静默丢）。
     xray_common::platform::env::warn_unsupported_env_flags();
@@ -154,43 +268,72 @@ pub async fn execute(args: RunArgs) -> Result<()> {
                  currently no UDS listener consumes this flag — see Xray-core-rust-91vi"
             )));
         }
-        tracing::warn!(
-            unix_socket = %uds_path,
-            "--unix accepted but splithttp UDS listener is not yet wired through \
-             xray-core::start_full; flag is consumed at config-validation time only"
-        );
+        crate::LOG.warn(format!(
+            "unix_socket={uds_path} --unix accepted but splithttp UDS listener is not yet wired through xray-core::start_full; flag is consumed at config-validation time only"
+        ));
     }
 
-    // `-test` 模式：仅验证配置可加载 + build，不启动服务。对应 Go `main/run.go:85-88`。
+    // `-test` 模式：完整运行期构造预检（Feature factory / 路由 / 出站 /
+    // 依赖注入 / reverse / 入站协议配置），不启动 Feature、不绑定 listener。
+    // 对应 Go `main/run.go:85-88`（startXray 的 core.New(c) 在打印 OK 之前）。
     if args.test {
+        xray_core::preflight(&built)
+            .map_err(|e| CliError::StartFailed(format!("configuration preflight failed: {e}")))?;
+        // bd 55bur（GH #574 同族）：feature 开 → 追加框架路装配期校验
+        // （derive_families → assemble，不起 bring_up/listener/长驻任务），
+        // 重复 tag 等装配门在 -test 同样拒绝；Err 原样上抛 = 与 `run` 拒启
+        // 同一条 assemble 路径 ⇒ 同错同文案。feature 关 → 行为零变化。
+        #[cfg(feature = "framework-assembly")]
+        {
+            let config_root = config
+                .to_json_value()
+                .map_err(|e| CliError::StartFailed(format!("config projection failed: {e}")))?;
+            crate::framework::check_assembly(&built, config_root)?;
+        }
         println!("Configuration OK.");
         return Ok(());
     }
 
-    // 直接用调用方(main 的 #[tokio::main])提供的 runtime;本函数自身再
-    // Runtime::new().block_on 会触发"Cannot start a runtime from within a
-    // runtime"(嵌套 runtime panic,release 冒烟实测)。
-    // start_full 注册传输 + outbound + spawn inbound,返回 (instance, ohm, handles)
-    let (instance, _ohm, handles) =
-        xray_core::start_full(&built).await.map_err(|e| CliError::StartFailed(e.to_string()))?;
-
-    // 等待 Ctrl-C / SIGTERM 信号
-    wait_for_signal().await;
-
-    // 优雅关闭:close() 取消 shutdown_token → 所有 inbound serve task 收到 cancel 通知。
-    close_if_sole_owner(instance)?;
-    for h in handles {
-        let _ = h.await;
+    // B5 第二步：feature 开 → xray-frame Framework 组合根路径（装配 + handler 桥，
+    // dispatcher/inbound-outbound 接线留后）；关 → 生产权威 start_full 路径，行为
+    // 一行不变。config_root = 唯一解析产物 Config 的 JSON 投影（段路由底座，
+    // 禁从原文件二次解析）。
+    #[cfg(feature = "framework-assembly")]
+    {
+        let config_root = config
+            .to_json_value()
+            .map_err(|e| CliError::StartFailed(format!("config projection failed: {e}")))?;
+        return crate::framework::run_framework(&built, config_root).await;
     }
-    tracing::info!("xray instance shutdown");
-    Ok(())
+
+    #[cfg(not(feature = "framework-assembly"))]
+    {
+        // 直接用调用方(main 的 #[tokio::main])提供的 runtime;本函数自身再
+        // Runtime::new().block_on 会触发"Cannot start a runtime from within a
+        // runtime"(嵌套 runtime panic,release 冒烟实测)。
+        // start_full 注册传输 + outbound + spawn inbound,返回 (instance, ohm, handles)
+        let (instance, _ohm, handles) = xray_core::start_full(&built)
+            .await
+            .map_err(|e| CliError::StartFailed(e.to_string()))?;
+
+        // 等待 Ctrl-C / SIGTERM 信号
+        wait_for_signal().await;
+
+        // 优雅关闭:close() 取消 shutdown_token → 所有 inbound serve task 收到 cancel 通知。
+        close_if_sole_owner(instance)?;
+        for h in handles {
+            let _ = h.await;
+        }
+        crate::LOG.info("xray instance shutdown");
+        Ok(())
+    }
 }
 
 /// 检查 Config 中是否有 inbound 使用 splithttp (XHTTP) transport。
 ///
 /// 用于 `--unix` 启动期校验：`--unix` 仅对 XHTTP inbound 有意义。
 /// 至少一个 inbound 的 streamSettings.network == "splithttp" 即返回 true。
-#[allow(dead_code)] // 保留：供后续 XHTTP 启动校验使用
+#[cfg(unix)] // 唯一调用点在 `--unix` 启动期校验（run.rs 内 `#[cfg(unix)]` 块）
 fn config_uses_splithttp(config: &xray_conf::config::Config) -> bool {
     let inbounds = &config.inbound_configs;
     inbounds.iter().any(|ib| {
@@ -206,10 +349,11 @@ fn config_uses_splithttp(config: &xray_conf::config::Config) -> bool {
 ///
 /// 对应 Go `main/run.go:100-104` 的 `signal.Notify` + `<-osSignals`。
 /// Windows 等价于 Ctrl-C；Unix 额外监听 SIGTERM（systemd 默认 stop 信号）。
-async fn wait_for_signal() {
+/// `pub(crate)`：framework.rs 组合根路径复用同一信号面（禁复制）。
+pub(crate) async fn wait_for_signal() {
     let ctrl_c = async {
         if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::warn!(error = %e, "ctrl_c handler error");
+            crate::LOG.warn(format!("error={e} ctrl_c handler error"));
         }
     };
 
@@ -221,7 +365,9 @@ async fn wait_for_signal() {
                 let _ = s.recv().await;
             },
             Err(e) => {
-                tracing::warn!(error = %e, "install SIGTERM handler failed; falling back to ctrl_c only");
+                crate::LOG.warn(format!(
+                    "error={e} install SIGTERM handler failed; falling back to ctrl_c only"
+                ));
                 std::future::pending::<()>().await;
             },
         }
@@ -231,8 +377,8 @@ async fn wait_for_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => tracing::info!("received Ctrl-C, shutting down"),
-        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+        _ = ctrl_c => crate::LOG.info("received Ctrl-C, shutting down"),
+        _ = terminate => crate::LOG.info("received SIGTERM, shutting down"),
     }
 }
 
@@ -246,10 +392,10 @@ pub fn close_if_sole_owner(instance: Arc<xray_core::Instance>) -> Result<()> {
             inst.close().map_err(|e| CliError::StartFailed(format!("instance close failed: {e}")))
         },
         Err(arc) => {
-            tracing::warn!(
-                strong_count = Arc::strong_count(&arc),
-                "Arc<Instance> has multiple holders; skipping graceful close"
-            );
+            crate::LOG.warn(format!(
+                "strong_count={} Arc<Instance> has multiple holders; skipping graceful close",
+                Arc::strong_count(&arc)
+            ));
             Ok(())
         },
     }
@@ -276,7 +422,7 @@ fn resolve_config_files(args: &RunArgs) -> Result<Vec<PathBuf>> {
     };
     if let Some(dir) = confdir {
         if dir.is_dir() {
-            return Ok(scan_confdir(dir));
+            return Ok(scan_confdir(dir, &args.format));
         }
     }
 
@@ -300,19 +446,37 @@ fn resolve_config_files(args: &RunArgs) -> Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-/// 扫描配置目录，返回按扩展名过滤的文件列表。对应 Go `readConfDir`。
-fn scan_confdir(dir: &Path) -> Vec<PathBuf> {
+/// 扫描配置目录，返回按当前 `--format` 过滤的文件列表。对应 Go `readConfDir`
+/// （`getRegepxByFormat`：显式格式只收该格式族的扩展名，`auto` 收全部支持的扩展名）。
+fn scan_confdir(dir: &Path, format_hint: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && has_config_extension(&path) {
+            if path.is_file() && matches_config_format(&path, format_hint) {
                 files.push(path);
             }
         }
     }
     files.sort();
     files
+}
+
+/// 文件扩展名是否落在 `--format` 选择面内。`auto` 与未知显式格式走旧的全扩展名
+/// 面（Go `getRegepxByFormat` default 分支），后者由加载阶段报「不支持的格式」。
+fn matches_config_format(path: &Path, format_hint: &str) -> bool {
+    let Some(format) = parse_format_name(format_hint) else {
+        return has_config_extension(path);
+    };
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    match format {
+        xray_conf::Format::Json => matches!(ext.as_str(), "json" | "jsonc"),
+        xray_conf::Format::Yaml => matches!(ext.as_str(), "yaml" | "yml"),
+        xray_conf::Format::Toml => ext == "toml",
+    }
 }
 
 /// 检查路径是否有支持的配置扩展名。
@@ -333,10 +497,22 @@ fn load_first_config(files: &[PathBuf], format_hint: &str) -> Result<xray_conf::
     if files.len() == 1 {
         return load_one_config(&files[0], format_hint);
     }
-    // 多文件场景：合并 override（首个整体生效，其余按 tag 覆盖字段）
-    let merged = xray_conf::merge_configs(files)
+    // 多文件场景：合并 override（首个整体生效，其余按 tag 覆盖字段）；显式
+    // 格式对所有文件统一生效，`auto` 才逐文件按扩展名识别。
+    let format = explicit_format(format_hint)?;
+    let merged = xray_conf::merge_configs_with_format(files, format)
         .map_err(|e| CliError::ConfigLoadFailed(format!("merge config: {e}")))?;
     Ok(merged)
+}
+
+/// 解析显式 `--format`：`auto` → `None`（按扩展名识别）；其余返回格式枚举。
+fn explicit_format(format_hint: &str) -> Result<Option<xray_conf::Format>> {
+    if format_hint.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    parse_format_name(format_hint)
+        .map(Some)
+        .ok_or_else(|| CliError::ConfigLoadFailed(format!("不支持的格式: {format_hint}")))
 }
 
 /// 单文件加载（保留 `-format` hint + 显式扩展名检测）。
@@ -398,7 +574,8 @@ fn dump_config(args: &RunArgs) -> Result<()> {
     if files.is_empty() {
         return Err(CliError::ConfigNotFound("no config files for -dump".into()));
     }
-    let merged = xray_conf::merge_config_from_files(&files)
+    let format = explicit_format(&args.format)?;
+    let merged = xray_conf::merge_config_from_files_with_format(&files, format)
         .map_err(|e| CliError::ConfigLoadFailed(format!("merge config: {e}")))?;
     print!("{merged}");
     Ok(())
@@ -406,9 +583,59 @@ fn dump_config(args: &RunArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
 
     use super::*;
+
+    /// 内存 writer：把落样收进共享缓冲（`make_writer` 每事件新建，故共享 Arc）。
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Sink {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// bd kyy50（S-10）：裸 `tracing::*!` 事件在生产订阅者上必须过掩码表。
+    /// 修前红：`build_subscriber` 直连裸 writer，密钥原文逐字落 stderr。
+    #[test]
+    fn tracing_events_are_masked_on_production_subscriber() {
+        const SECRET: &str = "kyy50-trace-secret";
+        let sink = Sink::default();
+        let subscriber = build_subscriber("warn", sink.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        xray_common::log::set_secrets(vec![SECRET.to_string()]);
+        tracing::warn!(credential = SECRET, "inbound auth failed");
+        xray_common::log::set_secrets(Vec::new());
+
+        let out = sink.contents();
+        assert!(!out.contains(SECRET), "密钥原文落 stderr：{out}");
+        assert!(out.contains("***"), "掩码未生效：{out}");
+    }
 
     #[test]
     fn has_config_extension_known() {
@@ -519,6 +746,20 @@ mod tests {
         let _ = tokio::runtime::Runtime::new().unwrap().block_on(execute(args));
     }
 
+    /// F6（R5）：非法 `XRAY_FRAME_SCOPE_LIMITS` 必须走 CLI Err 通道拒起
+    /// （库侧 `Err` → `CliError::InvalidConfig`，文案点名变量；不启进程）。
+    #[test]
+    fn invalid_scope_limits_goes_through_cli_err_channel() {
+        let err = check_scope_limits(Err("值非法（期望正整数）: \"arm.max_tracked=0\"".into()))
+            .expect_err("非法上限必须拒起");
+        match err {
+            CliError::InvalidConfig(msg) => {
+                assert!(msg.contains("XRAY_FRAME_SCOPE_LIMITS"), "错误文案点名变量: {msg}");
+            },
+            other => panic!("应走 InvalidConfig（配置非法）通道: {other:?}"),
+        }
+    }
+
     #[test]
     fn scan_confdir_returns_sorted() {
         let dir = tempfile::tempdir().unwrap();
@@ -526,7 +767,7 @@ mod tests {
         std::fs::write(dir.path().join("a.json"), "{}").unwrap();
         std::fs::write(dir.path().join("c.txt"), "ignore").unwrap();
 
-        let files = scan_confdir(dir.path());
+        let files = scan_confdir(dir.path(), "auto");
         assert_eq!(files.len(), 2); // 排除 .txt
         assert!(files[0] < files[1]); // 已排序
         assert!(files[0].file_name().unwrap() == "a.json");
@@ -558,6 +799,128 @@ mod tests {
     }
 
     #[test]
+    fn scan_confdir_honors_explicit_format_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("b.yaml"), "inbounds: []\n").unwrap();
+        std::fs::write(dir.path().join("c.toml"), "inbounds = []\n").unwrap();
+
+        let files_for = |format: &str| {
+            let args = RunArgs {
+                confdir: Some(dir.path().to_path_buf()),
+                format: format.into(),
+                ..Default::default()
+            };
+            resolve_config_files(&args).unwrap()
+        };
+
+        let json_files = files_for("json");
+        assert_eq!(json_files.len(), 1, "json must exclude yaml/toml: {json_files:?}");
+        assert_eq!(json_files[0].file_name().unwrap(), "a.json");
+
+        let toml_files = files_for("toml");
+        assert_eq!(toml_files.len(), 1, "toml must exclude json/yaml: {toml_files:?}");
+        assert_eq!(toml_files[0].file_name().unwrap(), "c.toml");
+
+        let yaml_files = files_for("yaml");
+        assert_eq!(yaml_files.len(), 1, "yaml must exclude json/toml: {yaml_files:?}");
+        assert_eq!(yaml_files[0].file_name().unwrap(), "b.yaml");
+
+        let auto_files = files_for("auto");
+        assert_eq!(auto_files.len(), 3, "auto must keep extension-based scan: {auto_files:?}");
+    }
+
+    #[test]
+    fn multi_config_explicit_format_parses_all_with_selected_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("b.json");
+        std::fs::write(&first, "[[outbounds]]\nprotocol = \"freedom\"\ntag = \"direct\"\n")
+            .unwrap();
+        std::fs::write(&second, "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n")
+            .unwrap();
+        let files = vec![first, second];
+
+        assert!(
+            load_first_config(&files, "auto").is_err(),
+            "auto keys off .json extension and must reject TOML content"
+        );
+        let cfg = load_first_config(&files, "toml")
+            .expect("explicit toml format must parse every -c file regardless of extension");
+        assert_eq!(cfg.outbound_count(), 1);
+        assert_eq!(cfg.inbound_count(), 1);
+    }
+
+    #[test]
+    fn multi_config_explicit_format_error_names_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("bad.json");
+        std::fs::write(&first, "inbounds = []\n").unwrap();
+        std::fs::write(&second, "inbounds = [\n").unwrap();
+
+        let err = load_first_config(&[first, second.clone()], "toml").unwrap_err();
+        let CliError::ConfigLoadFailed(msg) = err else {
+            panic!("expected ConfigLoadFailed, got {err:?}");
+        };
+        assert!(
+            msg.contains(&second.display().to_string()),
+            "error must name the offending file: {msg}"
+        );
+    }
+
+    #[test]
+    fn multi_config_auto_keeps_extension_based_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("a.json");
+        let toml = dir.path().join("b.toml");
+        std::fs::write(&json, r#"{"outbounds": [{"protocol": "freedom", "tag": "direct"}]}"#)
+            .unwrap();
+        std::fs::write(&toml, "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n")
+            .unwrap();
+
+        let cfg = load_first_config(&[json, toml], "auto")
+            .expect("auto must keep per-file extension detection");
+        assert_eq!(cfg.outbound_count(), 1);
+        assert_eq!(cfg.inbound_count(), 1);
+    }
+
+    #[test]
+    fn dump_config_honors_explicit_format_for_multiple_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("b.json");
+        std::fs::write(&first, "[[outbounds]]\nprotocol = \"freedom\"\ntag = \"direct\"\n")
+            .unwrap();
+        std::fs::write(&second, "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n")
+            .unwrap();
+
+        let args = RunArgs {
+            config: vec![first, second],
+            format: "toml".into(),
+            dump: true,
+            ..Default::default()
+        };
+        dump_config(&args).expect("dump must parse multi-file input with explicit format");
+    }
+
+    #[test]
+    fn execute_test_mode_uses_format_filtered_confdir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.json"), r#"{"log": {"loglevel": "warning"}}"#).unwrap();
+        // 非 YAML 内容的 .yaml：若未被 --format json 过滤，加载会失败。
+        std::fs::write(dir.path().join("b.yaml"), "inbounds = [\n").unwrap();
+
+        let args = RunArgs {
+            confdir: Some(dir.path().to_path_buf()),
+            format: "json".into(),
+            test: true,
+            ..Default::default()
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(execute(args)).unwrap();
+    }
+
+    #[test]
     fn dump_config_no_files_errors() {
         let args = RunArgs { dump: true, ..Default::default() };
         // 工作目录可能存在默认 config.*，结果依赖环境；仅验证不 panic。
@@ -580,6 +943,7 @@ mod tests {
     /// inbound 一律返回 false。该函数供 `--unix` 启动期校验调用，无单测时
     /// 任何字段读取路径回归都可能被忽略。
     #[test]
+    #[cfg(unix)] // config_uses_splithttp 本身是 #[cfg(unix)]（唯一调用点在 --unix 启动期校验）
     fn config_uses_splithttp_only_for_splithttp_inbound() {
         // 空 inbound 配置 → false
         let cfg = xray_conf::config::Config::default();

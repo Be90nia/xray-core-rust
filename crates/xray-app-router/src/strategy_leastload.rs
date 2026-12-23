@@ -37,19 +37,26 @@ use xray_proto::xray::{
 };
 
 use crate::{
-    balancing::{BalancingStrategy, ObservationProvider, OutboundHandlerSelector},
+    balancing::{BalancingStrategy, OutboundHandlerSelector, SharedObserverSlot},
     error::RouterError,
     weight::WeightManager,
 };
 
-/// Go `node`：健康检查结果的最小拷贝（ms 值，与 baselines/maxRTT 同单位比较）。
+/// `StrategyLeastLoadConfig` 的 TypedMessage 类型名（Go `serial.GetMessageType` =
+/// `protoreflect.FullName`；`common/serial/typed_message.go:19-20`）。
+pub const LEASTLOAD_CONFIG_TYPE_URL: &str = "xray.app.router.StrategyLeastLoadConfig";
+
+/// Go `node`：健康检查结果的最小拷贝（RTT 全为纳秒，与 baselines/maxRTT 单位一致）。
+///
+/// Go `RTTDeviationCost` 是 `time.Duration`（int64 ns）：加权结果写入前即向零
+/// 截断，排序/baseline 比较都用整数（GH #501）。
 #[derive(Debug, Clone)]
 struct Node {
     tag: String,
     count_all: i64,
     count_fail: i64,
     rtt_average: i64,
-    rtt_deviation_cost: f64,
+    rtt_deviation_cost: i64,
 }
 
 /// Go `leastloadSort`：cost 升序 → RTTAverage 升序 → CountFail 升序 →
@@ -57,8 +64,7 @@ struct Node {
 fn leastload_sort(nodes: &mut [Node]) {
     nodes.sort_by(|a, b| {
         a.rtt_deviation_cost
-            .partial_cmp(&b.rtt_deviation_cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .cmp(&b.rtt_deviation_cost)
             .then_with(|| a.rtt_average.cmp(&b.rtt_average))
             .then_with(|| a.count_fail.cmp(&b.count_fail))
             .then_with(|| b.count_all.cmp(&a.count_all))
@@ -66,16 +72,23 @@ fn leastload_sort(nodes: &mut [Node]) {
     });
 }
 
-/// RTT-Deviation-Cost：Go `costs.Apply(tag, value) = value * sqrt(cost)`。
+/// RTT-Deviation-Cost：Go `time.Duration(costs.Apply(tag, value))` =
+/// `time.Duration(value * sqrt(cost))`。
 ///
 /// Go `getNodes`：有 health ping 时 `value = Deviation`，否则 `value = Delay`。
-/// `costs` 缺省时权重 = 1.0 → RTT-Deviation-Cost = value。
-fn rtt_deviation_cost(costs: Option<&WeightManager>, tag: &str, value: i64) -> f64 {
+/// `costs` 缺省时权重 = 1.0 → RTT-Deviation-Cost = value。结果转 `time.Duration`
+/// （int64 ns）时对 float64 向零截断，与 Go 正常值域逐位一致（GH #501）。
+///
+/// 非有限/异常输入的显式口径（Go float64→int64 越界转换是实现相关的）：
+/// 负权重或 NaN 结果归 0（`max(0.0)` 吸收 NaN），正溢出饱和到 `i64::MAX`。
+fn rtt_deviation_cost(costs: Option<&WeightManager>, tag: &str, value: i64) -> i64 {
     let w = match costs {
         Some(wm) => wm.get(tag),
         None => 1.0,
     };
-    (value as f64) * w.sqrt().max(0.0)
+    let scaled = (value as f64) * w.sqrt().max(0.0);
+    // Rust `as i64` 对正常值域向零截断；NaN→0、越界饱和（见上方口径）。
+    scaled as i64
 }
 
 /// Baseline 模式枚举。Go 不暴露此枚举；扩展为 Rust-only 三种策略变体。
@@ -94,7 +107,7 @@ pub enum BaselineMode {
 pub struct LeastLoadStrategy {
     selectors: Vec<String>,
     ohm: Arc<dyn OutboundHandlerSelector>,
-    observer: Arc<dyn ObservationProvider>,
+    observer: SharedObserverSlot,
     /// RTT 基准线（ns）。空表示不过滤。
     baselines: Vec<i64>,
     /// 期望选中的节点数（1 表示选最佳；>1 表示择优中再取最佳）。
@@ -111,8 +124,9 @@ pub struct LeastLoadStrategy {
     ema_alpha: f64,
     /// Adaptive 模式下的 EMA 状态（tag → 平滑后的 RTT-Deviation-Cost）。
     ema_state: Mutex<HashMap<String, f64>>,
-    /// ConsistentHashing 模式下的环。每个虚拟节点对应一个 (u64 hash, tag) 槽位。
-    hash_ring: Option<HashRing>,
+    /// ConsistentHashing 模式下的环（GH #482：互斥保护 + 成员集缓存——成员不变
+    /// 不重建，读取方共享同一份已建环；旧实现每次 pick clone 整环再清空重建）。
+    hash_ring: Option<Mutex<HashRing>>,
     /// ConsistentHashing trait 默认 key 自增计数器。
     default_key_counter: Mutex<u64>,
 }
@@ -123,7 +137,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
     ) -> Result<Self, regex::Error> {
         Self::with_mode(config, selectors, ohm, observer, BaselineMode::Availability, 0.3, None, 64)
     }
@@ -137,7 +151,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
         mode: BaselineMode,
         alpha: f64,
         hash_key_seed: Option<u64>,
@@ -150,8 +164,8 @@ impl LeastLoadStrategy {
         };
         let hash_ring = match mode {
             BaselineMode::ConsistentHashing => {
-                // 初始环为空；首次 `pick_outbound_with_key` 时根据可见候选建环。
-                Some(HashRing::empty(vnodes, hash_key_seed.unwrap_or(0)))
+                // 初始环为空；首次 pick 时根据可见候选建环（成员集不变则一直复用）。
+                Some(Mutex::new(HashRing::empty(vnodes, hash_key_seed.unwrap_or(0))))
             },
             _ => None,
         };
@@ -159,12 +173,9 @@ impl LeastLoadStrategy {
             selectors,
             ohm,
             observer,
-            // Go 依赖 conf 层保证顺序；此处排序保证 baseline 升序累计走查语义。
-            baselines: {
-                let mut b = config.baselines.clone();
-                b.sort_unstable();
-                b
-            },
+            // Go `infra/conf/router_strategy.go:92-98` 只丢弃非正值、**不排序**；
+            // `selectLeastLoad` 按配置原序走查 ⇒ 顺序是语义的一部分（GH #99）。
+            baselines: config.baselines.clone(),
             expected: config.expected,
             max_rtt: config.max_rtt,
             tolerance: config.tolerance,
@@ -182,7 +193,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
     ) -> Result<Self, regex::Error> {
         Self::with_mode(config, selectors, ohm, observer, BaselineMode::Adaptive, 0.3, None, 64)
     }
@@ -194,7 +205,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
         vnodes: usize,
     ) -> Result<Self, regex::Error> {
         Self::with_mode(
@@ -217,7 +228,9 @@ impl LeastLoadStrategy {
         if !v.alive {
             return false;
         }
-        if self.max_rtt != 0 && v.delay >= self.max_rtt {
+        // Go strategy_leastload.go:185-188：`v.Delay >= maxRTT.Milliseconds()`
+        // —— max_rtt 是 Duration（ns），v.delay 是毫秒。
+        if self.max_rtt != 0 && v.delay >= self.max_rtt / 1_000_000 {
             return false;
         }
         if !candidates.iter().any(|t| t == &v.outbound_tag) {
@@ -238,19 +251,25 @@ impl LeastLoadStrategy {
     ///
     /// 无 health ping 的节点以 Delay 兜底（CountAll/CountFail 初始 1，Go 同值）；
     /// cost 取值：有 ping 用 Deviation，无 ping 用 Delay。
-    fn get_nodes(&self) -> Result<Vec<Node>, RouterError> {
-        let obs = self.observer.get_observation()?;
+    fn get_nodes(&self) -> Result<(Vec<Node>, Vec<String>), RouterError> {
+        // GH #113：共享槽动态解析（槽空 = 观测器未注入 → 走 fallback 语义）。
+        let observer = self.observer.read().clone().ok_or(RouterError::EmptyBalancerResult)?;
+        let obs = observer.get_observation()?;
         let selected = self.ohm.select_outbounds(&self.selectors)?;
         let mut nodes: Vec<Node> = Vec::new();
         for status in &obs.status {
             if !self.should_select_node(status, &selected) {
                 continue;
             }
+            // Go strategy_leastload.go:161-165：无 health ping 时三处 RTT 都取
+            // `time.Duration(v.Delay) * time.Millisecond`（ms → ns）；有 ping 时
+            // 取的派生值本就是 ns。单位必须统一，否则两类节点差 1e6 倍。
+            let delay_ns = status.delay.saturating_mul(1_000_000);
             let (average, deviation, count_all, count_fail) = match &status.health_ping {
                 Some(h) => (h.average, h.deviation, h.all, h.fail),
-                None => (status.delay, status.delay, 1, 1),
+                None => (delay_ns, delay_ns, 1, 1),
             };
-            let cost_value = if status.health_ping.is_some() { deviation } else { status.delay };
+            let cost_value = if status.health_ping.is_some() { deviation } else { delay_ns };
             let cost = rtt_deviation_cost(self.costs.as_ref(), &status.outbound_tag, cost_value);
             nodes.push(Node {
                 tag: status.outbound_tag.clone(),
@@ -261,10 +280,10 @@ impl LeastLoadStrategy {
             });
         }
         leastload_sort(&mut nodes);
-        Ok(nodes)
+        Ok((nodes, selected))
     }
 
-    /// Go `selectLeastLoad`：baselines 升序累计上限走查（`count >= expected` 即断）。
+    /// Go `selectLeastLoad`：baselines 按**配置原序**累计上限走查（`count >= expected` 即断）。
     ///
     /// - expected > 可用数 → 全量返回（Go line 103-105）
     /// - expected <= 0 → 按 1 处理
@@ -284,9 +303,8 @@ impl LeastLoadStrategy {
         }
         let mut count = 0usize;
         for baseline in &self.baselines {
-            let baseline = *baseline as f64;
             for (i, node) in nodes.iter().enumerate().take(available).skip(count) {
-                if node.rtt_deviation_cost >= baseline {
+                if node.rtt_deviation_cost >= *baseline {
                     break;
                 }
                 count = i + 1;
@@ -308,16 +326,22 @@ impl LeastLoadStrategy {
     }
 
     /// Adaptive 模式：用 EMA 平滑当前 cost，择最低分。
-    fn select_adaptive(&self, nodes: &[Node]) -> Option<String> {
+    ///
+    /// `eligible` = 当前**候选集**（ohm 展开结果，未经健康过滤）。GH #484 显式
+    /// 淘汰策略：EMA 状态按候选集对账——**离开候选集的 tag 连带历史一并淘汰**
+    /// （无界 tag 序列下不再积累）；仍属候选集但本轮被健康过滤（alive=false、
+    /// 超基线等）的 tag **保留** EMA 历史，恢复健康后继续平滑，不因瞬时故障归零。
+    fn select_adaptive(&self, nodes: &[Node], eligible: &[String]) -> Option<String> {
         if nodes.is_empty() {
             return None;
         }
         let mut state = self.ema_state.lock();
+        state.retain(|tag, _| eligible.iter().any(|t| t == tag));
         let mut best: Option<(String, f64)> = None;
         for node in nodes {
-            let prev = state.get(&node.tag).copied().unwrap_or(node.rtt_deviation_cost);
-            let new_score =
-                self.ema_alpha * node.rtt_deviation_cost + (1.0 - self.ema_alpha) * prev;
+            let cost = node.rtt_deviation_cost as f64;
+            let prev = state.get(&node.tag).copied().unwrap_or(cost);
+            let new_score = self.ema_alpha * cost + (1.0 - self.ema_alpha) * prev;
             state.insert(node.tag.clone(), new_score);
             if best.as_ref().is_none_or(|(_, b)| new_score < *b) {
                 best = Some((node.tag.clone(), new_score));
@@ -327,15 +351,21 @@ impl LeastLoadStrategy {
     }
 
     /// ConsistentHashing 模式：用 key 哈希 → 在环上顺时针查第一个候选。
+    ///
+    /// GH #482：环是**共享缓存**——仅当（排序后的）候选成员集变化时才重建；
+    /// 成员不变时 O(N) 比较后直接二分查找。旧实现每次 pick 先 `ring.clone()`
+    /// 整环再 `rebuild` 清空重建（O(N·V) 分配 + O(N·V log N·V) 排序），缓存形同虚设。
     fn select_consistent_hashing(&self, nodes: &[Node], key: u64) -> Option<String> {
         if nodes.is_empty() {
             return None;
         }
-        let tags: Vec<String> = nodes.iter().map(|n| n.tag.clone()).collect();
-        // 重建环：成员变化时按当前 nodes 重建（轻量级；vnodes 数默认 64）。
+        let mut tags: Vec<&str> = nodes.iter().map(|n| n.tag.as_str()).collect();
+        tags.sort_unstable();
         let ring = self.hash_ring.as_ref().expect("hash_ring set for ConsistentHashing");
-        let mut ring = ring.clone();
-        ring.rebuild(&tags);
+        let mut ring = ring.lock();
+        if ring.members().iter().map(String::as_str).ne(tags.iter().copied()) {
+            ring.rebuild(&tags);
+        }
         ring.lookup(key).map(|s| s.to_string())
     }
 
@@ -354,23 +384,41 @@ struct HashRing {
     seed: u64,
     /// 已排序的 (hash, tag) 列表。
     slots: Vec<(u64, String)>,
+    /// 当前环成员（升序）；`select_consistent_hashing` 据此判断是否需要重建。
+    members: Vec<String>,
+    /// 重建计数（GH #482 验收面：成员不变时恒不增长）。
+    rebuilds: u64,
 }
 
 impl HashRing {
     fn empty(vnodes: usize, seed: u64) -> Self {
-        Self { vnodes: vnodes.max(1), seed, slots: Vec::new() }
+        Self { vnodes: vnodes.max(1), seed, slots: Vec::new(), members: Vec::new(), rebuilds: 0 }
+    }
+
+    /// 当前环成员（升序）。
+    fn members(&self) -> &[String] {
+        &self.members
+    }
+
+    /// 重建次数（测试断言缓存命中用）。
+    #[cfg(test)]
+    fn rebuild_count(&self) -> u64 {
+        self.rebuilds
     }
 
     /// 重新建环：以给定 tags + 虚拟节点数派生 hash 槽。
-    fn rebuild(&mut self, tags: &[String]) {
+    fn rebuild(&mut self, tags: &[&str]) {
         self.slots.clear();
+        self.slots.reserve(tags.len() * self.vnodes);
         for tag in tags {
             for i in 0..self.vnodes {
-                let h = hash64(&format!("{}|{}|{}", self.seed, tag, i));
-                self.slots.push((h, tag.clone()));
+                let h = vnode_hash(self.seed, tag, i);
+                self.slots.push((h, (*tag).to_string()));
             }
         }
-        self.slots.sort_by_key(|(h, _)| *h);
+        self.slots.sort_unstable_by_key(|(h, _)| *h);
+        self.members = tags.iter().map(|t| (*t).to_string()).collect();
+        self.rebuilds += 1;
     }
 
     /// 顺时针查询第一个 tag。空环返回 None。
@@ -388,19 +436,24 @@ impl HashRing {
     }
 }
 
-fn hash64(s: &str) -> u64 {
+/// 虚拟节点 hash：结构化字节序 `(seed, tag, vnode_index)` 直接喂 Hasher，
+/// 不再为每个虚拟节点 format! 一条临时 String（GH #482；哈希值与旧 `"seed|tag|i"`
+/// 串不同 = 刻意版本化，同 key → 同 tag 的确定性契约不变）。
+fn vnode_hash(seed: u64, tag: &str, vnode: usize) -> u64 {
     let mut h: std::collections::hash_map::DefaultHasher =
         std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
+    seed.hash(&mut h);
+    tag.hash(&mut h);
+    vnode.hash(&mut h);
     h.finish()
 }
 
 impl BalancingStrategy for LeastLoadStrategy {
     fn pick_outbound(&self) -> Result<String, RouterError> {
-        let nodes = self.get_nodes()?;
+        let (nodes, eligible) = self.get_nodes()?;
         let picked = match self.mode {
             BaselineMode::Availability => self.select_availability(&nodes),
-            BaselineMode::Adaptive => self.select_adaptive(&nodes),
+            BaselineMode::Adaptive => self.select_adaptive(&nodes, &eligible),
             BaselineMode::ConsistentHashing => {
                 let key = self.next_default_key();
                 self.select_consistent_hashing(&nodes, key)
@@ -418,7 +471,7 @@ impl BalancingStrategy for LeastLoadStrategy {
         if self.mode != BaselineMode::ConsistentHashing {
             return self.pick_outbound();
         }
-        let nodes = self.get_nodes()?;
+        let (nodes, _eligible) = self.get_nodes()?;
         match self.select_consistent_hashing(&nodes, key) {
             Some(tag) => Ok(tag),
             None => Err(RouterError::EmptyBalancerResult),
@@ -428,10 +481,10 @@ impl BalancingStrategy for LeastLoadStrategy {
 
 #[cfg(test)]
 mod tests {
-    use xray_proto::xray::core::app::observatory::OutboundStatus;
+    use xray_proto::xray::{app::router::StrategyWeight, core::app::observatory::OutboundStatus};
 
     use super::*;
-    use crate::balancing::NotImplementedSelector;
+    use crate::balancing::ObservationProvider;
 
     struct FixedSelector(Vec<String>);
     impl OutboundHandlerSelector for FixedSelector {
@@ -445,6 +498,11 @@ mod tests {
         fn get_observation(&self) -> Result<ObservationResult, RouterError> {
             Ok(self.0.clone())
         }
+    }
+
+    /// 共享观测槽（GH #113 测试面）：任意观测器包成槽。
+    fn slot(obs: impl ObservationProvider + 'static) -> SharedObserverSlot {
+        Arc::new(parking_lot::RwLock::new(Some(Arc::new(obs))))
     }
 
     fn status(tag: &str, alive: bool, delay: i64) -> OutboundStatus {
@@ -477,7 +535,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -490,7 +548,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -500,14 +558,56 @@ mod tests {
     fn test_max_rtt_filter() {
         let obs =
             ObservationResult { status: vec![status("a", true, 1000), status("b", true, 50)] };
+        // maxRTT 承载的是 Duration（ns）：100ms = 1e8 ns。
         let s = LeastLoadStrategy::new(
-            &cfg(vec![], 1, 100, 0.0),
+            &cfg(vec![], 1, 100_000_000, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
+    }
+
+    /// hjuvg 回归：`maxRTT: "1s"`（1e9 ns）必须过滤掉 1000ms 节点。
+    ///
+    /// 旧实现拿 `delay_ms >= max_rtt_ns` 比较（1000 >= 1e9 恒 false）⇒ 过滤完全失效。
+    #[test]
+    fn test_max_rtt_nanoseconds_filters_high_delay() {
+        let obs = ObservationResult {
+            status: vec![status("slow", true, 1000), status("fast", true, 999)],
+        };
+        let s = LeastLoadStrategy::new(
+            &cfg(vec![], 1, 1_000_000_000, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["slow".into(), "fast".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        // 1000ms >= 1000ms → slow 剔除；仅剩 fast。
+        assert_eq!(s.pick_outbound().unwrap(), "fast");
+    }
+
+    /// w9gmd 回归：无 health ping 节点的 Delay 必须折成 ns 再与 ping 派生值混排。
+    ///
+    /// 旧实现直接把 ms 塞进 `rtt_average`/cost ⇒ 200ms 的无 ping 节点（200）
+    /// 排到 100ms 的有 ping 节点（1e8）前面，排序整体失真。
+    #[test]
+    fn test_no_ping_delay_scaled_to_nanoseconds() {
+        let obs = ObservationResult {
+            status: vec![
+                status("no_ping_200ms", true, 200),
+                ping_status("ping_100ms", true, 100, 100_000_000, 100_000_000, 10, 0),
+            ],
+        };
+        let s = LeastLoadStrategy::new(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["no_ping_200ms".into(), "ping_100ms".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        assert_eq!(s.pick_outbound().unwrap(), "ping_100ms");
     }
 
     #[test]
@@ -517,7 +617,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec![])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert!(matches!(s.pick_outbound(), Err(RouterError::EmptyBalancerResult)));
@@ -535,7 +635,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -563,7 +663,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(StepObs(obs_iter)),
+            slot(StepObs(obs_iter)),
         )
         .unwrap();
         let p1 = s.pick_outbound().unwrap();
@@ -580,7 +680,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec![])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert!(matches!(s.pick_outbound(), Err(RouterError::EmptyBalancerResult)));
@@ -597,7 +697,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             64,
         )
         .unwrap();
@@ -616,7 +716,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             128,
         )
         .unwrap();
@@ -676,7 +776,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.5),
             vec![],
             Arc::new(FixedSelector(vec!["fast_bad".into(), "slow_ok".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         // fast_bad 失败率 0.9 > 0.5 被过滤 → slow_ok 入选。
@@ -696,13 +796,13 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["fast_bad".into(), "slow_ok".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "fast_bad");
     }
 
-    /// baselines 累计上限走查：乱序 baselines 构造时排序，选中集 = 前 count 个，
+    /// baselines 累计上限走查：按配置原序走查，选中集 = 前 count 个，
     /// 候选只在选中集内均匀随机（Go selectLeastLoad + PickOutbound）。
     #[test]
     fn test_baselines_walk_selects_prefix_set() {
@@ -714,19 +814,48 @@ mod tests {
                 status("d", true, 400),
             ],
         };
-        // 排序后 baselines [60, 150]：walk 到 150 时 count=2 >= expected=2 即断。
+        // 原序 baselines [150ms, 60ms]（ns 单位）：walk 到 150ms 时 count=2 >= expected=2 即断。
         // 选中集 {a, b}，c/d 永不选中。
         let s = LeastLoadStrategy::new(
-            &cfg(vec![150, 60], 2, 0, 0.0),
+            &cfg(vec![150_000_000, 60_000_000], 2, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into(), "d".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         for _ in 0..40 {
             let p = s.pick_outbound().unwrap();
             assert!(p == "a" || p == "b", "picked {p} outside selected set");
         }
+    }
+
+    /// GH #99 回归：baselines 按配置原序走查（Go `selectLeastLoad`），构造期不得排序。
+    ///
+    /// `baselines = [150ms, 60ms]`、`expected = 1`，节点 cost a=50ms / b=100ms / c=200ms：
+    /// Go 首个 baseline 150ms 就纳入 a、b ⇒ count=2 ≥ expected ⇒ 选中集 {a, b}；
+    /// 旧实现排序成 [60ms, 150ms] ⇒ 只纳入 a ⇒ 永远只能选 a。
+    #[test]
+    fn test_baselines_preserve_config_order() {
+        let obs = ObservationResult {
+            status: vec![status("a", true, 50), status("b", true, 100), status("c", true, 200)],
+        };
+        let s = LeastLoadStrategy::new(
+            &cfg(vec![150_000_000, 60_000_000], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            seen.insert(s.pick_outbound().unwrap());
+        }
+        assert!(
+            seen.contains("a") && seen.contains("b"),
+            "选中集应为 {{a, b}}（首个 baseline 150ms 纳入 a、b），实际 {seen:?}"
+        );
+        assert!(!seen.contains("c"), "c 超出首个命中 baseline，实际 {seen:?}");
+        assert_eq!(s.baselines, vec![150_000_000, 60_000_000], "baselines 必须保持配置原序");
     }
 
     /// expected > 可用数 → 全量返回（Go line 103-105）。
@@ -739,7 +868,7 @@ mod tests {
             &cfg(vec![], 5, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         let mut seen = std::collections::HashSet::new();
@@ -762,7 +891,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["many_fail".into(), "few_fail".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "few_fail");
@@ -781,7 +910,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["few_samples".into(), "many_samples".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "many_samples");
@@ -794,7 +923,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec![])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             64,
         )
         .unwrap();
@@ -808,7 +937,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             64,
         )
         .unwrap();
@@ -817,9 +946,170 @@ mod tests {
         let _ = s.pick_outbound().unwrap();
     }
 
-    // 防 dead_code 警告
+    /// GH #482 回归：候选成员不变时环零重建（缓存命中），成员变化时重建一次
+    /// 且新环只含当前候选。
     #[test]
-    fn test_dummy_use_selector() {
-        let _ = NotImplementedSelector;
+    fn test_consistent_hashing_ring_rebuilt_only_on_membership_change() {
+        let obs = ObservationResult { status: vec![status("a", true, 50), status("b", true, 50)] };
+        let s = LeastLoadStrategy::consistent_hashing(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(obs)),
+            64,
+        )
+        .unwrap();
+        for k in 0..100u64 {
+            let _ = s.pick_outbound_with_key(k).unwrap();
+        }
+        assert_eq!(s.hash_ring.as_ref().unwrap().lock().rebuild_count(), 1);
+        // 环成员 = 当前候选全集：任一 key 的落点必属候选集。
+        let ring = s.hash_ring.as_ref().unwrap().lock();
+        assert_eq!(ring.members().len(), 2);
+        for k in 0..500u64 {
+            let picked = ring.lookup(k).unwrap();
+            assert!(picked == "a" || picked == "b", "stale tag {picked} in ring");
+        }
     }
+
+    /// GH #484 回归：候选集收缩后，离开候选集的 tag 的 EMA 状态被淘汰。
+    #[test]
+    fn test_adaptive_ema_evicted_when_tag_leaves_candidate_set() {
+        let obs = ObservationResult { status: vec![status("a", true, 100), status("b", true, 50)] };
+        let s = LeastLoadStrategy::adaptive(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        let _ = s.pick_outbound().unwrap();
+        assert_eq!(s.ema_state.lock().len(), 2);
+        // 出站表收缩：只剩 a ⇒ b 的 EMA 连带历史一并淘汰。
+        let obs2 = ObservationResult { status: vec![status("a", true, 100)] };
+        let s2 = LeastLoadStrategy::adaptive(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into()])),
+            slot(FixedObs(obs2)),
+        )
+        .unwrap();
+        let _ = s2.pick_outbound().unwrap();
+        let state = s2.ema_state.lock();
+        assert_eq!(state.len(), 1, "EMA state must shrink with the candidate set");
+        assert!(state.contains_key("a"));
+    }
+
+    /// GH #484 显式策略：仍属候选集但被健康过滤的 tag **保留** EMA 历史
+    /// （瞬时故障不归零），恢复后继续平滑。
+    #[test]
+    fn test_adaptive_ema_retained_for_temporarily_unhealthy_candidate() {
+        let alive_obs =
+            ObservationResult { status: vec![status("a", true, 100), status("b", true, 50)] };
+        let s = LeastLoadStrategy::adaptive(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(alive_obs)),
+        )
+        .unwrap();
+        let _ = s.pick_outbound().unwrap();
+        assert_eq!(s.ema_state.lock().len(), 2);
+        // b 变 dead：被 should_select_node 过滤出 nodes，但仍在候选集（select_outbounds
+        // 仍展开出 b）⇒ 保留 EMA 历史。
+        let dead_b =
+            ObservationResult { status: vec![status("a", true, 100), status("b", false, 50)] };
+        *s.observer.write() = Some(Arc::new(FixedObs(dead_b)));
+        let _ = s.pick_outbound().unwrap();
+        let state = s.ema_state.lock();
+        assert_eq!(state.len(), 2, "unhealthy candidate keeps its EMA history");
+        assert!(state.contains_key("b"));
+    }
+
+    /// GH #501：加权 cost 必须按 Go `time.Duration(float64)` 语义向零截断——
+    /// 权重 0 / 0.25 / 0.5 / 1 / 2 与边界值逐项对齐 Go 结果。权重 0 经
+    /// `WeightManager` 的自动定权语义（非正 value 从命中串取数字）得到。
+    #[test]
+    fn test_weighted_cost_matches_go_duration_truncation() {
+        let wm = |tag: &str, weight: f32| {
+            WeightManager::new(
+                &[StrategyWeight { regexp: false, r#match: tag.into(), value: weight }],
+                1.0,
+            )
+            .unwrap()
+        };
+        let cases: [(f32, &str, i64, i64); 10] = [
+            // (配置权重, 匹配 tag, 原始 ns, 期望截断 ns)
+            (0.0, "tag0", 100, 0), // value<=0 → 自动权重 0
+            (0.25, "tag", 100, 50),
+            (0.5, "tag", 100, 70), // 70.710678… → 70
+            (1.0, "tag", 100, 100),
+            (2.0, "tag", 100, 141),              // 141.421356… → 141
+            (0.5, "tag", 1, 0),                  // 0.707106… → 0
+            (2.0, "tag", 1, 1),                  // 1.414213… → 1
+            (2.0, "tag", 3, 4),                  // 4.242640… → 4
+            (f32::INFINITY, "tag", 0, 0),        // 0 * inf = NaN → 显式 0
+            (f32::INFINITY, "tag", 5, i64::MAX), // 正溢出饱和
+        ];
+        for (weight, tag, value, expected) in cases {
+            let manager = wm(tag, weight);
+            assert_eq!(
+                rtt_deviation_cost(Some(&manager), tag, value),
+                expected,
+                "weight={weight} tag={tag} value={value}"
+            );
+        }
+        // 无 costs 时默认权重 1.0 → cost = value。
+        assert_eq!(rtt_deviation_cost(None, "any", 123), 123);
+    }
+
+    /// GH #501：分数 cost 被 Go 截断成同一整数 duration 时必须打平并落到下一
+    /// 排序键（RTTAverage），而不是保留分数排序。
+    ///
+    /// a: weight 2 → 10 * 1.41421356 = 14.142… → 14；average=10
+    /// b: weight 1 → 14；average=14
+    /// 截断后 cost 平 ⇒ a 以更小 average 胜出；旧 f64 实现会选 b。
+    #[test]
+    fn test_weighted_cost_truncation_ties_and_falls_through_to_average() {
+        let obs = ObservationResult {
+            status: vec![
+                ping_status("a", true, 10, 10, 10, 10, 0),
+                ping_status("b", true, 14, 14, 14, 10, 0),
+            ],
+        };
+        let mut config = cfg(vec![], 1, 0, 0.0);
+        config.costs = vec![StrategyWeight { regexp: false, r#match: "a".into(), value: 2.0 }];
+        let s = LeastLoadStrategy::new(
+            &config,
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        assert_eq!(s.pick_outbound().unwrap(), "a");
+    }
+
+    /// GH #501：cost / average / fail / all 全打平时落到 Tag 升序（Go leastloadSort
+    /// 最后一个 tie-breaker）——旧 f64 cost 14.142 > 14 会先选 b，截断后平局选 a。
+    #[test]
+    fn test_weighted_cost_truncation_falls_through_to_tag_tiebreak() {
+        let obs = ObservationResult {
+            status: vec![
+                ping_status("a", true, 10, 20, 10, 10, 0),
+                ping_status("b", true, 14, 20, 14, 10, 0),
+            ],
+        };
+        let mut config = cfg(vec![], 1, 0, 0.0);
+        config.costs = vec![StrategyWeight { regexp: false, r#match: "a".into(), value: 2.0 }];
+        let s = LeastLoadStrategy::new(
+            &config,
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        assert_eq!(s.pick_outbound().unwrap(), "a");
+    }
+
+    // 防 dead_code 警告
 }

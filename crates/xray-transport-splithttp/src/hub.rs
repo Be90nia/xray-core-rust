@@ -22,6 +22,7 @@
 //!   reader=UploadQueue（上行数据），writer=HTTP response body（下行数据）
 //! - **stream-one**：GET `{path}` (无 session) → 类似 stream-down 但无 session
 
+pub mod dl_stream;
 pub mod handler;
 pub mod meta;
 pub mod session;
@@ -36,29 +37,29 @@ use std::{
 
 pub use meta::RequestMetaInfo;
 pub use session::{HttpSession, SessionMap};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpListener as TokioTcpListener,
-};
-
-use crate::{
-    config::Config,
-    error::{Result, SplitHttpError},
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xray_transport::connection::Connection;
 
 /// 服务端连接：reader（上行数据）+ writer（下行数据）+ 地址元数据。
 ///
 /// 对应 Go `splitConn`。dispatcher 通过 reader 读客户端上传数据（来自 UploadQueue），
 /// 通过 writer 写下行数据（转发到 HTTP GET response body）。
 ///
+/// 直接实现 [`Connection`]（bd n8b4e）：两条管道即 dispatcher 的读写端，不再经
+/// `tokio::io::duplex` + 泵任务中转（原形态每 64 KiB 白付一次 read+write + 一次
+/// 任务唤醒）。
+///
 /// `close_signal`：服务端 GET 断开（会话终结）时置位，ServerConn 的 poll_read
 /// 随即注入 EOF——对齐 Go hub.go:399 GET handler 退出时的 `conn.Close()`：
 /// 客户端断开后整个 splitConn 必须立即终结，而非滞留至 dispatcher 的
 /// ConnectionIdle（默认 300s）超时。
+/// 机制（issue #22）：粘滞 `AtomicBool` + `AtomicWaker`——close 先发布标志再唤醒
+/// 已注册读侧；旧 `Notify` 每次 poll 重建 `Notified` 并在 Pending 时 drop，waiter
+/// 被注销后 `notify_waiters` 不保 permit，close 后 pending 读侧唤不醒（丢唤醒）。
 #[derive(Clone)]
 pub struct ServerConnCloseSignal {
     flag: Arc<std::sync::atomic::AtomicBool>,
-    notify: Arc<tokio::sync::Notify>,
+    waker: Arc<futures_util::task::AtomicWaker>,
 }
 
 impl ServerConnCloseSignal {
@@ -67,34 +68,37 @@ impl ServerConnCloseSignal {
     pub fn new() -> (Self, Self) {
         let a = Self {
             flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            waker: Arc::new(futures_util::task::AtomicWaker::new()),
         };
         let b = a.clone();
         (a, b)
     }
 
-    /// 触发关闭（幂等）：唤醒所有等待中的 poll_read。
+    /// 触发关闭（幂等）：先发布粘滞标志，再唤醒已注册的等待者。
     pub fn close(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::Release);
-        self.notify.notify_waiters();
+        self.waker.wake();
     }
 
     fn poll_closed(&mut self, cx: &mut Context<'_>) -> bool {
         if self.flag.load(std::sync::atomic::Ordering::Acquire) {
             return true;
         }
-        // 注册 waiter：close() 的 notify_waiters 会唤醒本 poll_read。
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().poll(cx).is_ready()
+        // 注册后二次检查标志：close 可能落在首次检查与注册之间（其 wake 扑空），
+        // store(Release) 先于 wake 发生 ⇒ 二次 Acquire 必能捕获，不会永久 Pending。
+        self.waker.register(cx.waker());
+        if self.flag.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        false
     }
 }
 
 pub struct ServerConn {
     /// 上行数据 reader（UploadQueue → dispatcher）。
-    pub reader: Box<dyn AsyncRead + Unpin + Send>,
+    pub reader: Box<dyn AsyncRead + Unpin + Send + Sync>,
     /// 下行数据 writer（dispatcher → HTTP response body）。
-    pub writer: Box<dyn AsyncWrite + Unpin + Send>,
+    pub writer: Box<dyn AsyncWrite + Unpin + Send + Sync>,
     /// 远端地址。
     pub remote_addr: SocketAddr,
     /// 本地地址。
@@ -134,6 +138,16 @@ impl AsyncWrite for ServerConn {
     }
 }
 
+impl Connection for ServerConn {
+    fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+        Ok(Some(self.remote_addr))
+    }
+
+    fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        Ok(Some(self.local_addr))
+    }
+}
+
 /// 新连接回调（对应 Go `internet.ConnHandler`）。
 ///
 /// 每次 GET（stream-down / stream-one）请求到达时调用，把 ServerConn 交给上层 dispatcher。
@@ -142,94 +156,21 @@ pub trait HubConnHandler: Send + Sync {
     fn add_conn(&self, conn: ServerConn);
 }
 
-/// SplitHTTP 服务端 listener。对应 Go `Listener struct`。
-pub struct HubListener {
-    config: Arc<Config>,
-    tcp_listener: TokioTcpListener,
-    local_addr: SocketAddr,
-    sessions: Arc<SessionMap>,
-    conn_handler: Arc<dyn HubConnHandler>,
-}
-
-impl HubListener {
-    /// 绑定 TCP 地址并构造 listener。对应 Go `ListenXH` 的 TCP 分支。
-    ///
-    /// # Errors
-    /// - [`SplitHttpError::ListenFailed`]：TCP bind 失败
-    pub async fn bind(
-        addr: SocketAddr,
-        config: Arc<Config>,
-        conn_handler: Arc<dyn HubConnHandler>,
-    ) -> Result<Self> {
-        let tcp_listener = xray_transport::system_listener::bind_tcp_listener(
-            addr,
-            xray_transport::system_listener::effective_listen_backlog(),
-        )
-        .await
-        .map_err(|e| SplitHttpError::ListenFailed(e.to_string()))?;
-        let local_addr =
-            tcp_listener.local_addr().map_err(|e| SplitHttpError::ListenFailed(e.to_string()))?;
-        Ok(Self {
-            config,
-            tcp_listener,
-            local_addr,
-            sessions: Arc::new(SessionMap::new()),
-            conn_handler,
-        })
-    }
-
-    /// 监听器本地地址。
-    #[must_use]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// 运行 accept 循环（消费 self）。每个 TCP 连接 spawn 一个 hyper http1 服务。
-    ///
-    /// 返回条件：listener 被关闭（IO 错误）。
-    pub async fn serve(self) -> Result<()> {
-        let ctx = Arc::new(handler::HandlerContext {
-            config: Arc::clone(&self.config),
-            host: self.config.host.clone(),
-            base_path: self.config.normalized_path(),
-            local_addr: self.local_addr,
-            sessions: Arc::clone(&self.sessions),
-            conn_handler: Arc::clone(&self.conn_handler),
-            max_buffered_posts: self.config.normalized_sc_max_buffered_posts() as usize,
-            sc_max_each_post_bytes: self.config.normalized_sc_max_each_post_bytes().to as usize,
-        });
-        loop {
-            let (stream, peer_addr) = match self.tcp_listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => return Err(SplitHttpError::ListenFailed(e.to_string())),
-            };
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let ctx = Arc::clone(&ctx);
-            tokio::spawn(async move {
-                use hyper::service::service_fn;
-                let svc = service_fn(move |req| {
-                    let ctx = Arc::clone(&ctx);
-                    async move {
-                        Ok::<_, std::convert::Infallible>(
-                            handler::handle_request(req, peer_addr, &ctx).await,
-                        )
-                    }
-                });
-                // 自动协商 H1/H2：H2 preface 检测，回退到 H1
-                let mut builder = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                );
-                // bd wz2b S2：与 transport.rs serve_http_conn 同款 h2 显式流控——
-                // 零设置时收窗 1MB/1MB + 每流 send 400KB 全量默认钉（R3 复核
-                // caller 全表：明面 listener 与 TLS 路径同构，只差 ALPN）。
-                builder
-                    .http2()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .max_send_buf_size(16 * 1024 * 1024)
-                    .initial_stream_window_size(16 * 1024 * 1024)
-                    .initial_connection_window_size(32 * 1024 * 1024);
-                let _ = builder.serve_connection(io, svc).await;
-            });
-        }
+#[cfg(test)]
+mod tests {
+    /// bd xzg3x：明文/unix `serve` 取窗 = 服务端静态保底（无握手 → 无 RTT 信号，
+    /// 不探针）；send_buf 按内存档位（tiny 8MiB、small/medium/large 32MiB，逐档值
+    /// 由 `flow_window` 单测四档断言钉住）。削弱窗值必红。
+    #[test]
+    fn plaintext_serve_windows_equal_pre_fix_static() {
+        let win = crate::flow_window::server_windows();
+        assert_eq!(win.stream_window, 16 * 1024 * 1024, "修前 initial_stream_window_size");
+        assert_eq!(win.connection_window, 32 * 1024 * 1024, "修前 initial_connection_window_size");
+        assert_eq!(
+            win,
+            crate::flow_window::server_fallback(
+                xray_frame::budget::plan::MemoryPlan::cached().tier
+            )
+        );
     }
 }

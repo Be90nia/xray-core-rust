@@ -4,12 +4,14 @@
 //! 和 `DecodeResponseHeader`。
 
 use std::{
+    future::Future,
     io,
     pin::Pin,
     task::{Context, Poll},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use xray_buf::{io as buf_io, multi::MultiBuffer};
 use xray_common::{net::address::Address, uuid::UUID};
 use xray_proto::xray::proxy::vless::encoding::Addons;
 
@@ -60,7 +62,7 @@ pub async fn encode_request_header<W: AsyncWrite + Unpin>(
 
     // TCP/UDP: port + addr
     if let (Some(addr), Some(p)) = (address, port) {
-        write_address_port(&mut buf, addr, p);
+        write_address_port(&mut buf, addr, p)?;
     }
 
     writer.write_all(&buf).await.map_err(VlessError::Io)?;
@@ -206,6 +208,76 @@ where
     }
 }
 
+/// 零拷贝读腿的响应头剥离器（bd oarfu）。
+///
+/// 内层连接能直接交出 `Bytes` 块时（h2/h3 body），桥层下行读不走 AsyncRead
+/// ——那会把每块拷进池化缓冲。本类型在**原位**切掉
+/// `[version][addon_len][addons]`：头部字节随首个 MultiBuffer 到达后
+/// `split_bytes` 丢弃（Buffer 级零拷贝），余下块直接交付上层。
+struct HeaderStripReader {
+    inner: Box<dyn buf_io::Reader>,
+    expected_version: u8,
+    /// 头部未剥完时累积的字节；剥完后恒为空。
+    pending: MultiBuffer,
+    /// 头部长度（`2 + addon_len`），首块到达后才确定（addon_len 在字节流里）。
+    head_len: Option<usize>,
+    /// 头部已剥完。
+    done: bool,
+}
+
+impl HeaderStripReader {
+    /// 从内层取一块并入 `pending`；空块 = EOF（头部不完整 → 截断报错）。
+    async fn pull(&mut self) -> buf_io::Result<()> {
+        let mb = self.inner.read_multi_buffer().await?;
+        if mb.is_empty() {
+            return Err(buf_io::Error::ReadError("vless response header: early eof".into()));
+        }
+        self.pending.merge(mb);
+        Ok(())
+    }
+}
+
+impl buf_io::Reader for HeaderStripReader {
+    fn read_multi_buffer(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = buf_io::Result<MultiBuffer>> + Send + '_>> {
+        Box::pin(async move {
+            while !self.done {
+                match self.head_len {
+                    None => {
+                        if self.pending.len() < 2 {
+                            self.pull().await?;
+                            continue;
+                        }
+                        let mut two = [0u8; 2];
+                        self.pending.copy_to_slice(0, &mut two);
+                        if two[0] != self.expected_version {
+                            return Err(buf_io::Error::ReadError(format!(
+                                "vless response version mismatch: expected {} got {}",
+                                self.expected_version, two[0]
+                            )));
+                        }
+                        self.head_len = Some(2 + two[1] as usize);
+                    },
+                    Some(need) => {
+                        if self.pending.len() < need {
+                            self.pull().await?;
+                            continue;
+                        }
+                        // 头部就地丢弃：`split_bytes` 返回**前缀**（头部），余下留在 pending。
+                        let _header = self.pending.split_bytes(need);
+                        self.done = true;
+                    },
+                }
+            }
+            if self.pending.is_empty() {
+                return self.inner.read_multi_buffer().await;
+            }
+            Ok(std::mem::replace(&mut self.pending, MultiBuffer::new()))
+        })
+    }
+}
+
 impl<C> xray_transport::connection::Connection for ResponseHeaderReader<C>
 where
     C: xray_transport::connection::Connection,
@@ -223,10 +295,50 @@ where
         self.inner.raw_tcp_clone()
     }
 
+    fn is_raw_tcp(&self) -> bool {
+        // 桥层 readv dup 读腿闸（bridge_link_with_stream_full 的
+        // `stream.is_raw_tcp() && use_readv()`）依赖本信号；响应头缓冲层是
+        // 透明的，准入语义完全由内层决定（裸 TCP=true / TLS 等包装=false）。
+        self.inner.is_raw_tcp()
+    }
+
     fn tls_readbuf_size(&self) -> usize {
         // F3：穿透响应头缓冲层透传 TLS 栈信号（vision 由外层 VisionConn 不
         // 转发兜底，读批边界语义不变）。
         self.inner.tls_readbuf_size()
+    }
+
+    fn frozen_reader(&mut self) -> Option<Box<dyn buf_io::Reader>> {
+        // 仅当响应头尚未被 AsyncRead 路径消费过（桥层建桥时取，此前无人读过）
+        // 才能叠加剥离器；vision/ENC 等改写数据的包装层不转发本钩子，天然排除。
+        if self.done || !self.head.is_empty() {
+            return None;
+        }
+        // bd du5tn：裸 TCP 且 readv 可用时自建 dup 读腿叠加剥离器——桥层
+        // （bridge_link_with_stream_full）的 readv dup 腿不带剥头，本层若返回
+        // None，桥会选 dup 腿 → 2B vless 响应头漏进下行数据流。组合腿经桥的
+        // frozen 首臂入选；use_readv() 条件与桥 dup 闸一致，不绕环境门。
+        // dup 克隆 drop 只关句柄不 shutdown（整流语义），桥侧多算的那条
+        // s_read_dup 被丢弃即回收，无资源泄漏。
+        if self.inner.is_raw_tcp() && xray_buf::readv::use_readv() {
+            if let Some(raw) = self.inner.raw_tcp_clone() {
+                return Some(Box::new(HeaderStripReader {
+                    inner: Box::new(xray_buf::io::new_readv_reader_whole(raw)),
+                    expected_version: self.expected_version,
+                    pending: MultiBuffer::new(),
+                    head_len: None,
+                    done: false,
+                }));
+            }
+        }
+        let inner = self.inner.frozen_reader()?;
+        Some(Box::new(HeaderStripReader {
+            inner,
+            expected_version: self.expected_version,
+            pending: MultiBuffer::new(),
+            head_len: None,
+            done: false,
+        }))
     }
 }
 
@@ -257,6 +369,75 @@ mod tests {
         encoding::{VERSION, empty_addons, server::decode_request_header},
         validator::{MemoryUser, MemoryValidator, Validator},
     };
+
+    /// 按预置分块吐字节的假零拷贝读腿（块间不给新数据即 EOF）。
+    struct ChunkReader {
+        chunks: std::vec::IntoIter<Vec<u8>>,
+    }
+
+    impl ChunkReader {
+        fn new(chunks: Vec<&[u8]>) -> Self {
+            Self { chunks: chunks.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>().into_iter() }
+        }
+    }
+
+    impl buf_io::Reader for ChunkReader {
+        fn read_multi_buffer(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = buf_io::Result<MultiBuffer>> + Send + '_>> {
+            let next = self.chunks.next();
+            Box::pin(async move {
+                Ok(match next {
+                    Some(c) => MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(c)),
+                    None => MultiBuffer::new(),
+                })
+            })
+        }
+    }
+
+    fn strip_reader(chunks: Vec<&[u8]>) -> HeaderStripReader {
+        HeaderStripReader {
+            inner: Box::new(ChunkReader::new(chunks)),
+            expected_version: VERSION,
+            pending: MultiBuffer::new(),
+            head_len: None,
+            done: false,
+        }
+    }
+
+    /// bd oarfu：零拷贝读腿必须剥掉响应头（`MultiBuffer::split_bytes` 返回前缀，
+    /// 写反了就会把头部当数据吐给上层 → 下行错位）。
+    #[tokio::test]
+    async fn header_strip_reader_drops_header_keeps_payload() {
+        use xray_buf::io::Reader as _;
+
+        let mut r = strip_reader(vec![b"\x00\x00HTTP/1.1 200 OK\r\n"]);
+        let mb = r.read_multi_buffer().await.expect("read ok");
+        assert_eq!(mb.to_vec(), b"HTTP/1.1 200 OK\r\n");
+        assert!(
+            r.read_multi_buffer().await.expect("eof ok").is_empty(),
+            "流尽须以空 MultiBuffer 报 EOF"
+        );
+    }
+
+    /// 头部被分块切开（1 字节 + 余下）仍须正确剥掉，后续块不受影响。
+    #[tokio::test]
+    async fn header_strip_reader_handles_split_header() {
+        use xray_buf::io::Reader as _;
+
+        let mut r = strip_reader(vec![b"\x00", b"\x00AB", b"CD"]);
+        assert_eq!(r.read_multi_buffer().await.expect("read ok").to_vec(), b"AB");
+        assert_eq!(r.read_multi_buffer().await.expect("read ok").to_vec(), b"CD");
+    }
+
+    /// 头部未读完就 EOF = 截断，必须报错（不得静默当 EOF）。
+    #[tokio::test]
+    async fn header_strip_reader_reports_truncated_header() {
+        use xray_buf::io::Reader as _;
+
+        let mut r = strip_reader(vec![b"\x00"]);
+        assert!(r.read_multi_buffer().await.is_err(), "头部截断必须报错");
+    }
 
     fn make_user_and_validator() -> (UUID, MemoryValidator) {
         let uuid = UUID::new();
@@ -389,5 +570,155 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let got = decode_response_header(&mut cursor, VERSION).await.unwrap();
         assert_eq!(got.flow, addons.flow);
+    }
+
+    /// bd du5tn：`ResponseHeaderReader` 必须把 `is_raw_tcp` 转发给内层。
+    /// 桥层 readv dup 读腿闸（`bridge_link_with_stream_full` 的
+    /// `stream.is_raw_tcp() && use_readv()`）依赖该信号；漏转发会让裸 TCP
+    /// 客户端下行读落到 SingleReader 8KB（syscall ×8）。
+    #[tokio::test]
+    async fn response_header_reader_forwards_is_raw_tcp() {
+        use xray_transport::connection::{Connection as _, TcpConnection};
+
+        let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out = tokio::net::TcpStream::connect(lsn.local_addr().unwrap()).await.unwrap();
+        let wrapped = ResponseHeaderReader::new(TcpConnection::new(out), VERSION);
+        assert!(wrapped.is_raw_tcp(), "裸 TCP 内层必须转发为 true（readv 腿准入信号）");
+    }
+
+    /// 反例锁「转发而非恒 true」：非裸 TCP 内层（TLS 等不覆写 `is_raw_tcp`
+    /// 的包装）必须仍拒绝——该信号同时是 splice 准入安全信号，只许透传
+    /// 内层判定，不得在包装层放大。
+    #[tokio::test]
+    async fn response_header_reader_keeps_wrapped_rejection() {
+        use xray_transport::connection::{Connection as _, TcpConnection};
+
+        struct Opaque(Box<dyn xray_transport::connection::Connection>);
+        impl AsyncRead for Opaque {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut *self.0).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for Opaque {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut *self.0).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut *self.0).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut *self.0).poll_shutdown(cx)
+            }
+        }
+        impl xray_transport::connection::Connection for Opaque {
+            fn remote_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
+                self.0.remote_addr()
+            }
+
+            fn local_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
+                self.0.local_addr()
+            }
+        }
+
+        let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out = tokio::net::TcpStream::connect(lsn.local_addr().unwrap()).await.unwrap();
+        let wrapped = ResponseHeaderReader::new(Opaque(Box::new(TcpConnection::new(out))), VERSION);
+        assert!(!wrapped.is_raw_tcp(), "非裸 TCP 内层必须保持拒绝（splice 安全语义）");
+    }
+
+    /// bd du5tn 端到端锁：裸 TCP 内层 → `frozen_reader()` 必须返回「readv 读腿
+    /// + 响应头剥离器」组合腿。桥层 frozen 腿优先（`bridge.rs` match 首臂）；
+    /// 本层返回 None 时桥走不带剥离的 readv dup 腿 → 2B 响应头漏进数据流
+    /// （对端 curl 报 HTTP/0.9）。
+    #[tokio::test]
+    async fn response_header_reader_frozen_leg_is_readv_with_header_strip() {
+        use xray_buf::io::Reader as _;
+        use xray_transport::connection::{Connection as _, TcpConnection};
+
+        let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out = tokio::net::TcpStream::connect(lsn.local_addr().unwrap()).await.unwrap();
+        let (mut srv, _) = lsn.accept().await.unwrap();
+        srv.write_all(&[VERSION, 0x00]).await.unwrap(); // vless 响应头：version + addon_len=0
+        srv.write_all(b"HELLO-PAYLOAD").await.unwrap();
+        drop(srv); // 数据发出后 FIN
+
+        let mut wrapped = ResponseHeaderReader::new(TcpConnection::new(out), VERSION);
+        let mut leg = wrapped
+            .frozen_reader()
+            .expect("裸 TCP 内层必须提供 readv+剥头组合腿（否则桥的 dup 腿漏响应头）");
+        let mut got = Vec::new();
+        loop {
+            let mb = leg.read_multi_buffer().await.expect("read ok");
+            if mb.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&mb.to_vec());
+        }
+        assert_eq!(got, b"HELLO-PAYLOAD", "响应头必须被剥离，payload 完整");
+    }
+
+    /// 非裸 TCP 内层不得假建组合腿（保持既有 None 语义，让桥走原路径）。
+    #[tokio::test]
+    async fn response_header_reader_frozen_leg_none_for_wrapped() {
+        use xray_transport::connection::{Connection as _, TcpConnection};
+
+        struct Opaque(Box<dyn xray_transport::connection::Connection>);
+        impl AsyncRead for Opaque {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut *self.0).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for Opaque {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut *self.0).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut *self.0).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut *self.0).poll_shutdown(cx)
+            }
+        }
+        impl xray_transport::connection::Connection for Opaque {
+            fn remote_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
+                self.0.remote_addr()
+            }
+
+            fn local_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
+                self.0.local_addr()
+            }
+        }
+
+        let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out = tokio::net::TcpStream::connect(lsn.local_addr().unwrap()).await.unwrap();
+        let mut wrapped =
+            ResponseHeaderReader::new(Opaque(Box::new(TcpConnection::new(out))), VERSION);
+        assert!(wrapped.frozen_reader().is_none(), "非裸 TCP 内层不得假建组合腿");
     }
 }

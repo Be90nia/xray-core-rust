@@ -89,13 +89,14 @@ impl<'a> CryptionReader<'a> {
     ///
     /// # 返回
     ///
-    /// 实际读取并解密的字节数。返回 0 表示 EOF。
-    pub async fn read(&mut self, dst: &mut [u8]) -> usize {
-        let n = self.reader.read(dst).await;
+    /// 实际读取并解密的字节数；`Ok(0)` 表示 EOF，底层读错误原样上抛
+    /// （对应 Go `CryptionReader.Read` 的 `(int, error)` 语义）。
+    pub async fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(dst).await?;
         if n > 0 {
             self.stream.xor_key_stream(&mut dst[..n]);
         }
-        n
+        Ok(n)
     }
 
     /// 读取并解密最多 `size` 字节，返回 MultiBuffer。
@@ -235,7 +236,7 @@ mod tests {
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
 
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }
@@ -255,7 +256,7 @@ mod tests {
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
 
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }
@@ -275,7 +276,7 @@ mod tests {
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
 
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }
@@ -289,7 +290,7 @@ mod tests {
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
 
         let mut dst = [0u8; 16];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, 0);
     }
 
@@ -325,12 +326,12 @@ mod tests {
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
 
         let mut dst1 = vec![0u8; 7];
-        let n1 = cr.read(&mut dst1).await;
+        let n1 = cr.read(&mut dst1).await.expect("read failed");
         assert_eq!(n1, 7);
         assert_eq!(&dst1, b"partial");
 
         let mut dst2 = vec![0u8; plaintext.len() - 7];
-        let n2 = cr.read(&mut dst2).await;
+        let n2 = cr.read(&mut dst2).await.expect("read failed");
         assert_eq!(n2, plaintext.len() - 7);
         assert_eq!(&dst2, b" read test data here");
     }
@@ -423,7 +424,7 @@ mod tests {
         let mut reader = make_buffered_reader(&ciphertext);
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }
@@ -442,7 +443,7 @@ mod tests {
         let mut reader = make_buffered_reader(&ciphertext);
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }
@@ -461,7 +462,7 @@ mod tests {
         let mut reader = make_buffered_reader(&ciphertext);
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }
@@ -480,7 +481,7 @@ mod tests {
         let mut reader = make_buffered_reader(&ciphertext);
         let mut cr = CryptionReader::new(Box::new(decryptor), &mut reader);
         let mut dst = vec![0u8; plaintext.len()];
-        let n = cr.read(&mut dst).await;
+        let n = cr.read(&mut dst).await.expect("read failed");
         assert_eq!(n, plaintext.len());
         assert_eq!(&dst, plaintext);
     }

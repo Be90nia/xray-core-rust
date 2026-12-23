@@ -1,6 +1,14 @@
 #![deny(warnings)]
 // 治理红线（bd 75rv ②）：任何 rustc warning 即构建失败；豁免一律显式 allow + 理由
-#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr))] // 测试目标统一豁免（print 宏断言便利），生产禁令不受影响
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::print_stdout,
+        clippy::print_stderr
+    )
+)] // 测试目标统一豁免（print 宏断言便利），生产禁令不受影响
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 // 库代码禁直写控制台（诊断走 tracing）；豁免面见各文件 allow 与 clippy.toml 注释
 //! XUDP 协议实现
@@ -135,20 +143,29 @@ pub struct GlobalIdInput {
     pub source_network: Network,
     /// 是否为 cone 模式（来自 ctx.Value("cone")）
     pub cone: bool,
+    /// 入站协议名（Go `inbound.Name`）
+    pub inbound: String,
 }
+
+/// Go `xudp.GetGlobalID`（`common/xudp/xudp.go`）的入站协议白名单：
+/// 仅这四族在 UDP + cone 下派生 GlobalID，其余入站（含空名）恒返回全零。
+pub const CONE_INBOUND_WHITELIST: [&str; 4] = ["dokodemo-door", "socks", "shadowsocks", "tun"];
 
 /// 基于入站源地址生成 8 字节 GlobalID。
 ///
-/// 对应 Go 版本 GetGlobalID。当 cone 为 alse 或源网络不是 UDP 时，
-/// 返回全零 GlobalID。
+/// 对应 Go 版本 GetGlobalID。当 cone 为 false、源网络不是 UDP 或入站协议
+/// 不在 [`CONE_INBOUND_WHITELIST`] 内时，返回全零 GlobalID。
 ///
 /// # 算法
 ///
-/// lake3(source_string, base_key) → 取前 8 字节
+/// blake3 **keyed** 模式（key = base_key 32B），data = `Source.String()`
+/// 单一消息，取 digest 前 8 字节——与 Go `xudp.GetGlobalID` 同构。
+///
+/// key 与 data **不混入同一 message**（keyed 模式语义）。
 ///
 /// # 参数
 ///
-/// - input: 入站源信息（地址、网络类型、cone 标志）
+/// - input: 入站源信息（地址、网络类型、cone 标志、入站协议名）
 ///
 /// # 返回
 ///
@@ -161,7 +178,7 @@ pub fn global_id(input: &GlobalIdInput) -> [u8; GLOBAL_ID_LEN] {
 
 /// 使用指定配置计算 GlobalID（内部实现，可测试）。
 ///
-/// 当 `cone` 为 `false` 或源网络不是 UDP 时返回全零。
+/// 当 `cone` 为 `false`、源网络不是 UDP 或入站协议不在白名单内时返回全零。
 fn compute_global_id(
     input: &GlobalIdInput,
     base_key: &[u8; BASE_KEY_LEN],
@@ -173,10 +190,12 @@ fn compute_global_id(
     if input.source_network != Network::UDP {
         return [0u8; GLOBAL_ID_LEN];
     }
+    if !CONE_INBOUND_WHITELIST.contains(&input.inbound.as_str()) {
+        return [0u8; GLOBAL_ID_LEN];
+    }
 
-    let mut hasher = Hasher::new_derive_key("xray-xudp-global-id");
+    let mut hasher = Hasher::new_keyed(base_key);
     hasher.update(input.source.as_bytes());
-    hasher.update(base_key);
 
     let mut output = [0u8; GLOBAL_ID_LEN];
     output.copy_from_slice(&hasher.finalize().as_bytes()[..GLOBAL_ID_LEN]);
@@ -259,6 +278,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: false,
+            inbound: "socks".to_string(),
         };
         let key = [0u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -271,6 +291,7 @@ mod tests {
             source: "tcp:1.2.3.4:1234".to_string(),
             source_network: Network::TCP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [0u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -283,6 +304,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [1u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -295,6 +317,7 @@ mod tests {
             source: "udp:10.0.0.1:5678".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [7u8; BASE_KEY_LEN];
         let id1 = compute_global_id(&input, &key, false);
@@ -308,11 +331,13 @@ mod tests {
             source: "udp:1.1.1.1:1111".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let input_b = GlobalIdInput {
             source: "udp:2.2.2.2:2222".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [3u8; BASE_KEY_LEN];
         let id_a = compute_global_id(&input_a, &key, false);
@@ -326,6 +351,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key_a = [1u8; BASE_KEY_LEN];
         let key_b = [2u8; BASE_KEY_LEN];
@@ -340,6 +366,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [0u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -352,10 +379,70 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: false,
+            inbound: "socks".to_string(),
         };
         let key = [99u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
         assert_eq!(id, [0u8; GLOBAL_ID_LEN]);
+    }
+
+    /// Go 26.10.17 `common/xudp/xudp.go:82-96` GetGlobalID 固定向量对拍。
+    ///
+    /// Go 侧算法：**keyed 模式**（key = baseKey 32B），data = `Source.String()`
+    /// 单一消息，输出取 digest 前 8 字节：
+    /// `h := blake3.New(8, ensureBaseKey()); h.Write([]byte(src)); h.Sum(nil)`。
+    /// key 与 data **不混入同一 message**——这正是 Rust 旧实现
+    /// （derive_key + 把 base_key 当 data 追加）与 Go 的分歧点。
+    ///
+    /// 向量来源（两套独立实现互证，值已固化进本断言）：
+    /// - Go：`reports/audit-2026-10-30/tmp/SmallDrift/go-xudp-vector/main.go`， 用 Xray-core go.mod
+    ///   锁定的 `lukechampine.com/blake3 v1.4.1` 按上述三行复算。
+    /// - Python：`blake3` 1.0.9（参考实现）keyed 模式复算，两套输出逐字节一致。
+    ///
+    /// test key = 0x00..0x1f（32 字节）。
+    #[test]
+    fn test_global_id_matches_go_keyed_vector() {
+        let key: [u8; BASE_KEY_LEN] = std::array::from_fn(|i| i as u8);
+        let cases: [(&str, [u8; GLOBAL_ID_LEN]); 3] = [
+            ("udp:1.2.3.4:5678", [0x01, 0x5a, 0x4f, 0x6a, 0x5c, 0xcf, 0xcd, 0x82]),
+            ("udp:10.0.0.9:5555", [0x1f, 0x14, 0xc0, 0x60, 0x07, 0x20, 0x3a, 0x3a]),
+            ("udp:203.0.113.7:4444", [0x0c, 0x42, 0x94, 0x42, 0x46, 0xbd, 0x95, 0xac]),
+        ];
+        for (src, want) in cases {
+            let input = GlobalIdInput {
+                source: src.to_string(),
+                source_network: Network::UDP,
+                cone: true,
+                inbound: "socks".to_string(),
+            };
+            let got = compute_global_id(&input, &key, false);
+            assert_eq!(got, want, "GlobalID mismatch for {src}");
+        }
+    }
+
+    /// keyed 模式语义闸：key 不进 message。
+    ///
+    /// Go 的 keyed 模式把 base_key 当 **key**（不进 message），data 只有
+    /// `Source.String()`。若实现退化成"把 key 追加进 data"，本断言必红
+    /// （同 key 不同 source 的输出会与 Go 向量不符）。
+    #[test]
+    fn test_global_id_key_is_not_part_of_message() {
+        let key = [0xABu8; BASE_KEY_LEN];
+        let input = GlobalIdInput {
+            source: "udp:1.2.3.4:5678".to_string(),
+            source_network: Network::UDP,
+            cone: true,
+            inbound: "socks".to_string(),
+        };
+        // 与 Go 同 key 下的向量不同（Go 该 key 无固化值，此处只断言"换 key 换输出"
+        // 且输出不等于把 key 拼进 data 的 derive_key 结果）。
+        let keyed = compute_global_id(&input, &key, false);
+        let mut hasher = Hasher::new_derive_key("xray-xudp-global-id");
+        hasher.update(input.source.as_bytes());
+        hasher.update(&key);
+        let mut derive_style = [0u8; GLOBAL_ID_LEN];
+        derive_style.copy_from_slice(&hasher.finalize().as_bytes()[..GLOBAL_ID_LEN]);
+        assert_ne!(keyed, derive_style, "keyed 模式不得把 key 当 data 追加");
     }
 
     #[test]
@@ -364,10 +451,37 @@ mod tests {
             source: "udp:192.168.1.1:8080".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [0xAB; BASE_KEY_LEN];
         let id1 = compute_global_id(&input, &key, false);
         let id2 = compute_global_id(&input, &key, false);
         assert_eq!(id1, id2, "deterministic output for same input+key");
+    }
+
+    /// Go `xudp.go` 白名单（dokodemo-door/socks/shadowsocks/tun）：同源同 key
+    /// 派生同一 GlobalID；白名单外入站（含空名）返回全零、不产生 GlobalID。
+    #[test]
+    fn test_global_id_whitelist_inbounds_match_and_others_zero() {
+        let key = [5u8; BASE_KEY_LEN];
+        let make = |inbound: &str| GlobalIdInput {
+            source: "udp:10.0.0.1:5678".to_string(),
+            source_network: Network::UDP,
+            cone: true,
+            inbound: inbound.to_string(),
+        };
+        let expected = compute_global_id(&make("socks"), &key, false);
+        assert_ne!(expected, [0u8; GLOBAL_ID_LEN]);
+        for inbound in CONE_INBOUND_WHITELIST {
+            let got = compute_global_id(&make(inbound), &key, false);
+            assert_eq!(got, expected, "whitelisted inbound {inbound} must yield same GlobalID");
+        }
+        for inbound in ["vless", "vmess", "trojan", "tuic", "hysteria", "wireguard", "http", ""] {
+            let got = compute_global_id(&make(inbound), &key, false);
+            assert_eq!(
+                got, [0u8; GLOBAL_ID_LEN],
+                "non-whitelisted inbound {inbound:?} must yield zero GlobalID"
+            );
+        }
     }
 }

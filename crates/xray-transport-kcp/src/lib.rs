@@ -48,8 +48,7 @@
 //!
 //! 通用 KCP crate（`kcp`、`kcp-tokio`、`tokio-kcp`）使用标准 KCP 协议格式，
 //! 与 xray Go 端**字节级不兼容**——若用现成 crate 等于放弃与 xray Go 互通。
-//! 因此 1:1 翻译 Go 源码，与 `docs/translation-conventions.md` §0「源码 1:1
-//! 映射」原则一致。
+//! 因此 1:1 翻译 Go 源码，遵循「源码 1:1 映射」原则。
 
 pub mod config;
 pub mod connection;
@@ -77,7 +76,7 @@ pub use error::{KcpError, Result};
 pub use io::{KCPPacketReader, PacketReader};
 pub use listener::{ConnHandler, ConnectionId, Listener, ListenerWriter, UdpHub};
 pub use output::{RetryableWriter, SegmentWriter, SimpleSegmentWriter, UnderlyingWriter};
-pub use register::{pinned_recv_loops, register_dialer, register_listener};
+pub use register::{pinned_recv_loops, register_dialer, register_listener, set_pinned_recv_budget};
 pub use round_trip::RoundTripInfo;
 pub use segment::{
     AckSegment, CmdOnlySegment, Command, DATA_SEGMENT_OVERHEAD, DataSegment, Segment, SegmentKind,

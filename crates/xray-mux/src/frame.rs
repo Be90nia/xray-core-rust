@@ -235,7 +235,9 @@ fn write_target_to_vec(buf: &mut Vec<u8>, target: &Destination) -> Result<(), Mu
         },
     };
     let mut addr_buf = Buffer::with_capacity(2 + 1 + addr_wire_len);
-    AddressSerializer::write_port_address(&mut addr_buf, target.port(), target.address());
+    // 上面已按 255 上限校验过域名长度，序列化不会失败；仍按错误上抛而非 panic。
+    AddressSerializer::write_port_address(&mut addr_buf, target.port(), target.address())
+        .map_err(|_| MuxError::MetadataTooLong(4 + 3 + addr_wire_len))?;
     buf.extend_from_slice(addr_buf.bytes());
     Ok(())
 }
@@ -646,21 +648,46 @@ impl FrameMetadata {
 
         // 解析目标地址
         if session_status == SessionStatus::New {
-            if offset < body.len() {
-                let (target, consumed) = read_target(&body[offset..])?;
-                meta.target = Some(target);
-                offset += consumed;
+            // Go frame.go:146-148：New 帧无条件进 target 解析，且先要求
+            // network(1)+port(2)+address 至少 8 字节——缺 target 的 New 帧在 Go
+            // 侧报 insufficient buffer 并让 fetchOutput 退出（GH #73）。空 target
+            // 不是合法 New metadata（meta-only 指无 payload，不是无 target）。
+            if body.len() < 8 {
+                return Err(MuxError::InsufficientData { expected: 8, actual: body.len() });
             }
+            let (target, consumed) = read_target(&body[offset..])?;
+            meta.target = Some(target);
+            offset += consumed;
             if read_source_and_local {
                 parse_source_and_local(&mut meta, &body[offset..])?;
                 // Go frame.go:212 提前返回：source/local 帧不再读 GlobalID
                 return Ok(meta);
             }
-            // 解析 GlobalID（New + Data + UDP + 剩余>=8）
-            if meta.has_data() && meta.is_udp_target() && body.len().saturating_sub(offset) >= 8 {
+            // 解析 GlobalID。
+            //
+            // 写侧（`write_bytes_into` / Go frame.go:100 `else if b.UDP != nil`）
+            // 只要 New + UDP 目标就写 8B GlobalID，与 `OPTION_DATA` 无关；读侧
+            // Go 只在 `OptionData` 时读（frame.go:215「data essential」探针语义）。
+            // 两侧不对称：无内联数据的 New 帧（mux client 首包探测超时 →
+            // meta-only New）写入的 GlobalID 读不回来 → 服务端 global_id=None
+            // 落 `handle_normal_new`，而 t0ls1 之后 mux wire 是裸载荷、XUDP
+            // 边界转换只在 XUDP 路径做 → 派发出的 outbound 拿到裸报文解帧失败
+            // （cone 会话整条失联）。
+            //
+            // 有内联数据：保持 Go 语义（剩余 >= 8）。无内联数据：只在**恰好**
+            // 8 字节时读——meta 段在目标地址后除 GlobalID 外无其它字段，长度
+            // 精确等于 8 即该帧必是 gid 帧。
+            let remaining = body.len().saturating_sub(offset);
+            let gid_present = if meta.has_data() { remaining >= 8 } else { remaining == 8 };
+            if meta.is_udp_target() && gid_present {
                 let mut gid = [0u8; 8];
                 gid.copy_from_slice(&body[offset..offset + 8]);
-                meta.global_id = Some(gid);
+                // Go common/mux/server.go:190：全零 GlobalID = 无 XUDP 关联。
+                // Go 客户端对普通 UDP New 也写 8 个零字节，值为零时必须落普通
+                // 会话路径，否则互不相关的零 ID 会话共享同一全局表项（GH #121）。
+                if gid != [0u8; 8] {
+                    meta.global_id = Some(gid);
+                }
             }
         } else if session_status == SessionStatus::Keep && offset < body.len() {
             // Keep 状态：检查第5字节是否为 UDP 目标
@@ -786,6 +813,59 @@ mod tests {
         assert_eq!(*parsed.global_id().unwrap(), gid);
     }
 
+    /// 无内联数据（`OPTION_DATA` 未置）的 New + UDP 帧：写侧照 Go
+    /// frame.go:100 写 GlobalID，读侧必须同样读回（否则 mux client 首包探测
+    /// 超时发出的 meta-only New 会让服务端丢失 GlobalID → 落普通 packet 路径
+    /// 拿到裸载荷，cone 会话整条失联）。
+    #[test]
+    fn test_new_udp_frame_with_global_id_and_no_data_roundtrip() {
+        let target = Destination::udp(Address::ipv4(Ipv4Addr::new(8, 8, 8, 8)), Port::new(53));
+        // meta-only New（mux client 首包探测超时路径）：无 OPTION_DATA
+        let mut meta = FrameMetadata::new(9, SessionStatus::New, Bitmask::default());
+        meta.set_target(target);
+        let gid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        meta.set_global_id(gid);
+
+        let bytes = meta.to_bytes().unwrap();
+        let (parsed, _) = FrameMetadata::read_from_bytes(&bytes).expect("parse should succeed");
+
+        assert!(!parsed.has_data(), "meta-only New frame carries no OPTION_DATA");
+        assert_eq!(parsed.global_id(), Some(&gid));
+        // 无 GlobalID 的 meta-only New 帧不得凭空拼出 gid
+        let mut plain = FrameMetadata::new(9, SessionStatus::New, Bitmask::default());
+        plain.set_target(parsed.target().unwrap().clone());
+        let (plain_parsed, _) =
+            FrameMetadata::read_from_bytes(&plain.to_bytes().unwrap()).expect("parse ok");
+        assert_eq!(plain_parsed.global_id(), None);
+    }
+
+    /// GH #121：全零 GlobalID 与 Go `common/mux/server.go:190` 同语义——wire 上
+    /// 的 8 个零字节视为「无 XUDP 关联」，不得落进 XUDP 路径。带内联数据与
+    /// meta-only 两种尾形态都验，非零 ID 仍进 XUDP 路径。
+    #[test]
+    fn test_new_udp_frame_with_zero_global_id_parses_as_absent() {
+        let target = Destination::udp(Address::ipv4(Ipv4Addr::new(8, 8, 8, 8)), Port::new(53));
+        let mut meta_only = FrameMetadata::new(12, SessionStatus::New, Bitmask::default());
+        meta_only.set_target(target.clone());
+        for (id, meta) in [(11, FrameMetadata::new_session(11, target.clone())), (12, meta_only)] {
+            let mut bytes = meta.to_bytes().unwrap();
+            bytes.extend_from_slice(&[0u8; 8]);
+            let len = u16::from_be_bytes([bytes[0], bytes[1]]) + 8;
+            bytes[0..2].copy_from_slice(&len.to_be_bytes());
+            let (parsed, _) = FrameMetadata::read_from_bytes(&bytes).expect("parse should succeed");
+            assert_eq!(parsed.session_id(), id);
+            assert!(parsed.is_udp_target());
+            assert_eq!(parsed.global_id(), None, "session {id}: 全零 GlobalID 必须解析为缺席");
+        }
+
+        let gid = [1u8; 8];
+        let mut nonzero = FrameMetadata::new_session(13, target);
+        nonzero.set_global_id(gid);
+        let (parsed, _) = FrameMetadata::read_from_bytes(&nonzero.to_bytes().unwrap())
+            .expect("parse should succeed");
+        assert_eq!(parsed.global_id(), Some(&gid), "非零 GlobalID 仍进 XUDP 路径");
+    }
+
     /// Reverse-mux New 帧样例：source+local 逐字节对拍 + 两种 flag 解析
     /// （Go frame.go:87-99 写 / :167-213 读）。
     #[test]
@@ -830,11 +910,15 @@ mod tests {
         assert!(plain.local().is_none());
     }
 
-    /// Reverse-mux source 缺席变体：空尾帧（心跳，Go :170-171）与
-    /// padding 帧（network 字节 0，Go :174-175）。
+    /// Reverse-mux source 缺席变体：target-only 尾帧（心跳，Go :170-171 的
+    /// `b.Len()==0` 分支——New 帧仍必须携带 target）与 padding 帧
+    /// （network 字节 0，Go :174-175）。
     #[test]
     fn test_reverse_new_frame_without_source_variants() {
-        let meta = FrameMetadata::new(1, SessionStatus::New, Bitmask::default());
+        let meta = FrameMetadata::new_session(
+            1,
+            Destination::tcp(Address::ipv4(Ipv4Addr::new(1, 2, 3, 4)), Port::new(443)),
+        );
         let bytes = meta.to_bytes().unwrap();
         let (parsed, _) =
             FrameMetadata::read_from_bytes_with_source(&bytes).expect("parse should succeed");
@@ -852,6 +936,21 @@ mod tests {
             FrameMetadata::read_from_bytes_with_source(&bytes).expect("parse should succeed");
         assert_eq!(consumed, bytes.len());
         assert!(parsed.source().is_none());
+    }
+
+    /// GH #73：缺 target 的 New 帧必须拒收（Go frame.go:146-148 无条件要求
+    /// target；body 仅 4B 头部时 Go 报 insufficient buffer，fetchOutput 退出）。
+    #[test]
+    fn test_new_frame_without_target_is_rejected() {
+        // len=4 | session_id=1 | New | option=0（无 network/port/address）
+        let bytes = [0x00, 0x04, 0x00, 0x01, 0x01, 0x00];
+        let err = FrameMetadata::read_from_bytes(&bytes)
+            .expect_err("New frame without target must be rejected");
+        assert_eq!(err, MuxError::InsufficientData { expected: 8, actual: 4 });
+        // reverse-mux 读路径同判（source/local 变体不放宽 target 要求）
+        let err = FrameMetadata::read_from_bytes_with_source(&bytes)
+            .expect_err("Reverse-mux New frame without target must be rejected");
+        assert_eq!(err, MuxError::InsufficientData { expected: 8, actual: 4 });
     }
 
     #[test]

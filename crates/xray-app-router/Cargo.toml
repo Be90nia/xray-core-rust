@@ -10,6 +10,19 @@ xray-common = { path = "../xray-common" }
 xray-features = { path = "../xray-features" }
 xray-geodata = { path = "../xray-geodata" }
 xray-proto = { path = "../xray-proto" }
+# bd cp9gh：路由 Lua 脚本引擎复用 DNS 侧共享基建（xray_app_dns::script::engine，
+# Go `app/router` import `app/dns` 同向依赖；不复制第二份引擎）。
+xray-app-dns = { path = "../xray-app-dns" }
+# Lua 脚本运行时（与 xray-app-dns 同版本；feature-gate 参照 DNS 侧先例 = crate 级
+# 无条件依赖，无脚本配置时零执行路径）。
+mlua.workspace = true
+# P3-5 互喂：启动期/热更期路由 matcher 构建走 udf PooledThreadPool（pool 默认
+# feature 连带 memgov；发布名 udf-skeleton-infra，lib 名 skeleton_infra）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra" }
+# 713x6：webhook 去重窗口时间源走 udf skeleton::clock 契约（P1-12 同款
+# Arc<dyn Clock> + with_clock）。path 形态同 udf-skeleton-infra。
+# bd cp9gh：脚本引擎执行期限时钟同用（script.rs SystemClock.now_instant）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
 
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -18,15 +31,19 @@ parking_lot = { workspace = true }
 rand = { workspace = true }
 
 regex = "1"
+# GH #663：Go-parity `routing.Router` 契约（PickRoute 返回 Route + 动态规则管理），
+# 生产 Router 实现该 trait 需要 async-trait 脱糖。
+async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# GH #304：Location 相对/绝对解析按 RFC 3986（禁手工切分 IPv6/query）。
+url = { workspace = true }
 prost = { workspace = true }
 sysinfo = { workspace = true }
 
 # HTTPS webhook (TLS client handshake for `https://` URLs)
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
-webpki-roots = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -34,3 +51,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
 ] }
+[target.'cfg(target_os = "macos")'.dependencies]
+# GH #301：Darwin 进程反查——sysctl(kern.proc.all) 枚举 + kinfo_proc 布局
+# （Go find_process_darwin.go）；proc_pidinfo/proc_pidfdinfo/proc_pidpath 走 extern 声明。
+libc = "0.2"
+[dev-dependencies]
+# GH #21/#3enes：RwLock 快照 vs ArcSwap 发布原语的基准对比（仅 bench 消费）。
+arc-swap = "1"
+# bd cp9gh：脚本对拍测试的临时 .lua 唯一命名（DNS script.rs 测试同款）。
+uuid.workspace = true
+
+[[bench]]
+name = "route_publication"
+harness = false

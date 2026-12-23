@@ -24,6 +24,7 @@ use prost::Message as _;
 use tonic::{Request, Response, Status, transport::Server};
 use xray_app_stats::Channel as StatsChannelOps;
 use xray_common::net::port::Port;
+use xray_frame::scope::ComponentScope;
 // --- router command gRPC ---
 use xray_proto::xray::app::router::command as prouter;
 // --- stats command gRPC ---
@@ -73,7 +74,8 @@ pub trait OutboundRuntime: Send + Sync {
     /// 构建并注册 outbound handler。tag 已存在返回 `Err`（AlreadyExists 语义，
     /// 对应 Go `outbound.Manager.AddHandler` 的 "existing tag found"）。
     fn add_outbound(&self, cfg: &OutboundHandlerConfig) -> Result<(), String>;
-    /// 移除 tag 对应 handler。tag 不存在返回 `Err`（NotFound 语义）。
+    /// 移除 tag 对应 handler。对齐 Go `outbound.Manager.RemoveHandler`：tag 不存在
+    /// 也必须成功（幂等，GH #385）；空 tag 才是 `Err`（Go `common.ErrNoClue`）。
     fn remove_outbound(&self, tag: &str) -> Result<(), String>;
     /// 列出全部已注册 outbound 的 tag。
     fn list_outbound_tags(&self) -> Vec<String>;
@@ -162,9 +164,8 @@ impl HandlerService for HandlerServiceImpl {
             .outbound
             .ok_or_else(|| Status::invalid_argument("AddOutboundRequest.outbound is required"))?;
         let tag = cfg.tag.to_string();
-        if tag.is_empty() {
-            return Err(Status::invalid_argument("outbound.tag is required"));
-        }
+        // 空 tag 合法（Go `outbound.Manager.AddHandler` 追加 untaggedHandlers，GH #381）；
+        // 只有 RemoveOutbound 的空 tag 才报错。
         match self.runtime.as_ref() {
             // 优先级 2：proto config → try_build_handler → SimpleOhm（bd bg7）。
             // dup tag → AlreadyExists（ApiOutboundRuntime 报 "existing tag found"）；
@@ -394,7 +395,8 @@ impl StatsServiceImpl {
 fn stats_status(e: xray_app_stats::command::StatsCommandError) -> Status {
     use xray_app_stats::command::StatsCommandError;
     match e {
-        StatsCommandError::NotFound(n) => Status::not_found(n),
+        // Go 文案：status.Error(codes.NotFound, request.Name+" not found.")
+        StatsCommandError::NotFound(n) => Status::not_found(format!("{n} not found.")),
         StatsCommandError::Internal(m) => Status::internal(m),
     }
 }
@@ -514,7 +516,11 @@ impl ProtoStatsService for StatsServiceImpl {
                     .into_iter()
                     .map(|e| pstats::OnlineIpEntry { ip: e.ip, last_seen: e.last_seen })
                     .collect(),
-                traffic: Some(pstats::TrafficUserStat { uplink: u.uplink, downlink: u.downlink }),
+                // 领域 Option 直接映射：None = Go 的 nil Traffic（字段整体省略），
+                // Some 才序列化子消息（含零值——那是"测到 0"，与"没请求"不同）。
+                traffic: u
+                    .traffic
+                    .map(|t| pstats::TrafficUserStat { uplink: t.uplink, downlink: t.downlink }),
             })
             .collect();
         Ok(Response::new(pstats::GetUsersStatsResponse { users }))
@@ -536,12 +542,19 @@ pub struct RoutingServiceImpl {
     /// Go `routingServer.routingStats`（stats.Channel）。生产装配恒 None
     /// （Go command.go:145 `NewRoutingServer(router, nil)`），测试/嵌入可注入。
     routing_stats: Option<Arc<xray_app_stats::StatsChannel>>,
+    /// B6（bd t975）：订阅广播泵唯一托管口（坑约束 5）。Clone 共享同一 scope
+    /// （Arc）；泵随订阅流结束自终止（tx 关闭 break / sub 关闭 recv None）。
+    fx: ComponentScope,
 }
 
 impl RoutingServiceImpl {
     #[must_use]
     pub fn new(service: Arc<xray_app_router::command::RoutingService>) -> Self {
-        Self { service, routing_stats: None }
+        Self {
+            service,
+            routing_stats: None,
+            fx: ComponentScope::new("xray_app_commander::routing"),
+        }
     }
 
     /// 注入 routingStats channel（Go `NewRoutingServer` 第二参；测试/嵌入用）。
@@ -587,7 +600,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
             tokio::sync::mpsc::channel::<std::result::Result<prouter::RoutingContext, Status>>(16);
         // 发布契约：channel 消息为 Arc<xray_proto RoutingContext>（Go 端为
         // routing.Route；本仓路由发布方尚未接线，此处固定消息类型）。
-        tokio::spawn(async move {
+        // 每订阅 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计订阅数增长。
+        // 拒发（bd 4l6c6）：计数 + 留痕后回 None——回错误状态，不 panic。
+        let Ok(_spawned) = self.fx.spawn(async move {
             while let Some(msg) = sub.recv().await {
                 let Some(rc) = msg.downcast_ref::<prouter::RoutingContext>() else {
                     let _ =
@@ -599,7 +614,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
                     break;
                 }
             }
-        });
+        }) else {
+            return Err(Status::unavailable("routing stats subscription unavailable"));
+        };
         Ok(Response::new(tonic::codegen::tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
 
@@ -620,7 +637,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
         if req.publish_result {
             if let Some(stats) = &self.routing_stats {
                 let full = project_routing_context(&[], &pctx, Some(&route.outbound_tag));
-                stats.publish(Arc::new(full));
+                if let Err(e) = stats.publish(Arc::new(full)) {
+                    tracing::warn!(error = %e, "commander: routing stats publish rejected");
+                }
             }
         }
         let out = project_routing_context(&req.field_selectors, &pctx, Some(&route.outbound_tag));
@@ -663,21 +682,23 @@ impl ProtoRoutingService for RoutingServiceImpl {
         &self,
         request: Request<prouter::AddRuleRequest>,
     ) -> Result<Response<prouter::AddRuleResponse>, Status> {
-        // Go routingServer.AddRule（command.go:56-61）：config TypedMessage →
-        // RoutingRule → router.AddRule(config, shouldAppend)。
-        // shouldAppend=false 的前插语义由 Router::add_rule 的 append 实现吸收
-        //（domain 层当前仅 append，ponytail 注记）。
+        // Go routingServer.AddRule（command.go:56-61）→ `Router.AddRule(config, shouldAppend)`
+        // → `ReloadRules(config, shouldAppend)`：载荷是**整份** `xray.app.router.Config`
+        // （rule[] + balancingRule[]），不是单条 RoutingRule；`shouldAppend=false`
+        // = 整体替换规则集（bd 9c8k6 ① ②——旧实现只解单条 RoutingRule 且恒追加）。
         let req = request.into_inner();
         let tm = req
             .config
             .ok_or_else(|| Status::invalid_argument("AddRuleRequest.config is required"))?;
-        let rule = xray_proto::xray::app::router::RoutingRule::decode(tm.value.as_slice())
-            .map_err(|e| Status::invalid_argument(format!("decode RoutingRule: {e}")))?;
-        let rule_tag = rule.rule_tag.clone();
-        if rule_tag.is_empty() {
-            return Err(Status::invalid_argument("RoutingRule.rule_tag is required"));
+        if tm.r#type != "xray.app.router.Config" {
+            return Err(Status::invalid_argument(format!(
+                "AddRuleRequest.config type must be xray.app.router.Config, got {:?}",
+                tm.r#type
+            )));
         }
-        self.service.add_rule(rule_tag, rule).map_err(router_status)?;
+        let config = xray_proto::xray::app::router::Config::decode(tm.value.as_slice())
+            .map_err(|e| Status::invalid_argument(format!("decode xray.app.router.Config: {e}")))?;
+        self.service.add_rules(&config, req.should_append).map_err(router_status)?;
         Ok(Response::new(prouter::AddRuleResponse {}))
     }
 
@@ -697,7 +718,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
         let rules = self.service.list_rule().map_err(router_status)?;
         let rules = rules
             .into_iter()
-            .map(|t| prouter::ListRuleItem { tag: String::new(), rule_tag: t })
+            // bd o1a9p：对齐 Go `ListRuleItem{tag=outboundTag, ruleTag}`
+            // （command.go:73-77）——`tag` 此前恒空，Go 客户端按 tag 过滤/展示会漏。
+            .map(|(tag, rule_tag)| prouter::ListRuleItem { tag, rule_tag })
             .collect();
         Ok(Response::new(prouter::ListRuleResponse { rules }))
     }
@@ -804,6 +827,12 @@ fn proto_routing_context_to_data(
         inbound_tag: p.inbound_tag.clone(),
         protocol: p.protocol.clone(),
         skip_dns_resolve: false,
+        // GH #300：gRPC RoutingContext proto 无这四个 session 载荷字段（Go 同——
+        // webhook 的 Inbound/Outbound 元数据不进 command proto）⇒ 全 None。
+        user_level: None,
+        inbound_name: None,
+        original_target: None,
+        route_target: None,
     }
 }
 
@@ -869,19 +898,14 @@ fn project_routing_context(
 
 /// 监听规格（Go `Commander.Start` commander.go:78-99 的 listen 分派）。
 pub(crate) enum ListenSpec {
-    /// TCP 地址（`:8080` 简写补 `0.0.0.0`）。
+    /// TCP 地址（必须是 loopback，见 [`parse_listen_spec`]）。
     Tcp(SocketAddr),
     /// Unix domain socket 路径（`/` 或 `@` 前缀；Go commander.go:81-82）。
-    #[allow(dead_code)]
-    // Go Commander.Start 的 unix listen 形态，当前 gRPC 接线仅 TCP，变体保留待接线
+    /// 生产构造/消费见 `commander.rs` 的 listen 分派（`Some(Ok(ListenSpec::Unix(_)))`）。
     Unix(String),
 }
 
-/// 解析监听地址为 [`ListenSpec`]。
-///
-/// 对应 Go `Commander.Start`（commander.go:78-90）：
-/// - `/path` 或 `@name` 前缀 → UnixAddr；
-/// - 其余 → TCP（`:port` 简写补 `0.0.0.0`）。
+/// 把地址串解析为 `SocketAddr`（`:port` 简写补 `0.0.0.0`）。
 pub(crate) fn parse_listen_addr(addr: &str) -> Result<SocketAddr, String> {
     let normalized =
         if addr.starts_with(':') { format!("0.0.0.0{addr}") } else { addr.to_string() };
@@ -890,11 +914,34 @@ pub(crate) fn parse_listen_addr(addr: &str) -> Result<SocketAddr, String> {
         .map_err(|e| format!("invalid listen address `{addr}` (normalized `{normalized}`): {e}"))
 }
 
+/// 解析监听地址为 [`ListenSpec`]。
+///
+/// 对应 Go `Commander.Start`（commander.go:78-90）：
+/// - `/path` 或 `@name` 前缀 → UnixAddr；
+/// - 其余 → TCP（`:port` 简写补 `0.0.0.0`，随后被 loopback 门拒绝）。
+///
+/// # loopback 门（bd tbva2）
+///
+/// `listen` 是 **Rust 特有扩展**（Go 只有 inband 模式，门在路由规则）。listen 模式
+/// 起的是**裸 gRPC、零鉴权零 TLS**：HandlerService（增删入/出站）、Stats、Routing、
+/// Logger、Observatory 全面对任何能连到该地址的客户端开放。故 TCP 形态硬拒非
+/// loopback（`0.0.0.0` / `::` / 任意公网网卡）——fail-visible，不发明鉴权语义
+/// （Go 无此面）。远程管理走 SSH 隧道到本机 loopback，或用 Unix socket（权限由
+/// 文件系统给）。
 pub(crate) fn parse_listen_spec(addr: &str) -> Result<ListenSpec, String> {
     if addr.starts_with('/') || addr.starts_with('@') {
         return Ok(ListenSpec::Unix(addr.to_string()));
     }
-    parse_listen_addr(addr).map(ListenSpec::Tcp)
+    let sock = parse_listen_addr(addr)?;
+    if !sock.ip().is_loopback() {
+        return Err(format!(
+            "commander listen `{addr}` → {sock}: the API gRPC server has no authentication or \
+             TLS, so binding beyond loopback exposes the whole control plane (add/remove \
+             inbound/outbound, stats, routing). Use `127.0.0.1:<port>` / `[::1]:<port>` (reach it \
+             over an SSH tunnel) or a unix socket path instead."
+        ));
+    }
+    Ok(ListenSpec::Tcp(sock))
 }
 
 /// `OutboundListenerImpl::accept` → tonic `serve_with_incoming` 的 Stream 适配。
@@ -1046,6 +1093,9 @@ pub(crate) fn build_router(
 
 #[cfg(test)]
 mod tests {
+    // 注册方法来自 features 层 Manager trait（concrete 类型只有 trait impl）。
+    use xray_features::stats::Manager as _;
+
     use super::*;
 
     #[test]
@@ -1077,6 +1127,16 @@ mod tests {
         Arc::new(DefaultStatsService::new(mgr))
     }
 
+    /// 带预置计数/在线 IP 的后端（走真实 Manager，不打桩领域层）。
+    fn stats_backend_with(
+        setup: impl FnOnce(&xray_app_stats::Manager),
+    ) -> Arc<dyn xray_app_stats::command::StatsService> {
+        use xray_app_stats::command::DefaultStatsService;
+        let mgr = xray_app_stats::Manager::new();
+        setup(&mgr);
+        Arc::new(DefaultStatsService::new(Arc::new(mgr)))
+    }
+
     #[tokio::test]
     async fn stats_get_stats_not_found() {
         let svc = StatsServiceImpl::new(stats_backend());
@@ -1086,6 +1146,46 @@ mod tests {
         assert!(resp.is_err());
         let err = resp.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "nope not found.");
+    }
+
+    /// GH #362：缺 OnlineMap 的错误消息与 Go 同文案（`<name> not found.`）。
+    #[tokio::test]
+    async fn stats_get_stats_online_not_found_keeps_go_message() {
+        let svc = StatsServiceImpl::new(stats_backend());
+        let err = svc
+            .get_stats_online(Request::new(pstats::GetStatsRequest {
+                name: "missing.online".into(),
+                reset: false,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "missing.online not found.");
+    }
+
+    /// GH #362：GetStatsOnlineIpList 缺 OnlineMap 同样返回 Go 同文案。
+    #[tokio::test]
+    async fn stats_get_stats_online_ip_list_not_found_keeps_go_message() {
+        let svc = StatsServiceImpl::new(stats_backend());
+        let err = svc
+            .get_stats_online_ip_list(Request::new(pstats::GetStatsRequest {
+                name: "missing.online.ip".into(),
+                reset: false,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "missing.online.ip not found.");
+    }
+
+    /// GH #362：其他 Internal 错误消息保持原样。
+    #[test]
+    fn stats_status_internal_unchanged() {
+        let status =
+            stats_status(xray_app_stats::command::StatsCommandError::Internal("boom".into()));
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "boom");
     }
 
     #[tokio::test]
@@ -1109,8 +1209,141 @@ mod tests {
             svc.get_sys_stats(Request::new(pstats::SysStatsRequest {})).await.unwrap().into_inner();
         assert_eq!(resp.num_gc, 0);
         assert_eq!(resp.pause_total_ns, 0);
-        // uptime 非零（DefaultSysStatsProvider 填启动后秒数）。
+        // uptime / 进程指标取自真实 provider（启动后秒数、进程 RSS）。
         assert!(resp.uptime == 0 || resp.uptime >= 1);
+        assert!(resp.alloc > 0, "生产 provider 必须报进程内存，而不是占位 0");
+    }
+
+    /// 票 #356：provider 给什么，proto 就如实传什么（不加工、不丢失）。
+    #[tokio::test]
+    async fn stats_get_sys_stats_transmits_provider_values_unchanged() {
+        struct Fixed;
+        impl xray_app_stats::SysStatsProvider for Fixed {
+            fn snapshot(&self) -> xray_app_stats::SysStats {
+                xray_app_stats::SysStats {
+                    uptime_seconds: 42,
+                    num_threads: 7,
+                    alloc_bytes: 1_001,
+                    total_alloc_bytes: 1_002,
+                    sys_bytes: 1_003,
+                    mallocs: 1_004,
+                    frees: 1_005,
+                    live_objects: 6,
+                    num_gc: 8,
+                    pause_total_ns: 1_009,
+                    ..Default::default()
+                }
+            }
+        }
+        let mgr = Arc::new(xray_app_stats::Manager::new());
+        let domain = xray_app_stats::DefaultStatsService::with_sys_stats(mgr, Arc::new(Fixed));
+        let svc = StatsServiceImpl::new(Arc::new(domain));
+        let resp =
+            svc.get_sys_stats(Request::new(pstats::SysStatsRequest {})).await.unwrap().into_inner();
+        assert_eq!(resp.uptime, 42);
+        assert_eq!(resp.num_goroutine, 7);
+        assert_eq!(resp.alloc, 1_001);
+        assert_eq!(resp.total_alloc, 1_002);
+        assert_eq!(resp.sys, 1_003);
+        assert_eq!(resp.mallocs, 1_004);
+        assert_eq!(resp.frees, 1_005);
+        assert_eq!(resp.live_objects, 6);
+        assert_eq!(resp.num_gc, 8);
+        assert_eq!(resp.pause_total_ns, 1_009);
+    }
+
+    // --- 票 #357：UserStat.traffic 的消息存在性必须原样过 gRPC 边界 ---
+
+    #[tokio::test]
+    async fn stats_get_users_stats_omits_traffic_when_not_requested() {
+        let svc = StatsServiceImpl::new(stats_backend_with(|m| {
+            m.register_online_map("user>>>alice>>>ip").unwrap().add_ip("10.0.0.1");
+            m.register_counter("user>>>alice>>>traffic>>>uplink").unwrap().add(1024);
+        }));
+        let resp = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: false,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.users.len(), 1);
+        assert!(resp.users[0].traffic.is_none(), "include_traffic=false ⇒ proto traffic 必须缺席");
+    }
+
+    #[tokio::test]
+    async fn stats_get_users_stats_traffic_without_counters_is_present_zero() {
+        let svc = StatsServiceImpl::new(stats_backend_with(|m| {
+            m.register_online_map("user>>>bob>>>ip").unwrap().add_ip("10.0.0.2");
+        }));
+        let resp = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let traffic = resp.users[0].traffic.expect("include_traffic=true ⇒ 子消息必须存在");
+        assert_eq!((traffic.uplink, traffic.downlink), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn stats_get_users_stats_traffic_values_reach_proto() {
+        let svc = StatsServiceImpl::new(stats_backend_with(|m| {
+            m.register_online_map("user>>>carol>>>ip").unwrap().add_ip("10.0.0.3");
+            m.register_counter("user>>>carol>>>traffic>>>uplink").unwrap().add(11);
+            m.register_counter("user>>>carol>>>traffic>>>downlink").unwrap().add(22);
+        }));
+        let resp = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let traffic = resp.users[0].traffic.expect("traffic 子消息");
+        assert_eq!((traffic.uplink, traffic.downlink), (11, 22));
+    }
+
+    /// 票 #357：序列化后的字节里也不得出现 traffic 子消息（proto 存在性 = 线缆语义，
+    /// 不是内存里的 None）。
+    #[tokio::test]
+    async fn stats_get_users_stats_wire_presence_round_trips() {
+        use prost::Message;
+
+        let seed = |m: &xray_app_stats::Manager| {
+            m.register_online_map("user>>>erin>>>ip").unwrap().add_ip("10.0.0.4");
+            m.register_counter("user>>>erin>>>traffic>>>uplink").unwrap().add(5);
+        };
+        let svc = StatsServiceImpl::new(stats_backend_with(seed));
+
+        let without = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: false,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .encode_to_vec();
+        let decoded = pstats::GetUsersStatsResponse::decode(without.as_slice()).unwrap();
+        assert!(decoded.users[0].traffic.is_none(), "false ⇒ 线缆上无 traffic 字段");
+
+        let with = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .encode_to_vec();
+        let decoded = pstats::GetUsersStatsResponse::decode(with.as_slice()).unwrap();
+        let traffic = decoded.users[0].traffic.expect("true ⇒ 线缆上有 traffic 字段");
+        assert_eq!((traffic.uplink, traffic.downlink), (5, 0));
     }
 
     #[tokio::test]
@@ -1183,7 +1416,8 @@ mod tests {
             inbound_tag: "in-1".into(),
             outbound_tag: "direct".into(),
             ..Default::default()
-        }));
+        }))
+        .expect("publish accepted");
 
         let item = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await
@@ -1281,10 +1515,12 @@ mod tests {
         };
         rule.target_tag =
             Some(xray_proto::xray::app::router::routing_rule::TargetTag::Tag("direct".into()));
+        // Go 载荷 = 整份 xray.app.router.Config（bd 9c8k6 ②）
+        let cfg = xray_proto::xray::app::router::Config { rule: vec![rule], ..Default::default() };
         svc.add_rule(Request::new(prouter::AddRuleRequest {
             config: Some(TypedMessage {
-                r#type: "xray.app.router.RoutingRule".into(),
-                value: rule.encode_to_vec(),
+                r#type: "xray.app.router.Config".into(),
+                value: cfg.encode_to_vec(),
             }),
             should_append: true,
         }))
@@ -1343,15 +1579,23 @@ mod tests {
             parse_listen_spec("@xray-api").unwrap(),
             ListenSpec::Unix(p) if p == "@xray-api"
         ));
-        // TCP 简写与完整地址
+        // TCP：loopback 形态可用
         assert!(matches!(
-            parse_listen_spec(":8080").unwrap(),
+            parse_listen_spec("127.0.0.1:8080").unwrap(),
             ListenSpec::Tcp(a) if a.port() == 8080
         ));
         assert!(matches!(
-            parse_listen_spec("127.0.0.1:9000").unwrap(),
+            parse_listen_spec("[::1]:9000").unwrap(),
             ListenSpec::Tcp(a) if a.port() == 9000
         ));
+        // bd tbva2：无鉴权的 listen 面硬拒非 loopback（fail-visible，不静默放开）。
+        // `:port` 简写补 0.0.0.0、显式全接口、显式网卡地址都必须报错。
+        for addr in [":8080", "0.0.0.0:8080", "[::]:8080", "192.168.1.10:8080"] {
+            let err = parse_listen_spec(addr)
+                .err()
+                .unwrap_or_else(|| panic!("`{addr}` 必须被 loopback 门拒绝"));
+            assert!(err.contains("no authentication"), "错误须说明为何拒绝：{err}");
+        }
         assert!(parse_listen_spec("not-an-addr").is_err());
     }
 
@@ -1571,9 +1815,9 @@ mod tests {
                 })),
                 outbound_provider: None,
                 inbound_registrar: Some(Arc::new(MockRegistrar(Arc::clone(&state)))),
-                outbound_registrar: None,
                 inbound_remover: Some(Arc::new(MockRemover(Arc::clone(&state)))),
                 outbound_remover: None,
+                outbound_registrar: None,
                 op_decoder: Some(Arc::new(MockOpDecoder)),
                 factory: Some(Arc::new(MockFactory)),
             });
@@ -1775,22 +2019,25 @@ mod tests {
         };
         rule.target_tag =
             Some(xray_proto::xray::app::router::routing_rule::TargetTag::Tag("direct".into()));
+        let cfg = xray_proto::xray::app::router::Config { rule: vec![rule], ..Default::default() };
         svc.add_rule(Request::new(prouter::AddRuleRequest {
             config: Some(TypedMessage {
-                r#type: "xray.app.router.RoutingRule".into(),
-                value: rule.encode_to_vec(),
+                r#type: "xray.app.router.Config".into(),
+                value: cfg.encode_to_vec(),
             }),
             should_append: true,
         }))
         .await
         .unwrap();
 
-        // ListRule 可见新增规则 tag
+        // ListRule 可见新增规则 tag，且出站 tag 一并回填（bd o1a9p，对齐 Go
+        // ListRuleItem{tag, ruleTag}）。
         let resp =
             svc.list_rule(Request::new(prouter::ListRuleRequest {})).await.unwrap().into_inner();
-        assert!(resp.rules.iter().any(|r| r.rule_tag == "rule-1"));
+        let item = resp.rules.iter().find(|r| r.rule_tag == "rule-1").expect("rule-1 listed");
+        assert_eq!(item.tag, "direct", "outboundTag must round-trip through ListRule");
 
-        // 空 rule_tag → InvalidArgument
+        // 载荷类型不对（旧 bug 的 xray.app.router.RoutingRule 形态）→ InvalidArgument
         let err = svc
             .add_rule(Request::new(prouter::AddRuleRequest {
                 config: Some(TypedMessage {

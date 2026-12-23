@@ -59,6 +59,35 @@ pub trait RoutingContext: Send + Sync {
 
     /// 跳过 DNS 解析标志（用于路由循环保护）。
     fn get_skip_dns_resolve(&self) -> bool;
+
+    // ---- GH #300：webhook 会话元数据（Go `enrichFromSession` 读的
+    // `routing_session.Context` Inbound/Outbound 载荷）----
+    //
+    // 全部可选：缺省 `None` = 该维度未填（事件序列化为 null）。镜像 Go 的
+    // 类型断言 `ctx.(*routing_session.Context)`——能力探针，不强迫每个
+    // matcher/实现方携带 session 类型。
+
+    /// 用户策略层级（Go `sctx.Inbound.User.Level`；无认证用户 = None）。
+    fn get_user_level(&self) -> Option<u32> {
+        None
+    }
+
+    /// 入站名（Go `sctx.Inbound.Name`；未 plumbing = None）。
+    fn get_inbound_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// 原始目标（Go `sctx.Outbound.OriginalTarget.String()`；嗅探改写前的
+    /// dispatch 入口目的地。未 plumbing = None）。
+    fn get_original_target(&self) -> Option<&str> {
+        None
+    }
+
+    /// 路由目标（Go `sctx.Outbound.RouteTarget.String()`；routeOnly 嗅探目标。
+    /// 未 plumbing = None）。
+    fn get_route_target(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 持有所有路由上下文字段的 owned 数据结构。
@@ -95,6 +124,14 @@ pub struct RoutingData {
     pub protocol: String,
     /// 跳过 DNS 解析标志。
     pub skip_dns_resolve: bool,
+    /// 用户策略层级（GH #300；`None` = 无认证用户）。
+    pub user_level: Option<u32>,
+    /// 入站名（GH #300；`None` = 未 plumbing）。
+    pub inbound_name: Option<String>,
+    /// 原始目标（GH #300；`None` = 未 plumbing）。
+    pub original_target: Option<String>,
+    /// 路由目标（GH #300；`None` = 未 plumbing）。
+    pub route_target: Option<String>,
 }
 
 impl Default for RoutingData {
@@ -114,6 +151,10 @@ impl Default for RoutingData {
             inbound_tag: String::new(),
             protocol: String::new(),
             skip_dns_resolve: false,
+            user_level: None,
+            inbound_name: None,
+            original_target: None,
+            route_target: None,
         }
     }
 }
@@ -194,6 +235,34 @@ impl RoutingData {
         self.attributes = attrs;
         self
     }
+
+    /// builder：设置用户层级（GH #300）。
+    #[must_use]
+    pub fn with_user_level(mut self, level: u32) -> Self {
+        self.user_level = Some(level);
+        self
+    }
+
+    /// builder：设置入站名（GH #300）。
+    #[must_use]
+    pub fn with_inbound_name(mut self, name: impl Into<String>) -> Self {
+        self.inbound_name = Some(name.into());
+        self
+    }
+
+    /// builder：设置原始目标（GH #300）。
+    #[must_use]
+    pub fn with_original_target(mut self, target: impl Into<String>) -> Self {
+        self.original_target = Some(target.into());
+        self
+    }
+
+    /// builder：设置路由目标（GH #300）。
+    #[must_use]
+    pub fn with_route_target(mut self, target: impl Into<String>) -> Self {
+        self.route_target = Some(target.into());
+        self
+    }
 }
 
 impl RoutingContext for RoutingData {
@@ -251,6 +320,22 @@ impl RoutingContext for RoutingData {
 
     fn get_skip_dns_resolve(&self) -> bool {
         self.skip_dns_resolve
+    }
+
+    fn get_user_level(&self) -> Option<u32> {
+        self.user_level
+    }
+
+    fn get_inbound_name(&self) -> Option<&str> {
+        self.inbound_name.as_deref()
+    }
+
+    fn get_original_target(&self) -> Option<&str> {
+        self.original_target.as_deref()
+    }
+
+    fn get_route_target(&self) -> Option<&str> {
+        self.route_target.as_deref()
     }
 }
 

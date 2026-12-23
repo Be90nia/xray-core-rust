@@ -6,7 +6,7 @@
 ///
 /// 单一 crate 级错误枚举，聚合 nameserver / hosts / cache_controller / fakedns
 /// 等子模块的错误，避免业务代码到处字符串匹配。
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DnsError {
     /// 缓存中未找到记录（对应 Go `errRecordNotFound`）。
     #[error("record not found")]
@@ -62,10 +62,6 @@ pub enum DnsError {
     #[error(transparent)]
     Features(#[from] xray_features::dns::DnsError),
 
-    /// 当前路径尚未实现（IO 边界 / 待生态成熟）。
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
-
     /// DNS wire format 编解码错误（来自 hickory-proto）。
     #[error("dns wire format error: {0}")]
     WireFormat(String),
@@ -79,6 +75,10 @@ pub enum DnsError {
     /// 系统 DNS 解析失败（hickory-resolver 错误）。
     #[error("system dns resolution failed: {0}")]
     SystemResolve(String),
+
+    /// 系统 hosts 文件加载失败（`useSystemHosts` 启用时 fail-visible，保留路径与 I/O 原因）。
+    #[error(transparent)]
+    HostsLoad(#[from] crate::hosts::HostsLoadError),
 }
 
 impl DnsError {

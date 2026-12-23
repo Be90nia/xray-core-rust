@@ -28,32 +28,48 @@
 //!   +12..16 peer_rto:       u32 BE
 //! ```
 
+use std::sync::Arc;
+
 use xray_buf::buffer::Buffer;
 
 /// KCP 命令类型（对应 Go `Command byte`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
 pub enum Command {
     /// ACK 确认（对应 `AckSegment`）。
-    Ack = 0,
+    Ack,
     /// 数据（对应 `DataSegment`）。
-    Data = 1,
+    Data,
     /// 对端终止连接。
-    Terminate = 2,
+    Terminate,
     /// 心跳。
-    Ping = 3,
+    Ping,
+    /// 未知命令字节（Go `ReadSegment` 的 default 分支按 CmdOnly 解析并保留原值）。
+    Unknown(u8),
 }
 
 impl Command {
-    /// 从 u8 还原；未知值返回 `None`（Go 直接强转，Rust 更稳健）。
+    /// 从 wire 字节还原（对应 Go `Command(buf[0])` 直接强转）：未知值落在
+    /// [`Command::Unknown`] 而非被拒（Go 按 CmdOnly 接受，GH #588 网格）。
     #[must_use]
-    pub fn from_u8(v: u8) -> Option<Self> {
+    pub fn from_u8(v: u8) -> Self {
         match v {
-            0 => Some(Self::Ack),
-            1 => Some(Self::Data),
-            2 => Some(Self::Terminate),
-            3 => Some(Self::Ping),
-            _ => None,
+            0 => Self::Ack,
+            1 => Self::Data,
+            2 => Self::Terminate,
+            3 => Self::Ping,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// wire 字节表示（未知值保留原字节）。
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Ack => 0,
+            Self::Data => 1,
+            Self::Terminate => 2,
+            Self::Ping => 3,
+            Self::Unknown(v) => v,
         }
     }
 }
@@ -98,8 +114,11 @@ pub trait Segment: Send {
 
 /// 数据段。
 ///
-/// 对应 Go `DataSegment`，但 payload 用 `xray_buf::Buffer` 替代 Go `*buf.Buffer`。
-#[derive(Debug)]
+/// 对应 Go `DataSegment`，但 payload 用 `Arc<xray_buf::Buffer>` 替代 Go `*buf.Buffer`。
+///
+/// `Clone` 是**快照语义**：元数据逐字段拷贝，载荷共享同一 `Arc` 字节
+/// （首传/重传零拷贝，GH #475）。入窗后的载荷只读，最后一个引用 drop 时回池。
+#[derive(Debug, Clone)]
 pub struct DataSegment {
     /// 会话 ID。
     pub conv: u16,
@@ -111,8 +130,8 @@ pub struct DataSegment {
     pub number: u32,
     /// 对端期望的下一个发送序号（流控）。
     pub sending_next: u32,
-    /// 数据负载。
-    pub payload: Option<Buffer>,
+    /// 数据负载（与 flush 快照共享，零拷贝；入窗后只读）。
+    pub payload: Option<Arc<Buffer>>,
 
     /// 内部：超时时间戳（由 sending_window 维护）。
     pub timeout: u32,
@@ -137,14 +156,31 @@ impl DataSegment {
     }
 
     /// 取出 payload，留下 `None`（对应 Go `Detach()`）。
+    ///
+    /// 接收路径段载荷恒为唯一所有权（直接取回）；若与 flush 快照共享
+    /// （不可达：接收段不进发送窗）退化为拷贝，保证数据不丢。
     #[must_use]
     pub fn detach(&mut self) -> Option<Buffer> {
-        self.payload.take()
+        self.payload.take().map(|arc| match Arc::try_unwrap(arc) {
+            Ok(buf) => buf,
+            Err(shared) => {
+                let mut buf = Buffer::new_pooled(shared.len());
+                let written = buf.write_from(shared.bytes());
+                assert_eq!(written, shared.len(), "载荷块按源长度取块");
+                buf
+            },
+        })
     }
 
     /// 获取可变 payload（懒分配，对应 Go `Data()`）。
+    ///
+    /// # Panics
+    /// 载荷已被 flush 快照共享时 panic —— 入窗后的载荷只读（GH #475：
+    /// 重传引用存在期间不改写载荷）。
     pub fn data(&mut self) -> &mut Buffer {
-        self.payload.get_or_insert_with(Buffer::new)
+        let arc = self.payload.get_or_insert_with(|| Arc::new(Buffer::new()));
+        Arc::get_mut(arc)
+            .expect("DataSegment payload is immutable once shared with a send snapshot")
     }
 }
 
@@ -156,9 +192,8 @@ impl Default for DataSegment {
 
 impl Segment for DataSegment {
     fn release(&mut self) {
-        if let Some(mut b) = self.payload.take() {
-            b.release();
-        }
+        // 最后一个引用 drop 时 Buffer 回池（快照共享期间不回收）。
+        self.payload = None;
     }
 
     fn conversation(&self) -> u16 {
@@ -176,7 +211,7 @@ impl Segment for DataSegment {
     fn serialize(&self, buf: &mut [u8]) {
         debug_assert!(buf.len() >= self.byte_size());
         buf[0..2].copy_from_slice(&self.conv.to_be_bytes());
-        buf[2] = Command::Data as u8;
+        buf[2] = Command::Data.as_u8();
         buf[3] = self.option;
         buf[4..8].copy_from_slice(&self.timestamp.to_be_bytes());
         buf[8..12].copy_from_slice(&self.number.to_be_bytes());
@@ -197,24 +232,36 @@ impl Segment for DataSegment {
     ) -> (bool, usize) {
         self.conv = conv;
         self.option = opt;
-        if body.len() < 14 {
+        // Go `DataSegment.parse`（segment.go:61）：body 必须 ≥ 15 = 固定头 14 + 至少 1 字节
+        // 载荷。只查总长、不查 data_len 本身——数据报末尾的 14 字节纯头（哪怕 data_len=0）
+        // 即被拒；后随其他段的字节时按空载荷段接受（与 Go 逐例一致，GH #588）。
+        if body.len() < 15 {
             return (false, 0);
         }
         self.timestamp =
-            u32::from_be_bytes(body[0..4].try_into().expect("body.len() >= 14 checked above"));
+            u32::from_be_bytes(body[0..4].try_into().expect("body.len() >= 15 checked above"));
         self.number =
-            u32::from_be_bytes(body[4..8].try_into().expect("body.len() >= 14 checked above"));
+            u32::from_be_bytes(body[4..8].try_into().expect("body.len() >= 15 checked above"));
         self.sending_next =
-            u32::from_be_bytes(body[8..12].try_into().expect("body.len() >= 14 checked above"));
+            u32::from_be_bytes(body[8..12].try_into().expect("body.len() >= 15 checked above"));
         let data_len =
-            u16::from_be_bytes(body[12..14].try_into().expect("body.len() >= 14 checked above"))
+            u16::from_be_bytes(body[12..14].try_into().expect("body.len() >= 15 checked above"))
                 as usize;
         if body.len() < 14 + data_len {
             return (false, 0);
         }
         let payload = self.data();
-        payload.clear();
-        payload.write_from(&body[14..14 + data_len]);
+        // `data_len` 来自 wire（u16 上限 65535），而 `data()` 懒分配的是默认 8KB 块：
+        // 装不下时 `write_from` 静默少写，本函数却仍报 consumed = 14 + data_len
+        // ⇒ 上层把短载荷当整段收下（帧体错位、静默脏数据）。按需换块，绝不静默截断。
+        if payload.free() < data_len {
+            let mut old = std::mem::replace(payload, Buffer::new_pooled(data_len));
+            old.release();
+        } else {
+            payload.clear();
+        }
+        let written = payload.write_from(&body[14..14 + data_len]);
+        assert_eq!(written, data_len, "载荷块已按 data_len 取块");
         (true, 14 + data_len)
     }
 }
@@ -297,7 +344,7 @@ impl Segment for AckSegment {
     fn serialize(&self, buf: &mut [u8]) {
         debug_assert!(buf.len() >= self.byte_size());
         buf[0..2].copy_from_slice(&self.conv.to_be_bytes());
-        buf[2] = Command::Ack as u8;
+        buf[2] = Command::Ack.as_u8();
         buf[3] = self.option;
         buf[4..8].copy_from_slice(&self.receiving_window.to_be_bytes());
         buf[8..12].copy_from_slice(&self.receiving_next.to_be_bytes());
@@ -402,7 +449,7 @@ impl Segment for CmdOnlySegment {
     fn serialize(&self, buf: &mut [u8]) {
         debug_assert!(buf.len() >= self.byte_size());
         buf[0..2].copy_from_slice(&self.conv.to_be_bytes());
-        buf[2] = self.cmd as u8;
+        buf[2] = self.cmd.as_u8();
         buf[3] = self.option;
         buf[4..8].copy_from_slice(&self.sending_next.to_be_bytes());
         buf[8..12].copy_from_slice(&self.receiving_next.to_be_bytes());
@@ -430,20 +477,22 @@ impl Segment for CmdOnlySegment {
 
 /// 从字节切片读取一个 segment（对应 Go `ReadSegment`）。
 ///
-/// 返回 `(segment, consumed_bytes)`。无足够数据或 cmd 非法返回 `None`。
+/// 返回 `(segment, consumed_bytes)`。无足够数据返回 `None`；未知 cmd 按 Go
+/// `default: NewCmdOnlySegment()` 语义作为 CmdOnly 接受。
 pub fn read_segment(buf: &[u8]) -> Option<(SegmentKind, usize)> {
     if buf.len() < 4 {
         return None;
     }
     let conv = u16::from_be_bytes([buf[0], buf[1]]);
-    let cmd = Command::from_u8(buf[2])?;
+    let cmd = Command::from_u8(buf[2]);
     let opt = buf[3];
     let body = &buf[4..];
 
     let mut seg = match cmd {
         Command::Data => SegmentKind::Data(DataSegment::new()),
         Command::Ack => SegmentKind::Ack(AckSegment::new(ACK_NUMBER_LIMIT)),
-        Command::Terminate | Command::Ping => SegmentKind::Cmd(CmdOnlySegment::new()),
+        // Go `ReadSegment` default：Terminate / Ping / 任意未知 cmd 都是 CmdOnly。
+        _ => SegmentKind::Cmd(CmdOnlySegment::new()),
     };
     let (valid, consumed_body) = match &mut seg {
         SegmentKind::Data(s) => s.parse(conv, cmd, opt, body),
@@ -501,9 +550,39 @@ mod tests {
         assert!(read_segment(&[1u8, 2, 3]).is_none());
     }
 
+    /// 未知 cmd 但 body 不足 12 字节：仍按 Go CmdOnly parse 规则拒绝。
     #[test]
-    fn read_segment_returns_none_for_invalid_cmd() {
+    fn read_segment_returns_none_for_short_cmd_only_body() {
         assert!(read_segment(&[0, 1, 99, 0]).is_none());
+    }
+
+    /// 未知 cmd + 完整 12 字节 body：Go `ReadSegment` default 按 CmdOnly 接受并
+    /// 保留原 cmd 字节（GH #588 对拍网格）。
+    #[test]
+    fn unknown_cmd_with_full_body_parses_as_cmd_only() {
+        let mut buf = vec![0u8; 16];
+        buf[0..2].copy_from_slice(&7u16.to_be_bytes());
+        buf[2] = 99;
+        buf[3] = 0;
+        buf[4..8].copy_from_slice(&11u32.to_be_bytes());
+        buf[8..12].copy_from_slice(&22u32.to_be_bytes());
+        buf[12..16].copy_from_slice(&33u32.to_be_bytes());
+
+        let (seg, consumed) = read_segment(&buf).expect("unknown cmd must be accepted as CmdOnly");
+        assert_eq!(consumed, 16);
+        match seg {
+            SegmentKind::Cmd(cmd) => {
+                assert_eq!(cmd.cmd, Command::Unknown(99));
+                assert_eq!(cmd.cmd.as_u8(), 99, "未知 cmd 原字节必须保留");
+                assert_eq!(cmd.sending_next, 11);
+                assert_eq!(cmd.receiving_next, 22);
+                assert_eq!(cmd.peer_rto, 33);
+                let mut out = vec![0u8; cmd.byte_size()];
+                cmd.serialize(&mut out);
+                assert_eq!(out, buf, "CmdOnly 序列化须逐字节还原未知 cmd");
+            },
+            other => panic!("expected CmdOnly, got {other:?}"),
+        }
     }
 
     #[test]
@@ -532,6 +611,28 @@ mod tests {
             },
             other => panic!("expected Data, got {other:?}"),
         }
+    }
+
+    /// 载荷长度超过默认 8KB 块时按需换块，**绝不静默少写**（qgdgh）：旧实现
+    /// `write_from` 少写但仍报 `consumed = 14 + data_len` ⇒ 上层把短载荷当整段
+    /// 收下（帧体错位）。wire 的 data_len 是 u16，对端可发 65535。
+    #[test]
+    fn data_segment_parse_keeps_payload_larger_than_default_block() {
+        let payload: Vec<u8> = (0..9000u32).map(|i| (i & 0xFF) as u8).collect();
+        let mut body = Vec::with_capacity(14 + payload.len());
+        body.extend_from_slice(&3u32.to_be_bytes()); // timestamp
+        body.extend_from_slice(&4u32.to_be_bytes()); // number
+        body.extend_from_slice(&5u32.to_be_bytes()); // sending_next
+        body.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        body.extend_from_slice(&payload);
+
+        let mut seg = DataSegment::new();
+        let (valid, consumed) = seg.parse(1, Command::Data, 0, &body);
+        assert!(valid, "载荷超默认块也必须判有效（不得因容量不足丢段）");
+        assert_eq!(consumed, 14 + payload.len(), "消耗量必须覆盖整段载荷");
+        let kept = seg.payload.as_ref().expect("payload");
+        assert_eq!(kept.len(), payload.len(), "载荷不得被截断");
+        assert_eq!(kept.bytes(), &payload[..], "载荷必须逐字节一致");
     }
 
     #[test]
@@ -695,19 +796,22 @@ mod tests {
     fn read_segment_invalid_data_len_returns_none() {
         let mut buf = vec![0u8; 18];
         buf[0..2].copy_from_slice(&1u16.to_be_bytes());
-        buf[2] = Command::Data as u8;
+        buf[2] = Command::Data.as_u8();
         buf[16..18].copy_from_slice(&1000u16.to_be_bytes());
         assert!(read_segment(&buf).is_none());
     }
 
     #[test]
     fn command_from_u8_exhaustive() {
-        assert_eq!(Command::from_u8(0), Some(Command::Ack));
-        assert_eq!(Command::from_u8(1), Some(Command::Data));
-        assert_eq!(Command::from_u8(2), Some(Command::Terminate));
-        assert_eq!(Command::from_u8(3), Some(Command::Ping));
-        assert_eq!(Command::from_u8(4), None);
-        assert_eq!(Command::from_u8(255), None);
+        assert_eq!(Command::from_u8(0), Command::Ack);
+        assert_eq!(Command::from_u8(1), Command::Data);
+        assert_eq!(Command::from_u8(2), Command::Terminate);
+        assert_eq!(Command::from_u8(3), Command::Ping);
+        assert_eq!(Command::from_u8(4), Command::Unknown(4));
+        assert_eq!(Command::from_u8(255), Command::Unknown(255));
+        for v in [0u8, 1, 2, 3, 4, 99, 255] {
+            assert_eq!(Command::from_u8(v).as_u8(), v);
+        }
     }
 
     #[test]
@@ -739,23 +843,53 @@ mod tests {
         assert_eq!(s2.conversation(), 1);
     }
 
-    // k3kh 留账：Go parse 阈值 len(buf)<15（含 1B 最小 data）与发送端 0-data DataSegment
-    // 语义需一并理清才能改 14→15；当前维持与 Go 对端互通验证过的 14 偏移实现。
+    /// 构造 Data 帧：4 字节公共头 + `body_len` 字节 body；body 够长时把 `data_len`
+    /// 写进 body[12..14]。
+    fn data_frame(conv: u16, body_len: usize, data_len: u16) -> Vec<u8> {
+        let mut frame = vec![0u8; 4 + body_len];
+        frame[0..2].copy_from_slice(&conv.to_be_bytes());
+        frame[2] = Command::Data.as_u8();
+        if body_len >= 14 {
+            frame[16..18].copy_from_slice(&data_len.to_be_bytes());
+        }
+        frame
+    }
+
+    /// Data 段长度边界与 Go 逐例一致：`segment.go:61` `len(buf) < 15` 即拒，
+    /// `:76` `len(buf) < dataLen` 即拒。期望值取自钉定基线 v26.11.9 的 `ReadSegment`
+    /// 实跑输出（同网格 305 行对拍，GH #588）。
     #[test]
-    fn k3kh_data_segment_zero_payload_accepted_by_rust_parse() {
-        // Rust 14 语义：data_len=0 段（body 14B）合法可解析——记录现状，
-        // 若未来对齐 Go 15 阈值，此测试与 flush 链需一起改。
-        let mut buf = vec![0u8; 18];
-        buf[0..2].copy_from_slice(&1u16.to_be_bytes());
-        buf[2] = Command::Data as u8;
-        buf[12..14].copy_from_slice(&0u16.to_be_bytes());
-        let (parsed, consumed) = read_segment(&buf).expect("ok");
-        assert_eq!(consumed, 18);
-        match parsed {
-            SegmentKind::Data(s) => {
-                assert!(s.payload.as_ref().unwrap().is_empty());
-            },
-            other => panic!("expected Data, got {other:?}"),
+    fn data_segment_length_boundaries_match_go() {
+        // (body_len, data_len, 期望载荷字节数；None = 拒)
+        let cases: &[(usize, u16, Option<usize>)] = &[
+            (13, 0, None),
+            (13, 1, None),
+            // 14 字节纯头：data_len=0 也拒（GH #588 本体）；声明 1 字节却没带同样拒。
+            (14, 0, None),
+            (14, 1, None),
+            // 15 字节：data_len=0 合法（后随的 1 字节留给下一段），data_len=1 恰好用满。
+            (15, 0, Some(0)),
+            (15, 1, Some(1)),
+            // 声明长度与实际不符：载荷不够即拒。
+            (15, 2, None),
+            (16, 5, None),
+            (19, 5, Some(5)),
+            (20, 65535, None),
+        ];
+        for &(body_len, data_len, expected) in cases {
+            let frame = data_frame(7, body_len, data_len);
+            let got = read_segment(&frame).map(|(seg, consumed)| {
+                let SegmentKind::Data(d) = seg else {
+                    panic!("expected Data, got {seg:?}");
+                };
+                assert_eq!(
+                    consumed,
+                    4 + 14 + usize::from(data_len),
+                    "body={body_len} data_len={data_len}"
+                );
+                d.payload.as_ref().map_or(0, |b| b.len())
+            });
+            assert_eq!(got, expected, "body={body_len} data_len={data_len}");
         }
     }
 }

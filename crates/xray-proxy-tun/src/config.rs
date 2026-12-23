@@ -11,9 +11,11 @@
 //! - [`StackOptions`] — netstack 配置，对应 Go `stack.go::StackOptions`
 //! - [`Tun`] / [`Stack`] trait — 设备与协议栈抽象，对应 Go `tun.go::Tun` / `stack.go::Stack`
 //!
-//! 切片2 待办：`InterfaceUpdater`（依赖 `if-addrs` crate 或 platform-specific syscall）+
-//! 平台 TUN 设备实现（Linux /dev/net/tun、Windows wintun、macOS utun、FreeBSD tun）+
+//! 切片2 待办：平台 TUN 设备实现（Linux /dev/net/tun、Windows wintun、macOS utun、FreeBSD tun）+
 //! gVisor netstack / smoltcp-netstack 集成 + TCP/UDP 包处理。
+//!
+//! 网络接口动态查找（Go `InterfaceUpdater`）已落地：`sysroute::resolve_outbound_interface`
+//! 选卡，Windows 侧另由 `sysroute::notify` 在路由/接口变化时重选（票 67q6o）。
 
 use std::time::Duration;
 
@@ -100,9 +102,12 @@ pub struct StackOptions {
     ///
     /// 切片1 不强制具体实现，调用方在切片2 注入平台特定设备。
     pub tun: Option<Box<dyn Tun>>,
-    /// 空闲连接超时。对应 Go `IdleTimeout time.Duration`。
+    /// 空闲连接超时。Rust 扩展（Go `TunConfig` 无此字段）。治理 TUN 运行期两处
+    /// 空闲回收：UDP full-cone 会话（sweeper）与 TCP 中继（双方向无数据即关）。
+    /// 0 = 立即到期（Go `signal.SetTimeout(0)` 语义）；超大值按 `i64` 纳秒饱和。
     pub idle_timeout: Duration,
-    /// 设备名。JSON `"name"`，空/缺省 → `"xray0"`（Go infra/conf/tun.go:34-36）。
+    /// 设备名。JSON `"name"`，空/缺省 → 系统可用的 `utun10`–`utun1024`
+    /// （Go `infra/conf/tun.go::GetAvailableTunName`）。
     pub name: String,
     /// 设备描述。JSON `"desc"`，空/缺省 → `"Wintun"`（Go infra/conf/tun.go:16/49-51；
     /// 此前 JSON 键被静默忽略，hfwq）。
@@ -120,14 +125,18 @@ pub struct StackOptions {
     /// 自动路由表。JSON `"autoSystemRoutingTable"`。
     pub auto_system_routing_table: Vec<String>,
     /// 自动出口接口。JSON `"autoOutboundsInterface"`；
-    /// autoSystemRoutingTable 非空而未指定时归一化为 `"auto"`（Go infra/conf/tun.go:30-32）。
+    /// autoSystemRoutingTable 非空而**未指定**时归一化为 `"auto"`（Go
+    /// infra/conf/tun.go:30-32）。显式空串保留为 `Some("")` = 禁用绑定
+    /// （Go handler.go:130 只对非空值装 updater；GH #179）。
     pub auto_outbounds_interface: Option<String>,
     /// 系统 DNS 接管开关。JSON `"autoSystemDnsToGateway"`，默认 `false`
     /// （Go config.proto field 9；Linux/FreeBSD 语义，Windows 运行时忽略——Go 同）。
     /// Rust proto 镜像为 7 字段（bd v5g）未含此键，仅 JSON 入。
     pub auto_system_dns_to_gateway: bool,
-    /// Windows WFP 泄漏阻断开关。JSON `"autoSystemWfpBlockLeak"`，合法值
-    /// `"dns"` / `"misconfigtun"`（Go infra/conf/tun.go:28,42-49，值统一小写）。
+    /// Windows WFP 泄漏阻断开关。JSON `"autoSystemWfpBlockLeak"`，值文法见
+    /// [`crate::wfp::leak`]（`dns` / `windnsclient` / `misconfigtun` / `all` /
+    /// `allexceptlan` / `icmp` / `tcp` / `udp` + 端口 + CIDR）；存的是展开后的规范写法
+    /// （Go infra/conf/tun.go 的 `ExpandWfpBlockLeak`），未知值拒启。
     /// Rust proto 镜像为 7 字段（bd v5g）未含此键，仅 JSON 入。
     pub auto_system_wfp_block_leak: Vec<String>,
 }
@@ -138,7 +147,9 @@ impl Default for StackOptions {
             tun: None,
             // 与 Go 默认一致：30 秒空闲超时（Go 端在实际使用时由上层设置）。
             idle_timeout: Duration::from_secs(30),
-            name: "xray0".to_string(),
+            // Go `TunConfig` 零值 Name 为空，由 Build 阶段解析可用名（见
+            // `parse_json`/`from_proto`）。
+            name: String::new(),
             desc: "Wintun".to_string(),
             mtu: 1500,
             gateway: Vec::new(),
@@ -152,6 +163,26 @@ impl Default for StackOptions {
     }
 }
 
+/// 有类型的配置字段读取（GH #162 / bd mrl42）。
+///
+/// 三态分明：字段缺失 / `null` → `Ok(None)`（调用方用默认值）；present 且类型
+/// 正确 → `Ok(Some(..))`；present 但类型不符 → `InvalidConfig("<key>: expected …")`。
+/// Go 的 `TunConfig` 是有类型结构体，JSON 解码遇类型不符即报错——静默落默认会把
+/// 手误（`"mtu":"1280"`）变成「配置没生效」的隐性故障。
+fn field<'a, T>(
+    value: &'a serde_json::Value,
+    key: &str,
+    expected: &str,
+    conv: impl FnOnce(&'a serde_json::Value) -> Option<T>,
+) -> Result<Option<T>> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => conv(raw)
+            .map(Some)
+            .ok_or_else(|| TunError::InvalidConfig(format!("{key}: expected {expected}"))),
+    }
+}
+
 impl StackOptions {
     /// 从 inbound settings JSON 解析设备参数。
     ///
@@ -159,86 +190,60 @@ impl StackOptions {
     /// `tun` 设备 trait 不来自 JSON，由调用方注入。
     pub fn parse_json(data: &[u8]) -> Result<Self> {
         let mut opts = Self::default();
-        if data.is_empty() {
-            return Ok(opts);
-        }
-        let v: serde_json::Value = serde_json::from_slice(data)
-            .map_err(|e| TunError::InvalidConfig(format!("tun config: {e}")))?;
-        if let Some(s) = v.get("name").and_then(|x| x.as_str()) {
+        let v: serde_json::Value = if data.is_empty() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice(data)
+                .map_err(|e| TunError::InvalidConfig(format!("tun config: {e}")))?
+        };
+        if let Some(s) = field(&v, "name", "string", |x| x.as_str())? {
             opts.name = s.to_string();
         }
-        if let Some(s) = v.get("desc").and_then(|x| x.as_str()) {
+        if let Some(s) = field(&v, "desc", "string", |x| x.as_str())? {
             opts.desc = s.to_string();
         }
-        if let Some(n) = v.get("mtu").and_then(|x| x.as_u64()) {
+        if let Some(n) = field(&v, "mtu", "integer", |x| x.as_u64())? {
             if n > u64::from(u16::MAX) {
                 return Err(TunError::InvalidConfig(format!("mtu: {n} exceeds 65535")));
             }
             opts.mtu = n as u32;
         }
-        if let Some(arr) = v.get("gateway").and_then(|x| x.as_array()) {
+        if let Some(arr) = field(&v, "gateway", "string array", |x| x.as_array())? {
             opts.gateway = str_list(arr, "gateway")?;
+            validate_gateway(&opts.gateway)?;
         }
-        if let Some(arr) = v.get("dns").and_then(|x| x.as_array()) {
+        if let Some(arr) = field(&v, "dns", "string array", |x| x.as_array())? {
             opts.dns = str_list(arr, "dns")?;
         }
-        if let Some(n) = v.get("userLevel").and_then(|x| x.as_u64()) {
-            opts.user_level = n as u32;
+        if let Some(n) = field(&v, "userLevel", "integer", |x| x.as_u64())? {
+            // Go 字段为 uint32：超界拒绝而非静默截断（GH #161）
+            opts.user_level = u32::try_from(n).map_err(|_| {
+                TunError::InvalidConfig(format!("userLevel: {n} exceeds {}", u32::MAX))
+            })?;
         }
-        if let Some(arr) = v.get("autoSystemRoutingTable").and_then(|x| x.as_array()) {
+        if let Some(arr) = field(&v, "autoSystemRoutingTable", "string array", |x| x.as_array())? {
             opts.auto_system_routing_table = str_list(arr, "autoSystemRoutingTable")?;
         }
-        if let Some(s) = v.get("autoOutboundsInterface").and_then(|x| x.as_str()) {
+        if let Some(s) = field(&v, "autoOutboundsInterface", "string", |x| x.as_str())? {
+            // 显式空串保留（Go 只把 `nil` 当未设置）——运行期按禁用绑定处理，
+            // 不参与下面的 "auto" 归一化（GH #179）。
             opts.auto_outbounds_interface = Some(s.to_string());
         }
         // 系统 DNS 接管开关（Go config.proto field 9；默认 false=不接管）。
-        if let Some(b) = v.get("autoSystemDnsToGateway").and_then(|x| x.as_bool()) {
+        if let Some(b) = field(&v, "autoSystemDnsToGateway", "boolean", |x| x.as_bool())? {
             opts.auto_system_dns_to_gateway = b;
         }
-        // autoSystemWfpBlockLeak（Go tun.go:28，Windows WFP 防泄漏过滤器，合法值
-        // "dns"/"misconfigtun"）：值统一小写，其它值按 Go 同款报错（Go tun.go:42-49）。
+        // autoSystemWfpBlockLeak（Go tun.go:26-49，Windows WFP 防泄漏过滤器）：值文法
+        // 见 `wfp::leak`（`dns`/`misconfigtun`/`all`/`allexceptlan`/`windnsclient`/
+        // `icmp`/`tcp`/`udp` + 端口 + CIDR）。未知值拒启（fail-visible）；合法值按 Go
+        // 展开成规范写法后存（`dns` → 53/853/windnsclient，CIDR 归一，端口归一）。
         // 空数组/null 在 Go 侧同为无操作，放行；非数组类型手误按"已设置"拒启
         // （bd zl5t 惯例）。
-        if let Some(w) = v.get("autoSystemWfpBlockLeak").filter(|x| !x.is_null()) {
-            let arr = w.as_array().ok_or_else(|| {
-                TunError::InvalidConfig("autoSystemWfpBlockLeak: expected string array".into())
-            })?;
-            let raw = str_list(arr, "autoSystemWfpBlockLeak")?;
-            let mut leaks = Vec::with_capacity(raw.len());
-            for value in raw {
-                let leak = value.to_lowercase();
-                if !matches!(leak.as_str(), "dns" | "misconfigtun") {
-                    return Err(TunError::InvalidConfig(format!(
-                        "unknown autoSystemWfpBlockLeak value: {leak}"
-                    )));
-                }
-                leaks.push(leak);
-            }
-            opts.auto_system_wfp_block_leak = leaks;
+        if let Some(arr) = field(&v, "autoSystemWfpBlockLeak", "string array", |x| x.as_array())? {
+            opts.auto_system_wfp_block_leak = str_list(arr, "autoSystemWfpBlockLeak")?;
         }
-        // 平台交叉校验（Go tun.go:51-60）：Windows 上非空须有 autoSystemRoutingTable，
-        // 含 "dns" 须有 dns 列表。非 Windows：WFP 是 Windows 专有机制，非空即拒
-        // （票 5std M7：静默忽略 = 用户以为有防泄漏保护实际裸奔）。
-        #[cfg(windows)]
-        if !opts.auto_system_wfp_block_leak.is_empty() {
-            if opts.auto_system_routing_table.is_empty() {
-                return Err(TunError::InvalidConfig(
-                    "autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".into(),
-                ));
-            }
-            if opts.auto_system_wfp_block_leak.iter().any(|l| l == "dns") && opts.dns.is_empty() {
-                return Err(TunError::InvalidConfig(
-                    "autoSystemWfpBlockLeak \"dns\" needs dns to be set".into(),
-                ));
-            }
-        }
-        #[cfg(not(windows))]
-        if !opts.auto_system_wfp_block_leak.is_empty() {
-            return Err(TunError::InvalidConfig(format!(
-                "autoSystemWfpBlockLeak is only implemented on Windows (current platform={}); remove the key to run without",
-                std::env::consts::OS
-            )));
-        }
+        // 值文法展开 + 平台交叉校验（Go tun.go:51-60；JSON/proto 同口径，GH #172）。
+        normalize_wfp_leak(&mut opts)?;
         // idleTimeout：Rust 扩展（Go TunConfig 无此字段）；数字（秒）或 "30s"/"5m"。
         if let Some(val) = v.get("idleTimeout") {
             opts.idle_timeout = parse_duration_value(val, "idleTimeout")?;
@@ -248,7 +253,7 @@ impl StackOptions {
             opts.auto_outbounds_interface = Some("auto".to_string());
         }
         if opts.name.is_empty() {
-            opts.name = "xray0".to_string();
+            opts.name = get_available_tun_name()?;
         }
         // Go infra/conf/tun.go:49-51：desc 空归一化 "Wintun"。
         if opts.desc.is_empty() {
@@ -268,26 +273,70 @@ impl StackOptions {
         Ok(opts)
     }
 
+    /// gateway 中全部 IPv4 CIDR（保持配置顺序，去重）。
+    ///
+    /// 消费点：设备 IPv4 地址下发与关闭清理（Go `SetIPAddressesForFamily(AF_INET)`
+    /// 遍历全部 gateway，tun_windows.go:192-204 / tun_linux.go setInterfaceAddresses）。
+    #[must_use]
+    pub fn ipv4_gateways(&self) -> Vec<(std::net::Ipv4Addr, u8)> {
+        let mut out: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        for g in &self.gateway {
+            if let Some((std::net::IpAddr::V4(a), p)) = parse_ip_cidr(g) {
+                if !out.contains(&(a, p)) {
+                    out.push((a, p));
+                }
+            }
+        }
+        out
+    }
+
     /// 首个 IPv4 gateway CIDR → (addr, prefix)。
     #[must_use]
     pub fn ipv4_gateway(&self) -> Option<(std::net::Ipv4Addr, u8)> {
-        self.gateway.iter().find_map(|g| match parse_ip_cidr(g) {
-            Some((std::net::IpAddr::V4(a), p)) => Some((a, p)),
-            _ => None,
-        })
+        self.ipv4_gateways().into_iter().next()
     }
 
-    /// 设备 IPv4 地址：gateway 首个 v4 CIDR；无 v4 gateway 时默认 10.0.0.1/24
+    /// 设备 IPv4 地址（首个）：gateway 首个 v4 CIDR；无 v4 gateway 时默认 10.0.0.1/24
     /// （Go 无此默认——Linux 由外部配置地址；smoltcp netstack 需要本地地址）。
     #[must_use]
     pub fn device_ipv4(&self) -> (std::net::Ipv4Addr, u8) {
         self.ipv4_gateway().unwrap_or((std::net::Ipv4Addr::new(10, 0, 0, 1), 24))
     }
 
-    /// netstack 本地地址列表：gateway 全部 CIDR（v4+v6）；空则设备默认 v4。
+    /// 设备要安装的全部 IPv4 地址：gateway 全部 v4 CIDR；无 v4 gateway 时回落到
+    /// `device_ipv4()`（与 netstack `local_cidrs` 的 IPv4 集合一致）。
+    #[must_use]
+    pub fn device_ipv4_addrs(&self) -> Vec<(std::net::Ipv4Addr, u8)> {
+        let addrs = self.ipv4_gateways();
+        if addrs.is_empty() { vec![self.device_ipv4()] } else { addrs }
+    }
+
+    /// gateway 中全部 IPv6 CIDR（保持配置顺序）。
+    ///
+    /// 消费点：Windows 适配器地址（Go `SetIPAddressesForFamily(AF_INET6)`，
+    /// tun_windows.go:192-204）。非 Windows 不消费——地址归宿主/外部配置
+    /// （Go Linux 同，tun_linux.go 不设地址）。
+    #[must_use]
+    pub fn ipv6_gateways(&self) -> Vec<(std::net::Ipv6Addr, u8)> {
+        self.gateway
+            .iter()
+            .filter_map(|g| match parse_ip_cidr(g) {
+                Some((std::net::IpAddr::V6(a), p)) => Some((a, p)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// netstack 本地地址列表：gateway 全部 CIDR（v4+v6）。
+    ///
+    /// GH #173：无任何 IPv4 gateway 时补设备默认 v4（10.0.0.1/24）——设备侧
+    /// `device_ipv4()` 恒有 v4 兜底（OS TUN 适配器必有该地址），改前 netstack
+    /// 只在 gateway **全空**时才含它，v6-only 配置下 OS 设备与 netstack 地址
+    /// 集合分叉：设备上的 IPv4 包在 netstack 无本地地址可落、无 v4 路由。
+    /// 配置了 v4 gateway 则不重复补。
     #[must_use]
     pub fn local_cidrs(&self) -> Vec<smoltcp::wire::IpCidr> {
-        let cidrs: Vec<_> = self
+        let mut cidrs: Vec<_> = self
             .gateway
             .iter()
             .filter_map(|g| parse_ip_cidr(g))
@@ -302,15 +351,14 @@ impl StackOptions {
                 ),
             })
             .collect();
-        if cidrs.is_empty() {
+        if !cidrs.iter().any(|c| matches!(c.address(), smoltcp::wire::IpAddress::Ipv4(_))) {
             let (v4, prefix) = self.device_ipv4();
-            vec![smoltcp::wire::IpCidr::new(
+            cidrs.push(smoltcp::wire::IpCidr::new(
                 smoltcp::wire::IpAddress::Ipv4(crate::netstack::to_smoltcp_v4(v4)),
                 prefix,
-            )]
-        } else {
-            cidrs
+            ));
         }
+        cidrs
     }
 }
 
@@ -320,14 +368,20 @@ impl StackOptions {
     /// 从 prost `Config` 构造（7 字段 + Go `TunConfig.Build()` 归一化）。
     ///
     /// 对应 Go `infra/conf/tun.go:18-40`：
-    /// - `auto_system_routing_table` 非空且未指定 interface → `"auto"`
+    /// - `auto_system_routing_table` 非空且 interface 为空串 → `"auto"` （proto3 无
+    ///   nil/空串区分，空串按未设置处理；GH #179）
     /// - `name` 空 → `"xray0"`
     /// - `MTU` 0 → 1500
     ///
     /// `tun` 设备与 `idle_timeout` 不来自 proto，保持默认（由调用方注入/覆盖）。
-    #[must_use]
-    pub fn from_proto(p: &ProtoConfig) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// `mtu` 超 `u16::MAX`（GH #169）、`gateway` 含不可解析 CIDR（GH #168）或
+    /// 非 unicast/unspecified 地址（GH #180）→ [`TunError::InvalidConfig`]。
+    pub fn from_proto(p: &ProtoConfig) -> Result<Self> {
         let mut name = p.name.clone();
+        let mut desc = p.desc.clone();
         let mut mtu = p.mtu;
         let auto_outbounds_interface = if p.auto_outbounds_interface.is_empty() {
             None
@@ -342,12 +396,19 @@ impl StackOptions {
                 auto_outbounds_interface
             };
         if name.is_empty() {
-            name = "xray0".to_string();
+            name = get_available_tun_name()?;
+        }
+        if desc.is_empty() {
+            desc = "Wintun".to_string();
         }
         if mtu == 0 {
             mtu = 1500;
         }
-        Self {
+        if mtu > u32::from(u16::MAX) {
+            return Err(TunError::InvalidConfig(format!("mtu: {mtu} exceeds 65535")));
+        }
+        validate_gateway(&p.gateway)?;
+        let mut opts = Self {
             name,
             mtu,
             gateway: p.gateway.clone(),
@@ -355,15 +416,23 @@ impl StackOptions {
             user_level: p.user_level,
             auto_system_routing_table: p.auto_system_routing_table.clone(),
             auto_outbounds_interface,
+            // GH #172：schema fields 8–10 原样映射（改前静默丢弃，proto 调用方
+            // 无法启用 DNS 接管 / WFP 泄漏阻断，round trip 还会抹掉 desc）。
+            desc,
+            auto_system_dns_to_gateway: p.auto_system_dns_to_gateway,
+            auto_system_wfp_block_leak: p.auto_system_wfp_block_leak.clone(),
             ..Self::default()
-        }
+        };
+        // JSON 同口径：值文法展开 + 平台交叉校验（GH #172）。
+        normalize_wfp_leak(&mut opts)?;
+        Ok(opts)
     }
 
     /// 转换为 prost `Config`（10 字段；`auto_outbounds_interface` None → `""`）。
     ///
     /// 已归一化的运行时值（name/mtu 默认、interface "auto"）按当前值写回。
-    /// desc/auto_system_dns_to_gateway/auto_system_wfp_block_leak（Go tag8-10）为
-    /// proto schema 对齐新增，JSON 配置面暂不消费，恒写默认值。
+    /// GH #172：desc/auto_system_dns_to_gateway/auto_system_wfp_block_leak
+    /// （Go tag8-10）原样写回——round trip 无损，默认值由调用方缺省即可。
     #[must_use]
     pub fn to_proto(&self) -> ProtoConfig {
         ProtoConfig {
@@ -374,11 +443,71 @@ impl StackOptions {
             user_level: self.user_level,
             auto_system_routing_table: self.auto_system_routing_table.clone(),
             auto_outbounds_interface: self.auto_outbounds_interface.clone().unwrap_or_default(),
-            desc: String::new(),
-            auto_system_dns_to_gateway: false,
-            auto_system_wfp_block_leak: Vec::new(),
+            desc: self.desc.clone(),
+            auto_system_dns_to_gateway: self.auto_system_dns_to_gateway,
+            auto_system_wfp_block_leak: self.auto_system_wfp_block_leak.clone(),
         }
     }
+}
+
+/// `autoSystemWfpBlockLeak` 归一化 + 平台交叉校验（JSON 与 proto 共用，GH #172）。
+///
+/// Windows：值文法展开后非空须有 `autoSystemRoutingTable`，把系统 DNS 留在 TUN
+/// 内时还须有 `dns` 列表（Go tun.go:51-60）。非 Windows：WFP 是 Windows 专有
+/// 机制，非空即拒（票 5std M7：静默忽略 = 用户以为有防泄漏保护实际裸奔）。
+fn normalize_wfp_leak(opts: &mut StackOptions) -> Result<()> {
+    opts.auto_system_wfp_block_leak = crate::wfp::leak::expand(&opts.auto_system_wfp_block_leak)
+        .map_err(TunError::InvalidConfig)?;
+    #[cfg(windows)]
+    if !opts.auto_system_wfp_block_leak.is_empty() {
+        if opts.auto_system_routing_table.is_empty() {
+            return Err(TunError::InvalidConfig(
+                "autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".into(),
+            ));
+        }
+        if crate::wfp::leak::blocks_system_dns(&opts.auto_system_wfp_block_leak)
+            && opts.dns.is_empty()
+        {
+            return Err(TunError::InvalidConfig(
+                "autoSystemWfpBlockLeak \"all\", \"allexceptlan\", \"dns\", \"windnsclient\", \
+                 or TCP or UDP port 53, needs dns to be set"
+                    .into(),
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    if !opts.auto_system_wfp_block_leak.is_empty() {
+        return Err(TunError::InvalidConfig(format!(
+            "autoSystemWfpBlockLeak is only implemented on Windows (current platform={}); remove the key to run without",
+            std::env::consts::OS
+        )));
+    }
+    Ok(())
+}
+
+/// `GetAvailableTunName`（Go `infra/conf/tun.go:72-106`）：从既有接口名中选一个
+/// 未占用的 `utun10`–`utun1024`。上游在范围内随机起点；此处按最小下标确定性
+/// 扫描——冲突语义相同（不撞已有名），测试可复现。
+pub fn available_tun_name<'a, I>(used_names: I) -> Result<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let used: std::collections::HashSet<&str> = used_names.into_iter().collect();
+    for index in 10..=1024u32 {
+        let name = format!("utun{index}");
+        if !used.contains(name.as_str()) {
+            return Ok(name);
+        }
+    }
+    Err(TunError::InvalidConfig("no available TUN interface name in range utun10-utun1024".into()))
+}
+
+/// 从本机接口表选取可用 TUN 名（Go `GetAvailableTunName`，配置构建阶段）。
+pub fn get_available_tun_name() -> Result<String> {
+    let interfaces = xray_common::net::interface::interfaces().map_err(|e| {
+        TunError::InvalidConfig(format!("fail to get system interface information: {e}"))
+    })?;
+    available_tun_name(interfaces.iter().map(|i| i.name.as_str()))
 }
 
 /// JSON 字符串数组 → Vec<String>。
@@ -419,10 +548,47 @@ pub fn parse_ip_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
     (prefix <= max).then_some((addr, prefix))
 }
 
+/// gateway 地址必须是 unicast 或 unspecified。
+///
+/// smoltcp 0.12 `InterfaceInner::check_ip_addrs`（iface/interface/mod.rs:814-818）
+/// 对其它地址直接 panic；配置期用同一谓词拒启（GH #180）。
+fn gateway_addr_supported(addr: std::net::IpAddr) -> bool {
+    let smoltcp_addr = match addr {
+        std::net::IpAddr::V4(a) => {
+            smoltcp::wire::IpAddress::Ipv4(crate::netstack::to_smoltcp_v4(a))
+        },
+        std::net::IpAddr::V6(a) => {
+            smoltcp::wire::IpAddress::Ipv6(crate::netstack::to_smoltcp_v6(a))
+        },
+    };
+    smoltcp_addr.is_unicast() || smoltcp_addr.is_unspecified()
+}
+
+/// 逐个校验 gateway CIDR：可解析 + prefix 在界内 + unicast/unspecified。
+///
+/// 任一非空条目非法即整配置拒启（GH #168）：不再 `filter_map` 静默丢弃后
+/// 回落到合成 `10.0.0.1/24`。合成默认只在 gateway 列表**确实为空**时生效。
+fn validate_gateway(gateway: &[String]) -> Result<()> {
+    for (i, g) in gateway.iter().enumerate() {
+        let (addr, _) = parse_ip_cidr(g).ok_or_else(|| {
+            TunError::InvalidConfig(format!(
+                "gateway[{i}]: invalid CIDR {g:?} (expected address/prefix)"
+            ))
+        })?;
+        if !gateway_addr_supported(addr) {
+            return Err(TunError::InvalidConfig(format!(
+                "gateway[{i}]: {addr} is not a unicast or unspecified address"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 解析带后缀的 duration 字符串（"30s"/"5m"/"1h"/"2h30m"）。
 fn parse_duration_suffix(s: &str, field: &str) -> Result<Duration> {
     let mut total_secs: u64 = 0;
     let mut num_buf = String::new();
+    let overflow = || TunError::InvalidConfig(format!("{field}: duration '{s}' overflows"));
     for ch in s.chars() {
         match ch {
             '0'..='9' => num_buf.push(ch),
@@ -435,7 +601,8 @@ fn parse_duration_suffix(s: &str, field: &str) -> Result<Duration> {
                     'm' => 60,
                     _ => 3600,
                 };
-                total_secs += n * mult;
+                let secs = n.checked_mul(mult).ok_or_else(overflow)?;
+                total_secs = total_secs.checked_add(secs).ok_or_else(overflow)?;
                 num_buf.clear();
             },
             _ => {
@@ -450,7 +617,7 @@ fn parse_duration_suffix(s: &str, field: &str) -> Result<Duration> {
         let n: u64 = num_buf
             .parse()
             .map_err(|_| TunError::InvalidConfig(format!("{field}: trailing number in '{s}'")))?;
-        total_secs += n;
+        total_secs = total_secs.checked_add(n).ok_or_else(overflow)?;
     }
     Ok(Duration::from_secs(total_secs))
 }
@@ -513,7 +680,11 @@ mod tests {
     #[test]
     fn parse_json_empty_data_returns_defaults() {
         let opts = StackOptions::parse_json(b"").unwrap();
-        assert_eq!(opts.name, "xray0"); // Go tun.go:34-36
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty config must resolve an available utun name: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500); // Go tun.go:37-39
         assert_eq!(opts.idle_timeout, Duration::from_secs(30));
         assert!(opts.gateway.is_empty());
@@ -545,10 +716,33 @@ mod tests {
 
     #[test]
     fn parse_json_empty_name_and_zero_mtu_normalized() {
-        // Go Build()：name==""→xray0、MTU==0→1500（tun.go:34-39）
+        // Go Build()：name==""→可用名、MTU==0→1500（tun.go:34-39）
         let opts = StackOptions::parse_json(br#"{"name":"","mtu":0}"#).unwrap();
-        assert_eq!(opts.name, "xray0");
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty name resolves to available utunN: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500);
+    }
+
+    #[test]
+    fn available_tun_name_skips_occupied_and_reports_exhaustion() {
+        assert_eq!(available_tun_name([]).unwrap(), "utun10");
+        assert_eq!(available_tun_name(["utun10", "utun11"]).unwrap(), "utun12");
+        let all: Vec<String> = (10..=1024).map(|i| format!("utun{i}")).collect();
+        let all_refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let err = available_tun_name(all_refs).unwrap_err();
+        assert!(err.to_string().contains("utun10-utun1024"), "{err}");
+    }
+
+    #[test]
+    fn empty_name_resolution_is_shared_by_json_and_proto() {
+        let json = StackOptions::parse_json(br#"{"name":""}"#).unwrap();
+        let proto = StackOptions::from_proto(&ProtoConfig::default()).unwrap();
+        assert!(json.name.starts_with("utun"));
+        assert!(proto.name.starts_with("utun"));
+        assert_eq!(json.desc, proto.desc);
     }
 
     #[test]
@@ -596,24 +790,42 @@ mod tests {
         assert!(StackOptions::parse_json(b"{}").is_ok());
     }
 
-    /// Windows 平台：合法值 + 必备设置 → 解析成功（值统一小写）。
-    /// Go infra/conf/tun.go:42-49（小写归一）+ :52-60（交叉校验）。
+    /// Windows 平台：合法值 + 必备设置 → 解析成功（值按 Go 展开）。
+    /// Go infra/conf/tun.go:40-60（ExpandWfpBlockLeak + 交叉校验）。
     #[cfg(windows)]
     #[test]
     #[allow(clippy::err_expect)] // 存量清零批次：测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
     fn parse_json_wfp_block_leak_windows_platform_rules() {
-        // Go tun_test.go:30-32 同款输入（大小写归一 + 两值并存）
+        // Go tun_test.go:30-32 同款输入（大小写归一 + dns 展开）
         let opts = StackOptions::parse_json(
             br#"{"dns":["1.1.1.1"],"autoSystemRoutingTable":["0.0.0.0/0"],"autoSystemWfpBlockLeak":["DNS","MisconfigTun"]}"#,
         )
         .unwrap();
-        assert_eq!(opts.auto_system_wfp_block_leak, vec!["dns", "misconfigtun"]);
+        assert_eq!(
+            opts.auto_system_wfp_block_leak,
+            vec!["53", "853", "windnsclient", "misconfigtun"]
+        );
         // 仅 misconfigtun：不需 dns 列表
         let opts = StackOptions::parse_json(
             br#"{"autoSystemRoutingTable":["0.0.0.0/0"],"autoSystemWfpBlockLeak":["misconfigtun"]}"#,
         )
         .unwrap();
         assert_eq!(opts.auto_system_wfp_block_leak, vec!["misconfigtun"]);
+        // 新文法：CIDR + 端口区间 + 全端口归一（Go tun_test.go:55-57 同款输入）
+        let opts = StackOptions::parse_json(
+            br#"{"autoSystemRoutingTable":["0.0.0.0/0"],"autoSystemWfpBlockLeak":["1.1.1.1/24:TCP/853","[2001:DB8::/32]:udp/10-20","[::/0]:ICMP","853"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            opts.auto_system_wfp_block_leak,
+            vec!["1.1.1.0/24:tcp/853", "[2001:db8::/32]:udp/10-20", "[::/0]:icmp", "853"]
+        );
+        // `tcp/1-65535` 与 `tcp` 同义；`tcp` 覆盖 53，故需要 dns 列表。
+        let opts = StackOptions::parse_json(
+            br#"{"dns":["1.1.1.1"],"autoSystemRoutingTable":["0.0.0.0/0"],"autoSystemWfpBlockLeak":["tcp/1-65535","udp/1-65535"]}"#,
+        )
+        .unwrap();
+        assert_eq!(opts.auto_system_wfp_block_leak, vec!["tcp", "udp"]);
         // 非空但缺 autoSystemRoutingTable → 拒（Go tun.go:53-55）
         let err = StackOptions::parse_json(br#"{"autoSystemWfpBlockLeak":["misconfigtun"]}"#)
             .err()
@@ -623,14 +835,17 @@ mod tests {
             msg.contains("autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set"),
             "{msg}"
         );
-        // 含 dns 但缺 dns 列表 → 拒（Go tun.go:56-58）
-        let err = StackOptions::parse_json(
-            br#"{"autoSystemRoutingTable":["0.0.0.0/0"],"autoSystemWfpBlockLeak":["dns"]}"#,
-        )
-        .err()
-        .expect("dns leak without dns list must reject");
-        let msg = err.to_string();
-        assert!(msg.contains("autoSystemWfpBlockLeak \"dns\" needs dns to be set"), "{msg}");
+        // 把系统 DNS 留在 TUN 内但缺 dns 列表 → 拒（Go tun.go:56-58）：端口写法同样命中
+        for value in ["dns", "udp/53", "windnsclient", "all", "allexceptlan"] {
+            let json = format!(
+                r#"{{"autoSystemRoutingTable":["0.0.0.0/0"],"autoSystemWfpBlockLeak":["{value}"]}}"#
+            );
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("{value} 缺 dns 列表必须拒"));
+            let msg = err.to_string();
+            assert!(msg.contains("needs dns to be set"), "{value}: {msg}");
+        }
     }
 
     /// 非 Windows 平台：WFP 是 Windows 专有机制，非空即报错（票 5std M7：
@@ -678,7 +893,54 @@ mod tests {
         assert!(StackOptions::parse_json(br#"{"idleTimeout":"3x"}"#).is_err());
     }
 
+    /// GH #162：识别字段存在但类型不符必须拒绝（错误带字段名），不再静默落默认。
+    #[test]
+    fn parse_json_rejects_wrong_types() {
+        for (json, key) in [
+            (r#"{"mtu":"1280"}"#, "mtu"),
+            (r#"{"gateway":"10.0.0.1/24"}"#, "gateway"),
+            (r#"{"dns":53}"#, "dns"),
+            (r#"{"userLevel":"2"}"#, "userLevel"),
+            (r#"{"autoSystemRoutingTable":{}}"#, "autoSystemRoutingTable"),
+            (r#"{"autoOutboundsInterface":7}"#, "autoOutboundsInterface"),
+            (r#"{"autoSystemDnsToGateway":"true"}"#, "autoSystemDnsToGateway"),
+            (r#"{"name":1}"#, "name"),
+            (r#"{"desc":[]}"#, "desc"),
+        ] {
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("{json} must reject"));
+            assert!(err.to_string().contains(key), "{json}: 错误须带字段名，实际 {err}");
+        }
+        // 缺失 / null 仍走默认（optional 语义不变）。
+        for json in [r#"{}"#, r#"{"mtu":null,"gateway":null,"autoSystemDnsToGateway":null}"#] {
+            assert!(StackOptions::parse_json(json.as_bytes()).is_ok(), "{json} 不得误拒");
+        }
+    }
+
     // ===== 设备参数派生 =====
+
+    #[test]
+    fn device_ipv4_addrs_keeps_every_configured_ipv4_gateway() {
+        let opts =
+            StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","10.0.1.1/24","fd00::1/64"]}"#)
+                .unwrap();
+        assert_eq!(
+            opts.device_ipv4_addrs(),
+            vec![
+                (std::net::Ipv4Addr::new(10, 0, 0, 1), 24),
+                (std::net::Ipv4Addr::new(10, 0, 1, 1), 24)
+            ]
+        );
+        let cidrs = opts.local_cidrs();
+        assert_eq!(cidrs.len(), 3, "netstack must keep all configured CIDRs: {cidrs:?}");
+    }
+
+    #[test]
+    fn device_ipv4_addrs_falls_back_to_default_without_v4_gateway() {
+        let opts = StackOptions::parse_json(br#"{"gateway":["fd00::1/64"]}"#).unwrap();
+        assert_eq!(opts.device_ipv4_addrs(), vec![(std::net::Ipv4Addr::new(10, 0, 0, 1), 24)]);
+    }
 
     #[test]
     fn device_ipv4_from_gateway() {
@@ -697,6 +959,25 @@ mod tests {
             assert_eq!(addr, std::net::Ipv4Addr::new(10, 0, 0, 1));
             assert_eq!(prefix, 24);
         }
+    }
+
+    #[test]
+    fn ipv6_gateways_only_v6_keeps_order() {
+        let opts = StackOptions::parse_json(
+            br#"{"gateway":["172.16.0.1/24","fd00::1/64","10.0.0.1/8","2001:db8::1/32"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            opts.ipv6_gateways(),
+            vec![
+                (std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1), 64),
+                (std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 32),
+            ]
+        );
+        // 无 v6 gateway → 空（不是默认地址：Windows 只下发配置过的族，Go 同）。
+        let v4_only = StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24"]}"#).unwrap();
+        assert!(v4_only.ipv6_gateways().is_empty());
+        assert!(StackOptions::parse_json(b"{}").unwrap().ipv6_gateways().is_empty());
     }
 
     #[test]
@@ -723,6 +1004,7 @@ mod tests {
         );
     }
 
+    /// GH #173 语义覆盖空 gateway（全空 → 唯一合成 v4）。
     #[test]
     fn local_cidrs_empty_falls_back_to_device_default() {
         let opts = StackOptions::parse_json(b"{}").unwrap();
@@ -822,16 +1104,22 @@ mod tests {
             user_level: 1,
             auto_system_routing_table: vec!["60".into()],
             auto_outbounds_interface: "wlan0".into(),
-            desc: String::new(),
-            auto_system_dns_to_gateway: false,
-            auto_system_wfp_block_leak: Vec::new(),
+            // GH #172：fields 8–10 非默认值——round trip 必须无损
+            desc: "test-adapter".into(),
+            auto_system_dns_to_gateway: true,
+            // 非 Windows 平台 WFP 键不可用（GH #172 与 JSON 同口径）。
+            auto_system_wfp_block_leak: if cfg!(windows) {
+                vec!["tcp".into(), "udp".into()]
+            } else {
+                Vec::new()
+            },
         }
     }
 
     #[test]
     fn stack_options_proto_roundtrip_all_fields() {
         let p = full_proto_config();
-        let opts = StackOptions::from_proto(&p);
+        let opts = StackOptions::from_proto(&p).expect("valid proto config");
         // 字段映射完整性（7 字段逐一断言）
         assert_eq!(opts.name, "tun0");
         assert_eq!(opts.mtu, 1400);
@@ -840,27 +1128,276 @@ mod tests {
         assert_eq!(opts.user_level, 1);
         assert_eq!(opts.auto_system_routing_table, vec!["60".to_string()]);
         assert_eq!(opts.auto_outbounds_interface.as_deref(), Some("wlan0"));
+        // GH #172：fields 8–10 原样映射（改前被静默丢弃）
+        assert_eq!(opts.desc, "test-adapter");
+        assert!(opts.auto_system_dns_to_gateway);
+        if cfg!(windows) {
+            assert_eq!(opts.auto_system_wfp_block_leak, vec!["tcp".to_string(), "udp".to_string()]);
+        } else {
+            assert!(opts.auto_system_wfp_block_leak.is_empty());
+        }
         // 双向 round-trip（proto 等价断言：StackOptions 含 dyn Tun 不可 derive）
-        assert_eq!(opts.to_proto(), StackOptions::from_proto(&opts.to_proto()).to_proto());
+        let back = StackOptions::from_proto(&opts.to_proto()).expect("roundtrip");
+        assert_eq!(back.desc, "test-adapter", "desc 不得被 round trip 抹掉");
+        assert!(back.auto_system_dns_to_gateway, "DNS 接管不得被 round trip 抹掉");
+        assert_eq!(
+            back.auto_system_wfp_block_leak, opts.auto_system_wfp_block_leak,
+            "WFP 泄漏规则不得被 round trip 抹掉"
+        );
+        assert_eq!(opts.to_proto(), back.to_proto());
+    }
+
+    /// GH #172：proto 路径的 WFP 值文法校验/展开必须与 JSON 同口径。
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_malformed_wfp_value() {
+        let p =
+            ProtoConfig { auto_system_wfp_block_leak: vec!["bogus".into()], ..Default::default() };
+        let err = StackOptions::from_proto(&p).err().expect("unknown WFP value must reject");
+        assert!(err.to_string().contains("unknown autoSystemWfpBlockLeak value: bogus"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_wfp_matches_json_expansion_and_platform_rules() {
+        let p = ProtoConfig {
+            auto_system_routing_table: vec!["0.0.0.0/0".into()],
+            dns: vec!["1.1.1.1".into()],
+            auto_system_wfp_block_leak: vec!["DNS".into()],
+            ..ProtoConfig::default()
+        };
+        let from_proto = StackOptions::from_proto(&p).expect("valid WFP proto");
+        let from_json = StackOptions::parse_json(
+            br#"{"autoSystemRoutingTable":["0.0.0.0/0"],"dns":["1.1.1.1"],"autoSystemWfpBlockLeak":["DNS"]}"#,
+        )
+        .expect("valid WFP json");
+        assert_eq!(
+            from_proto.auto_system_wfp_block_leak, from_json.auto_system_wfp_block_leak,
+            "proto 与 JSON 展开必须一致"
+        );
+        assert_eq!(from_proto.auto_system_wfp_block_leak, vec!["53", "853", "windnsclient"]);
+        // 缺 autoSystemRoutingTable 与 JSON 同拒。
+        let missing_routes = ProtoConfig {
+            auto_system_wfp_block_leak: vec!["misconfigtun".into()],
+            ..ProtoConfig::default()
+        };
+        let err = StackOptions::from_proto(&missing_routes)
+            .err()
+            .expect("WFP without routing table must reject");
+        assert!(err.to_string().contains("needs autoSystemRoutingTable"), "{err}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_wfp_on_non_windows_like_json() {
+        let p =
+            ProtoConfig { auto_system_wfp_block_leak: vec!["tcp".into()], ..Default::default() };
+        let err = StackOptions::from_proto(&p).err().expect("WFP must reject off Windows");
+        assert!(err.to_string().contains("only implemented on Windows"), "{err}");
+    }
+
+    /// GH #173：v6-only gateway 配置下 netstack 必须补合成 v4（设备侧
+    /// `device_ipv4()` 恒有 v4 兜底，两侧地址集合不得分叉）。
+    #[test]
+    fn local_cidrs_v6_only_includes_synthetic_v4() {
+        let opts = StackOptions::parse_json(br#"{"gateway":["fd00::1/64"]}"#).unwrap();
+        let cidrs = opts.local_cidrs();
+        assert_eq!(cidrs.len(), 2, "v6 gateway + 合成 v4");
+        assert!(matches!(cidrs[0].address(), smoltcp::wire::IpAddress::Ipv6(_)), "配置的 v6 在前");
+        assert_eq!(
+            cidrs[1],
+            smoltcp::wire::IpCidr::new(
+                smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(10, 0, 0, 1)),
+                24
+            ),
+            "合成 v4 兜底"
+        );
+        // 已配置 v4 gateway 时不重复补
+        let v4_first =
+            StackOptions::parse_json(br#"{"gateway":["172.16.0.1/24","fd00::1/64"]}"#).unwrap();
+        assert_eq!(v4_first.local_cidrs().len(), 2, "已有 v4 不得重复补");
     }
 
     #[test]
     fn from_proto_applies_go_build_defaults() {
-        // Go infra/conf/tun.go:30-39：name 空→xray0、mtu 0→1500、
-        // routing table 非空且未指定 interface→auto
+        // Go infra/conf/tun.go:30-39：name 空→可用 utunN（GetAvailableTunName）、
+        // mtu 0→1500、routing table 非空且未指定 interface→auto
         let p =
             ProtoConfig { auto_system_routing_table: vec!["60".into()], ..ProtoConfig::default() };
-        let opts = StackOptions::from_proto(&p);
-        assert_eq!(opts.name, "xray0");
+        let opts = StackOptions::from_proto(&p).expect("valid proto config");
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty proto name resolves available utunN: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500);
         assert_eq!(opts.auto_outbounds_interface.as_deref(), Some("auto"));
     }
 
     #[test]
     fn from_proto_none_interface_stays_none_without_routing_table() {
-        let opts = StackOptions::from_proto(&ProtoConfig::default());
+        let opts = StackOptions::from_proto(&ProtoConfig::default()).expect("valid proto config");
         assert_eq!(opts.auto_outbounds_interface, None);
         assert_eq!(opts.to_proto().auto_outbounds_interface, "");
+    }
+
+    // ===== 配置越界/非法语义值（GH #161 / #169 / #180） =====
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_user_level_out_of_u32_range_rejected() {
+        let err = StackOptions::parse_json(br#"{"userLevel":4294967296}"#)
+            .err()
+            .expect("userLevel above u32::MAX must reject");
+        assert!(err.to_string().contains("userLevel"), "{err}");
+        // uint32 上界仍合法（Go 字段 uint32）
+        let opts =
+            StackOptions::parse_json(br#"{"userLevel":4294967295}"#).expect("u32::MAX userLevel");
+        assert_eq!(opts.user_level, u32::MAX);
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_idle_timeout_overflow_rejected() {
+        // 单分量乘法溢出（u64::MAX 分钟）
+        let err = StackOptions::parse_json(br#"{"idleTimeout":"18446744073709551615m"}"#)
+            .err()
+            .expect("component overflow must reject");
+        assert!(err.to_string().contains("idleTimeout"), "{err}");
+        // 跨分量累加溢出
+        assert!(StackOptions::parse_json(br#"{"idleTimeout":"18446744073709551615s1s"}"#).is_err());
+        // u64::MAX 秒仍在边界内
+        let opts = StackOptions::parse_json(br#"{"idleTimeout":"18446744073709551615s"}"#)
+            .expect("u64::MAX seconds");
+        assert_eq!(opts.idle_timeout, Duration::from_secs(u64::MAX));
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_mtu_above_u16_range() {
+        for mtu in [65536, 70000, u32::MAX] {
+            let p = ProtoConfig { mtu, ..ProtoConfig::default() };
+            let err = StackOptions::from_proto(&p).err().expect("mtu above 65535 must reject");
+            let msg = err.to_string();
+            assert!(msg.contains("mtu"), "{mtu}: {msg}");
+        }
+    }
+
+    #[test]
+    fn from_proto_accepts_supported_mtu_range() {
+        // 0 归一化 1500（Go Build）；1500/65535 原样保留且都能收窄到设备 u16
+        for (mtu, expected) in [(0u32, 1500u32), (1500, 1500), (65535, 65535)] {
+            let p = ProtoConfig { mtu, ..ProtoConfig::default() };
+            let opts = StackOptions::from_proto(&p).expect("supported mtu");
+            assert_eq!(opts.mtu, expected);
+            assert!(u16::try_from(opts.mtu).is_ok(), "{mtu} must fit device MTU");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_rejects_non_unicast_gateway() {
+        for gateway in ["224.0.0.1/24", "255.255.255.255/32", "ff02::1/64"] {
+            let json = format!(r#"{{"gateway":["{gateway}"]}}"#);
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .expect("non-unicast gateway must reject");
+            assert!(err.to_string().contains("gateway[0]"), "{gateway}: {err}");
+        }
+        // 下标定位：非首条目
+        let err = StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","ff02::1/64"]}"#)
+            .err()
+            .expect("non-unicast gateway must reject");
+        assert!(err.to_string().contains("gateway[1]"), "{err}");
+        // 普通 unicast / unspecified 地址放行（smoltcp 对 unspecified 不 panic）
+        for json in
+            [r#"{"gateway":["10.0.0.1/24","fd00::1/64"]}"#, r#"{"gateway":["0.0.0.0/0","::/0"]}"#]
+        {
+            assert!(StackOptions::parse_json(json.as_bytes()).is_ok(), "{json}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_rejects_malformed_gateway_cidr() {
+        // GH #168：坏条目整配置拒启，不再静默丢弃后回落到合成 10.0.0.1/24。
+        for bad in ["not-a-cidr", "10.0.0.1", "10.0.0.1/33", "fd00::1/129", "10.0.0.1/abc"] {
+            let json = format!(r#"{{"gateway":["{bad}"]}}"#);
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .expect("malformed gateway CIDR must reject");
+            let msg = err.to_string();
+            assert!(msg.contains("gateway[0]"), "{bad}: {msg}");
+            assert!(msg.contains("invalid CIDR"), "{bad}: {msg}");
+        }
+        // 混合列表：坏条目在非首位也点名下标与原文
+        let err = StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","not-a-cidr"]}"#)
+            .err()
+            .expect("malformed entry among valid ones must reject");
+        let msg = err.to_string();
+        assert!(msg.contains("gateway[1]") && msg.contains("not-a-cidr"), "{msg}");
+        // 空列表 = 没有配置网关 → 合成设备地址（仅此时回退）
+        let opts = StackOptions::parse_json(br#"{"gateway":[]}"#).expect("empty gateway list");
+        assert_eq!(opts.device_ipv4(), (std::net::Ipv4Addr::new(10, 0, 0, 1), 24));
+        assert_eq!(opts.local_cidrs().len(), 1, "empty gateway uses the synthetic device address");
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_malformed_gateway_cidr() {
+        let p = ProtoConfig { gateway: vec!["not-a-cidr".into()], ..ProtoConfig::default() };
+        let err = StackOptions::from_proto(&p).err().expect("malformed gateway must reject");
+        let msg = err.to_string();
+        assert!(msg.contains("gateway[0]") && msg.contains("invalid CIDR"), "{msg}");
+    }
+
+    #[test]
+    fn auto_outbounds_interface_empty_is_disabled_but_kept_distinct_from_absent() {
+        // GH #179：显式空串保留 Some("")（= 禁用），不被 routing table 归一化成 auto。
+        for json in [
+            r#"{"autoOutboundsInterface":""}"#,
+            r#"{"autoOutboundsInterface":"","autoSystemRoutingTable":["0.0.0.0/0"]}"#,
+        ] {
+            let opts = StackOptions::parse_json(json.as_bytes()).expect("empty interface");
+            assert_eq!(opts.auto_outbounds_interface.as_deref(), Some(""), "{json}");
+        }
+        // "auto" 与固定网卡名原样保留；缺省 + routing table 仍归一化为 "auto"
+        let auto = StackOptions::parse_json(br#"{"autoOutboundsInterface":"auto"}"#).unwrap();
+        assert_eq!(auto.auto_outbounds_interface.as_deref(), Some("auto"));
+        let fixed = StackOptions::parse_json(br#"{"autoOutboundsInterface":"eth0"}"#).unwrap();
+        assert_eq!(fixed.auto_outbounds_interface.as_deref(), Some("eth0"));
+        let implied =
+            StackOptions::parse_json(br#"{"autoSystemRoutingTable":["0.0.0.0/0"]}"#).unwrap();
+        assert_eq!(implied.auto_outbounds_interface.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn from_proto_interface_values_are_build_normalized() {
+        // proto3 无 nil/空串区分：空串 = 未设置，按 Go Build 归一化（routing
+        // table 非空 → auto）；"auto" 与固定名原样。
+        let empty = StackOptions::from_proto(&ProtoConfig::default()).unwrap();
+        assert_eq!(empty.auto_outbounds_interface, None);
+        let empty_with_routes = StackOptions::from_proto(&ProtoConfig {
+            auto_system_routing_table: vec!["0.0.0.0/0".into()],
+            ..ProtoConfig::default()
+        })
+        .unwrap();
+        assert_eq!(empty_with_routes.auto_outbounds_interface.as_deref(), Some("auto"));
+        for mode in ["auto", "eth0"] {
+            let p = ProtoConfig { auto_outbounds_interface: mode.into(), ..ProtoConfig::default() };
+            let opts = StackOptions::from_proto(&p).unwrap();
+            assert_eq!(opts.auto_outbounds_interface.as_deref(), Some(mode));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_non_unicast_gateway() {
+        let p = ProtoConfig { gateway: vec!["224.0.0.1/24".into()], ..ProtoConfig::default() };
+        let err = StackOptions::from_proto(&p).err().expect("multicast gateway must reject");
+        assert!(err.to_string().contains("gateway[0]"), "{err}");
     }
 
     #[test]
@@ -876,7 +1413,7 @@ mod tests {
             "autoOutboundsInterface": "wlan0"
         }"#;
         let from_json = StackOptions::parse_json(json).unwrap();
-        let from_proto = StackOptions::from_proto(&full_proto_config());
+        let from_proto = StackOptions::from_proto(&full_proto_config()).expect("valid proto");
         assert_eq!(from_json.name, from_proto.name);
         assert_eq!(from_json.mtu, from_proto.mtu);
         assert_eq!(from_json.gateway, from_proto.gateway);

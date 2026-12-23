@@ -29,9 +29,13 @@ pub enum MasqType {
     NotFound,
     /// 静态文件服务（对应 Go `"file"`，配置 `MasqFile` 路径）。
     File(String),
-    /// 反向代理（对应 Go `"proxy"`，配置 `MasqUrl` + `MasqUrlRewriteHost` + `MasqUrlInsecure`）。
-    Proxy { url: String, rewrite_host: bool, insecure: bool },
+    /// 反向代理（对应 Go `"proxy"`，配置 `MasqUrl` + `MasqUrlRewriteHost` + `MasqUrlInsecure`
+    /// + `MasqUrlXForwarded`）。
+    Proxy { url: String, rewrite_host: bool, insecure: bool, x_forwarded: bool },
     /// 静态字符串响应（对应 Go `"string"`，配置 `MasqString` + Headers + StatusCode）。
+    ///
+    /// `status_code` 恒为已校验的 HTTP 范围：`from_config` 把 0 归一为 200、其余
+    /// 只接受 `100..=999`（越界即配置期 Err），故可直接交给响应 builder。
     String { body: String, headers: HashMap<String, String>, status_code: u16 },
 }
 
@@ -45,15 +49,12 @@ impl MasqType {
                 url: config.masq_url.clone(),
                 rewrite_host: config.masq_url_rewrite_host,
                 insecure: config.masq_url_insecure,
+                x_forwarded: config.masq_url_x_forwarded,
             }),
             "string" => Ok(Self::String {
                 body: config.masq_string.clone(),
                 headers: config.masq_string_headers.clone(),
-                status_code: if config.masq_string_status_code == 0 {
-                    200
-                } else {
-                    config.masq_string_status_code as u16
-                },
+                status_code: masq_string_status_code(config.masq_string_status_code)?,
             }),
             other => Err(HysteriaError::UnknownMasqType(other.into())),
         }
@@ -66,7 +67,7 @@ impl MasqType {
     /// - NotFound → `masq_type = ""`（Go 默认分支，hub.go:212）
     /// - String status_code 恒写非 0 值（from_config 已把 0 归一为 200）
     ///
-    /// `version`/`auth`/`udp_idle_timeout` 三字段不在 masq 范围，
+    /// `auth`/`udp_idle_timeout` 两字段不在 masq 范围，
     /// 由上层直接读写 prost Config（Go hub.go:63/95、dialer.go:202）。
     pub fn to_config(&self, config: &mut Config) {
         match self {
@@ -77,11 +78,12 @@ impl MasqType {
                 config.masq_type = "file".into();
                 config.masq_file = dir.clone();
             },
-            Self::Proxy { url, rewrite_host, insecure } => {
+            Self::Proxy { url, rewrite_host, insecure, x_forwarded } => {
                 config.masq_type = "proxy".into();
                 config.masq_url = url.clone();
                 config.masq_url_rewrite_host = *rewrite_host;
                 config.masq_url_insecure = *insecure;
+                config.masq_url_x_forwarded = *x_forwarded;
             },
             Self::String { body, headers, status_code } => {
                 config.masq_type = "string".into();
@@ -98,16 +100,32 @@ impl MasqType {
         match self {
             Self::NotFound => std::sync::Arc::new(NotFoundMasqHandler),
             Self::File(dir) => std::sync::Arc::new(FileMasqHandler::new(dir.clone())),
-            // Go 用 httputil.ReverseProxy 真反代（ErrorHandler 502）；本实现保持
-            // 503 类兜底响应（任务授权 "proxy 503 类"），url/rewrite_host/insecure
-            // 暂不消费（ponytail: 接入 hyper 反代时再扩展）。
-            Self::Proxy { .. } => std::sync::Arc::new(ProxyMasqHandler),
+            // Go "proxy" 分支：httputil.ReverseProxy 真反代（hub.go:219-265）——
+            // 上游 URL 解析失败 → handler 固定回 502（fail-visible；Go 侧是
+            // Listen 期报错，本仓构造面无错误出口）。
+            Self::Proxy { url, rewrite_host, insecure, x_forwarded } => std::sync::Arc::new(
+                ProxyMasqHandler::new(url, *rewrite_host, *insecure).with_x_forwarded(*x_forwarded),
+            ),
             Self::String { body, headers, status_code } => std::sync::Arc::new(StringMasqHandler {
                 body: body.clone(),
                 headers: headers.clone(),
                 status_code: *status_code,
             }),
         }
+    }
+}
+
+/// 校验并归一 masquerade `string` 状态码（Go `hub.go:270-273`）。
+///
+/// Go 语义：`0` = 未配置 → `http.StatusOK`(200)；非 0 原样交给 `WriteHeader`，
+/// 而 `net/http.checkWriteHeaderCode`（Go server.go:1162）只接受 `100..=999`，
+/// 越界即 panic。本仓既不 panic 也不发非法状态码：非法值在配置期（listener
+/// bind 前）回 typed 错误。
+fn masq_string_status_code(code: i32) -> Result<u16> {
+    match code {
+        0 => Ok(200),
+        100..=999 => Ok(code as u16), // 范围已验，窄化无损
+        _ => Err(HysteriaError::InvalidMasqStatusCode(code)),
     }
 }
 
@@ -123,9 +141,99 @@ pub trait MasqueradeHandler: Send + Sync {
         method: &str,
         path: &str,
         headers: &HashMap<String, String>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (u16, HashMap<String, String>, Vec<u8>)> + Send>,
-    >;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MasqResponse> + Send>>;
+
+    /// 完整请求入口（反代面需要 query / Host / body）。
+    ///
+    /// 默认实现退化为 [`Self::serve`]（既有 404/file/string handler 零改动）；
+    /// 「proxy」分支覆写本方法做真反代（Go `httputil.ReverseProxy` 透传
+    /// method/path+query/头/body）。bd 4zcki。
+    fn serve_request(
+        &self,
+        req: MasqRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MasqResponse> + Send>> {
+        // 默认实现退化为 serve()（`serve` 本身返回 'static future，无需借 self）。
+        self.serve(&req.method, &req.path, &req.headers)
+    }
+}
+
+/// masquerade 响应（status + headers + body）。
+pub type MasqResponse = (u16, HashMap<String, String>, MasqBody);
+
+/// masquerade 响应体：空 / 内存块 / 文件。
+///
+/// 文件体不预读全文（GH #238）：GET 按 [`crate::config::MASQ_STREAM_CHUNK`] 逐块
+/// 写出（常驻内存与文件大小无关），HEAD 走 [`MasqBody::Empty`]（只取 metadata）。
+/// 文件句柄随本值 drop（请求结束/取消）关闭。
+#[derive(Debug)]
+pub enum MasqBody {
+    /// 无 body（HEAD / 304 类）。
+    Empty,
+    /// 内存体（404/string/proxy 等小响应）。
+    Bytes(Vec<u8>),
+    /// 文件体（GET 静态文件，流式读）。
+    File(tokio::fs::File),
+}
+
+impl MasqBody {
+    /// 取下一块（`None` = 结束）。文件读错误记日志后结束（调用方随即 finish 流）。
+    pub async fn next_chunk(&mut self) -> Option<bytes::Bytes> {
+        match self {
+            Self::Empty => None,
+            Self::Bytes(buf) => {
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(bytes::Bytes::from(std::mem::take(buf)))
+                }
+            },
+            Self::File(file) => {
+                use tokio::io::AsyncReadExt as _;
+                let mut chunk = bytes::BytesMut::with_capacity(crate::config::MASQ_STREAM_CHUNK);
+                match file.read_buf(&mut chunk).await {
+                    Ok(0) => None,
+                    Ok(_) => Some(chunk.freeze()),
+                    Err(e) => {
+                        crate::LOG.warn(format!("masq file stream read error: {e}"));
+                        None
+                    },
+                }
+            },
+        }
+    }
+
+    /// 读出全部字节（测试便捷入口；生产一律 [`Self::next_chunk`] 流式写）。
+    #[cfg(test)]
+    pub async fn into_bytes(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut body = self;
+        while let Some(chunk) = body.next_chunk().await {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+}
+
+/// masquerade 请求完整形态（Go `*http.Request` 的 method / URL / Header / Body）。
+///
+/// 与 [`MasqueradeHandler::serve`] 的三参形态并存：后者是历史接口（无 query/
+/// body/Host），反代面用本结构。
+#[derive(Debug, Clone, Default)]
+pub struct MasqRequest {
+    /// 请求方法（Go `r.Method`）。
+    pub method: String,
+    /// 请求目标（path + 可选 `?query`；Go `r.URL.RequestURI()`）。
+    pub path: String,
+    /// 请求头（Go `r.Header`；h3 下 `:authority` 不在其中，见 [`Self::host`]）。
+    pub headers: HashMap<String, String>,
+    /// 原始请求 Host（Go `r.Host`；h3 = `:authority`，HTTP/1.1 = Host 头）。
+    pub host: String,
+    /// 请求体（Go `r.Body`；h3 数据帧汇总）。
+    pub body: Vec<u8>,
+    /// 客户端 IP（Go `r.RemoteAddr` 的 host 部分，quic-go 由连接对端地址填）。
+    /// `xForwarded` 时写入 `X-Forwarded-For`；未知 = `None`（该头不写，同 Go
+    /// `SplitHostPort` 失败分支）。
+    pub remote_ip: Option<std::net::IpAddr>,
 }
 
 /// 默认 NotFound 实现（对应 Go `http.NotFoundHandler()`）。
@@ -136,15 +244,21 @@ pub trait MasqueradeHandler: Send + Sync {
 pub struct NotFoundMasqHandler;
 
 /// Go `http.Error` 风格 404（FileServer/NotFoundHandler 共用）。
-fn go_not_found() -> (u16, HashMap<String, String>, Vec<u8>) {
+fn go_not_found() -> MasqResponse {
     (
         404,
         HashMap::from([
             ("Content-Type".to_string(), "text/plain; charset=utf-8".to_string()),
             ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
         ]),
-        b"404 page not found\n".to_vec(),
+        MasqBody::Bytes(b"404 page not found\n".to_vec()),
     )
+}
+
+/// 404（HEAD 不带 body，Go net/http HEAD 短路）。
+fn go_not_found_for(method: &str) -> MasqResponse {
+    let (status, headers, body) = go_not_found();
+    if method == "HEAD" { (status, headers, MasqBody::Empty) } else { (status, headers, body) }
 }
 
 impl MasqueradeHandler for NotFoundMasqHandler {
@@ -153,9 +267,7 @@ impl MasqueradeHandler for NotFoundMasqHandler {
         _method: &str,
         _path: &str,
         _headers: &HashMap<String, String>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (u16, HashMap<String, String>, Vec<u8>)> + Send>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MasqResponse> + Send>> {
         Box::pin(async { go_not_found() })
     }
 }
@@ -229,9 +341,7 @@ impl MasqueradeHandler for FileMasqHandler {
         method: &str,
         path: &str,
         _headers: &HashMap<String, String>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (u16, HashMap<String, String>, Vec<u8>)> + Send>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MasqResponse> + Send>> {
         let root = self.root.clone();
         let method = method.to_string();
         let path = path.to_string();
@@ -244,32 +354,27 @@ impl MasqueradeHandler for FileMasqHandler {
                         ("Content-Type".to_string(), "text/plain; charset=utf-8".to_string()),
                         ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
                     ]),
-                    b"Method Not Allowed\n".to_vec(),
+                    MasqBody::Bytes(b"Method Not Allowed\n".to_vec()),
                 );
             }
             let resolved = match resolve_masq_file(&root, &path) {
                 Ok(p) => p,
-                Err(_) => return go_not_found(),
+                Err(_) => return go_not_found_for(&method),
             };
-            match tokio::fs::read(&resolved).await {
-                Ok(bytes) => (
-                    200,
-                    HashMap::from([("Content-Type".to_string(), masq_content_type(&resolved))]),
-                    if method == "HEAD" { Vec::new() } else { bytes },
-                ),
-                Err(_) => {
-                    // HEAD 不写 body（Go net/http HEAD 短路）
-                    let (s, h, _) = go_not_found();
-                    (
-                        s,
-                        h,
-                        if method == "HEAD" {
-                            Vec::new()
-                        } else {
-                            b"404 page not found\n".to_vec()
-                        },
-                    )
-                },
+            // HEAD 只取 metadata（不打开/读取 body）；GET 的头与 HEAD 同源。
+            let Ok(meta) = tokio::fs::metadata(&resolved).await else {
+                return go_not_found_for(&method);
+            };
+            let headers = HashMap::from([
+                ("Content-Type".to_string(), masq_content_type(&resolved)),
+                ("Content-Length".to_string(), meta.len().to_string()),
+            ]);
+            if method == "HEAD" {
+                return (200, headers, MasqBody::Empty);
+            }
+            match tokio::fs::File::open(&resolved).await {
+                Ok(file) => (200, headers, MasqBody::File(file)),
+                Err(_) => go_not_found_for(&method),
             }
         })
     }
@@ -289,46 +394,21 @@ impl MasqueradeHandler for StringMasqHandler {
         _method: &str,
         _path: &str,
         _headers: &HashMap<String, String>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (u16, HashMap<String, String>, Vec<u8>)> + Send>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MasqResponse> + Send>> {
         let body = self.body.clone();
         let headers = self.headers.clone();
         let status = self.status_code;
-        Box::pin(async move { (status, headers, body.into_bytes()) })
+        Box::pin(async move { (status, headers, MasqBody::Bytes(body.into_bytes())) })
     }
 }
 
-/// Proxy masquerade 实现（对应 Go `"proxy"` 分支的兜底行为）。
+/// Proxy masquerade 实现（对应 Go `"proxy"` 分支 `httputil.ReverseProxy`）。
 ///
-/// Go 的 proxy masquerade 反向代理到 `MasqUrl`；当目标不可达时回退 503。
-/// 本实现采用 ponytail 策略：直接返回 HTTP 503（Service Unavailable），
-/// 覆盖任务需求"Proxy: 返回 HTTP 503"。完整反向代理（含 rewrite_host/insecure）
-/// 在接入 hyper 反向代理后扩展。
-#[derive(Debug, Clone, Default)]
-pub struct ProxyMasqHandler;
-
-impl MasqueradeHandler for ProxyMasqHandler {
-    fn serve(
-        &self,
-        _method: &str,
-        _path: &str,
-        _headers: &HashMap<String, String>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (u16, HashMap<String, String>, Vec<u8>)> + Send>,
-    > {
-        Box::pin(async {
-            (
-                503,
-                HashMap::from([(
-                    "Content-Type".to_string(),
-                    "text/plain; charset=utf-8".to_string(),
-                )]),
-                b"Service Unavailable".to_vec(),
-            )
-        })
-    }
-}
+/// 实现见 [`crate::masq_proxy`]：反代到 `MasqUrl`，`MasqUrlRewriteHost` 控制
+/// Host 头是否改写为上游 authority（Go 默认 false = 保留客户端原始 Host），
+/// `MasqUrlInsecure` 跳过上游 TLS 证书校验；上游不可达/出错 → 502（Go
+/// `ErrorHandler`）。
+pub use crate::masq_proxy::ProxyMasqHandler;
 
 /// Hysteria auth 请求信息（对应 Go `httpHandler.AuthHTTP` 输入）。
 #[derive(Debug, Clone)]
@@ -584,10 +664,11 @@ mod tests {
         let c = make_config("proxy");
         let m = MasqType::from_config(&c).unwrap();
         match m {
-            MasqType::Proxy { url, rewrite_host, insecure } => {
+            MasqType::Proxy { url, rewrite_host, insecure, x_forwarded } => {
                 assert_eq!(url, "https://example.com");
                 assert!(rewrite_host);
                 assert!(!insecure);
+                assert!(!x_forwarded, "默认关闭（Go proto 零值）");
             },
             _ => panic!("expected Proxy"),
         }
@@ -618,6 +699,45 @@ mod tests {
         }
     }
 
+    /// bd ba5nm（GH #731）：状态码**先验后窄化**——Go `net/http`
+    /// （server.go:1162 `checkWriteHeaderCode`）只接受 `100..=999`，`0` 是
+    /// "未配置 → 200" 的默认值。非法值在 listener 构造期即 Err（不 wrap、不
+    /// panic、不静默变 200）。
+    #[test]
+    fn masq_string_status_code_validated_before_narrowing() {
+        // 合法：0（默认）与 Go 接受的 100..=999
+        let accepted = [(0, 200), (100, 100), (200, 200), (404, 404), (599, 599), (999, 999)];
+        for (configured, expected) in accepted {
+            let mut c = make_config("string");
+            c.masq_string_status_code = configured;
+            match MasqType::from_config(&c) {
+                Ok(MasqType::String { status_code, .. }) => {
+                    assert_eq!(status_code, expected, "{configured} 应为 {expected}");
+                },
+                other => panic!("{configured} 应被接受，got: {other:?}"),
+            }
+        }
+        // 非法：负数 / <100 / >999 / 超 u16 / i32 边界 → 配置期拒，原值上报
+        for bad in [-1, i32::MIN, 1, 99, 1000, 65_535, 65_536, i32::MAX] {
+            let mut c = make_config("string");
+            c.masq_string_status_code = bad;
+            match MasqType::from_config(&c) {
+                Err(HysteriaError::InvalidMasqStatusCode(v)) => assert_eq!(v, bad),
+                other => panic!("{bad} 必须拒，got: {other:?}"),
+            }
+        }
+    }
+
+    /// 合法状态码从配置一路活到响应（GH #731：valid values retain configured status）。
+    #[tokio::test]
+    async fn masq_string_valid_status_survives_to_handler() {
+        let mut c = make_config("string");
+        c.masq_string_status_code = 404;
+        let h = MasqType::from_config(&c).unwrap().build_handler();
+        let (status, _, _) = h.serve("GET", "/", &HashMap::new()).await;
+        assert_eq!(status, 404);
+    }
+
     #[test]
     fn masq_type_from_config_invalid_errors() {
         let c = make_config("unknown");
@@ -635,7 +755,7 @@ mod tests {
         let h = NotFoundMasqHandler;
         let (status, _, body) = h.serve("GET", "/anything", &HashMap::new()).await;
         assert_eq!(status, 404);
-        assert_eq!(body, b"404 page not found\n");
+        assert_eq!(body.into_bytes().await, b"404 page not found\n");
     }
 
     #[tokio::test]
@@ -648,16 +768,17 @@ mod tests {
         let (status, headers, body) = h.serve("POST", "/x", &HashMap::new()).await;
         assert_eq!(status, 418);
         assert_eq!(headers.get("X-Test"), Some(&"yes".to_string()));
-        assert_eq!(body, b"custom body");
+        assert_eq!(body.into_bytes().await, b"custom body");
     }
 
+    /// bd 4zcki：proxy 分支不再是 503 兜底——真反代到 `MasqUrl`；上游不可达 →
+    /// Go `ErrorHandler` 的 502。（旧行为「503 兜底」已随反代实装移除。）
     #[tokio::test]
-    async fn proxy_masq_handler_returns_503() {
-        let h = ProxyMasqHandler;
-        let (status, headers, body) = h.serve("GET", "/proxy", &HashMap::new()).await;
-        assert_eq!(status, 503);
-        assert_eq!(body, b"Service Unavailable");
-        assert_eq!(headers.get("Content-Type"), Some(&"text/plain; charset=utf-8".to_string()));
+    async fn proxy_masq_handler_proxies_to_upstream_or_502() {
+        // 上游不可达（端口无监听）→ 502
+        let h = ProxyMasqHandler::new("http://127.0.0.1:1/", false, false);
+        let (status, _, _) = h.serve("GET", "/proxy", &HashMap::new()).await;
+        assert_eq!(status, 502, "上游不可达 → Go ErrorHandler 的 502（非 503 兜底）");
     }
 
     #[test]
@@ -719,15 +840,23 @@ mod tests {
         // NotFound → Go 404 body；Proxy → 503；String → 配置 body/status。
         let n = MasqType::NotFound.build_handler();
         let (status, _, body) = n.serve("GET", "/", &HashMap::new()).await;
-        assert_eq!((status, body.as_slice()), (404, &b"404 page not found\n"[..]));
-        let p =
-            MasqType::Proxy { url: "https://e.com".into(), rewrite_host: false, insecure: false }
-                .build_handler();
-        assert_eq!(p.serve("GET", "/", &HashMap::new()).await.0, 503);
+        assert_eq!(
+            (status, body.into_bytes().await.as_slice()),
+            (404, &b"404 page not found\n"[..])
+        );
+        let p = MasqType::Proxy {
+            url: "https://e.com".into(),
+            rewrite_host: false,
+            insecure: false,
+            x_forwarded: false,
+        }
+        .build_handler();
+        // proxy = 真反代（bd 4zcki）：上游不可达 → 502（Go ErrorHandler）
+        assert_eq!(p.serve("GET", "/", &HashMap::new()).await.0, 502);
         let s = MasqType::String { body: "ok".into(), headers: HashMap::new(), status_code: 200 }
             .build_handler();
         let (status, _, body) = s.serve("GET", "/", &HashMap::new()).await;
-        assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!((status, body.into_bytes().await.as_slice()), (200, &b"ok"[..]));
     }
 
     #[tokio::test]
@@ -736,7 +865,7 @@ mod tests {
         let (status, headers, body) =
             NotFoundMasqHandler.serve("GET", "/anything", &HashMap::new()).await;
         assert_eq!(status, 404);
-        assert_eq!(body, b"404 page not found\n");
+        assert_eq!(body.into_bytes().await, b"404 page not found\n");
         assert_eq!(headers.get("Content-Type").unwrap(), "text/plain; charset=utf-8");
         assert_eq!(headers.get("X-Content-Type-Options").unwrap(), "nosniff");
     }
@@ -749,8 +878,26 @@ mod tests {
         let h = FileMasqHandler::new(dir);
         let (status, headers, body) = h.serve("GET", "/page.html", &HashMap::new()).await;
         assert_eq!(status, 200);
-        assert_eq!(body, b"<h1>hi</h1>");
+        assert_eq!(body.into_bytes().await, b"<h1>hi</h1>");
         assert_eq!(headers.get("Content-Type").unwrap(), "text/html; charset=utf-8");
+    }
+
+    /// HEAD 只取 metadata（不打开文件体）+ 头与 GET 同源；GET 多块流式内容完整
+    /// （GH #238）。
+    #[tokio::test]
+    async fn file_masq_head_is_metadata_only_and_get_streams() {
+        let dir = std::env::temp_dir().join("hys_masq_test_head");
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = vec![b'x'; 256 * 1024];
+        std::fs::write(dir.join("big.html"), &content).unwrap();
+        let h = FileMasqHandler::new(dir);
+        let (hstatus, hheaders, hbody) = h.serve("HEAD", "/big.html", &HashMap::new()).await;
+        assert_eq!(hstatus, 200);
+        assert!(matches!(hbody, MasqBody::Empty), "HEAD 不得打开/读取文件体");
+        assert_eq!(hheaders.get("Content-Length").map(String::as_str), Some("262144"));
+        let (gstatus, gheaders, gbody) = h.serve("GET", "/big.html", &HashMap::new()).await;
+        assert_eq!((gstatus, &gheaders), (hstatus, &hheaders), "HEAD 与 GET 头同源");
+        assert_eq!(gbody.into_bytes().await, content, "GET 多块流式内容完整");
     }
 
     #[tokio::test]
@@ -761,9 +908,9 @@ mod tests {
         let h = FileMasqHandler::new(dir);
         // Go FileServer：目录路径（无/有尾斜杠）→ index.html
         let (status, _, body) = h.serve("GET", "/sub", &HashMap::new()).await;
-        assert_eq!((status, body.as_slice()), (200, &b"index page"[..]));
+        assert_eq!((status, body.into_bytes().await.as_slice()), (200, &b"index page"[..]));
         let (status, _, body) = h.serve("GET", "/sub/", &HashMap::new()).await;
-        assert_eq!((status, body.as_slice()), (200, &b"index page"[..]));
+        assert_eq!((status, body.into_bytes().await.as_slice()), (200, &b"index page"[..]));
         // 根路径 → root/index.html（不存在 → 404）
         let (status, _, _) = h.serve("GET", "/", &HashMap::new()).await;
         assert_eq!(status, 404);
@@ -776,7 +923,7 @@ mod tests {
         let h = FileMasqHandler::new(dir);
         let (status, headers, body) = h.serve("GET", "/nope.html", &HashMap::new()).await;
         assert_eq!(status, 404);
-        assert_eq!(body, b"404 page not found\n");
+        assert_eq!(body.into_bytes().await, b"404 page not found\n");
         assert_eq!(headers.get("Content-Type").unwrap(), "text/plain; charset=utf-8");
     }
 
@@ -789,7 +936,7 @@ mod tests {
         // Go http.Dir：root 外路径 → 打开失败 → 404
         let (status, _, body) = h.serve("GET", "/../secret.txt", &HashMap::new()).await;
         assert_eq!(status, 404);
-        assert_ne!(body, b"secret");
+        assert_ne!(body.into_bytes().await, b"secret");
         // URL 编码穿越（%2e%2e）同理拒绝——path 未解码前也含 ".." 组件即可拦
         let (status, _, _) = h.serve("GET", "/%2e%2e/secret.txt", &HashMap::new()).await;
         assert_eq!(status, 404);
@@ -805,6 +952,6 @@ mod tests {
         // HEAD → 200 无 body
         let (status, _, body) = h.serve("HEAD", "/", &HashMap::new()).await;
         assert_eq!(status, 404, "HEAD 也走查找，仅 body 为空");
-        assert!(body.is_empty());
+        assert!(body.into_bytes().await.is_empty());
     }
 }

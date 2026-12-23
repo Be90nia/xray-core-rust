@@ -51,7 +51,7 @@ use tokio_btls::SslStream as TokioSslStream;
 use xray_transport::connection::Connection;
 
 use crate::{
-    btls_client::{BtlsConn, connector_for_fingerprint},
+    btls_client::{BtlsConn, configure_connection_ssl, connector_for_fingerprint},
     fingerprint::Fingerprint,
 };
 
@@ -271,13 +271,13 @@ pub fn unregister_reality_hooks(ssl_key: usize) {
 /// 失败、verify 失败、成功返回每条路径都经过 guard drop，注册/注销必然
 /// 对称；drop 仅当表中条目仍是自己注册的实例（[`Arc::ptr_eq`]）才删除，
 /// SSL 释放后地址复用时旧 guard 不会误删新连接的条目。
-struct RealityHooksGuard {
+pub(crate) struct RealityHooksGuard {
     ssl_key: usize,
     hooks: Arc<dyn RealityHooks>,
 }
 
 impl RealityHooksGuard {
-    fn register(ssl_key: usize, hooks: &Arc<dyn RealityHooks>) -> Self {
+    pub(crate) fn register(ssl_key: usize, hooks: &Arc<dyn RealityHooks>) -> Self {
         register_reality_hooks(ssl_key, Arc::clone(hooks));
         Self { ssl_key, hooks: Arc::clone(hooks) }
     }
@@ -365,23 +365,17 @@ pub async fn connect_reality<S>(
 where
     S: Connection + Unpin,
 {
-    let fp_config = connector_for_fingerprint(&fingerprint)
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "fingerprint not supported by btls")
-        })?
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    // REALITY 路径的 `masterKeyLog` 属 tlsSettings（realitySettings 无该键）⇒ 无 sink。
+    let fp_config = connector_for_fingerprint(&fingerprint, None, None)?;
 
     let mut cfg = fp_config.connector.configure().map_err(|e| io::Error::other(e.to_string()))?;
     cfg.set_verify_hostname(false);
 
     let mut ssl = cfg.into_ssl(server_name).map_err(|e| io::Error::other(e.to_string()))?;
 
-    // per-connection 指纹参数（与 BtlsConn::connect 一致）
-    ssl.set_client_key_shares(fp_config.key_shares).map_err(|e| io::Error::other(e.to_string()))?;
-    if !fp_config.alps.is_empty() {
-        ssl.add_application_settings(fp_config.alps)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-    }
+    // per-connection 指纹参数（与 BtlsConn::connect 同一单点：key shares / ALPS
+    // 码点（Chrome133 新 0x44cd vs 旧 0x4469）/ ECH GREASE）。
+    configure_connection_ssl(&mut ssl, &fp_config, None, None)?;
 
     // REALITY transcript 注入：注册 per-SSL hooks，BoringSSL 在
     // ssl_add_message_cbb（transcript 计入前）回调改写 ClientHello。

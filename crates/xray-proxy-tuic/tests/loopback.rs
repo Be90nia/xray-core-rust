@@ -10,7 +10,7 @@
 //! 切片1 范围：TCP relay。UDP relay 留切片2。
 
 #![cfg(test)]
-
+#![cfg_attr(test, allow(clippy::disallowed_macros))] // 测试脚手架：直印进度；spawn 走 xray_common::testing（L3 闸不豁免）
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -30,12 +30,12 @@ use xray_proxy_tuic::{
 async fn start_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-echo-accept-loop", async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            tokio::spawn(async move {
+            xray_common::testing::spawn("tuic-echo-conn", async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match sock.read(&mut buf).await {
@@ -81,7 +81,7 @@ async fn loopback_echo_works() {
     .await
     .expect("mock server bind");
     let server_addr = server.local_addr();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-server", async move {
         let _ = server.run().await;
     });
 
@@ -123,8 +123,8 @@ async fn loopback_echo_works() {
 /// s8ti：congestion_control=hysteria_brutal 客户端真实建链——共享槽预装后
 /// QUIC 握手 + 认证 + bi relay 数据面正常。CC 是每端本地行为，服务端默认
 /// CUBIC 与之互操作无影响（wire-format 不变）。带宽必须 MB/s 级：Brutal 窗口
-/// = 2×bps×rtt，回环亚毫秒 RTT 下小带宽会把窗口钳到 1 MTU 致发送停滞
-/// （语义钉死见 xray-transport-quic congestion_swappable::quinn_bridge 契约测试）。
+/// = 1×bps×rtt/ack_rate（quinn pacing 预算，GH #236），回环亚毫秒 RTT 下小带宽会把窗口钳到 1 MTU
+/// 致发送停滞 （语义钉死见 xray-transport-quic congestion_swappable::quinn_bridge 契约测试）。
 #[tokio::test]
 async fn loopback_echo_works_with_hysteria_brutal() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -141,7 +141,7 @@ async fn loopback_echo_works_with_hysteria_brutal() {
     .await
     .expect("mock server bind");
     let server_addr = server.local_addr();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-server", async move {
         let _ = server.run().await;
     });
 
@@ -204,7 +204,7 @@ async fn heartbeat_then_bi_relay_still_works() {
     .await
     .expect("mock server bind");
     let server_addr = server.local_addr();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-server", async move {
         let _ = server.run().await;
     });
 
@@ -227,7 +227,7 @@ async fn heartbeat_then_bi_relay_still_works() {
     );
 
     // 周期心跳任务（eim）：短周期多发几帧（覆盖 auth 之后的首帧 uni）。
-    let hb = client.start_heartbeat(Duration::from_millis(50));
+    let hb = client.start_heartbeat(Duration::from_millis(50)).expect("heartbeat spawn");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // 心跳进行中 bi relay 仍然工作（8hb：服务端持续读 uni 不阻塞 bi）。
@@ -263,7 +263,7 @@ async fn loopback_large_payload() {
     .await
     .expect("mock server bind");
     let server_addr = server.local_addr();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-server", async move {
         let _ = server.run().await;
     });
 
@@ -317,7 +317,7 @@ async fn auth_wrong_password_rejected() {
     .await
     .expect("mock server bind");
     let server_addr = server.local_addr();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("tuic-server", async move {
         let _ = server.run().await;
     });
 

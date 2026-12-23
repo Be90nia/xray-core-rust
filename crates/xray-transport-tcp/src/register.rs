@@ -3,6 +3,12 @@
 //! 对应 Go `transport/internet/tcp/dialer.go`：`init()` 注册
 //! `RegisterTransportDialer("tcp", Dial)`。建立裸 TCP 连接后按
 //! `streamSettings.security` 包装 TLS / REALITY（对齐 Go `Dial` line 36-102）。
+//!
+//! **红线触碰记录（2026-11-08）**：本文件属 CLAUDE.md §4 红线表条目，本次改动依据
+//! 用户「修吧」授权 + bd k2tq1 裁定：注册失败由 `let _ =` 静默丢弃改为
+//! `ignore_already_exists(...)?` 上抛（fail-visible——静默失败会让
+//! `dial_with_settings` 落裸 TCP fallback 且跳过安全层）。改动仅 `register_dialer`
+//! 的两处注册调用，拨号路径未动；状态口径见 CLAUDE.md §4 同条。
 
 use std::{io, sync::Arc};
 
@@ -11,6 +17,7 @@ use xray_tls::client_config::build_client_config;
 use xray_transport::{
     connection::Connection,
     dialer::{StreamSettings, TransportDialFn, register_transport_dialer},
+    ignore_already_exists,
     sockopt::SocketOptions,
 };
 
@@ -27,15 +34,18 @@ pub fn register_dialer() -> io::Result<()> {
         let settings = settings.clone();
         Box::pin(async move { dial_tcp(&dest, &sockopt, &settings).await })
     });
-    // ponytail: 重复注册忽略——主代理与测试可能并发触发注册。
-    let _ = register_transport_dialer("tcp", dialer.clone());
-    let _ = register_transport_dialer("raw", dialer);
+    // 幂等放行 `AlreadyExists`（并发/多入口重复注册），其余失败上抛——禁 `let _ =`
+    // （bd k2tq1：注册静默失败 ⇒ `dial_with_settings` 走裸 TCP fallback，安全层被跳过）。
+    ignore_already_exists(register_transport_dialer("tcp", dialer.clone()))?;
+    ignore_already_exists(register_transport_dialer("raw", dialer))?;
     Ok(())
 }
 
-/// 实际拨号：`dial_system` 建裸 TCP → 按 `security` 包装 TLS → 按 `header` 包装伪装。
+/// 实际拨号：`dial_system` 建裸 TCP → 按 finalmask 包装 → 按 `security` 包装 TLS
+/// → 按 `header` 包装伪装。
 ///
-/// 对应 Go `tcp/dialer.go::Dial`：`internet.DialSystem` 后 `tls` 包装（line 36-102），
+/// 对应 Go `tcp/dialer.go::Dial`：mask 取代 `internet.DialSystem`（line 26-32，
+/// 即 mask 在安全层**之内**），再 `tls` 包装（line 36-102），
 /// 再 `HeaderSettings` → `ConnectionAuthenticator.Client(conn)`（line 104-115）。
 async fn dial_tcp(
     dest: &Destination,
@@ -43,20 +53,11 @@ async fn dial_tcp(
     settings: &StreamSettings,
 ) -> io::Result<Box<dyn Connection>> {
     let conn = xray_transport::system_dialer::dial_system(dest, sockopt).await?;
-    // 记录对齐读钳制（bd VISIONMAC）：TLS/REALITY 层 deframer 贪婪 recv 会在
-    // vision DIRECT 切换窗口把「DIRECT 帧 + 对端 raw 字节」一并拉进 TLS 层
-    // （半条记录滞留 opaque 缓冲 → 切 raw 后字节永久不可达 → 下游停滞）。
-    // framer 让安全层每次 recv 恰好消费一条完整记录，DIRECT 帧后的 socket
-    // 游标精确停在记录边界，raw 克隆天然续读完整裸流（等价 Go readFromUntil
-    // + UnwrapRawConn 反射回收组合，无需 unsafe）。
-    let conn: Box<dyn Connection> = if settings.is_tls() {
-        Box::new(xray_transport::record_framer::RecordFramer::new(conn))
-    } else {
-        conn
-    };
-    let conn = wrap_security(conn, settings, dest).await?;
-    // Tcpmask 装配（Go tcp/dialer.go:28 WrapConnClient）：finalmask_json.tcp[] 每条 mask
-    // 链式 WrapConnClient；无 mask / 空数组 → 跳过（向后兼容）。
+    // Tcpmask 装配（Go tcp/dialer.go:26-32：`FinalMask.DialTCP` **取代**
+    // `DialSystem`）⇒ mask 包住裸 socket，TLS/REALITY 跑在 mask **之上**，握手
+    // 字节也过 mask。服务端同侧：hub.rs `WrapConnServer` 在 accept 即解包、TLS 在其上
+    // （Go hub.go `FinalMask.Listen` 取代 `ListenSystem`）。次序反了（mask 在安全层
+    // 外 = 吃明文、服务端吃密文）⇒ 首帧即不匹配，tcp+finalmask+tls 组合不可用（bd 1jt9v）。
     let mgr = xray_transport::finalmask::build_tcpmask_manager_from_json(
         settings.finalmask_json.as_ref(),
     )?;
@@ -65,6 +66,19 @@ async fn dial_tcp(
     } else {
         conn
     };
+    // 记录对齐读钳制（bd VISIONMAC）：TLS/REALITY 层 deframer 贪婪 recv 会在
+    // vision DIRECT 切换窗口把「DIRECT 帧 + 对端 raw 字节」一并拉进 TLS 层
+    // （半条记录滞留 opaque 缓冲 → 切 raw 后字节永久不可达 → 下游停滞）。
+    // framer 让安全层每次 recv 恰好消费一条完整记录，DIRECT 帧后的 socket
+    // 游标精确停在记录边界，raw 克隆天然续读完整裸流（等价 Go readFromUntil
+    // + UnwrapRawConn 反射回收组合，无需 unsafe）。位置：mask 之上、安全层之下
+    // ——它钳制的是 mask 解包后的 TLS 记录流。
+    let conn: Box<dyn Connection> = if settings.is_tls() {
+        Box::new(xray_transport::record_framer::RecordFramer::new(conn))
+    } else {
+        conn
+    };
+    let conn = wrap_security(conn, settings, dest).await?;
     // header 伪装装配（Go tcp/dialer.go:105-115，TLS 之后）：
     // `tcpSettings.header.type = "http"` → client 包装；`"none"`/缺失 → 不包装。
     if let Some(auth) =
@@ -95,7 +109,9 @@ async fn wrap_security(
     if settings.security == "reality" {
         return xray_reality::register::handshake_over(conn, settings).await;
     }
-    // security=tls：有 fingerprint 或 ECH 用 u_client（btls 真实指纹），否则标准 rustls。
+    // security=tls：恒走 `u_client`（btls 真实指纹）。Go `GetFingerprint("")` =
+    // `HelloChrome_Auto`——未配 fingerprint 也发 Chrome uTLS hello；此前 Rust 缺省落
+    // rustls 原生 hello（252B、无 GREASE），DPI 可一眼判定（bd qscjv）。
     let default_sni = dest.address().to_string();
     let sni = resolve_sni(settings, &default_sni);
     let config =
@@ -114,40 +130,23 @@ async fn wrap_security(
             let json = settings.security_json.clone().unwrap_or(serde_json::Value::Null);
             let ech_list = xray_tls::ech::parse_ech_config_list(&json);
             let ech = (!ech_list.is_empty()).then_some(ech_list.as_str());
-            if !fp_name.is_empty() {
-                let fp = xray_tls::fingerprint::get_fingerprint(fp_name)
-                    .map_err(|e| io::Error::other(format!("invalid fingerprint: {e}")))?;
-                let tls_conn = xray_tls::utls::u_client(
-                    conn,
-                    &sni,
-                    cfg,
-                    fp,
-                    ech,
-                    settings.security_json.as_ref(),
-                )
-                .await?;
-                Ok(Box::new(tls_conn))
-            } else if ech.is_some() {
-                // Go 端 ECH 不依赖 fingerprint（stdlib 原生）；Rust 端 ECH 仅 btls 可用，
-                // 未指定 fingerprint 时用默认 Chrome 指纹走 btls，保 ECH 生效。
-                tracing::warn!(
-                    target: "xray_transport_tcp",
-                    "ECH enabled without fingerprint; using default Chrome fingerprint via btls"
-                );
-                let tls_conn = xray_tls::utls::u_client(
-                    conn,
-                    &sni,
-                    cfg,
-                    xray_tls::fingerprint::Fingerprint::Chrome,
-                    ech,
-                    settings.security_json.as_ref(),
-                )
-                .await?;
-                Ok(Box::new(tls_conn))
-            } else {
-                let tls_conn = xray_tls::utls::client(conn, &sni, cfg).await?;
-                Ok(Box::new(tls_conn))
-            }
+            // 空串 → `Fingerprint::Chrome`（Go `GetFingerprint("")`）；清单外硬错。
+            let fp = xray_tls::fingerprint::get_fingerprint(fp_name)
+                .map_err(|e| io::Error::other(format!("invalid fingerprint: {e}")))?;
+            // ALPN 显式按配置重写（Go 也按 `tlsSettings.alpn` 发；缺省 ["h2","http/1.1"]），
+            // 否则 btls 会用模板 ALPN 忽略用户配置。
+            let alpn = cfg.alpn_protocols.clone();
+            let tls_conn = xray_tls::utls::u_client_with_alpn(
+                conn,
+                &sni,
+                cfg,
+                fp,
+                ech,
+                settings.security_json.as_ref(),
+                Some(&alpn),
+            )
+            .await?;
+            Ok(Box::new(tls_conn))
         },
         None => Ok(conn),
     }

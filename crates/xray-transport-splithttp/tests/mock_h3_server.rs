@@ -16,17 +16,21 @@ use std::sync::{
 use bytes::{Buf, Bytes};
 use http::{Method, Response, StatusCode};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::{io::AsyncReadExt, net::UdpSocket};
+use tokio::io::AsyncReadExt;
 use xray_transport_splithttp::{
     config::{Config, RangeConfig},
     dialer::{build_request_url, dial_h3_packet_up},
     h3_client::H3Conn,
 };
 
-/// 生成自签证书（SAN = 127.0.0.1）+ rustls ServerConfig。
-fn make_self_signed_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-    let params =
-        rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("rcgen params");
+/// 生成自签证书（SAN = `san`）+ rustls ServerConfig。
+///
+/// `san`/server_name 每测试不同：`shared_client_config` 以 server_name 为
+/// **进程级**缓存键（同 domain 复用同一 `Arc<ClientConfig>`，见
+/// xray_transport_quic::zero_rtt 契约「同 domain 必是同一份 TLS 语义」）——
+/// 同进程两个测试用同名不同证书会让后连者拿到先连者的根 ⇒ BadSignature。
+fn make_self_signed_cert(san: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let params = rcgen::CertificateParams::new(vec![san.to_string()]).expect("rcgen params");
     let key_pair = rcgen::KeyPair::generate().expect("rcgen keypair");
     let cert = params.self_signed(&key_pair).expect("rcgen self_signed");
     let cert_der = CertificateDer::from(cert.der().to_vec());
@@ -34,11 +38,38 @@ fn make_self_signed_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>) 
     (cert_der, key_der)
 }
 
+/// rustls CryptoProvider 全局只装一次（bd 65ff7a97 夹具纪律）：函数局部 static 在
+/// 并行测试里是各自独立的 `Once`，两个并发 install_default 会让后到者的 builder
+/// 在 provider 落位前握手 ⇒ BadSignature。文件级单点安装后两用例共享同一 provider。
+fn ensure_rustls_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// 客户端 rustls ClientConfig：信任自签证书。
 fn make_client_tls(cert_der: CertificateDer<'static>) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).expect("add cert to roots");
     rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+}
+
+/// 服务端 quinn endpoint：自签证书 + ALPN h3，**直接绑 0 端口**。
+///
+/// 不再用「probe socket 占位 → drop → quinn 复绑同端口」：两个并行测试的
+/// probe 会让 OS 把刚释放的端口发给对方，quinn 在 Windows 上带 SO_REUSEADDR
+/// 可重复绑同端口 ⇒ 握手包落错服务器 ⇒ BadSignature。0 端口直绑 + 读真实地址
+/// 无窗口可竞争。
+fn make_server_endpoint(
+    cert_der: CertificateDer<'static>,
+    key_der: PrivateKeyDer<'static>,
+) -> (quinn::Endpoint, std::net::SocketAddr) {
+    let server_crypto = make_server_crypto(cert_der, key_der);
+    let endpoint = quinn::Endpoint::server(server_crypto, "127.0.0.1:0".parse().expect("addr"))
+        .expect("server endpoint");
+    let addr = endpoint.local_addr().expect("local addr");
+    (endpoint, addr)
 }
 
 /// 服务端 quinn ServerConfig（自签证书 + ALPN h3）。
@@ -122,19 +153,11 @@ async fn mock_h3_server(
 
 #[tokio::test]
 async fn dial_h3_packet_up_end_to_end() {
-    // 确保 rustls CryptoProvider 在并行测试中只初始化一次
-    static CRYPTO_ONCE: std::sync::Once = std::sync::Once::new();
-    CRYPTO_ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    ensure_rustls_provider();
 
     // 1. 自签证书 + quinn server
-    let (cert_der, key_der) = make_self_signed_cert();
-    let server_crypto = make_server_crypto(cert_der.clone(), key_der);
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    let server_addr = socket.local_addr().expect("local addr");
-    drop(socket); // 释放端口给 quinn 用
-    let endpoint = quinn::Endpoint::server(server_crypto, server_addr).expect("server endpoint");
+    let (cert_der, key_der) = make_self_signed_cert("127.0.0.1");
+    let (endpoint, server_addr) = make_server_endpoint(cert_der.clone(), key_der);
 
     let stats = Arc::new(ServerStats::default());
     let download_payload = b"hello-h3-splithttp".to_vec();
@@ -169,9 +192,17 @@ async fn dial_h3_packet_up_end_to_end() {
         &config.normalized_query(),
     );
     let sc_max = 1_000_000usize;
-    let mut conn = dial_h3_packet_up(h3_conn, base_uri, session_id, sc_max, RangeConfig::new(0, 0))
-        .await
-        .expect("dial_h3_packet_up");
+    let mut conn = dial_h3_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(h3_conn),
+        None,
+        None,
+        base_uri,
+        session_id,
+        sc_max,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    .expect("dial_h3_packet_up");
 
     // 4. 验证下载内容
     let mut buf = vec![0u8; download_payload.len()];
@@ -202,6 +233,68 @@ async fn dial_h3_packet_up_end_to_end() {
 
     // 关闭
     drop(conn);
+    drop(endpoint);
+    server_task.abort();
+}
+
+/// bd jixvn：阈值 0 直接调用方守卫——`dial_h3_packet_up` 对绕过 `Config::sampled_
+/// sc_max_each_post_bytes` 分发校验的直调传 0，必须回 typed Err（读缓冲为空 ⇒ 首读
+/// 0 字节当 EOF、上行泵静默退出）。守卫在一切网络副作用（dec_left_requests / GET）
+/// 之前触发；连接仅为满足签名而建。
+#[tokio::test]
+async fn dial_h3_packet_up_rejects_zero_sc_max_each_post_bytes() {
+    ensure_rustls_provider();
+
+    let (cert_der, key_der) = make_self_signed_cert("localhost");
+    let (endpoint, server_addr) = make_server_endpoint(cert_der.clone(), key_der);
+    let server_task = tokio::spawn(mock_h3_server(
+        endpoint.clone(),
+        Arc::new(ServerStats::default()),
+        Vec::new(),
+    ));
+
+    let config = Arc::new(Config {
+        host: format!("127.0.0.1:{}", server_addr.port()),
+        path: "/".into(),
+        ..Default::default()
+    });
+    let h3_conn = H3Conn::connect_with_quic_params(
+        config.clone(),
+        server_addr,
+        "localhost", // 与 e2e 用例不同 domain ⇒ 不命中 shared_client_config 缓存
+        make_client_tls(cert_der),
+        None,
+        &xray_transport::sockopt::SocketOptions::default(),
+    )
+    .await
+    .expect("H3Conn::connect_with_quic_params");
+
+    let base_uri = build_request_url(
+        "https",
+        &format!("127.0.0.1:{}", server_addr.port()),
+        &config.normalized_path(),
+        &config.normalized_query(),
+    );
+    let err = match dial_h3_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(h3_conn),
+        None,
+        None,
+        base_uri,
+        uuid::Uuid::new_v4().to_string(),
+        0,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    {
+        Ok(_) => panic!("sc_max_each_post_bytes=0 必须被直接调用方守卫拒绝"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(&err, xray_transport_splithttp::SplitHttpError::InvalidConfig(m)
+            if m.contains("scMaxEachPostBytes")),
+        "期望 InvalidConfig(scMaxEachPostBytes)，实际 {err}"
+    );
+
     drop(endpoint);
     server_task.abort();
 }

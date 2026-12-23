@@ -17,7 +17,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use rand::{SeedableRng, seq::SliceRandom};
 use ring::digest;
 
 /// 4×4 数独网格（16 格，值为 1-4）。
@@ -501,8 +500,10 @@ fn build_table(password: &str, layout: Layout) -> Result<Table, String> {
     let hash_ref = hash.as_ref();
     let seed = i64::from_be_bytes(hash_ref[..8].try_into().expect("sha256 digest is 32 bytes"));
     let mut order: Vec<usize> = (0..patterns.len()).collect();
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed as u64);
-    order.shuffle(&mut rng);
+    // 必须用 Go `math/rand` v1 的源与洗牌：换 `rand` crate（StdRng + SliceRandom）会
+    // 在**同一 seed 下给出不同 order** ⇒ byte↔grid 映射两侧不同 ⇒ 与 Go 节点静默
+    // 不互通（bd izfz9）。
+    super::go_rand::GoRand::new(seed).shuffle(&mut order);
 
     let mut t =
         Table { encode: vec![Vec::new(); 256], decode: HashMap::with_capacity(1 << 16), layout };
@@ -557,12 +558,22 @@ fn table_cache() -> &'static parking_lot::Mutex<HashMap<TableCacheKey, Vec<Arc<T
 
 /// 规范化 customTables 列表（对应 Go `normalizedCustomPatterns`）。
 fn normalized_custom_patterns(
-    raw_patterns: &[String],
+    custom_tables: &[String],
+    custom_table: &str,
     mode: &'static str,
 ) -> Result<Vec<String>, String> {
     if mode == "prefer_ascii" {
         return Ok(vec![String::new()]);
     }
+
+    // Go `normalizedCustomPatterns`（table.go:161-166）：customTables 为空时回退单个
+    // customTable——漏这条会让配 customTable 的一侧落 entropy layout，与 Go 对端
+    // 双向解出垃圾字节（bd 7q5de F1）。
+    let raw_patterns: Vec<&str> = if custom_tables.is_empty() {
+        vec![custom_table]
+    } else {
+        custom_tables.iter().map(String::as_str).collect()
+    };
 
     let mut patterns = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -583,15 +594,16 @@ fn normalized_custom_patterns(
 
 /// 获取表集合（对应 Go `getTables`）。
 ///
-/// 参数：password、ascii 模式、customTables 列表。
+/// 参数：password、ascii 模式、customTables 列表、单个 customTable（列表为空时回退）。
 /// 返回每个 pattern 对应一张 table，编码时按 tableIndex 轮转使用。
 pub(crate) fn get_tables(
     password: &str,
     ascii: &str,
     custom_tables: &[String],
+    custom_table: &str,
 ) -> Result<Vec<Arc<Table>>, String> {
     let mode = normalize_ascii(ascii)?;
-    let patterns = normalized_custom_patterns(custom_tables, mode)?;
+    let patterns = normalized_custom_patterns(custom_tables, custom_table, mode)?;
 
     let key = TableCacheKey { password: password.to_string(), mode, patterns: patterns.clone() };
 
@@ -701,22 +713,22 @@ mod tests {
 
     #[test]
     fn get_tables_caches() {
-        let tables1 = get_tables("pw", "", &[]).unwrap();
-        let tables2 = get_tables("pw", "", &[]).unwrap();
+        let tables1 = get_tables("pw", "", &[], "").unwrap();
+        let tables2 = get_tables("pw", "", &[], "").unwrap();
         assert_eq!(tables1.len(), tables2.len());
         assert_eq!(tables1.len(), 1);
     }
 
     #[test]
     fn get_tables_ascii_mode() {
-        let tables = get_tables("pw", "ascii", &[]).unwrap();
+        let tables = get_tables("pw", "ascii", &[], "").unwrap();
         assert_eq!(tables.len(), 1);
         assert!(matches!(tables[0].layout, Layout::Ascii(_)));
     }
 
     #[test]
     fn get_tables_custom_mode() {
-        let tables = get_tables("pw", "", &["xxppvvvv".into()]).unwrap();
+        let tables = get_tables("pw", "", &["xxppvvvv".into()], "").unwrap();
         assert_eq!(tables.len(), 1);
         assert!(matches!(tables[0].layout, Layout::Custom(_)));
     }

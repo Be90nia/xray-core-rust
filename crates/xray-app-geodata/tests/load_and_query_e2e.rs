@@ -4,6 +4,9 @@
 //! （O(log n) 是 Go 原版目标；当前 IPSet 与 Go 原版一致采用前缀排序 + early short-circuit
 //!  on /0 catch-all，本质 O(n) 但实际命中提前退出。MPH domain matcher 为 O(1) 查询。）
 
+// 集成测试夹具不在 `#[test]` 函数体内，根 clippy.toml 的 allow-unwrap-in-tests 覆盖不到。
+#![allow(clippy::unwrap_used, reason = "集成测试夹具不在 #[test] 函数体内")]
+
 use std::{
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
@@ -37,6 +40,10 @@ fn make_geosite_dat() -> Vec<u8> {
     GeoSiteList::new().with_entry(cn).with_entry(us).encode_to_vec()
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "713x6：测试 unique_dir 取时保持原语义（测试计时不得改语义）"
+)]
 fn unique_dir(label: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
@@ -93,7 +100,9 @@ fn load_geosite_and_match_domain_end_to_end() {
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            let dt = DomainType::from_i32(d.r#type).unwrap_or(DomainType::Full);
+            // pb `Domain.Type` 值 → matcher 类型（两套编号不同序，走单一来源）
+            let dt = xray_geodata::matcher::domain::from_proto_type(d.r#type)
+                .unwrap_or(DomainType::Full);
             DomainRule::new(dt, d.value.clone(), (i + 1) as u32)
         })
         .collect();

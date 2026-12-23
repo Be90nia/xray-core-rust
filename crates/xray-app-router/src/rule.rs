@@ -8,10 +8,7 @@ use xray_common::net::{
     network::Network,
     port::{MemoryPortList, Port, PortRange},
 };
-use xray_geodata::{
-    loader::GeoDataLoader,
-    matcher::domain::{DomainRule as MatcherDomainRule, DomainType},
-};
+use xray_geodata::loader::GeoDataLoader;
 use xray_proto::xray::{app::router::RoutingRule, common::net::PortList};
 
 use crate::{
@@ -48,6 +45,14 @@ impl Rule {
         Ok(self.tag.clone())
     }
 
+    /// 本规则求值是否要读 target IP（决定 `IpOnDemand` 何时解析域名）。
+    ///
+    /// 空条件 = 永真、不读 IP ⇒ `false`。
+    #[must_use]
+    pub fn needs_target_ips(&self) -> bool {
+        self.condition.as_ref().is_some_and(|c| c.needs_target_ips())
+    }
+
     /// 带 ctx 的选路：balancer 走 `pick_outbound_with_key(ctx_derived_key)`，
     /// 支持 LeastLoadStrategy ConsistentHashing 等需要稳定 affinity 的策略。
     /// 无 ctx key 字段时退化为 `get_tag()`（等同未传 key）。
@@ -64,24 +69,25 @@ impl Rule {
 
     /// 对上下文应用规则。
     ///
-    /// 返回 `Some(tag)` 表示命中；`None` 表示不命中。
-    /// 命中时触发 webhook（fire-and-forget，错误忽略）。
+    /// - `Ok(Some(tag))` 命中；`Ok(None)` 不命中；`Err` 命中但选路失败。
     ///
-    /// 对应 Go `Rule.Apply`。
-    pub fn apply(&self, ctx: &dyn crate::context::RoutingContext) -> Option<String> {
+    /// 对应 Go `Rule.Apply`（只测条件）+ `Router.PickRoute` 的
+    /// `tag, err := rule.GetTag(); if err != nil { return nil, err }`：
+    /// **balancer 失败不是「本条规则不命中」**，必须上抛给调用方走默认出站
+    /// 并留可见日志；旧实现把它当成 `None` 继续试下一条规则，最坏静默落到
+    /// `direct`（以为走了代理，实际直连）。
+    ///
+    /// Webhook 不在此触发（Go 在 `PickRoute` 里拿 tag 之后才 `Fire`）——见
+    /// [`Router::pick_route`](crate::router::Router::pick_route)。
+    pub fn apply(
+        &self,
+        ctx: &dyn crate::context::RoutingContext,
+    ) -> Result<Option<String>, RouterError> {
         let hit = self.condition.as_ref().is_none_or(|c| c.apply(ctx));
         if !hit {
-            return None;
+            return Ok(None);
         }
-        let tag = match self.get_tag_with_ctx(ctx) {
-            Ok(t) => t,
-            Err(_) => return None,
-        };
-        if let Some(wh) = &self.webhook {
-            let ev = crate::webhook::WebhookEvent::hit(&tag, &self.rule_tag);
-            let _ = wh.fire(&ev);
-        }
-        Some(tag)
+        Ok(Some(self.get_tag_with_ctx(ctx)?))
     }
 }
 
@@ -93,7 +99,19 @@ pub fn build_rule(
     balancers: &std::collections::HashMap<String, Arc<Balancer>>,
     geo_loader: Option<&GeoDataLoader>,
 ) -> Result<Rule, RouterError> {
-    let cond = build_condition(proto, geo_loader)?;
+    build_rule_with_pool(proto, balancers, geo_loader, None)
+}
+
+/// [`build_rule`] 的互喂变体（xray-frame 任务书 P3-5）：`pool` 传 `Some` 时
+/// domain matcher 构建在 [`RouterBuildPool`] worker 内执行；`None` 时与
+/// [`build_rule`] 完全同路。匹配语义零变化。
+pub fn build_rule_with_pool(
+    proto: &RoutingRule,
+    balancers: &std::collections::HashMap<String, Arc<Balancer>>,
+    geo_loader: Option<&GeoDataLoader>,
+    pool: Option<&RouterBuildPool>,
+) -> Result<Rule, RouterError> {
+    let cond = build_condition_with_pool(proto, geo_loader, pool)?;
 
     // 解析 target_tag oneof
     let (mut tag, mut balancer) = (String::new(), None);
@@ -112,8 +130,14 @@ pub fn build_rule(
         }
     }
 
-    // 构建 webhook（可选）
-    let webhook = proto.webhook.as_ref().map(|c| Arc::new(WebhookNotifier::new(c)));
+    // 构建 webhook（可选）：空 URL 视为未配置（Go `NewWebhookNotifier` 空 URL 返回
+    // nil，app/router/webhook.go:50-52）；`post_url` 同样把 trim 后为空当未配置，
+    // 两侧口径对齐，避免每次命中都走一次必败 POST + warn。
+    let webhook = proto
+        .webhook
+        .as_ref()
+        .filter(|c| !c.url.trim().is_empty())
+        .map(|c| Arc::new(WebhookNotifier::new(c)));
 
     Ok(Rule { tag, rule_tag: proto.rule_tag.clone(), balancer, condition: Some(cond), webhook })
 }
@@ -125,36 +149,59 @@ pub fn build_condition(
     proto: &RoutingRule,
     geo_loader: Option<&GeoDataLoader>,
 ) -> Result<Box<dyn Condition>, RouterError> {
+    build_condition_with_pool(proto, geo_loader, None)
+}
+
+/// [`build_condition`] 的互喂变体（xray-frame 任务书 P3-5）：`pool` 传 `Some`
+/// 时 domain matcher 构建走 [`RouterBuildPool`]（构建才是 CPU 密集面；
+/// `apply()` 数据面热路径零改动——契约坑约束 12）。`None` 时与
+/// [`build_condition`] 完全同路。
+pub fn build_condition_with_pool(
+    proto: &RoutingRule,
+    geo_loader: Option<&GeoDataLoader>,
+    pool: Option<&RouterBuildPool>,
+) -> Result<Box<dyn Condition>, RouterError> {
     let mut chan = ConditionChan::new();
 
     // LocalOS（Go a12801c1：BuildCondition 首个条件，运行时 OS 恒定 → 构造期解析）
     if !proto.local_os.is_empty() {
         chan.add(Box::new(LocalOsMatcherCondition::new(&proto.local_os)));
     }
+    // 资产目录来自注入的 loader：geosite 与 geoip 同源（域名侧早已如此，IP 侧
+    // bd fgh81 / GH #196 对齐）。未注入 ⇒ 各注册表自己的 `get_asset_dir()` 缺省。
+    let datadir = geo_loader.map(GeoDataLoader::datadir);
+
     if !proto.domain.is_empty() {
-        // hn4i：parse_proto_domain_rules 现可返回 Err（fail-closed）。
-        let rules = parse_proto_domain_rules(&proto.domain, geo_loader)?;
-        if !rules.is_empty() {
-            chan.add(Box::new(DomainMatcherCondition::new(rules)?));
-        }
+        // 域名规则交给域名注册表（Go `DomainReg.BuildDomainMatcher`，bd ochlx）：
+        // `geosite:` 的资产读取与展开只在注册表一处发生，重建沿用同一目录
+        // ⇒ 热更直接生效。资产/代号缺失 ⇒ 构造期 Err（拒启，禁静默空集）。
+        let cond = match pool {
+            Some(p) => DomainMatcherCondition::new_pooled(
+                p,
+                proto.domain.clone(),
+                datadir.map(std::path::Path::to_path_buf),
+            )?,
+            None => DomainMatcherCondition::new(&proto.domain, datadir)?,
+        };
+        chan.add(Box::new(cond));
     }
 
     // Target IP
     if !proto.ip.is_empty() {
-        let rules = convert_proto_ip_rules(&proto.ip, geo_loader)?;
-        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Target)?));
+        let rules = convert_proto_ip_rules(&proto.ip);
+        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Target, datadir)?));
     }
 
     // Source IP
     if !proto.source_ip.is_empty() {
-        let rules = convert_proto_ip_rules(&proto.source_ip, geo_loader)?;
-        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Source)?));
+        let rules = convert_proto_ip_rules(&proto.source_ip);
+        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Source, datadir)?));
     }
 
     // Local IP
     if !proto.local_ip.is_empty() {
-        let rules = convert_proto_ip_rules(&proto.local_ip, geo_loader)?;
-        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Local)?));
+        let rules = convert_proto_ip_rules(&proto.local_ip);
+        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Local, datadir)?));
     }
 
     // Ports
@@ -180,13 +227,15 @@ pub fn build_condition(
         )));
     }
 
-    // Networks
+    // Networks（GH #111）：只要 `proto.networks` 非空就必须落一个 network 条件。
+    // Go `NetworkMatcher` 直接 `list[int(n)] = true`——未知枚举值（如 0）也占位，
+    // 运行时 ctx 的 network 只会是 TCP/UDP/Unix，未知槽位永不命中 ⇒ 该约束保持
+    // **fail-closed**。旧实现 filter_map 把未知值滤光后连条件都不加 ⇒ 约束整体
+    // 消失，规则被静默放宽（fail-open widening）。
     if !proto.networks.is_empty() {
         let nets =
             proto.networks.iter().filter_map(|&v| proto_network_to_native(v)).collect::<Vec<_>>();
-        if !nets.is_empty() {
-            chan.add(Box::new(NetworkMatcherCondition::new(&nets)));
-        }
+        chan.add(Box::new(NetworkMatcherCondition::new(&nets)));
     }
 
     // User
@@ -236,6 +285,10 @@ fn to_mem_port_list(pl: &PortList) -> MemoryPortList {
 /// proto Network (i32) → 原生 `Network`。
 ///
 /// Proto: Unknown=0, TCP=2, UDP=3, UNIX=4。
+///
+/// 未知值返回 `None`（GH #111）：调用方保留**空** network 条件以维持
+/// fail-closed（运行时任何 Network 都不命中空集）。Go 对越界值 `list[int(n)]`
+/// 会直接 panic（8 槽表）；本仓按「永不命中」处理——Rust 侧更严，无 panic 面。
 fn proto_network_to_native(v: i32) -> Option<Network> {
     match v {
         2 => Some(Network::TCP),
@@ -245,164 +298,45 @@ fn proto_network_to_native(v: i32) -> Option<Network> {
     }
 }
 
-/// proto Domain.Type (i32) → matcher DomainType。
-///
-/// Proto: Substr=0, Regex=1, Domain=2, Full=3。
-/// Matcher: Full=0, Domain=1, Substr=2, Regex=3。
-fn proto_domain_type_to_matcher(v: i32) -> Option<DomainType> {
-    match v {
-        0 => Some(DomainType::Substr),
-        1 => Some(DomainType::Regex),
-        2 => Some(DomainType::Domain),
-        3 => Some(DomainType::Full),
-        _ => None,
-    }
-}
-
-/// 将 proto DomainRule 列表解析为 matcher DomainRule 列表。
-///
-/// - `custom` 变体：直接转换。
-/// - `geosite` 变体：调用 geo_loader.load_site 加载文件中的 GeoSite 条目； loader 缺失时 warn 并
-///   skip。
-fn parse_proto_domain_rules(
-    proto_rules: &[xray_proto::xray::common::geodata::DomainRule],
-    geo_loader: Option<&GeoDataLoader>,
-) -> Result<Vec<MatcherDomainRule>, RouterError> {
-    use xray_proto::xray::common::geodata::domain_rule::Value as ProtoDV;
-    let mut out: Vec<MatcherDomainRule> = Vec::new();
-    for r in proto_rules {
-        let Some(value) = r.value.as_ref() else { continue };
-        match value {
-            ProtoDV::Custom(d) => {
-                let Some(dt) = proto_domain_type_to_matcher(d.r#type) else { continue };
-                let idx = (out.len() + 1) as u32;
-                out.push(MatcherDomainRule::new(dt, d.value.clone(), idx));
-            },
-            ProtoDV::Geosite(geosite_rule) => {
-                let Some(loader) = geo_loader else {
-                    // hn4i：fail-closed。无 loader → 配置错误，整条规则不能启用。
-                    return Err(RouterError::GeodataBuild(format!(
-                        "geosite rule present but no geo_loader configured: file={} code={}",
-                        geosite_rule.file, geosite_rule.code
-                    )));
-                };
-                {
-                    let rules = load_geosite_to_matcher_rules(geosite_rule, loader)?;
-                    out.extend(rules)
-                }
-            },
-        }
-    }
-    Ok(out)
-}
-
-/// 从 dat 文件加载 GeoSite 条目并转换为 matcher DomainRule 列表。
-///
-/// - `file` 为空时默认 `geosite.dat`。
-/// - `code` 转大写（与 dat 文件中存储格式一致）。
-/// - `attrs` 非空时按 `@` 分隔的属性 key 过滤 domain。
-fn load_geosite_to_matcher_rules(
-    geosite_rule: &xray_proto::xray::common::geodata::GeoSiteRule,
-    loader: &GeoDataLoader,
-) -> Result<Vec<MatcherDomainRule>, RouterError> {
-    let file =
-        if geosite_rule.file.is_empty() { "geosite.dat" } else { geosite_rule.file.as_str() };
-    let code = geosite_rule.code.to_uppercase();
-    let site = if geosite_rule.attrs.is_empty() {
-        loader
-            .load_site(file, &code)
-            .map_err(|e| RouterError::GeodataBuild(format!("load geosite {file}:{code}: {e}")))?
-    } else {
-        loader
-            .load_site_with_attrs(file, &code, &geosite_rule.attrs)
-            .map_err(|e| RouterError::GeodataBuild(format!("load geosite {file}:{code}: {e}")))?
-    };
-
-    Ok(site
-        .domain
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let dt = proto_domain_type_to_matcher(d.r#type).unwrap_or(DomainType::Full);
-            MatcherDomainRule::new(dt, d.value.clone(), (i + 1) as u32)
-        })
-        .collect())
-}
-
 /// 将 proto `IpRule` 列表（`xray.common.geodata`）转换为 xray-geodata 的
 /// `IpRule`（`xray.geodata`）。
 ///
-/// 两个 crate 各自构建 proto，生成同名不同类型。此函数字段级复制。
-/// - `Custom(CidrRule)` 变体：直接转换。
-/// - `Geoip(GeoIPRule)` 变体：调用 geo_loader.load_ip 加载文件中的 GeoIP 条目， 展开 CIDR
-///   列表为多个 Custom 变体；loader 缺失时 warn 并 skip。
+/// 两个 crate 各自构建 proto，生成同名不同类型。此函数**只做变体复制**：
+/// - `Custom(CidrRule)` / `Geoip(GeoIPRule)` 逐字段搬运，`geoip` 保持 tag 形态。
+///
+/// 资产解析不在这里做——`geoip` 由 [`IPMatcherCondition::new`] 登记进
+/// `IP_REG` 后在**构造期**查表（Go `condition.go:87` `IPReg.BuildIPMatcher`），
+/// 目录用调用方注入的 loader datadir（未注入才回落全局 `get_asset_dir()`）：
+/// 提前展开成 CIDR 会丢 tag 身份，热更（`IpRegistry::reload`）无法就地重建。
+/// 反向匹配只取规则侧 `reverse_match`（Go 从不读资产里的 `GeoIP.ReverseMatch`）。
 fn convert_proto_ip_rules(
     proto_rules: &[xray_proto::xray::common::geodata::IpRule],
-    geo_loader: Option<&GeoDataLoader>,
-) -> Result<Vec<xray_geodata::pb::IpRule>, RouterError> {
+) -> Vec<xray_geodata::pb::IpRule> {
     use xray_proto::xray::common::geodata::ip_rule::Value as ProtoIV;
     let mut out = Vec::with_capacity(proto_rules.len());
     for r in proto_rules {
         let Some(value) = r.value.as_ref() else { continue };
-        match value {
+        let value = match value {
             ProtoIV::Custom(c) => {
-                let cidr = c
-                    .cidr
-                    .as_ref()
-                    .map(|cc| xray_geodata::pb::Cidr { ip: cc.ip.clone(), prefix: cc.prefix });
-                out.push(xray_geodata::pb::IpRule {
-                    value: Some(xray_geodata::pb::ip_rule::Value::Custom(
-                        xray_geodata::pb::CidrRule { cidr, reverse_match: c.reverse_match },
-                    )),
-                });
+                xray_geodata::pb::ip_rule::Value::Custom(xray_geodata::pb::CidrRule {
+                    cidr: c
+                        .cidr
+                        .as_ref()
+                        .map(|cc| xray_geodata::pb::Cidr { ip: cc.ip.clone(), prefix: cc.prefix }),
+                    reverse_match: c.reverse_match,
+                })
             },
-            ProtoIV::Geoip(geoip_rule) => {
-                let Some(loader) = geo_loader else {
-                    // hn4i：fail-closed（同 geosite）。无 loader 必须报错。
-                    return Err(RouterError::GeodataBuild(format!(
-                        "geoip rule present but no geo_loader configured: file={} code={}",
-                        geoip_rule.file, geoip_rule.code
-                    )));
-                };
-                match load_geoip_to_matcher_rules(geoip_rule, loader) {
-                    Ok(rules) => out.extend(rules),
-                    Err(e) => {
-                        // hn4i：fail-closed（同 geosite）。
-                        return Err(e);
-                    },
-                }
+            ProtoIV::Geoip(g) => {
+                xray_geodata::pb::ip_rule::Value::Geoip(xray_geodata::pb::GeoIpRule {
+                    file: g.file.clone(),
+                    code: g.code.clone(),
+                    reverse_match: g.reverse_match,
+                })
             },
-        }
+        };
+        out.push(xray_geodata::pb::IpRule { value: Some(value) });
     }
-    Ok(out)
-}
-
-/// 从 dat 文件加载 GeoIP 条目并展开为多个 Custom IpRule。
-///
-/// - `file` 为空时默认 `geoip.dat`。
-/// - `code` 转大写。
-/// - 反向匹配 = rule.reverse_match XOR geoip.reverse_match（与 Go 行为一致）。
-fn load_geoip_to_matcher_rules(
-    geoip_rule: &xray_proto::xray::common::geodata::GeoIpRule,
-    loader: &GeoDataLoader,
-) -> Result<Vec<xray_geodata::pb::IpRule>, RouterError> {
-    let file = if geoip_rule.file.is_empty() { "geoip.dat" } else { geoip_rule.file.as_str() };
-    let code = geoip_rule.code.to_uppercase();
-    let geoip = loader
-        .load_ip(file, &code)
-        .map_err(|e| RouterError::GeodataBuild(format!("load geoip {file}:{code}: {e}")))?;
-
-    let reverse = geoip_rule.reverse_match ^ geoip.reverse_match;
-    Ok(geoip
-        .cidr
-        .into_iter()
-        .map(|cidr| xray_geodata::pb::IpRule {
-            value: Some(xray_geodata::pb::ip_rule::Value::Custom(xray_geodata::pb::CidrRule {
-                cidr: Some(xray_geodata::pb::Cidr { ip: cidr.ip, prefix: cidr.prefix }),
-                reverse_match: reverse,
-            })),
-        })
-        .collect())
+    out
 }
 
 #[cfg(test)]
@@ -430,6 +364,48 @@ mod tests {
         let proto = RoutingRule::default();
         let r = build_condition(&proto, None);
         assert!(matches!(r, Err(RouterError::EmptyRule)));
+    }
+    /// GH #111 回归：`networks=[0]`（未知枚举）+ 域名条件 ⇒ 条件链必须包含
+    /// 一个永不命中的 network 条件（fail-closed）——TCP/UDP/Unix 都不命中，
+    /// 约束不因未知值被静默删除而放宽。
+    #[test]
+    fn test_unknown_network_only_stays_fail_closed() {
+        let proto = RoutingRule {
+            domain: vec![full_domain("example.com")],
+            networks: vec![0],
+            ..RoutingRule::default()
+        };
+        let cond = build_condition(&proto, None).unwrap();
+        let mk = |n: Network| RoutingData::new().with_target_domain("example.com").with_network(n);
+        assert!(!cond.apply(&mk(Network::TCP)), "unknown network value must never match TCP");
+        assert!(!cond.apply(&mk(Network::UDP)), "unknown network value must never match UDP");
+        assert!(!cond.apply(&mk(Network::Unix)), "unknown network value must never match Unix");
+    }
+
+    /// GH #111：`networks=[0, TCP]` ⇒ 已知值照常命中，未知值不命中。
+    #[test]
+    fn test_unknown_network_mixed_with_tcp() {
+        let proto = RoutingRule {
+            domain: vec![full_domain("example.com")],
+            networks: vec![0, 2],
+            ..RoutingRule::default()
+        };
+        let cond = build_condition(&proto, None).unwrap();
+        let base = RoutingData::new().with_target_domain("example.com");
+        assert!(cond.apply(&base), "TCP matches");
+        assert!(!cond.apply(&base.clone().with_network(Network::UDP)), "UDP must not match");
+        assert!(!cond.apply(&base.clone().with_network(Network::Unix)), "Unix must not match");
+    }
+
+    /// GH #111：`networks=[]` ⇒ 无 network 约束（网络不限）。
+    #[test]
+    fn test_empty_networks_means_no_constraint() {
+        let proto =
+            RoutingRule { domain: vec![full_domain("example.com")], ..RoutingRule::default() };
+        let cond = build_condition(&proto, None).unwrap();
+        let base = RoutingData::new().with_target_domain("example.com");
+        assert!(cond.apply(&base));
+        assert!(cond.apply(&base.with_network(Network::UDP)));
     }
 
     #[test]
@@ -462,13 +438,84 @@ mod tests {
         assert_eq!(proto_network_to_native(4), Some(Network::Unix));
     }
 
+    /// GH #342：空 URL webhook 视为未配置（Go `NewWebhookNotifier` 空 URL 返回
+    /// nil，app/router/webhook.go:50-52）——不得建出 notifier，否则每次命中都会
+    /// 走 post 空 URL 失败并打 warn。
     #[test]
-    fn test_proto_domain_type_mapping() {
-        use xray_geodata::matcher::domain::DomainType as MDT;
-        assert_eq!(proto_domain_type_to_matcher(0), Some(MDT::Substr));
-        assert_eq!(proto_domain_type_to_matcher(1), Some(MDT::Regex));
-        assert_eq!(proto_domain_type_to_matcher(2), Some(MDT::Domain));
-        assert_eq!(proto_domain_type_to_matcher(3), Some(MDT::Full));
+    fn test_empty_url_webhook_builds_no_notifier() {
+        use std::collections::HashMap;
+
+        use xray_proto::xray::app::router::WebhookConfig;
+
+        fn with_url(url: &str) -> RoutingRule {
+            RoutingRule {
+                domain: vec![full_domain("example.com")],
+                webhook: Some(WebhookConfig {
+                    url: url.into(),
+                    deduplication: 0,
+                    headers: HashMap::new(),
+                }),
+                ..RoutingRule::default()
+            }
+        }
+        let balancers = HashMap::new();
+
+        let empty = build_rule(&with_url(""), &balancers, None).unwrap();
+        assert!(empty.webhook.is_none(), "空 URL 不得建 notifier");
+        // `post_url` 同样把 trim 后为空当未配置 ⇒ 构建期对齐，避免每次命中都 warn。
+        let blank = build_rule(&with_url("  "), &balancers, None).unwrap();
+        assert!(blank.webhook.is_none(), "trim 后为空的 URL 不得建 notifier");
+
+        let live = build_rule(&with_url("http://127.0.0.1:1/hook"), &balancers, None).unwrap();
+        assert_eq!(
+            live.webhook.as_ref().map(|w| w.url()),
+            Some("http://127.0.0.1:1/hook"),
+            "非空 URL 必须照旧建 notifier"
+        );
+    }
+
+    /// bd fgh81 / GH #196：`geoip:` 资产目录必须跟随注入的 `geo_loader`
+    /// （与 domain 侧 `DomainMatcherCondition` 同口径）。旧实现读全局 `IP_REG`
+    /// 的 `get_asset_dir()`，注入目录里的 .dat 被无视 ⇒ 本用例 RED。
+    #[test]
+    fn test_geoip_asset_dir_follows_geo_loader() {
+        use prost::Message;
+        use xray_proto::xray::common::geodata::{
+            Cidr, GeoIp, GeoIpList, GeoIpRule, IpRule, ip_rule::Value as IV,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("xray-router-geoip-datadir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = GeoIpList {
+            entry: vec![GeoIp {
+                code: "CN".into(),
+                cidr: vec![Cidr { ip: vec![203, 0, 113, 0], prefix: 24 }],
+                reverse_match: false,
+            }],
+        };
+        std::fs::write(dir.join("geoip.dat"), list.encode_to_vec()).unwrap();
+
+        let loader = GeoDataLoader::new(dir.clone());
+        let proto = RoutingRule {
+            ip: vec![IpRule {
+                value: Some(IV::Geoip(GeoIpRule {
+                    file: "geoip.dat".into(),
+                    code: "CN".into(),
+                    reverse_match: false,
+                })),
+            }],
+            ..RoutingRule::default()
+        };
+
+        let cond =
+            build_condition(&proto, Some(&loader)).expect("注入目录下的 geoip.dat 必须被选中");
+        let hit = RoutingData::new().with_target_ip("203.0.113.7".parse().expect("valid IP"));
+        let miss = RoutingData::new().with_target_ip("198.51.100.7".parse().expect("valid IP"));
+        assert!(cond.apply(&hit), "注入目录里的 CN 段必须命中");
+        assert!(!cond.apply(&miss), "注入目录之外的段不得命中");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

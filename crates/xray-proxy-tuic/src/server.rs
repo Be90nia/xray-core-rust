@@ -11,7 +11,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,6 +24,7 @@ use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 use xray_app_dispatcher::{DispatchHandler, UdpDispatchSession};
 use xray_common::net::{address::Address as XAddress, destination::Destination, port::Port};
+use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
     error::{Result, TuicError},
@@ -30,6 +34,14 @@ use crate::{
     },
     udp::{quinn_read_exact_err, read_packet_payload},
 };
+
+/// mock server 诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目
+/// 工具链上 `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶
+/// 三形态实测无效），迁移为唯一关红路径。域 = "tuic"，target 为
+/// `xray_frame::tuic`，emit 过 mask_secrets。只在连接/relay/解析错误与 UDP
+/// 丢包分支发射（mock 面，非生产 server；udp_assoc 泵循环外取一次引用，
+/// 坑约束⑫热路径零每包开销）。
+static SERVER_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("tuic", vec![]));
 
 /// 自签证书产物（仅 mock 用）。
 struct TlsCert {
@@ -51,9 +63,18 @@ fn gen_self_signed(server_name: &str) -> std::result::Result<TlsCert, rcgen::Err
 /// 支持切片1（TCP relay）与切片2（UDP relay，bi-stream 模式）。
 pub struct TuicMockServer {
     endpoint: quinn::Endpoint,
-    expected_uuid: Uuid,
-    password: String,
+    /// 可接受的身份集合（UUID + 口令）——多身份场景用（GH #24）。
+    identities: Vec<(Uuid, String)>,
     cert_der: Vec<u8>,
+    /// 已 accept 的 QUIC 连接数（复用断言用：`run()` 消费 self 后仍可读）。
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    /// 收到的 `Authenticate` 帧计数（**含二次认证**——协议误用须可观测，GH #24）。
+    auth_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// 组件内自持托管 scope（B6，bd t975）：accept/per-conn/per-flow/UDP 会话
+    /// 任务统一经此 spawn；scope 随 server 释放兜底 abort，不接 close。
+    fx: ComponentScope,
+    /// UDP assoc 会话准入预算（bd y7z1v）：跨本 server 全部连接共享一本账。
+    assoc_budget: Arc<UdpAssocBudget>,
 }
 
 impl TuicMockServer {
@@ -63,6 +84,16 @@ impl TuicMockServer {
         server_name: &str,
         uuid: Uuid,
         password: String,
+    ) -> Result<(Self, Vec<u8>)> {
+        Self::bind_multi(listen, server_name, vec![(uuid, password)]).await
+    }
+
+    /// 同 [`Self::bind`]，但接受**多个**身份（GH #24：不同 UUID/口令必须是
+    /// 独立的已认证连接）。
+    pub async fn bind_multi(
+        listen: SocketAddr,
+        server_name: &str,
+        identities: Vec<(Uuid, String)>,
     ) -> Result<(Self, Vec<u8>)> {
         xray_common::ensure_default_crypto_provider();
 
@@ -87,7 +118,7 @@ impl TuicMockServer {
         let server_crypto_arc = Arc::new(quic_server_cfg);
 
         let mut transport = quinn::TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(8 * 1024));
+        transport.datagram_receive_buffer_size(Some(crate::client::TUIC_DATAGRAM_RECV_BUFFER));
         let mut server_cfg = quinn::ServerConfig::with_crypto(server_crypto_arc);
         server_cfg.transport_config(Arc::new(transport));
 
@@ -100,7 +131,15 @@ impl TuicMockServer {
         )?;
 
         Ok((
-            Self { endpoint, expected_uuid: uuid, password, cert_der: tls.cert_der.clone() },
+            Self {
+                endpoint,
+                identities,
+                cert_der: tls.cert_der.clone(),
+                accepted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                auth_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fx: ComponentScope::new("xray_proxy_tuic::mock-server"),
+                assoc_budget: Arc::new(UdpAssocBudget::for_component()),
+            },
             tls.cert_der,
         ))
     }
@@ -122,21 +161,52 @@ impl TuicMockServer {
         self.endpoint.close(0u32.into(), b"");
     }
 
+    /// 已 accept 的 QUIC 连接数句柄（`run()` 消费 self 后仍可读）。
+    #[must_use]
+    pub fn accepted_connections(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.accepted)
+    }
+
+    /// 收到的 `Authenticate` 帧计数句柄（`run()` 消费 self 后仍可读）。
+    ///
+    /// 计数含**二次认证**——复用已认证连接时再发 `Authenticate` 是协议误用
+    /// （GH #24），该计数让「不得二次认证」可断言。
+    #[must_use]
+    pub fn auth_count(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.auth_count)
+    }
+
     /// 运行 accept loop（TCP + UDP relay）。
     pub async fn run(self) -> Result<()> {
-        let password = self.password.clone();
-        let uuid = self.expected_uuid;
+        let identities = self.identities.clone();
+        let accepted = Arc::clone(&self.accepted);
+        let auth_count = Arc::clone(&self.auth_count);
+        // B6（bd t975）：per-conn 任务经组件自持 scope 托管（接收者与被捕获
+        // 绑定分离，规避 E0505；scope 随 server 释放兜底 abort）。
+        let fx = self.fx.clone();
+        let budget = Arc::clone(&self.assoc_budget);
         loop {
             let incoming = self.endpoint.accept().await;
             let Some(incoming) = incoming else {
                 break;
             };
-            let pwd = password.clone();
-            tokio::spawn(async move {
-                if let Err(e) = handle_connection(incoming, uuid, &pwd).await {
-                    tracing::warn!("tuic mock server connection error: {e:?}");
-                }
-            });
+            accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ids = identities.clone();
+            let auth_count = Arc::clone(&auth_count);
+            let fx_task = fx.clone();
+            let budget = Arc::clone(&budget);
+            if fx
+                .spawn(async move {
+                    if let Err(e) =
+                        handle_connection(incoming, &ids, &auth_count, &fx_task, &budget).await
+                    {
+                        SERVER_LOG.warn(format!("tuic mock server connection error: {e:?}"));
+                    }
+                })
+                .is_err()
+            {
+                continue;
+            }
         }
         Ok(())
     }
@@ -144,21 +214,31 @@ impl TuicMockServer {
 
 async fn handle_connection(
     incoming: quinn::Incoming,
-    expected_uuid: Uuid,
-    password: &str,
+    identities: &[(Uuid, String)],
+    auth_count: &std::sync::atomic::AtomicUsize,
+    fx: &ComponentScope,
+    assoc_budget: &Arc<UdpAssocBudget>,
 ) -> Result<()> {
     let conn = incoming.await?;
 
-    // 生成 expected_token (对齐官方 tuic v5: label=UUID 16字节)
-    let mut expected_token = [0u8; TOKEN_LEN];
-    conn.export_keying_material(&mut expected_token, expected_uuid.as_bytes(), password.as_bytes())
-        .map_err(|_| TuicError::KeyingMaterialExport)?;
+    // 生成各身份的 expected_token (对齐官方 tuic v5: label=UUID 16字节)
+    let mut expected: Vec<([u8; 16], [u8; TOKEN_LEN])> = Vec::with_capacity(identities.len());
+    for (uuid, password) in identities {
+        let mut token = [0u8; TOKEN_LEN];
+        conn.export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
+            .map_err(|_| TuicError::KeyingMaterialExport)?;
+        expected.push((*uuid.as_bytes(), token));
+    }
     // accept_uni 读 Authenticate
     let mut uni = conn.accept_uni().await?;
     let cmd = read_authenticate(&mut uni).await?;
+    auth_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match cmd {
         crate::protocol::Command::Authenticate { uuid_bytes, token } => {
-            if uuid_bytes != *expected_uuid.as_bytes() || token != expected_token {
+            let ok = expected
+                .iter()
+                .any(|(uuid, expected_token)| *uuid == uuid_bytes && *expected_token == token);
+            if !ok {
                 conn.close(1u32.into(), b"auth failed");
                 return Err(TuicError::Io(std::io::Error::other("auth failed")));
             }
@@ -173,7 +253,7 @@ async fn handle_connection(
     // accept_bi + accept_uni + read_datagram 三路循环（bd 8hb + 7ry/1ur）：
     // Heartbeat/Dissociate 走 uni stream；UDP 包可走 bi-stream（quic 模式）
     // 或 QUIC DATAGRAM（native 模式，spec：datagram 承载完整 Packet 命令帧）。
-    let mut udp_table = UdpAssocTable::new(None);
+    let mut udp_table = UdpAssocTable::new(None, fx.clone(), Arc::clone(assoc_budget));
     loop {
         tokio::select! {
             bi = conn.accept_bi() => {
@@ -182,7 +262,7 @@ async fn handle_connection(
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                     Err(e) => return Err(e.into()),
                 };
-                handle_bi_frame(send_bi, recv_bi).await;
+                handle_bi_frame(send_bi, recv_bi, fx).await;
             }
             uni = conn.accept_uni() => {
                 let uni = match uni {
@@ -190,13 +270,13 @@ async fn handle_connection(
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                     Err(e) => return Err(e.into()),
                 };
-                handle_incoming_uni(uni, &conn, &mut udp_table, "tuic server").await;
+                handle_incoming_uni(uni, &conn, &mut udp_table, "tuic server", Some(auth_count)).await;
             }
             dg = conn.read_datagram() => {
                 match dg {
                     Ok(dg) => handle_datagram(&dg, &conn, &mut udp_table),
                     Err(e) => {
-                        tracing::debug!("tuic server: datagram read: {e:?}");
+                        SERVER_LOG.debug(format!("tuic server: datagram read: {e:?}"));
                         break;
                     }
                 }
@@ -212,37 +292,60 @@ async fn handle_connection(
 /// spec：datagram 承载完整命令帧（VER + TYPE + 负载）；Packet 路由到
 /// assoc 会话并以 datagram 模式回写，Heartbeat 等保活命令忽略。
 fn handle_datagram(dg: &bytes::Bytes, conn: &quinn::Connection, table: &mut UdpAssocTable) {
+    let log = &*SERVER_LOG;
     let mut cursor = &dg[..];
     match crate::protocol::parse_header(&mut cursor) {
         Ok(t) if t == type_code::PACKET => match Packet::read_payload(&mut cursor) {
-            Ok(pkt) => table.handle_packet(pkt, ReplySink::Dgram(conn.clone())),
-            Err(e) => tracing::debug!("tuic server: datagram packet parse: {e:?}"),
+            // 容量的 typed 拒绝已在表内限频 WARN + 计数（bd y7z1v），此处无额外动作
+            Ok(pkt) => {
+                let _ = table.handle_packet(pkt, ReplySink::Dgram(conn.clone()));
+            },
+            Err(e) => log.debug(format!("tuic server: datagram packet parse: {e:?}")),
         },
         Ok(_) => {}, // Heartbeat 可走 datagram（spec），保活语义无需处理
-        Err(e) => tracing::debug!("tuic server: datagram header: {e:?}"),
+        Err(e) => log.debug(format!("tuic server: datagram header: {e:?}")),
     }
 }
 
 /// 处理一条 bi stream：读 Connect 帧并 spawn relay。
 ///
 /// spec：bi stream 只承载 Connect（Packet 走 uni/datagram，票 d1zr）。
-async fn handle_bi_frame(send_bi: quinn::SendStream, recv_bi: quinn::RecvStream) {
-    match read_frame_from_recv(recv_bi, 256).await {
+async fn handle_bi_frame(
+    send_bi: quinn::SendStream,
+    recv_bi: quinn::RecvStream,
+    fx: &ComponentScope,
+) {
+    // bd irtg9：同 [`handle_incoming_uni`]——本函数在 connection 级 select! 的 arm body
+    // 内联 await，Connect 帧读必须有硬超时，否则半开 bi 流冻结整连接。
+    let frame = match tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame_from_recv(recv_bi, 256))
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            SERVER_LOG.debug(format!(
+                "tuic server: bi Connect frame read timeout ({FRAME_READ_TIMEOUT:?}), dropping stream"
+            ));
+            return;
+        },
+    };
+    match frame {
         Ok((Command::Connect(addr), recv_bi, initial_bytes)) => {
             let Some(target) = addr_to_socket_addr(&addr) else {
-                tracing::warn!("tuic server: addr not ip literal: {addr:?}");
+                SERVER_LOG.warn(format!("tuic server: addr not ip literal: {addr:?}"));
                 return;
             };
-            tokio::spawn(async move {
+            // B6（bd t975）：per-flow relay 任务经组件自持 scope 托管。
+            // 每 relay spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
+            let _ = fx.spawn(async move {
                 if let Err(e) = relay_to_tcp(target, send_bi, recv_bi, initial_bytes).await {
-                    tracing::debug!("tuic relay {target}: {e:?}");
+                    SERVER_LOG.debug(format!("tuic relay {target}: {e:?}"));
                 }
             });
         },
         Ok((_, _, _)) => {},
         Err(e) => {
             // bi 收到 Packet（TYPE 0x02）等非 Connect 帧落此路径，忽略（spec，票 d1zr）
-            tracing::debug!("tuic server: bi frame skipped/invalid: {e:?}");
+            SERVER_LOG.debug(format!("tuic server: bi frame skipped/invalid: {e:?}"));
         },
     }
 }
@@ -310,18 +413,43 @@ pub(crate) async fn handle_incoming_uni(
     conn: &quinn::Connection,
     udp_table: &mut UdpAssocTable,
     ctx: &str,
+    auth_count: Option<&std::sync::atomic::AtomicUsize>,
 ) {
-    match read_uni_frame(&mut uni).await {
+    // bd irtg9：本函数在 connection 级 `select!` 的 arm body 里**内联 await**（未 spawn），
+    // 而 `read_uni_frame` 的首个 `read_exact` 原无超时 ⇒ 认证后的客户端只要开一条 uni
+    // stream 发 1 字节就停，读永久 park，整条 QUIC 连接的 TCP 中继与 datagram 一起冻结。
+    // 给帧读套硬超时：半开流最多占住连接 [`FRAME_READ_TIMEOUT`]。
+    let frame = match tokio::time::timeout(FRAME_READ_TIMEOUT, read_uni_frame(&mut uni)).await {
+        Ok(r) => r,
+        Err(_) => {
+            SERVER_LOG.debug(format!(
+                "{ctx}: uni stream frame read timeout ({FRAME_READ_TIMEOUT:?}), dropping stream"
+            ));
+            return;
+        },
+    };
+    match frame {
         Ok(UniFrame::Command(Command::Heartbeat)) => {},
         Ok(UniFrame::Command(Command::Dissociate { assoc_id })) => {
             udp_table.dissociate(assoc_id);
         },
+        Ok(UniFrame::Command(Command::Authenticate { .. })) => {
+            // **二次认证**：TUIC 认证是连接作用域的一次性握手——已认证连接上再发
+            // `Authenticate` 属协议误用（客户端复用连接时不得重发，GH #24）。
+            // 计数留痕（mock server 的 auth_count 可断言）。
+            if let Some(counter) = auth_count {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            SERVER_LOG
+                .warn(format!("{ctx}: duplicate Authenticate on an authenticated connection"));
+        },
         Ok(UniFrame::Command(_)) => {},
         Ok(UniFrame::Packet(pkt)) => {
-            // 路由进 assoc 会话，响应由会话 task open_uni 回写（票 d1zr）
-            udp_table.handle_packet(pkt, ReplySink::Uni(conn.clone()));
+            // 路由进 assoc 会话，响应由会话 task open_uni 回写（票 d1zr）。
+            // 容量的 typed 拒绝已在表内限频 WARN + 计数（bd y7z1v）。
+            let _ = udp_table.handle_packet(pkt, ReplySink::Uni(conn.clone()));
         },
-        Err(e) => tracing::debug!("{ctx}: uni stream read: {e:?}"),
+        Err(e) => SERVER_LOG.debug(format!("{ctx}: uni stream read: {e:?}")),
     }
 }
 
@@ -383,9 +511,27 @@ pub(crate) async fn read_frame_from_recv(
 /// UDP assoc 会话空闲淘汰（对齐 Go `CancelAfterInactivity(1min)` 与 SS inbound 样板）。
 const UDP_ASSOC_IDLE: Duration = Duration::from_secs(60);
 
-/// 会话上行项：(目标, 负载, 回写目标, 请求 pkt_id——响应帧原样回显，
-/// 客户端 quic 模式按 (assoc_id, pkt_id) 配对)。
-type UdpAssocItem = (Destination, Bytes, ReplySink, u16);
+/// 分片重组表上限（assoc 数，bd 039nq）。
+///
+/// 每 assoc 最坏 ≈ `MAX_FRAG_TOTAL(16) × 32B` 槽位 + struct ≈ 1KB ⇒ 1024 assoc ≈ 1MiB
+/// 上界（旧实现无上限：65536 assoc × 255 槽 ≈ 510MiB，单连接即可按住）。
+const MAX_FRAG_ASSOCS: usize = 1024;
+/// 分片缓存的静默期（bd 039nq）：超过即被 [`UdpAssocTable::sweep_frags`] 清掉。
+const FRAG_IDLE: Duration = Duration::from_secs(60);
+
+/// 帧读硬超时（bd irtg9）：uni/bi 流的首帧（Heartbeat/Dissociate/Packet/Connect）
+/// 在一个 `read_exact` 内读取，而这两条路径都在 connection 级 `select!` 的 arm body
+/// 里内联 await（未 spawn）⇒ 无超时则一条半开流冻结整连接的 TCP 中继与 datagram。
+/// 取 10s：正常客户端开流即写帧（毫秒级），留足慢链路余量。
+pub(crate) const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 会话上行项：(目标, 负载, 回写目标)。
+///
+/// 请求的 pkt_id 不随之上行：TUIC v5 SPEC 里 `PKT_ID` 只标记「同一 UDP 包的分片」，
+/// 客户端按 `assoc_id` 配对响应（见 `crate::udp::UniRespRouter`），回包由 server
+/// 按 assoc 自编号（对照 Go sing-quic `tuic/packet.go` `udpPacketConn.WritePacket`
+/// 的 per-assoc `packetId` 自增）。
+type UdpAssocItem = (Destination, Bytes, ReplySink);
 
 /// UDP 响应回写目标：与请求到达通道同模式（spec：server 按首包模式回写）。
 ///
@@ -398,23 +544,166 @@ pub(crate) enum ReplySink {
 }
 
 impl ReplySink {
+    /// 回写目标连接的客户端地址（建链失败留痕用，bd 8yx63）。
+    fn remote_address(&self) -> SocketAddr {
+        match self {
+            Self::Dgram(c) | Self::Uni(c) => c.remote_address(),
+        }
+    }
+
     /// 以 Packet 帧格式（VER + TYPE + 负载）回写一个响应。
+    ///
+    /// native（DATAGRAM）模式：单 datagram 有容量上限（~1200B），响应超过即
+    /// 必须按 TUIC v5 spec 分片（同 pkt_id、FRAG_TOTAL、FRAG_ID 0-based、仅首片
+    /// 带地址），否则 `send_datagram` 直接报错 → 响应静默丢（bd j7de2 F4：
+    /// ≥1190B 起丢）。quic（uni stream）模式：流可靠有序，整包直发。
     async fn write_packet(&mut self, pkt: &Packet) -> Result<()> {
-        let mut out = BytesMut::with_capacity(pkt.encoded_len());
-        out.put_u8(crate::protocol::VERSION);
-        out.put_u8(type_code::PACKET);
-        pkt.write_payload(&mut out);
         match self {
             ReplySink::Dgram(c) => {
-                c.send_datagram(out.freeze()).map_err(TuicError::QuinnSendDatagram)?;
+                let Some(max) = c.max_datagram_size() else {
+                    return Err(TuicError::QuinnSendDatagram(
+                        quinn::SendDatagramError::UnsupportedByPeer,
+                    ));
+                };
+                // 帧头开销：VER+TYPE(2) + ASSOC(2)+PKT(2)+FRAG_TOTAL(1)+FRAG_ID(1)+SIZE(2)
+                let frag_payload = max.saturating_sub(10 + pkt.addr.encoded_len()).max(1);
+                let frags = if pkt.data.len() <= frag_payload {
+                    vec![pkt.clone()]
+                } else {
+                    crate::udp::build_native_fragments(
+                        pkt.assoc_id,
+                        pkt.pkt_id,
+                        &pkt.addr,
+                        pkt.data.clone(),
+                        frag_payload,
+                    )?
+                };
+                for frag in frags {
+                    let out = crate::udp::encode_packet_frame(&frag)?;
+                    c.send_datagram(out.freeze()).map_err(TuicError::QuinnSendDatagram)?;
+                }
             },
             ReplySink::Uni(c) => {
+                let mut out = BytesMut::with_capacity(pkt.encoded_len());
+                out.put_u8(crate::protocol::VERSION);
+                out.put_u8(type_code::PACKET);
+                pkt.write_payload(&mut out)?;
                 let mut uni = c.open_uni().await?;
                 uni.write_all(&out).await?;
                 let _ = uni.finish();
             },
         }
         Ok(())
+    }
+}
+
+/// 单连接 UDP assoc 会话上限（bd y7z1v）。
+///
+/// `assoc_id` 是**对端可控**的 u16：旧实现无准入 ⇒ 单连接可造 65536 条会话
+/// （每条 = 1 个任务 + 1 个 16 槽通道，首次有效包后再占一条 dispatch 会话），
+/// 多条连接再相乘。触顶**拒新**、不驱逐活跃会话（TUIC 无 assoc 级错误帧）——
+/// 拒绝走 typed [`UdpAssocReject`] + 限频 WARN + 计数，不静默。
+///
+/// 取值与分片表同档（`MAX_FRAG_ASSOCS`）：正常客户端每条 UDP 关联一个 assoc，
+/// 1024 远高于真实用量。
+const MAX_UDP_ASSOC_SESSIONS: usize = 1024;
+
+/// assoc 会话准入拒绝（bd y7z1v）：容量触顶不静默（限频 WARN + 计数 + typed 返回）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpAssocReject {
+    /// 本连接会话数触顶。
+    PerConnection {
+        /// 触顶值。
+        limit: usize,
+    },
+    /// 组件聚合在途会话触顶（跨全部连接）。
+    Aggregate {
+        /// 触顶值。
+        limit: usize,
+    },
+    /// 会话任务 spawn 被拒（scope 关闸 / 无 runtime；已按 bd 4l6c6 计数+留痕）。
+    SpawnRejected,
+}
+
+/// assoc 会话准入预算（bd y7z1v）：单连接上限由表检查，**聚合在途数跨本组件
+/// 全部连接共享**（同一 inbound 的多条 QUIC 连接各自建表，但只有一本账）。
+///
+/// 聚合上限复用 UDP dispatch 会话预算（`effective_max_udp_sessions`；预算门未写入
+/// 时回落 dispatcher 的实现上界）：生产路径每个 assoc 会话首次有效包即建一条
+/// dispatch 会话，两者 1:1 ⇒ 同一份预算，不另造第二套账本（§3.5.2）。
+pub(crate) struct UdpAssocBudget {
+    /// 单连接上限。
+    per_connection: usize,
+    /// 聚合上限（`None` = 跟随运行期 UDP dispatch 会话预算）。
+    aggregate: Option<usize>,
+    /// 聚合在途 assoc 会话数（许可 Drop 归还）。
+    live: AtomicUsize,
+    /// 准入拒绝计数（兼作限频 WARN 的闸）。
+    rejects: AtomicU64,
+}
+
+impl UdpAssocBudget {
+    /// 生产缺省：单连接 [`MAX_UDP_ASSOC_SESSIONS`]，聚合跟随 dispatch 会话预算。
+    pub(crate) fn for_component() -> Self {
+        Self {
+            per_connection: MAX_UDP_ASSOC_SESSIONS,
+            aggregate: None,
+            live: AtomicUsize::new(0),
+            rejects: AtomicU64::new(0),
+        }
+    }
+
+    /// 显式上限（单测/定制）。
+    #[cfg(test)]
+    fn new(per_connection: usize, aggregate: usize) -> Self {
+        Self { per_connection, aggregate: Some(aggregate), ..Self::for_component() }
+    }
+
+    /// 聚合上限（运行期预算门写入值优先）。
+    fn aggregate_limit(&self) -> usize {
+        self.aggregate.unwrap_or_else(|| {
+            xray_frame::budget::plan::effective_max_udp_sessions()
+                .unwrap_or(xray_app_dispatcher::udp_session::MAX_UDP_SESSIONS)
+        })
+    }
+
+    /// 当前聚合在途会话数（诊断/测试）。
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    /// 记一次准入拒绝（限频 WARN + 计数），回 typed 原因。
+    ///
+    /// 限频复用建链失败口径（首条 + 每 1024 条）：拒绝由对端发包速率驱动、
+    /// 无上界，逐包 warn 即洪泛。
+    fn reject(&self, reason: UdpAssocReject) -> UdpAssocReject {
+        if establish_failure_logged(&self.rejects) {
+            SERVER_LOG.warn(format!("tuic udp relay: association admission rejected: {reason:?}"));
+        }
+        reason
+    }
+
+    /// 取一个聚合许可；触顶回 `None`（调用方转 typed 拒绝）。
+    fn try_acquire(self: &Arc<Self>) -> Option<UdpAssocPermit> {
+        let limit = self.aggregate_limit();
+        let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+        if live > limit {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(UdpAssocPermit { budget: Arc::clone(self) })
+    }
+}
+
+/// 聚合在途会话许可：由 assoc 会话任务持有，任务终局即 Drop 归还。
+struct UdpAssocPermit {
+    budget: Arc<UdpAssocBudget>,
+}
+
+impl Drop for UdpAssocPermit {
+    fn drop(&mut self) {
+        self.budget.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -430,62 +719,161 @@ impl ReplySink {
 pub(crate) struct UdpAssocTable {
     dispatcher: Option<Arc<dyn DispatchHandler>>,
     sessions: HashMap<u16, tokio::sync::mpsc::Sender<UdpAssocItem>>,
-    /// per-assoc 分片重组器（bd 2x5 分片实装）。
-    frags: HashMap<u16, crate::protocol::FragmentAssembler>,
+    /// per-assoc 分片重组器 + 最近活动时刻（bd 2x5 分片实装；bd 039nq 加上界 + TTL）。
+    frags: HashMap<u16, (crate::protocol::FragmentAssembler, std::time::Instant)>,
+    /// 组件自持托管 scope（B6，bd t975）：per-assoc 会话任务经此 spawn。
+    fx: ComponentScope,
+    /// 会话准入预算（bd y7z1v）：单连接上限 + 跨连接聚合在途数。
+    budget: Arc<UdpAssocBudget>,
+    /// 建派发会话失败计数（bd 8yx63）：跨**本连接**全部 assoc 任务共享——建链
+    /// 失败后任务即退、sender 被 `retain` 清掉，下一个包重建任务再失败；每任务
+    /// 自持计数器等于每个都是「首条」，逐包 warn 即洪泛。
+    establish_failures: Arc<AtomicU64>,
 }
 
 impl UdpAssocTable {
-    pub(crate) fn new(dispatcher: Option<Arc<dyn DispatchHandler>>) -> Self {
-        Self { dispatcher, sessions: HashMap::new(), frags: HashMap::new() }
+    pub(crate) fn new(
+        dispatcher: Option<Arc<dyn DispatchHandler>>,
+        fx: ComponentScope,
+        budget: Arc<UdpAssocBudget>,
+    ) -> Self {
+        Self {
+            dispatcher,
+            sessions: HashMap::new(),
+            frags: HashMap::new(),
+            fx,
+            budget,
+            establish_failures: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// 路由一个客户端 Packet 到其 assoc 会话；无则新建。
     ///
     /// 分片包走 per-assoc [`FragmentAssembler`] 重组：
     /// 全部到齐后才路由；中间片静默缓存；非法 frag_total/frag_id 警告丢包。
-    /// 通道满时丢包（UDP 有损语义）。
-    pub(crate) fn handle_packet(&mut self, pkt: Packet, sink: ReplySink) {
+    /// 通道满时丢包（UDP 有损语义）；会话准入触顶回 typed [`UdpAssocReject`]。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "分片表老化计时是 relay 内部实现细节，不走业务 Clock 注入（TTL 由 FRAG_IDLE 常量决定，可测性不受影响）"
+    )]
+    pub(crate) fn handle_packet(
+        &mut self,
+        pkt: Packet,
+        sink: ReplySink,
+    ) -> std::result::Result<(), UdpAssocReject> {
         // ponytail: 收包时顺带清扫已退出（空闲淘汰/出错）会话的残留 sender
         self.sessions.retain(|_, tx| !tx.is_closed());
+        // bd 039nq：分片表同样必须自清——原实现只有 Dissociate 一处移除，且
+        // `frag_total` 上界 255 ⇒ 65536 个 assoc_id × 8KB ≈ 510MiB 可被单连接常驻。
+        self.sweep_frags();
         // 分片路径：喂给该 assoc 的 assembler，未到齐则缓存
         if pkt.frag_total > 1 {
             let assoc = pkt.assoc_id;
-            let assembler = self.frags.entry(assoc).or_default();
+            if !self.frags.contains_key(&assoc) && self.frags.len() >= MAX_FRAG_ASSOCS {
+                SERVER_LOG.debug(format!(
+                    "tuic udp relay: fragment assoc table full (max {MAX_FRAG_ASSOCS}), dropping assoc={assoc}"
+                ));
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            let (assembler, last_seen) = self
+                .frags
+                .entry(assoc)
+                .or_insert_with(|| (crate::protocol::FragmentAssembler::new(), now));
+            *last_seen = now;
             match assembler.feed(pkt) {
                 Ok(Some(complete)) => {
                     // 重组成功 → 走常规路由
-                    self.route_packet(complete, sink);
+                    return self.route_packet(complete, sink);
                 },
                 Ok(None) => {
                     // 等待其他片
                 },
                 Err(e) => {
-                    tracing::debug!("tuic udp relay: fragment assemble error assoc={assoc}: {e:?}");
+                    SERVER_LOG.debug(format!(
+                        "tuic udp relay: fragment assemble error assoc={assoc}: {e:?}"
+                    ));
                 },
             }
-            return;
+            return Ok(());
         }
-        self.route_packet(pkt, sink);
+        self.route_packet(pkt, sink)
+    }
+
+    /// 清掉静默超过 [`FRAG_IDLE`] 的分片缓存（bd 039nq：无 GC 时单连接可常驻 ~510MiB）。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "分片表老化计时是 relay 内部实现细节，不走业务 Clock 注入（见 handle_packet 同款理由）"
+    )]
+    fn sweep_frags(&mut self) {
+        let now = std::time::Instant::now();
+        self.frags.retain(|_, (_, last_seen)| now.duration_since(*last_seen) < FRAG_IDLE);
     }
 
     /// 内部：把（完整）Packet 投递到 assoc 会话。
-    fn route_packet(&mut self, pkt: Packet, sink: ReplySink) {
+    ///
+    /// 会话不存在时先准入（bd y7z1v）——单连接上限 + 聚合预算，任一触顶回 typed
+    /// 拒绝且**不驱逐**活跃会话（UDP 有损语义：该包丢弃，会话表原样）。
+    fn route_packet(
+        &mut self,
+        pkt: Packet,
+        sink: ReplySink,
+    ) -> std::result::Result<(), UdpAssocReject> {
         let Some(dest) = tuic_addr_to_udp_dest(&pkt.addr) else {
-            tracing::warn!("tuic udp relay: packet without target addr");
-            return;
+            SERVER_LOG.warn("tuic udp relay: packet without target addr");
+            return Ok(());
         };
         let assoc_id = pkt.assoc_id;
-        let pkt_id = pkt.pkt_id;
-        let item = (dest, pkt.data, sink, pkt_id);
-        let tx = self.sessions.entry(assoc_id).or_insert_with(|| {
+        let tx = self.admit_session(assoc_id)?;
+        if tx.try_send((dest, pkt.data, sink)).is_err() {
+            SERVER_LOG.debug(format!("tuic udp assoc {assoc_id} backlogged, dropping packet"));
+        }
+        Ok(())
+    }
+
+    /// 会话准入：已有 ⇒ 复用；否则（单连接上限 → 聚合预算 → 建通道 + spawn）。
+    ///
+    /// 准入在 spawn **之前**同步完成（超额既不建通道也不建任务）：单连接触顶回
+    /// [`UdpAssocReject::PerConnection`]，聚合在途触顶回
+    /// [`UdpAssocReject::Aggregate`]；两者都走 [`UdpAssocBudget::reject`] 留痕。
+    /// 回收口径：任务终局（sender 关闭 / 空闲淘汰 / 建链失败）即经 `retain` 从表
+    /// 移除并归还聚合许可；任务自身**从不**动表 ⇒ 旧任务不可能摘掉同 id 的替身会话。
+    fn admit_session(
+        &mut self,
+        assoc_id: u16,
+    ) -> std::result::Result<&mut tokio::sync::mpsc::Sender<UdpAssocItem>, UdpAssocReject> {
+        if !self.sessions.contains_key(&assoc_id) {
+            if self.sessions.len() >= self.budget.per_connection {
+                return Err(self
+                    .budget
+                    .reject(UdpAssocReject::PerConnection { limit: self.budget.per_connection }));
+            }
+            let Some(permit) = self.budget.try_acquire() else {
+                return Err(self
+                    .budget
+                    .reject(UdpAssocReject::Aggregate { limit: self.budget.aggregate_limit() }));
+            };
             let (tx, rx) = tokio::sync::mpsc::channel(16);
             let dispatcher = self.dispatcher.clone();
-            tokio::spawn(udp_assoc_task(assoc_id, dispatcher, rx));
-            tx
-        });
-        if tx.try_send(item).is_err() {
-            tracing::debug!("tuic udp assoc {assoc_id} backlogged, dropping packet");
+            let failures = Arc::clone(&self.establish_failures);
+            // B6（bd t975）：per-assoc 会话任务经组件自持 scope 托管。
+            // 每 assoc spawn 前先收割（bd 86i4h 阶段2）：条目不随 assoc 数增长。
+            // bd y7z1v：聚合许可随任务存续（future 终局即 Drop 归还）。
+            let task = udp_assoc_task(assoc_id, dispatcher, rx, failures);
+            // 拒发（bd 4l6c6）：计数 + 留痕；许可/任务随 future 丢弃回收，不入表。
+            if self
+                .fx
+                .spawn(async move {
+                    let _permit = permit;
+                    task.await;
+                })
+                .is_err()
+            {
+                return Err(UdpAssocReject::SpawnRejected);
+            }
+            self.sessions.insert(assoc_id, tx);
         }
+        Ok(self.sessions.get_mut(&assoc_id).expect("admitted above"))
     }
 
     /// Dissociate（spec 0x03）：销毁会话，释放出口资源。
@@ -496,6 +884,14 @@ impl UdpAssocTable {
     }
 }
 
+/// 建派发会话失败留痕限频：首条 + 每 1024 条（同 SS/VMess 口径，bd xahsj）。
+///
+/// 首条必须放行——只判 `% 1024` 会让第一个失败静默，正是本票要修的形态。
+fn establish_failure_logged(failures: &AtomicU64) -> bool {
+    let n = failures.fetch_add(1, Ordering::Relaxed) + 1;
+    n == 1 || n % 1024 == 0
+}
+
 /// 单 assoc 会话 task：上行（客户端包 → outbound）+ 下行（outbound 响应 → 客户端）。
 ///
 /// 发送端（表 entry）drop 或 60s 双向无活动时退出。
@@ -503,42 +899,45 @@ async fn udp_assoc_task(
     assoc_id: u16,
     dispatcher: Option<Arc<dyn DispatchHandler>>,
     rx: tokio::sync::mpsc::Receiver<UdpAssocItem>,
+    establish_failures: Arc<AtomicU64>,
 ) {
     match dispatcher {
-        Some(d) => udp_assoc_dispatch(assoc_id, d, rx).await,
+        Some(d) => udp_assoc_dispatch(assoc_id, d, rx, establish_failures).await,
         None => udp_assoc_direct(assoc_id, rx).await,
     }
 }
 
 /// 直连模式（mock）：assoc 生命周期内单个 UdpSocket（cone 出口）。
+/// direct 模式（mock server / 直连）：每包直接 `udp.send_to`。
 async fn udp_assoc_direct(assoc_id: u16, mut rx: tokio::sync::mpsc::Receiver<UdpAssocItem>) {
-    let udp = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+    let log = &*SERVER_LOG;
+    let udp = match xray_transport::udp::bind_udp_no_connreset("0.0.0.0:0").await {
         Ok(s) => s,
         Err(e) => {
-            tracing::debug!("tuic udp assoc {assoc_id} bind: {e:?}");
+            log.debug(format!("tuic udp assoc {assoc_id} bind: {e:?}"));
             return;
         },
     };
     let mut sink: Option<ReplySink> = None;
-    let mut cur_pkt_id: u16 = 0;
+    // 响应帧 PKT_ID 由 server 按 assoc 自编号（Go sing-quic `WritePacket` 同款）：
+    // 请求的 pkt_id 只标记「同一 UDP 包的分片」，回包是另一个 UDP 包，不能复用。
+    let mut resp_pkt_id: u16 = 0;
     let mut resp_buf = vec![0u8; 65_536];
-    let idle = tokio::time::sleep(UDP_ASSOC_IDLE);
-    tokio::pin!(idle);
+    let mut idle = xray_frame::deadline::Budget::tokio().arm_timer(UDP_ASSOC_IDLE);
     loop {
         tokio::select! {
             item = rx.recv() => {
                 match item {
-                    Some((dest, payload, s, pkt_id)) => {
+                    Some((dest, payload, s)) => {
                         sink = Some(s);
-                        cur_pkt_id = pkt_id;
                         if let Some(target) = resolve_udp_dest(&dest).await {
                             if let Err(e) = udp.send_to(&payload, target).await {
-                                tracing::debug!("tuic udp assoc {assoc_id} send: {e:?}");
+                                log.debug(format!("tuic udp assoc {assoc_id} send: {e:?}"));
                             }
                         } else {
-                            tracing::debug!("tuic udp assoc {assoc_id} resolve failed: {dest:?}");
+                            log.debug(format!("tuic udp assoc {assoc_id} resolve failed: {dest:?}"));
                         }
-                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_ASSOC_IDLE);
+                        idle.reset(UDP_ASSOC_IDLE);
                     }
                     None => break, // Dissociate 或表清理
                 }
@@ -547,25 +946,26 @@ async fn udp_assoc_direct(assoc_id: u16, mut rx: tokio::sync::mpsc::Receiver<Udp
                 match r {
                     Ok((n, peer)) => {
                         if let Some(s) = sink.as_mut() {
+                            resp_pkt_id = resp_pkt_id.wrapping_add(1);
                             let pkt = Packet::new(
                                 assoc_id,
-                                cur_pkt_id,
+                                resp_pkt_id,
                                 socket_addr_to_tuic(peer),
                                 Bytes::copy_from_slice(&resp_buf[..n]),
                             );
                             if let Err(e) = s.write_packet(&pkt).await {
-                                tracing::debug!("tuic udp assoc {assoc_id} reply: {e:?}");
+                                log.debug(format!("tuic udp assoc {assoc_id} reply: {e:?}"));
                             }
                         }
-                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_ASSOC_IDLE);
+                        idle.reset(UDP_ASSOC_IDLE);
                     }
                     Err(e) => {
-                        tracing::debug!("tuic udp assoc {assoc_id} recv: {e:?}");
+                        log.debug(format!("tuic udp assoc {assoc_id} recv: {e:?}"));
                         break;
                     }
                 }
             }
-            _ = &mut idle => break, // 60s 空闲淘汰
+            _ = idle.expired() => break, // 60s 空闲淘汰
         }
     }
 }
@@ -575,24 +975,38 @@ async fn udp_assoc_dispatch(
     assoc_id: u16,
     dispatcher: Arc<dyn DispatchHandler>,
     mut rx: tokio::sync::mpsc::Receiver<UdpAssocItem>,
+    establish_failures: Arc<AtomicU64>,
 ) {
+    let log = &*SERVER_LOG;
     let mut session = UdpDispatchSession::new(dispatcher);
     let mut sink: Option<ReplySink> = None;
-    let mut cur_pkt_id: u16 = 0;
-    let idle = tokio::time::sleep(UDP_ASSOC_IDLE);
-    tokio::pin!(idle);
+    // 同 direct 模式：响应 PKT_ID 由 server 按 assoc 自编号，不回显请求的。
+    let mut resp_pkt_id: u16 = 0;
+    let mut idle = xray_frame::deadline::Budget::tokio().arm_timer(UDP_ASSOC_IDLE);
     loop {
         tokio::select! {
             item = rx.recv() => {
                 match item {
-                    Some((dest, payload, s, pkt_id)) => {
+                    Some((dest, payload, s)) => {
                         sink = Some(s);
-                        cur_pkt_id = pkt_id;
+                        // bd 8yx63：建派发会话失败（典型：进程级 UDP 会话上限）必须默认
+                        // 可见——旧实现 debug 级且文案无 failed，warn 门与留痕门 (a) 都扫
+                        // 不到。任务失败即退、sender 被表 retain 清掉 ⇒ 同 assoc 下一包重
+                        // 建任务再失败，逐包 warn 即洪泛；计数器跨本连接全部 assoc 共享。
                         if let Err(e) = session.send_packet(&dest, &payload).await {
-                            tracing::debug!("tuic udp assoc {assoc_id} dispatch send: {e:?}");
+                            if establish_failure_logged(&establish_failures) {
+                                let client = sink.as_ref().map_or_else(
+                                    || "unknown".to_owned(),
+                                    |s| s.remote_address().to_string(),
+                                );
+                                log.warn(format!(
+                                    "tuic udp assoc {assoc_id} dispatch session failed \
+                                     protocol=tuic client={client} dest={dest} error={e}"
+                                ));
+                            }
                             break;
                         }
-                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_ASSOC_IDLE);
+                        idle.reset(UDP_ASSOC_IDLE);
                     }
                     None => break, // Dissociate 或表清理
                 }
@@ -602,28 +1016,29 @@ async fn udp_assoc_dispatch(
                     Ok(Some((source, payload))) => {
                         if let Some(s) = sink.as_mut() {
                             // Vec → Bytes 零拷贝（recv_packet 的 owned 载荷）
+                            resp_pkt_id = resp_pkt_id.wrapping_add(1);
                             let pkt = Packet::new(
                                 assoc_id,
-                                cur_pkt_id,
+                                resp_pkt_id,
                                 dest_to_tuic_addr(&source),
                                 Bytes::from(payload),
                             );
                             if let Err(e) = s.write_packet(&pkt).await {
-                                tracing::debug!("tuic udp assoc {assoc_id} reply: {e:?}");
+                                log.debug(format!("tuic udp assoc {assoc_id} reply: {e:?}"));
                             }
                         }
-                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_ASSOC_IDLE);
+                        idle.reset(UDP_ASSOC_IDLE);
                     }
                     Ok(None) => break, // outbound 关闭
                     Err(e) => {
                         // qyn8：recv 错误结束会话（Go read 错误语义），
                         // continue 与滞留坏帧构成忙旋
-                        tracing::debug!("tuic udp assoc {assoc_id} dispatch recv: {e:?}");
+                        log.debug(format!("tuic udp assoc {assoc_id} dispatch recv: {e:?}"));
                         break;
                     }
                 }
             }
-            _ = &mut idle => break, // 60s 空闲淘汰
+            _ = idle.expired() => break, // 60s 空闲淘汰
         }
     }
 }
@@ -691,7 +1106,7 @@ mod udp_assoc_tests {
     use xray_common::net::{
         address::Address as XAddress, destination::Destination, network::Network, port::Port,
     };
-    use xray_features::inbound::InboundHandler;
+    use xray_features::inbound::InboundListener;
     use xray_transport::link::Link;
 
     use crate::{
@@ -706,7 +1121,7 @@ mod udp_assoc_tests {
     async fn start_udp_echo() -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo");
         let addr = sock.local_addr().expect("local_addr");
-        tokio::spawn(async move {
+        xray_common::testing::spawn("start-udp-echo-udp", async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 let Ok((n, peer)) = sock.recv_from(&mut buf).await else { break };
@@ -722,7 +1137,7 @@ mod udp_assoc_tests {
     async fn start_udp_meta_echo() -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind meta echo");
         let addr = sock.local_addr().expect("local_addr");
-        tokio::spawn(async move {
+        xray_common::testing::spawn("start-udp-meta-echo-udp", async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 let Ok((n, peer)) = sock.recv_from(&mut buf).await else { break };
@@ -733,6 +1148,18 @@ mod udp_assoc_tests {
             }
         });
         addr
+    }
+
+    /// bd 8yx63：建链失败留痕限频口径——首条必留痕（只判 `% 1024` 则首个失败
+    /// 静默），其后每 1024 条一条；计数器跨 assoc 任务共享。
+    #[test]
+    fn establish_failure_logs_first_and_every_1024th() {
+        let failures = std::sync::atomic::AtomicU64::new(0);
+        let logged: Vec<u64> = (0..2048u64)
+            .filter(|_| super::establish_failure_logged(&failures))
+            .map(|_| failures.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert_eq!(logged, vec![1, 1024, 2048]);
     }
 
     fn make_client_config(cert_der: &[u8]) -> Arc<rustls::ClientConfig> {
@@ -756,7 +1183,7 @@ mod udp_assoc_tests {
         .await
         .expect("mock server bind");
         let server_addr = server.local_addr();
-        let task = tokio::spawn(async move {
+        let task = xray_common::testing::spawn("connect-mock", async move {
             let _ = server.run().await;
         });
         let client = tokio::time::timeout(
@@ -874,13 +1301,11 @@ mod udp_assoc_tests {
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
         let mut ports = Vec::new();
         for payload in ["first", "second"] {
-            let resp = tokio::time::timeout(
-                Duration::from_secs(10),
-                assoc.send_recv(target.clone(), payload.as_bytes(), None),
-            )
-            .await
-            .expect("send_recv timed out")
-            .expect("send_recv failed");
+            assoc.send(target.clone(), payload.as_bytes()).await.expect("send failed");
+            let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv(None))
+                .await
+                .expect("recv timed out")
+                .expect("recv failed");
             let resp = String::from_utf8(resp).expect("utf8");
             let (port, echo_payload) = resp.split_once('|').expect("meta echo format");
             assert_eq!(echo_payload, payload);
@@ -900,14 +1325,46 @@ mod udp_assoc_tests {
         let assoc = client.dial_udp(0x0D11);
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
         let payload = b"native dgram ping";
-        let resp = tokio::time::timeout(
-            Duration::from_secs(10),
-            assoc.send_recv_native(target, payload, None),
-        )
-        .await
-        .expect("native send_recv timed out")
-        .expect("native send_recv failed");
+        assoc.send_native(target, payload).await.expect("native send failed");
+        let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv_native(None))
+            .await
+            .expect("native recv timed out")
+            .expect("native recv failed");
         assert_eq!(resp, payload);
+        client.close(0u32.into(), b"");
+    }
+
+    /// bd j7de2 F4：native 模式大报必须完整往返（server 响应侧按 TUIC v5 spec
+    /// 分片：同 pkt_id、FRAG_TOTAL、FRAG_ID 0-based、仅首片带地址）。
+    /// 修前：响应整包塞进单个 QUIC DATAGRAM → 超过单 datagram 容量（约 1183B）
+    /// → `send_datagram` 报错 → 静默丢 → 客户端超时。
+    #[tokio::test]
+    async fn native_datagram_large_payload_roundtrips() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let echo_addr = start_udp_echo().await;
+        let (client, _server) = connect_mock("native-large").await;
+
+        let assoc = client.dial_udp(0x0D22);
+        let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
+        // ⚠️ 平台上限：macOS 的 `net.inet.udp.maxdgram` 默认 **9216** ⇒ 单 UDP datagram
+        // 超过它会被内核 `EMSGSIZE` 拒（该上限是内核策略，调 SO_SNDBUF/SO_RCVBUF 无效）。
+        // 本测试的 echo 层收发的是**单条** datagram，故 macOS 用 9000 覆盖「大报分片」路径，
+        // 其余平台保留 20000 覆盖更极端的分片数（Linux/Windows 单 datagram 上限 65507）。
+        let sizes: &[usize] = if cfg!(target_os = "macos") {
+            &[1200, 1500, 4000, 9_000]
+        } else {
+            &[1200, 1500, 4000, 20_000]
+        };
+        for &size in sizes {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            assoc.send_native(target.clone(), &payload).await.expect("native send failed");
+            let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv_native(None))
+                .await
+                .unwrap_or_else(|_| panic!("native {size}B recv timed out"))
+                .unwrap_or_else(|e| panic!("native {size}B recv failed: {e:?}"));
+            assert_eq!(resp.len(), size, "native {size}B 响应长度必须一致");
+            assert_eq!(resp, payload, "native {size}B 响应必须逐字节一致");
+        }
         client.close(0u32.into(), b"");
     }
 
@@ -926,7 +1383,8 @@ mod udp_assoc_tests {
         let assoc = client.dial_udp(0x0DD0);
         let target = Address::Domain("example.invalid".to_string(), 53);
         // 无 echo handler：预期超时，仅验证 dest 送达 dispatch
-        let _ = assoc.send_recv(target, b"dns-q", Some(Duration::from_millis(500))).await;
+        let _ = assoc.send(target, b"dns-q").await;
+        let _ = assoc.recv(Some(Duration::from_millis(500))).await;
 
         for _ in 0..50 {
             #[allow(clippy::len_zero)] // 存量清零批次
@@ -964,7 +1422,8 @@ mod udp_assoc_tests {
         let assoc_id = 0x0D55;
         let assoc = client.dial_udp(assoc_id);
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 9);
-        let _ = assoc.send_recv(target.clone(), b"a", Some(Duration::from_millis(500))).await;
+        let _ = assoc.send(target.clone(), b"a").await;
+        let _ = assoc.recv(Some(Duration::from_millis(500))).await;
         for _ in 0..50 {
             #[allow(clippy::len_zero)] // 存量清零批次
             if store.lock().len() >= 1 {
@@ -983,7 +1442,8 @@ mod udp_assoc_tests {
         let _ = uni.finish();
 
         // 同 assoc 再发包 → 新会话
-        let _ = assoc.send_recv(target, b"b", Some(Duration::from_millis(500))).await;
+        let _ = assoc.send(target, b"b").await;
+        let _ = assoc.recv(Some(Duration::from_millis(500))).await;
         for _ in 0..50 {
             if store.lock().len() >= 2 {
                 break;
@@ -999,7 +1459,7 @@ mod udp_assoc_tests {
     }
 
     /// 票 d1zr：quic 模式 Packet 走 uni stream（spec uni-stream 模型）。
-    /// ① send_recv echo 成功 = 客户端 open_uni 发送 + server 同模 open_uni 回包；
+    /// ① send/recv echo 成功 = 客户端 open_uni 发送 + server 同模 open_uni 回包；
     /// ② 手动 bi-stream Packet 不再被 server 处理（bi 只承载 Connect）。
     #[tokio::test]
     async fn quic_mode_packet_goes_uni_stream() {
@@ -1012,13 +1472,11 @@ mod udp_assoc_tests {
         // ① quic 模式 echo
         let assoc = client.dial_udp(0x0A11);
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
-        let resp = tokio::time::timeout(
-            Duration::from_secs(10),
-            assoc.send_recv(target.clone(), b"uni ping", None),
-        )
-        .await
-        .expect("send_recv timed out")
-        .expect("send_recv failed");
+        assoc.send(target.clone(), b"uni ping").await.expect("send failed");
+        let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv(None))
+            .await
+            .expect("recv timed out")
+            .expect("recv failed");
         assert_eq!(resp, b"uni ping");
 
         // ② bi-stream Packet 被忽略（无响应 → 读端超时）
@@ -1027,9 +1485,7 @@ mod udp_assoc_tests {
         let mut buf = bytes::BytesMut::with_capacity(pkt.encoded_len() + 2);
         buf.put_u8(VERSION);
         buf.put_u8(type_code::PACKET);
-        pkt.write_payload(&mut buf);
-        #[allow(unused_imports)] // 存量清零批次
-        use tokio::io::AsyncWriteExt as _;
+        pkt.write_payload(&mut buf).expect("encode packet");
         send.write_all(&buf.freeze()).await.expect("write bi packet");
         let _ = send.finish();
         let r = tokio::time::timeout(
@@ -1110,7 +1566,7 @@ mod tls_connect_tests {
         .await
         .expect("mock server bind");
         let addr = server.local_addr();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("verifying-client-rejects-self-signed", async move {
             let _ = server.run().await;
         });
 
@@ -1155,7 +1611,7 @@ mod tls_connect_tests {
         .await
         .expect("mock server bind");
         let addr = server.local_addr();
-        tokio::spawn(async move {
+        xray_common::testing::spawn("connect-with-bbr-and-custom-alpn-ok", async move {
             let _ = server.run().await;
         });
 
@@ -1209,5 +1665,128 @@ mod tls_connect_tests {
         .await
         .expect("connect timed out");
         assert!(res.is_err(), "user-supplied ALPN must be honored, not clobbered by default");
+    }
+}
+
+#[cfg(test)]
+mod udp_assoc_budget_tests {
+    use std::{sync::Arc, time::Duration};
+
+    use xray_frame::scope::ComponentScope;
+
+    use super::{UdpAssocBudget, UdpAssocReject, UdpAssocTable};
+
+    fn table(budget: &Arc<UdpAssocBudget>) -> (UdpAssocTable, ComponentScope) {
+        let fx = ComponentScope::new("tuic-udp-assoc-test");
+        (UdpAssocTable::new(None, fx.clone(), Arc::clone(budget)), fx)
+    }
+
+    /// 准入一个 assoc（等价 `route_packet` 的成功分支，含发布进表）。
+    fn admit(t: &mut UdpAssocTable, assoc_id: u16) -> std::result::Result<(), UdpAssocReject> {
+        t.admit_session(assoc_id).map(|_| ())
+    }
+
+    /// 轮询等待条件成立（上限 2s）：任务退出/许可归还是异步的。
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("condition not met within 2s");
+    }
+
+    /// bd 4l6c6：自持 scope 已关闭时 assoc 任务拒发回 typed 拒绝，不 panic、不入表。
+    #[tokio::test]
+    async fn closed_scope_spawn_rejection_is_typed_and_does_not_panic() {
+        let budget = Arc::new(UdpAssocBudget::new(4, 16));
+        let fx = ComponentScope::new("tuic-udp-assoc-test");
+        fx.close_gate();
+        let mut t = UdpAssocTable::new(None, fx, budget);
+        assert_eq!(admit(&mut t, 1), Err(UdpAssocReject::SpawnRejected));
+        assert!(t.sessions.is_empty(), "拒发不得发布会话");
+    }
+
+    /// 单连接上限：第 N+1 个 assoc 回 typed 拒绝，活跃会话不被驱逐、不占聚合许可。
+    #[tokio::test]
+    async fn per_connection_cap_boundary_rejects_new_assoc() {
+        let budget = Arc::new(UdpAssocBudget::new(3, 64));
+        let (mut t, _fx) = table(&budget);
+        for id in 0..3u16 {
+            admit(&mut t, id).unwrap_or_else(|e| panic!("assoc {id} under cap must admit: {e:?}"));
+        }
+        assert_eq!(budget.live(), 3);
+        assert_eq!(admit(&mut t, 3), Err(UdpAssocReject::PerConnection { limit: 3 }));
+        assert_eq!(t.sessions.len(), 3, "拒绝不驱逐活跃会话");
+        assert_eq!(budget.live(), 3, "拒绝不占聚合许可");
+    }
+
+    /// 同一 assoc_id 的重复包复用同一条会话（不重复建通道/任务）。
+    #[tokio::test]
+    async fn duplicate_assoc_id_reuses_single_session() {
+        let budget = Arc::new(UdpAssocBudget::new(8, 64));
+        let (mut t, _fx) = table(&budget);
+        admit(&mut t, 7).expect("first packet admits");
+        assert!(t.sessions.get(&7).is_some_and(|tx| !tx.is_closed()));
+        admit(&mut t, 7).expect("same assoc reuses session");
+        assert_eq!(t.sessions.len(), 1);
+        assert_eq!(budget.live(), 1);
+    }
+
+    /// 旧会话退出不得摘掉同 id 的替身；许可只归还自己那一份。
+    #[tokio::test]
+    async fn released_session_allows_same_id_replacement() {
+        let budget = Arc::new(UdpAssocBudget::new(2, 64));
+        let (mut t, _fx) = table(&budget);
+        admit(&mut t, 1).expect("first generation");
+        assert_eq!(budget.live(), 1);
+        t.dissociate(1);
+        wait_until(|| budget.live() == 0).await;
+        admit(&mut t, 1).expect("replacement after release");
+        assert_eq!(t.sessions.len(), 1);
+        assert!(t.sessions.get(&1).is_some_and(|tx| !tx.is_closed()));
+        // 任务终局窗口：旧任务的退出不触碰表 ⇒ 替身仍在、许可仍为 1
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            t.sessions.get(&1).is_some_and(|tx| !tx.is_closed()),
+            "stale exit must not remove replacement"
+        );
+        assert_eq!(budget.live(), 1, "stale task releases only its own permit");
+    }
+
+    /// 聚合预算跨连接：两条连接共用一本账，触顶的连接被拒而另一条不受牵连。
+    #[tokio::test]
+    async fn aggregate_budget_spans_connections() {
+        let budget = Arc::new(UdpAssocBudget::new(4, 3));
+        let (mut a, _fa) = table(&budget);
+        let (mut b, _fb) = table(&budget);
+        admit(&mut a, 10).expect("a/1");
+        admit(&mut a, 11).expect("a/2");
+        admit(&mut b, 20).expect("b/1");
+        assert_eq!(budget.live(), 3);
+        assert_eq!(
+            admit(&mut b, 21).map_err(Some),
+            Err(Some(UdpAssocReject::Aggregate { limit: 3 })),
+            "聚合在途触顶：本连接新 assoc 必须被拒"
+        );
+        assert_eq!(b.sessions.len(), 1, "拒绝不驱逐本连接已有会话");
+        assert_eq!(budget.live(), 3);
+    }
+
+    /// 连接关闭（表 drop ⇒ sender 全量关闭）：会话任务退出、聚合许可归零。
+    #[tokio::test]
+    async fn dropped_table_releases_permits_and_tasks() {
+        let budget = Arc::new(UdpAssocBudget::new(8, 16));
+        let fx = ComponentScope::new("tuic-udp-assoc-test");
+        {
+            let mut t = UdpAssocTable::new(None, fx.clone(), Arc::clone(&budget));
+            for id in 0..4u16 {
+                admit(&mut t, id).expect("under cap");
+            }
+            assert_eq!(budget.live(), 4);
+            assert!(fx.in_flight() >= 4, "每个会话必须有一条托管任务");
+        }
+        wait_until(|| budget.live() == 0 && fx.in_flight() == 0).await;
     }
 }

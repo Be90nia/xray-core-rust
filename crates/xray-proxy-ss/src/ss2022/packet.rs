@@ -40,7 +40,7 @@
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 
 use parking_lot::Mutex;
@@ -69,8 +69,28 @@ const UDP_CHACHA_NONCE_SIZE: usize = 24;
 /// AEAD 最小明文：type(1) + ts(8) + 2/8 + padLen(2) + addr(7) 。
 const MIN_PLAINTEXT: usize = 1 + 8 + 2 + 7;
 
+/// UDP 包会话当前 Unix 秒（Go `packet.go` 同语义）。
 fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    xray_frame::compat::clock()
+        .now_system()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `now` 与 `ts` 之差是否在容忍窗口内（溢出安全：`abs_diff` 对极端 `ts` 给出
+/// 精确 u64 距离；`now - ts` 会回绕、`i64::MIN.abs()` 会 panic/留负值）。
+fn timestamp_within_tolerance(now: i64, ts: i64) -> bool {
+    now.abs_diff(ts) <= TIMESTAMP_TOLERANCE_SECS as u64
+}
+
+/// UDP 明文时间戳校验（client/server 两个解析器共用，防逻辑漂移）。
+fn check_timestamp(ts: i64) -> Result<()> {
+    let now = now_unix();
+    if !timestamp_within_tolerance(now, ts) {
+        return Err(SsError::Ss2022TimestampCheck(format!("diff {}s", now.abs_diff(ts))));
+    }
+    Ok(())
 }
 
 /// chacha + 多 PSK 硬错（Go outbound.go:48-50 / packet.go NewUDPPacketCodec）。
@@ -184,15 +204,21 @@ fn padding_len_for(port: u16, payload_len: usize) -> usize {
 }
 
 /// 构造 client 帧明文区：type || ts || padLen || padding || addr || payload（追加写入 `out`）。
-fn build_client_plaintext_into(addr: &Address, port: u16, payload: &[u8], out: &mut Vec<u8>) {
+fn build_client_plaintext_into(
+    addr: &Address,
+    port: u16,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let pad = padding_len_for(port, payload.len());
     out.reserve(MIN_PLAINTEXT + pad + payload.len() + 4);
     out.push(HEADER_TYPE_CLIENT);
     out.extend_from_slice(&now_unix().to_be_bytes());
     out.extend_from_slice(&(pad as u16).to_be_bytes());
     out.resize(out.len() + pad, 0);
-    write_address_port_ss(out, addr, port);
+    write_address_port_ss(out, addr, port)?;
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 /// 构造 server 帧明文区：type || ts || clientSessionId || padLen || padding || addr || payload
@@ -203,14 +229,15 @@ fn build_server_plaintext_into(
     port: u16,
     payload: &[u8],
     out: &mut Vec<u8>,
-) {
+) -> Result<()> {
     out.reserve(MIN_PLAINTEXT + 8 + payload.len() + 4);
     out.push(HEADER_TYPE_SERVER);
     out.extend_from_slice(&now_unix().to_be_bytes());
     out.extend_from_slice(&client_session_id.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    write_address_port_ss(out, addr, port);
+    write_address_port_ss(out, addr, port)?;
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 /// 解析 client 帧明文区（server 侧）：type/ts/pad/addr/payload；payload 写入 `payload_out`。
@@ -225,10 +252,7 @@ fn parse_client_plaintext(mut plain: &[u8], payload_out: &mut Vec<u8>) -> Result
     let ts = i64::from_be_bytes(
         plain[1..9].try_into().expect("plain.len() >= MIN_PLAINTEXT checked above"),
     );
-    let diff = (now_unix() - ts).abs();
-    if diff > TIMESTAMP_TOLERANCE_SECS {
-        return Err(SsError::Ss2022TimestampCheck(format!("diff {diff}s")));
-    }
+    check_timestamp(ts)?;
     let pad = u16::from_be_bytes(
         plain[9..11].try_into().expect("plain.len() >= MIN_PLAINTEXT checked above"),
     ) as usize;
@@ -260,10 +284,7 @@ fn parse_server_plaintext(
     let ts = i64::from_be_bytes(
         plain[1..9].try_into().expect("plain.len() >= MIN_PLAINTEXT + 8 checked above"),
     );
-    let diff = (now_unix() - ts).abs();
-    if diff > TIMESTAMP_TOLERANCE_SECS {
-        return Err(SsError::Ss2022TimestampCheck(format!("diff {diff}s")));
-    }
+    check_timestamp(ts)?;
     let csid = u64::from_be_bytes(
         plain[9..17].try_into().expect("plain.len() >= MIN_PLAINTEXT + 8 checked above"),
     );
@@ -393,7 +414,7 @@ impl ClientUdpSession2022 {
             let nonce: [u8; UDP_CHACHA_NONCE_SIZE] = rand::random();
             out.extend_from_slice(&nonce);
             plain.extend_from_slice(&hdr);
-            build_client_plaintext_into(addr, port, payload, plain);
+            build_client_plaintext_into(addr, port, payload, plain)?;
             return self
                 .cipher
                 .seal_into(&nonce, b"", plain, out)
@@ -411,7 +432,7 @@ impl ClientUdpSession2022 {
             }
             out.extend_from_slice(&ecb_block(self.kind, &self.psk_list[i], &pt, true)?);
         }
-        build_client_plaintext_into(addr, port, payload, plain);
+        build_client_plaintext_into(addr, port, payload, plain)?;
         // AEAD 密文体
         self.cipher
             .seal_into(&hdr[4..16], b"", plain, out)
@@ -618,6 +639,10 @@ pub struct DecodedClientHeader<'a> {
     /// chacha 模式：整包解出的明文体（sessionId/packetId 之后），
     /// 供 [`ServerUdpSession2022::decode_chacha_body`] 做窗口检查 + 解析。
     pub chacha_plain: Option<Vec<u8>>,
+    /// 命中的用户在 `users` 表中的下标（多用户模式；单用户/chacha 无 EIH
+    /// 识别 → `None`）。调用方据此取该用户的 email/level 进会话 identity
+    /// （Go `sessionItem.User = user`，GH #524）。
+    pub user_index: Option<usize>,
 }
 
 /// server 侧解 client 包第一步：ECB 解包头 + EIH 识别用户。
@@ -664,6 +689,7 @@ pub fn server_decode_header<'a>(
             eih_len: 0,
             aead_psk: server_psk,
             chacha_plain: Some(plain[PACKET_HEADER_LEN..].to_vec()),
+            user_index: None,
         });
     }
 
@@ -684,6 +710,7 @@ pub fn server_decode_header<'a>(
     let packet_id =
         u64::from_be_bytes(hdr[8..].try_into().expect("hdr is the 16B ecb_block output"));
 
+    let mut matched_user_index = None;
     let aead_psk = if users.is_empty() {
         server_psk
     } else {
@@ -700,14 +727,24 @@ pub fn server_decode_header<'a>(
         for (b, h) in ident.iter_mut().zip(hdr.iter()) {
             *b ^= h;
         }
-        let (_, psk) = users
+        let (idx, (_, psk)) = users
             .iter()
-            .find(|(identity, _)| identity == &ident)
+            .enumerate()
+            .find(|(_, (identity, _))| identity == &ident)
             .ok_or(SsError::Ss2022NoUserMatched)?;
+        matched_user_index = Some(idx);
         psk.as_slice()
     };
 
-    Ok(DecodedClientHeader { session_id, packet_id, hdr, eih_len, aead_psk, chacha_plain: None })
+    Ok(DecodedClientHeader {
+        session_id,
+        packet_id,
+        hdr,
+        eih_len,
+        aead_psk,
+        chacha_plain: None,
+        user_index: matched_user_index,
+    })
 }
 
 /// SS-2022 UDP server 会话（per client sessionId 的 NAT entry，
@@ -844,7 +881,7 @@ impl ServerUdpSession2022 {
             let nonce: [u8; UDP_CHACHA_NONCE_SIZE] = rand::random();
             out.extend_from_slice(&nonce);
             plain.extend_from_slice(&hdr);
-            build_server_plaintext_into(self.client_session_id, addr, port, payload, plain);
+            build_server_plaintext_into(self.client_session_id, addr, port, payload, plain)?;
             return self
                 .cipher
                 .seal_into(&nonce, b"", plain, out)
@@ -853,7 +890,7 @@ impl ServerUdpSession2022 {
 
         // 包头 ECB 加密在最前（nonce 用明文头）
         out.extend_from_slice(&ecb_block(self.kind, &self.psk, &hdr, true)?);
-        build_server_plaintext_into(self.client_session_id, addr, port, payload, plain);
+        build_server_plaintext_into(self.client_session_id, addr, port, payload, plain)?;
         self.cipher
             .seal_into(&hdr[4..16], b"", plain, out)
             .map_err(|e| SsError::AeadSeal(e.to_string()))
@@ -1165,7 +1202,7 @@ mod tests {
         let client = ClientUdpSession2022::new(kind, vec![ipsk.clone(), upsk.clone()]).unwrap();
 
         // server 侧：收包 → 解头/解体 → 回包 encode → send_to
-        let server = tokio::spawn(async move {
+        let server = xray_common::testing::spawn("udp-socket-roundtrip-e2e-udp", async move {
             let mut buf = vec![0u8; 65_535];
             let (n, peer) = server_sock.recv_from(&mut buf).await.unwrap();
             let hdr = server_decode_header(kind, &ipsk, &users, &buf[..n]).unwrap();
@@ -1195,5 +1232,46 @@ mod tests {
         assert_eq!(echoed, payload);
 
         server.await.unwrap();
+    }
+
+    // ===== GH #28：溢出安全时间戳校验 =====
+
+    #[test]
+    fn timestamp_tolerance_is_overflow_safe() {
+        let now = 1_700_000_000i64;
+        assert!(timestamp_within_tolerance(now, now), "当前时间");
+        assert!(timestamp_within_tolerance(now, now - 30), "恰好 -30s");
+        assert!(timestamp_within_tolerance(now, now + 30), "恰好 +30s");
+        assert!(!timestamp_within_tolerance(now, now - 31), "刚超出 -30s");
+        assert!(!timestamp_within_tolerance(now, now + 31), "刚超出 +30s");
+        // 极端值：减法会回绕、abs() 对 i64::MIN 会 panic/留负值——必须一律拒绝。
+        assert!(!timestamp_within_tolerance(now, i64::MIN));
+        assert!(!timestamp_within_tolerance(now, i64::MAX));
+        assert!(!timestamp_within_tolerance(i64::MIN, i64::MIN + 31));
+    }
+
+    /// GH #28：AEAD 合法但 ts=i64::MIN 的 client 包必须回 Ss2022TimestampCheck，
+    /// 不 panic、不接受（release/debug 同判）。
+    #[test]
+    fn aead_valid_packet_with_overflow_timestamp_rejected() {
+        let kind = CipherKind2022::Aes128Gcm;
+        let psk = psk16();
+        let session_id = 0x0102_0304_0506_0708u64;
+        let hdr = pk_header(session_id, 0);
+        let mut plain = vec![HEADER_TYPE_CLIENT];
+        plain.extend_from_slice(&i64::MIN.to_be_bytes());
+        plain.extend_from_slice(&0u16.to_be_bytes());
+        plain.extend_from_slice(&[0x01, 1, 2, 3, 4, 0x1f, 0x90]);
+        let mut frame = ecb_block(kind, &psk, &hdr, true).unwrap().to_vec();
+        udp_aead(kind, &psk, &session_id.to_be_bytes())
+            .unwrap()
+            .seal_into(&hdr[4..16], b"", &plain, &mut frame)
+            .unwrap();
+
+        let decoded = server_decode_header(kind, &psk, &[], &frame).unwrap();
+        let session =
+            ServerUdpSession2022::new(kind, decoded.aead_psk.to_vec(), decoded.session_id).unwrap();
+        let err = session.decode_body(&decoded.hdr, decoded.packet_id, &frame[16..]).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022TimestampCheck(_)), "got {err:?}");
     }
 }

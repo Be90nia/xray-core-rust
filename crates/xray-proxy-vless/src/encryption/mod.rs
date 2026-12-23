@@ -21,7 +21,7 @@
 //! 再注入实现。
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Instant,
 };
 
@@ -29,11 +29,18 @@ use ml_kem::KeyExport;
 use parking_lot::RwLock;
 // rand_core trait bounds for build_relaychain RNG
 use rand_core::{CryptoRng, RngCore};
+use xray_frame::LogFacade;
 
 use crate::{
     encryption::xor::CtrXor,
     error::{Result, VlessError},
 };
+
+/// ENC 握手诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链
+/// 上 `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态
+/// 实测无效），迁移为唯一关红路径。域 = "vless"，target `xray_frame::vless` +
+/// mask_secrets。只在握手/票据生命周期事件发射（每连接一次，非逐包热路径）。
+static ENC_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("vless", vec![]));
 /// SendOsRng REMOVED (compat harness too fragile).
 /// See handshake body for new pattern.
 pub mod aead;
@@ -55,6 +62,54 @@ pub use params::{
 pub mod adapter;
 pub use adapter::EncConnectionAdapter;
 
+/// vision DIRECT 之后的「明文透传」指令：vision 侧翻转，ENC 层消费。
+///
+/// 语义对齐 Go `UnwrapRawConn` 在 ENC 下的行为（`proxy/proxy.go:719-729`：命中
+/// `*encryption.CommonConn` 时 `conn = commonConn.Conn`，`isEncryption` 跳过 TLS 解包）
+/// ——DIRECT 之后 payload 走 **ENC 之上** 的连接（外层 TLS），ENC 帧化停止。
+///
+/// 读/写各自独立翻转（Go 的读侧在收到 DIRECT 时切、写侧在自己的 DIRECT 帧确认上线后
+/// 切），故用两个原子位而非单一开关：一侧先翻不影响另一侧仍在进行的帧化。
+#[derive(Debug, Default)]
+pub struct SpliceDirectives {
+    bits: std::sync::atomic::AtomicU8,
+}
+
+impl SpliceDirectives {
+    const RAW_READ: u8 = 1;
+    const RAW_WRITE: u8 = 2;
+
+    /// 读侧开始透传（收到对端 DIRECT 帧后调用）。
+    pub fn engage_read(&self) {
+        self.engage(Self::RAW_READ);
+    }
+
+    /// 写侧开始透传（本方 DIRECT 帧确认上线后调用）。
+    pub fn engage_write(&self) {
+        self.engage(Self::RAW_WRITE);
+    }
+
+    /// 读侧是否已透传。
+    #[must_use]
+    pub fn raw_read(&self) -> bool {
+        self.engaged(Self::RAW_READ)
+    }
+
+    /// 写侧是否已透传。
+    #[must_use]
+    pub fn raw_write(&self) -> bool {
+        self.engaged(Self::RAW_WRITE)
+    }
+
+    fn engage(&self, bit: u8) {
+        self.bits.fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn engaged(&self, bit: u8) -> bool {
+        self.bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0
+    }
+}
+
 /// XTLS Vision 加密会话包装的连接 trait。
 ///
 /// 实现者承担：
@@ -70,6 +125,12 @@ pub trait EncryptionConn:
     fn close(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>;
+
+    /// 安装 DIRECT 之后的明文透传指令（bd tgf3v）。
+    ///
+    /// 默认 no-op：只有需要停止改写的层（[`CommonConn`](common_conn::CommonConn) 的
+    /// ENC 帧化）承接。非 ENC 组合不安装 ⇒ 行为与安装前逐字节一致。
+    fn set_splice_directives(&mut self, _directives: std::sync::Arc<SpliceDirectives>) {}
 }
 /// 0-RTT 票据被服务端拒绝（会话过期/清失，server miss 回噪声，Go server.go:210-222）
 /// 的专用错误消息。`CommonConn` 检测到后清空缓存并以此消息返回；dispatcher 的
@@ -280,7 +341,7 @@ impl ClientInstance {
                     .try_into()
                     .map_err(|_| VlessError::Other("x25519 pub key not 32 bytes".into()))?;
                 let peer_pub = x25519_dalek::PublicKey::from(peer_pub_bytes);
-                // 手动生成随机字节→StaticSecret（避开 x25519-dalek 锁定 rand_core 0.6）
+                // 手动生成随机字节→StaticSecret（避开 x25519-dalek 锁定 rand_core 版本）
                 let mut ephemeral_priv = [0u8; 32];
                 rng.fill_bytes(&mut ephemeral_priv);
                 let ephemeral = x25519_dalek::StaticSecret::from(ephemeral_priv);
@@ -422,6 +483,13 @@ impl ClientInstance {
             if let (Some(pfs_key), Some(ticket), Some(expire)) =
                 (snap.pfs_key, snap.ticket, snap.expire)
             {
+                // 713x6 台账：0-RTT ticket TTL 判定；`ClientInstance` 纯协议
+                // 结构（pub init 从 ClientEncParams 构造）无 ctx 注入面，迁
+                // Clock 需改 pub init 契约 + 测试构造点（测试面不动）。
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "0-RTT ticket TTL 判定；ClientInstance 纯协议结构无 ctx 注入面（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
+                )]
                 if Instant::now() < expire && pfs_key.len() == 64 {
                     let iv_and_relays_len = 16 + self.relays_length;
                     let mut pre_write = vec![0u8; iv_and_relays_len + 18 + 32];
@@ -451,10 +519,10 @@ impl ClientInstance {
                         .copy_from_slice(&enc_ticket);
                     conn.write_all(&pre_write).await?;
                     conn.flush().await?;
-                    tracing::debug!(
+                    ENC_LOG.debug(format!(
                         "vless enc: 0-RTT fast path engaged (pre_write {}B, cached pfs_key + fresh nfs_key)",
                         pre_write.len()
-                    );
+                    ));
                     let mut united_key = Vec::with_capacity(96);
                     united_key.extend_from_slice(&pfs_key);
                     united_key.extend_from_slice(&nfs_key);
@@ -613,11 +681,16 @@ impl ClientInstance {
         peer_aead.open(&mut Vec::new(), None, &encrypted_padding, &[])?;
         // 13. 缓存 0-RTT 凭据（Go client.go:188-194：`seconds > 0 && seconds > 0` ——与 xor_mode
         //     无关；ticket 前 2B 是 server 编码的 seconds）。
+        // 713x6 台账：同上——ticket expire 写入依赖 ClientInstance 注入面。
         let server_seconds = _seconds;
         if self.seconds > 0 && server_seconds > 0 {
             let ticket16: [u8; 16] = ticket_pt[..16]
                 .try_into()
                 .map_err(|_| VlessError::Other("ticket plaintext not 16 bytes".into()))?;
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "0-RTT ticket expire 写入；ClientInstance 纯协议结构无 ctx 注入面（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
+            )]
             let expire = Instant::now() + std::time::Duration::from_secs(server_seconds as u64);
             // 单写锁原子更新三字段（原三把写锁各自持放，读者可观察到中间态）
             *self.cache.entry.write() = ZeroRttEntry {
@@ -625,10 +698,9 @@ impl ClientInstance {
                 ticket: Some(ticket16),
                 expire: Some(expire),
             };
-            tracing::debug!(
-                "vless enc: 0-RTT credentials cached (pfs_key 64B + ticket, expires in {}s)",
-                server_seconds
-            );
+            ENC_LOG.debug(format!(
+                "vless enc: 0-RTT credentials cached (pfs_key 64B + ticket, expires in {server_seconds}s)"
+            ));
         }
 
         // 14. 构造加密连接：xor_mode==2 时 XorConn 包在 CommonConn 之下（record 封装
@@ -716,13 +788,22 @@ impl SessionStore {
     }
 }
 
-/// 当前 Unix 分钟（Go `time.Now().Unix()/60`）。
+/// 从给定挂钟读数取 Unix 分钟（Go `time.Now().Unix()/60`）。
+///
+/// 713x6：拆 `unix_minute_of(SystemTime)` 使长驻任务可经 `ctx.clock()` 注入
+/// 时间源（生产 SystemClock 直通，语义零变化）。
+fn unix_minute_of(now: std::time::SystemTime) -> i64 {
+    (now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 60) as i64
+}
+
+/// 当前 Unix 分钟（裸挂钟读数；结构性不可达站点见台账——`ServerInstance`
+/// 不自持 ctx，1-RTT 握手路径无注入面）。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "协议 ticket 过期分钟换算（Go time.Now().Unix()/60 对齐）；ServerInstance 纯协议结构无 ctx 注入面，迁 Clock 需改 pub init/new 契约（713x6 台账）"
+)]
 fn unix_minute() -> i64 {
-    (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        / 60) as i64
+    unix_minute_of(std::time::SystemTime::now())
 }
 
 /// 服务端加密实例（对应 Go `ServerInstance`）。
@@ -760,6 +841,8 @@ pub struct ServerInstance {
     /// 握手 QPS 成为瓶颈时，按 `ticket[0..2]` 前 2 字节分片成 N 个
     /// `Mutex<SessionStore>`（`parking_lot` 无公平性需求，N=4 起步）。
     sessions: std::sync::Arc<parking_lot::Mutex<SessionStore>>,
+    /// 0-RTT 清理循环的 component 域账本（长驻后台任务，bd 34nb2）。
+    cleanup_scope: xray_frame::scope::ComponentScope,
 }
 
 impl Default for ServerInstance {
@@ -775,6 +858,7 @@ impl Default for ServerInstance {
             padding_lens: Vec::new(),
             padding_gaps: Vec::new(),
             sessions: std::sync::Arc::new(parking_lot::Mutex::new(SessionStore::default())),
+            cleanup_scope: xray_frame::scope::ComponentScope::new("vless-0rtt-cleanup"),
         }
     }
 }
@@ -801,6 +885,7 @@ impl ServerInstance {
         seconds_from: u32,
         seconds_to: u32,
         padding: &str,
+        ctx: std::sync::Arc<xray_frame::PluginContext>,
     ) -> Result<()> {
         if !self.nfs_skeys.is_empty() {
             return Err(VlessError::Other("ServerInstance already initialized".into()));
@@ -808,17 +893,11 @@ impl ServerInstance {
         if nfs_skeys_bytes.is_empty() {
             return Err(VlessError::Other("empty nfs_skeys_bytes".into()));
         }
-        self.xor_mode = xor_mode;
-        self.seconds_from = seconds_from;
-        self.seconds_to = seconds_to;
         let (padding_lens, padding_gaps) = common::parse_padding(padding)?;
-        self.padding_lens = padding_lens;
-        self.padding_gaps = padding_gaps;
 
-        let l = nfs_skeys_bytes.len();
-        self.nfs_skeys.reserve(l);
-        self.nfs_pkeys_bytes.reserve(l);
-        self.hash32s.reserve(l);
+        let mut nfs_skeys = Vec::with_capacity(nfs_skeys_bytes.len());
+        let mut nfs_pkeys_bytes = Vec::with_capacity(nfs_skeys_bytes.len());
+        let mut hash32s = Vec::with_capacity(nfs_skeys_bytes.len());
         let mut relays: i64 = 0;
 
         for sk_bytes in &nfs_skeys_bytes {
@@ -829,9 +908,9 @@ impl ServerInstance {
                     .map_err(|_| VlessError::Other("x25519 priv key not 32 bytes".into()))?;
                 let secret = x25519_dalek::StaticSecret::from(priv_bytes);
                 let pub_bytes = x25519_dalek::PublicKey::from(&secret).to_bytes();
-                self.hash32s.push(*blake3::hash(&pub_bytes).as_bytes());
-                self.nfs_pkeys_bytes.push(pub_bytes.to_vec());
-                self.nfs_skeys.push(NfsSKey::X25519(secret));
+                hash32s.push(*blake3::hash(&pub_bytes).as_bytes());
+                nfs_pkeys_bytes.push(pub_bytes.to_vec());
+                nfs_skeys.push(NfsSKey::X25519(secret));
                 relays += 32 + 32;
             } else {
                 // ML-KEM-768 seed（64B）→ from_seed
@@ -841,31 +920,53 @@ impl ServerInstance {
                 let dk = ml_kem::DecapsulationKey768::from_seed(ml_kem::Seed::from(seed));
                 let ek = dk.encapsulation_key();
                 let ek_bytes = ek.to_bytes();
-                self.hash32s.push(*blake3::hash(&ek_bytes[..]).as_bytes());
-                self.nfs_pkeys_bytes.push(ek_bytes.to_vec());
-                self.nfs_skeys.push(NfsSKey::MlKem(dk));
+                hash32s.push(*blake3::hash(&ek_bytes[..]).as_bytes());
+                nfs_pkeys_bytes.push(ek_bytes.to_vec());
+                nfs_skeys.push(NfsSKey::MlKem(dk));
                 relays += 1088 + 32;
             }
         }
         relays -= 32; // 末尾无下段 hash
-        self.relays_length = relays.max(0) as usize;
+
         // 0-RTT 会话管理（Go server.go:78-106）：seconds 配置启用时每 60s 清一次
         // 过期 ticket；`closed` 置位后任务退出（Go Closed bool）。
-        if self.seconds_from > 0 || self.seconds_to > 0 {
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：清理任务缺位 = 会话管理
+        // 失效（ticket 累积），禁 panic。先于状态落盘：失败时实例保持未初始化
+        // （bd 4l6c6：不携带部分初始化态）。
+        if seconds_from > 0 || seconds_to > 0 {
             let store = std::sync::Arc::clone(&self.sessions);
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                interval.tick().await; // 首次 tick 立即返回，跳过
-                loop {
-                    interval.tick().await;
-                    let mut s = store.lock();
-                    if s.closed {
-                        return;
+            // 713x6：清理任务的分钟读数经 ctx.clock() 注入（生产 SystemClock
+            // 直通语义零变化；测试可 MockClock 冻结时间线）。
+            let clock = std::sync::Arc::clone(ctx.clock());
+            self.cleanup_scope
+                .spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await; // 首次 tick 立即返回，跳过
+                    loop {
+                        interval.tick().await;
+                        let mut s = store.lock();
+                        if s.closed {
+                            return;
+                        }
+                        s.cleanup_expired(unix_minute_of(clock.now_system()));
                     }
-                    s.cleanup_expired(unix_minute());
-                }
-            });
+                })
+                .map_err(|err| {
+                    VlessError::Other(format!("vless 0-rtt cleanup spawn rejected: {err}"))
+                })?;
         }
+
+        self.xor_mode = xor_mode;
+        self.seconds_from = seconds_from;
+        self.seconds_to = seconds_to;
+        self.padding_lens = padding_lens;
+        self.padding_gaps = padding_gaps;
+        self.nfs_skeys = nfs_skeys;
+        self.nfs_pkeys_bytes = nfs_pkeys_bytes;
+        self.hash32s = hash32s;
+        self.relays_length = relays.max(0) as usize;
         Ok(())
     }
 
@@ -1100,11 +1201,10 @@ impl ServerInstance {
                     ticket,
                     ServerSession { pfs_key: pfs_key.clone(), nfs_keys: HashSet::new() },
                 );
-                tracing::info!(
-                    sessions = store.sessions.len(),
-                    seconds,
-                    "vless enc: 1-RTT done, session stored (ticket issued)"
-                );
+                ENC_LOG.info(format!(
+                    "vless enc: 1-RTT done, session stored (ticket issued) sessions={} seconds={seconds}",
+                    store.sessions.len()
+                ));
             }
             // 随机 padding（对齐 Go server.go:288 CreatPadding，含 gaps），
             // 钳最小 34B 防 0 长度自定义配置下溢（Go 同配置直接 panic），
@@ -1249,10 +1349,10 @@ impl ServerInstance {
             if !session.nfs_keys.insert(*nfs_key) {
                 return Err(VlessError::Other("replay detected".into()));
             }
-            tracing::info!(
-                nfs_keys = session.nfs_keys.len(),
-                "vless enc: 0-RTT ticket accepted (session hit, replay-guard recorded)"
-            );
+            ENC_LOG.info(format!(
+                "vless enc: 0-RTT ticket accepted (session hit, replay-guard recorded) nfs_keys={}",
+                session.nfs_keys.len()
+            ));
             // Go server.go:226：缓存 pfs_key + 本次新 nfs_key（同 nfsKey 链接上下行，
             // 防 server→client 的另一请求）。
             united_key = {
@@ -1305,7 +1405,29 @@ impl ServerInstance {
 
 #[cfg(test)]
 mod tests {
+    fn test_ctx() -> std::sync::Arc<xray_frame::PluginContext> {
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("vless"))
+    }
     use super::*;
+
+    /// bd 4l6c6 附带观察：init 清理任务 spawn 被拒时不 panic 且实例保持未初始化态。
+    #[tokio::test]
+    async fn server_init_spawn_rejected_leaves_instance_uninitialized() {
+        let mut server = ServerInstance::new();
+        // 清理循环归 component 域（bd 34nb2）：关闸其账本以触发 spawn 拒发。
+        server.cleanup_scope.close_gate();
+        let err = server
+            .init(vec![vec![0xABu8; 32]], 0, 600, 600, "", test_ctx())
+            .expect_err("closed component scope must reject cleanup task spawn");
+        assert!(
+            matches!(&err, VlessError::Other(m) if m.contains("cleanup spawn rejected")),
+            "unexpected err: {err:?}"
+        );
+        // 失败后不得残留部分初始化态：换正常 ctx 可成功 init。
+        server
+            .init(vec![vec![0xABu8; 32]], 0, 0, 0, "", test_ctx())
+            .expect("failed init must not leave partial state");
+    }
 
     // === write_padding_fragments（Go client.go:149-153 / server.go:304-306）===
 
@@ -1501,7 +1623,7 @@ mod tests {
             let mut client = ClientInstance::new();
             client.init(client_pkeys.to_vec(), xor_mode, 0, "").unwrap();
             let mut server = ServerInstance::new();
-            server.init(server_skeys.to_vec(), xor_mode, 0, 0, "").unwrap();
+            server.init(server_skeys.to_vec(), xor_mode, 0, 0, "", test_ctx()).unwrap();
 
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let client_fut = client.handshake(client_io);
@@ -1630,7 +1752,7 @@ mod tests {
             let mut client = ClientInstance::new();
             client.init(client_pkeys.clone(), 0, 600, "").unwrap();
             let mut server = ServerInstance::new();
-            server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+            server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let (c_res, s_res) =
                 tokio::join!(client.handshake(client_io), server.handshake(server_io));
@@ -1667,7 +1789,7 @@ mod tests {
             let mut client = ClientInstance::new();
             client.init(client_pkeys.clone(), 0, 1, "").unwrap();
             let mut server = ServerInstance::new();
-            server.init(server_skeys.clone(), 0, 1, 1, "").unwrap();
+            server.init(server_skeys.clone(), 0, 1, 1, "", test_ctx()).unwrap();
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let (c_res, s_res) =
                 tokio::join!(client.handshake(client_io), server.handshake(server_io));
@@ -1712,7 +1834,7 @@ mod tests {
                 let mut c = ClientInstance::new();
                 c.init(client_pkeys.clone(), 0, 600, "").unwrap();
                 let mut server = ServerInstance::new();
-                server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+                server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
                 let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                 let (c_res, s_res) =
                     tokio::join!(c.handshake(client_io), server.handshake(server_io));
@@ -1731,7 +1853,7 @@ mod tests {
         // --- 第二连：0-RTT。client handshake 恒成功（不等响应直接返回）；
         //     手动验收侧 X25519 highest bit ~50% 失败 → 整连重试。 ---
         let mut verify_server = ServerInstance::new();
-        verify_server.init(server_skeys.clone(), 0, 0, 0, "").unwrap();
+        verify_server.init(server_skeys.clone(), 0, 0, 0, "", test_ctx()).unwrap();
         for _ in 0..32 {
             let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
             let hs = tokio::time::timeout(
@@ -1872,7 +1994,7 @@ mod tests {
         let mut client = ClientInstance::new();
         client.init(client_pkeys.clone(), 0, 600, "").unwrap();
         let mut server = ServerInstance::new();
-        server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+        server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
 
         // 连接 1：1-RTT
         let mut established = false;
@@ -1936,7 +2058,7 @@ mod tests {
         let mut client = ClientInstance::new();
         client.init(client_pkeys.clone(), 0, 600, "").unwrap();
         let mut server = ServerInstance::new();
-        server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+        server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
 
         // 连接 1：1-RTT 建会话
         let mut established = false;
@@ -1987,7 +2109,7 @@ mod tests {
         let mut client = ClientInstance::new();
         client.init(client_pkeys.clone(), 0, 600, "").unwrap();
         let mut server = ServerInstance::new();
-        server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+        server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
         // 连接 1：1-RTT 建会话 + client 缓存
         let mut established = false;
         for _ in 0..32 {
@@ -2001,15 +2123,14 @@ mod tests {
         assert!(established, "1-RTT first connection failed after 32 attempts");
         // 全新 server 实例（同密钥、seconds>0、零会话）模拟 server 侧重启/过期
         let mut fresh_server = ServerInstance::new();
-        fresh_server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+        fresh_server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
 
         // 手动构造 0-RTT 首包（ticket 在 fresh_server 会话库中不存在）
         let cached_ticket = *client.cache.entry.read().ticket.as_ref().expect("ticket cached");
         let first_flight = build_zero_rtt_first_flight(&client_pkeys[0], &cached_ticket);
 
         let (mut fake_c, fake_s) = tokio::io::duplex(64 * 1024);
-        #[allow(unused_imports)] // 存量清零批次
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
         fake_c.write_all(&first_flight).await.unwrap();
         let err = match fresh_server.handshake(fake_s).await {
             Err(e) => e,
@@ -2023,8 +2144,6 @@ mod tests {
 
         // 发起方读到 1279..2279B 噪声（非 TLS header，长度匹配 1-RTT server hello），
         // 对应 Go client 侧触发重新握手语义。
-        #[allow(unused_imports)] // 存量清零批次
-        use tokio::io::AsyncReadExt as _;
         let mut noise = Vec::new();
         fake_c.read_to_end(&mut noise).await.unwrap();
         assert!(
@@ -2048,7 +2167,7 @@ mod tests {
         let mut client = ClientInstance::new();
         client.init(client_pkeys.clone(), 0, 600, "").unwrap();
         let mut server = ServerInstance::new();
-        server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+        server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
         let mut established = false;
         for _ in 0..32 {
             let (c1, s1) = tokio::io::duplex(64 * 1024);
@@ -2092,7 +2211,7 @@ mod tests {
             expire: Some(Instant::now() + std::time::Duration::from_secs(60)),
         };
         let mut server = ServerInstance::new();
-        server.init(server_skeys.clone(), 0, 0, 0, "").unwrap();
+        server.init(server_skeys.clone(), 0, 0, 0, "", test_ctx()).unwrap();
 
         // 手动构造 0-RTT 首包（seconds=0 的 server 必须拒绝）
         let first_flight = build_zero_rtt_first_flight(&client_pkeys[0], &[0xBB; 16]);
@@ -2175,7 +2294,7 @@ mod tests {
                 let mut c = ClientInstance::new();
                 c.init(client_pkeys.clone(), 0, 600, "").unwrap();
                 let mut server = ServerInstance::new();
-                server.init(server_skeys.clone(), 0, 600, 600, "").unwrap();
+                server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
                 let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                 let (c_res, s_res) =
                     tokio::join!(c.handshake(client_io), server.handshake(server_io));

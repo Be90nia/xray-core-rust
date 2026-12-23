@@ -2,14 +2,15 @@
 //!
 //! 对应 Go `app/observatory/burst/healthping_result.go`。
 //! 所有时间值是 i64 纳秒（与 Go time.Duration 兼容）。
-//! 时间戳 now_unix_nanos 用 i64 表示（足够 ~292 年）。
+//! 时间戳是**单调域**纳秒（观察者构造锚点起算，GH #315——Go `time.Time`
+//! 带单调分量，墙钟跳变不影响样本有效期；挂钟 Unix 时间只用于诊断展示）。
 
 use crate::burst::{RTT_FAILED, RTT_UNTESTED};
 
 /// 单次 ping 记录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingRtt {
-    /// 测量时间（Unix 纳秒）。
+    /// 测量时刻（单调域纳秒，观察者锚点起算——GH #315）。
     pub time: i64,
     /// RTT 值（纳秒），可能是哨兵值（RTT_FAILED/RTT_UNTESTED）。
     pub value: i64,
@@ -50,15 +51,15 @@ impl HealthPingRtts {
 
     /// 写入一个 RTT 测量值。
     ///
-    /// 对应 Go `Put`：环形缓冲覆盖最旧值。
-    pub fn put(&mut self, value: i64, now_unix_nanos: i64) {
+    /// 对应 Go `Put`：环形缓冲覆盖最旧值。`now` = 单调域纳秒（GH #315）。
+    pub fn put(&mut self, value: i64, now: i64) {
         if !self.initialized {
             self.rtts.clear();
             self.rtts.resize(self.cap, PingRtt { time: 0, value: RTT_UNTESTED });
             self.idx = 0;
             self.initialized = true;
         }
-        self.rtts[self.idx] = PingRtt { time: now_unix_nanos, value };
+        self.rtts[self.idx] = PingRtt { time: now, value };
         self.idx = (self.idx + 1) % self.cap;
     }
 
@@ -76,11 +77,11 @@ impl HealthPingRtts {
     /// 计算当前 statistics。
     ///
     /// 对应 Go `getStatistics`：跳过 untested + 过期项，统计 fail/avg/max/min/deviation。
-    /// - `now_unix_nanos` 当前时间，用于判断过期
+    /// - `now` 当前时刻（单调域纳秒，与样本时间戳同域，GH #315）
     /// - 若无有效项，stats.min = 0
     /// - 若有效项 < 2，deviation = average / 2（与 Go 一致）
     #[allow(clippy::field_reassign_with_default)] // 逐字段重置对齐 Go resetStats 表意
-    pub fn statistics(&self, now_unix_nanos: i64) -> HealthPingStats {
+    pub fn statistics(&self, now: i64) -> HealthPingStats {
         let mut stats = HealthPingStats::default();
         stats.max = 0;
         stats.min = RTT_FAILED;
@@ -99,7 +100,7 @@ impl HealthPingRtts {
                 continue;
             }
             // 跳过过期
-            if now_unix_nanos - rtt.time > self.validity_nanos {
+            if now - rtt.time > self.validity_nanos {
                 continue;
             }
             // failed 计入 fail
@@ -229,6 +230,19 @@ mod tests {
         assert_eq!(s.average, (100 + 200 + 300) / 3);
         assert_eq!(s.min, 100);
         assert_eq!(s.max, 300);
+    }
+
+    /// GH #460：正亚毫秒时长（纳秒精度）写入环形缓冲后保留，不被当成零/哨兵。
+    #[test]
+    fn sub_millisecond_positive_sample_is_retained() {
+        let mut b = make_buf(3, 60_000_000_000);
+        b.put(500_000, 1000); // 0.5ms in nanoseconds
+        let s = b.statistics(2000);
+        assert_eq!(s.all, 1);
+        assert_eq!(s.fail, 0);
+        assert_eq!(s.average, 500_000);
+        assert_eq!(s.min, 500_000);
+        assert_eq!(s.max, 500_000);
     }
 
     #[test]

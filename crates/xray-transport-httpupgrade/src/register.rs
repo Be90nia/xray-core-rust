@@ -18,9 +18,12 @@
 use std::{io, net::SocketAddr, sync::Arc};
 
 use xray_common::net::destination::Destination;
+use xray_frame::scope::ComponentScope;
 use xray_transport::{
     connection::Connection,
     dialer::{StreamSettings, TransportDialFn, register_transport_dialer},
+    handshake_gate::HandshakeGate,
+    ignore_already_exists,
     listener_registry::{
         ConnHandler, TransportListenFn, TransportListener, register_transport_listener,
     },
@@ -43,8 +46,8 @@ pub fn register_dialer() -> io::Result<()> {
         let settings = settings.clone();
         Box::pin(async move { dial_httpupgrade(&dest, &sockopt, &settings).await })
     });
-    // ponytail: 重复注册忽略——主代理与测试可能并发触发注册。
-    let _ = register_transport_dialer("httpupgrade", dialer);
+    // 幂等放行 `AlreadyExists`，其余失败上抛（bd k2tq1：禁 `let _ =`）。
+    ignore_already_exists(register_transport_dialer("httpupgrade", dialer))?;
     Ok(())
 }
 
@@ -59,8 +62,213 @@ pub fn register_listener() -> io::Result<()> {
         let sockopt = sockopt.clone();
         Box::pin(async move { listen_httpupgrade(addr, &settings, &sockopt, handler).await })
     });
-    let _ = register_transport_listener("httpupgrade", listen_fn);
+    ignore_already_exists(register_transport_listener("httpupgrade", listen_fn))?;
     Ok(())
+}
+
+/// 注册 HTTPUpgrade transport 的 unix 监听（对应 Go hub.go:134-139 `port==0`
+/// → `net.UnixAddr` 分支）。
+///
+/// 必须在使用 `listener_registry::listen_unix("httpupgrade", ...)` 之前调用。
+/// 幂等：重复调用忽略 `AlreadyExists`。
+#[cfg(unix)]
+pub fn register_unix_listener() -> io::Result<()> {
+    use xray_transport::listener_registry::{
+        UnixTransportListenFn, register_transport_unix_listener,
+    };
+    let listen_fn: UnixTransportListenFn = Arc::new(move |path, settings, sockopt, handler| {
+        Box::pin(async move { listen_unix_httpupgrade(path, settings, sockopt, handler).await })
+    });
+    ignore_already_exists(register_transport_unix_listener("httpupgrade", listen_fn))?;
+    Ok(())
+}
+
+/// [`listen_httpupgrade`] 的底层连接源（Go hub.go:134-139 `port == net.Port(0)`
+/// unix 分支）。unix 侧无 PROXY protocol/finalmask，对齐 Go system_listener
+/// UnixAddr 分支。
+// UnixListener 明显大于 TcpListener；本枚举每 inbound 只构造一次（监听生命周期），
+// 变体体积差异不进入热路径，Box 化只增一次间接寻址与维护面。
+#[allow(clippy::large_enum_variant)]
+enum UpgradeSource {
+    Tcp(tokio::net::TcpListener),
+    #[cfg(unix)]
+    Unix(xray_transport::system_listener::UnixListener),
+}
+
+/// accept 错误分类处置（Resource 退避 / 单连接 debug / 未知 warn+退避），永不退出。
+async fn log_accept_err(e: &io::Error, tag: &str, log_ident: &str) {
+    use xray_transport::accept_policy::{
+        AcceptErrorKind, backoff_if_not_connection, classify, repeat_hint,
+    };
+    match classify(e) {
+        AcceptErrorKind::Resource => {
+            crate::LOG.warn(format!("tag={tag} local={log_ident} error={e} httpupgrade inbound: 资源/瞬时类 accept 错误，退避 500ms 后继续"));
+            backoff_if_not_connection(e).await;
+        },
+        AcceptErrorKind::Connection => {
+            crate::LOG.debug(format!(
+                "tag={tag} error={e} httpupgrade inbound: 单连接级 accept 错误，继续监听"
+            ));
+        },
+        AcceptErrorKind::Unknown => {
+            match repeat_hint(e) {
+                Some(n) => crate::LOG.debug(format!("tag={tag} local={log_ident} error={e} httpupgrade inbound: accept 错误（未知类别）连续第 {n} 次，退避 500ms 后继续")),
+                None => crate::LOG.warn(format!("tag={tag} local={log_ident} error={e} httpupgrade inbound: accept 错误（未知类别），退避 500ms 后继续")),
+            }
+            backoff_if_not_connection(e).await;
+        },
+    }
+}
+
+/// 裸 accept 出的连接源（未做任何握手）。
+enum RawUpgradeSource {
+    Tcp(tokio::net::TcpStream),
+    /// unix 连接（无 PROXY protocol/finalmask——对齐 Go system_listener UnixAddr 分支）。
+    #[cfg(unix)]
+    Unix(Box<dyn Connection>),
+}
+
+/// accept 循环取到的裸连接（PROXY protocol / finalmask / TLS / HTTP upgrade 全未做）。
+struct RawUpgradeConn {
+    source: RawUpgradeSource,
+    remote: SocketAddr,
+}
+
+impl RawUpgradeConn {
+    /// 首字节窗：TCP 建连后首字节必须在
+    /// [`xray_transport::handshake_gate::FIRST_BYTE_TIMEOUT`] 内到达（`peek` 不消费
+    /// 字节，后续 PROXY 头 / TLS ClientHello / GET 仍从第 1 字节读）。
+    ///
+    /// 探测连接（连了不发一个字节）在此被快速清掉，不必等 4s 握手窗；unix 连接
+    /// 无对应形态，直接放行。
+    async fn wait_first_byte(&mut self) -> io::Result<()> {
+        match &mut self.source {
+            RawUpgradeSource::Tcp(tcp) => {
+                xray_transport::handshake_gate::wait_first_byte(
+                    tcp,
+                    xray_transport::handshake_gate::FIRST_BYTE_TIMEOUT,
+                )
+                .await
+            },
+            #[cfg(unix)]
+            RawUpgradeSource::Unix(_) => Ok(()),
+        }
+    }
+
+    /// PROXY protocol（可选）+ finalmask 包装。
+    ///
+    /// PROXY 头是裸 `read_exact`（无自带超时），**必须**由调用方包限时窗——见
+    /// accept 循环里 spawn 出的 4s 握手窗。
+    async fn into_transport(
+        self,
+        accept_proxy: bool,
+        tcpmask: &Arc<xray_transport::finalmask::TcpmaskManager>,
+    ) -> io::Result<(Box<dyn Connection>, SocketAddr)> {
+        match self.source {
+            RawUpgradeSource::Tcp(mut tcp) => {
+                let mut remote = self.remote;
+                if accept_proxy {
+                    if let Some(real_addr) = xray_transport::read_proxy_protocol(&mut tcp).await? {
+                        remote = real_addr;
+                    }
+                }
+                // finalmask（bd dppv）：Go httpupgrade/hub.go:145-147 WrapListener——
+                // mask 在 TLS/HTTP upgrade 之下、最贴近 wire（首字节 = mask 头而非
+                // GET）。空 manager = 恒等。
+                let conn = xray_transport::finalmask::wrap_conn_server_into_connection(
+                    tcpmask,
+                    Box::new(xray_transport::connection::TcpConnection::new(tcp)),
+                )?;
+                Ok((conn, remote))
+            },
+            #[cfg(unix)]
+            RawUpgradeSource::Unix(conn) => Ok((conn, self.remote)),
+        }
+    }
+}
+
+/// accept 循环专用：只取裸连接，**零握手**（毫秒级返回）。
+///
+/// PROXY protocol / finalmask / TLS / HTTP upgrade 全部推迟到 accept 循环 spawn
+/// 出的握手任务——对应 Go `keepAccepting` 的 `go s.Handle(conn)`
+/// （httpupgrade/hub.go:105-121）。bd 0wvne：此前握手在循环内 await，单条
+/// 「连了不握手」的探测连接独占循环 4s，PROXY 档无界。
+async fn accept_raw_upgrade_conn(
+    source: &UpgradeSource,
+    tag: &str,
+    log_ident: &str,
+) -> Option<RawUpgradeConn> {
+    match source {
+        UpgradeSource::Tcp(listener) => match listener.accept().await {
+            Ok((tcp, remote)) => {
+                Some(RawUpgradeConn { source: RawUpgradeSource::Tcp(tcp), remote })
+            },
+            Err(e) => {
+                log_accept_err(&e, tag, log_ident).await;
+                None
+            },
+        },
+        #[cfg(unix)]
+        UpgradeSource::Unix(listener) => {
+            use xray_transport::system_listener::SystemListener as _;
+            match listener.accept().await {
+                Ok(conn) => Some(RawUpgradeConn {
+                    source: RawUpgradeSource::Unix(conn),
+                    remote: SocketAddr::from(([0, 0, 0, 0], 0)),
+                }),
+                Err(e) => {
+                    log_accept_err(&e, tag, log_ident).await;
+                    None
+                },
+            }
+        },
+    }
+}
+
+/// 单监听的握手上下文（accept 循环建一次，`Arc` 克隆进每连接任务——避免每连接
+/// 重复克隆 7 个字段，也避免 `too_many_arguments`）。
+struct HandshakeCtx {
+    accept_proxy: bool,
+    tcpmask: Arc<xray_transport::finalmask::TcpmaskManager>,
+    server: HttpUpgradeServer,
+    tls_config: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    gate: Arc<HandshakeGate>,
+    tag: &'static str,
+    handler: ConnHandler,
+}
+
+/// 单连接握手任务（accept 循环 spawn 出来，TCP 与 unix 共用）：
+/// 首字节窗 → 4s 合并窗（PROXY 头 + TLS + HTTP upgrade）。
+///
+/// 失败/超时逐条 `debug` + 经 [`HandshakeGate::record_failure`] 节流 `warn`
+/// （生产探测 75 次/分钟，不能刷屏，但**不许静默吞**）。
+async fn run_handshake_task(mut raw: RawUpgradeConn, ctx: Arc<HandshakeCtx>) {
+    // 两段式超时（bd 0wvne 判据 4）：首字节 1s 内必须到达 ⇒ 探测连接快速清掉；
+    // 真实客户端（PROXY 头 / ClientHello / GET）首字节与 SYN 同批到达，不受影响。
+    if let Err(e) = raw.wait_first_byte().await {
+        ctx.gate.record_failure(ctx.tag, &e);
+        crate::LOG.debug(format!("HTTPUpgrade first byte wait failed: {e}"));
+        return;
+    }
+    // Go hub.go:39-41：SetReadDeadline(+4s) 在 TLS wrap 前设置——4s 覆盖 PROXY 头
+    // + TLS 握手 + GET 读取全程（升级完成 defer 清零）。整段限时：半开/分片
+    // ClientHello 的连接超时丢弃（串行 accept 下一次无超时的 rustls accept 即瘫痪
+    // 全 inbound，生产 P0 实锤：半个 ClientHello 挂死 5 小时）。
+    let handshake = async {
+        let (conn, remote) = raw.into_transport(ctx.accept_proxy, &ctx.tcpmask).await?;
+        do_handshake(conn, &ctx.server, ctx.tls_config.clone(), remote).await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(4), handshake).await {
+        Ok(Ok(conn)) => (ctx.handler)(conn),
+        Ok(Err(e)) => {
+            ctx.gate.record_failure(ctx.tag, &e);
+            crate::LOG.debug(format!("HTTPUpgrade handshake error: {e}"));
+        },
+        Err(_) => {
+            ctx.gate.record_failure(ctx.tag, &"handshake timeout (4s, Go SetReadDeadline)");
+            crate::LOG.debug("HTTPUpgrade handshake timeout (4s, Go SetReadDeadline)");
+        },
+    }
 }
 
 /// 实际监听：TCP bind → PROXY protocol（可选）→ TLS（可选）→ HTTP upgrade 握手 → accept loop。
@@ -68,7 +276,8 @@ pub fn register_listener() -> io::Result<()> {
 /// 对应 Go `hub.go::ListenHTTPUpgrade`：
 /// 1. 解析 httpupgrade 配置
 /// 2. TCP bind (`internet.ListenSystem`)
-/// 3. accept loop：每条连接 → PROXY protocol → TLS → HTTP upgrade 握手 → ConnHandler
+/// 3. accept loop：只 accept 裸连接 → spawn 每连接任务（PROXY protocol → TLS → HTTP upgrade 握手 →
+///    ConnHandler，对齐 Go `go s.Handle(conn)`）
 async fn listen_httpupgrade(
     addr: SocketAddr,
     settings: &StreamSettings,
@@ -85,6 +294,7 @@ async fn listen_httpupgrade(
     )
     .await?;
     let local = listener.local_addr()?;
+    let source = UpgradeSource::Tcp(listener);
 
     // 2. TLS 配置（可选）
     let tls_config = build_tls_server_config(settings)?;
@@ -99,90 +309,182 @@ async fn listen_httpupgrade(
     // Go hub.go:117-121 + 90-94）。
     let mut server = HttpUpgradeServer::new(config);
     server.trusted_x_forwarded_for = sockopt.trusted_x_forwarded_for.clone();
-    // accept task 的 abort 句柄：close() 直接取消 task，parked 在 accept() 上的
-    // 循环被确定性解除，TcpListener drop 即释放端口（对齐 Go hub.go Close()）。
-    let accept_task = tokio::spawn(async move {
-        use xray_transport::accept_policy::{AcceptErrorKind, backoff_if_resource, classify};
-        loop {
-            let (mut tcp, mut remote) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    // 分类日志 + 资源类退避（原无条件 debug+continue 在 EMFILE 时
-                    // 构成忙旋烧 CPU）；错误永不退出——退出唯一来源是 close() 的
-                    // abort 句柄。
-                    match classify(&e) {
-                        AcceptErrorKind::Resource => {
-                            tracing::warn!(tag = "httpupgrade", local = %local, error = %e, "httpupgrade inbound: 资源/瞬时类 accept 错误，退避 500ms 后继续");
-                            backoff_if_resource(&e).await;
-                        },
-                        AcceptErrorKind::Connection => {
-                            tracing::debug!(tag = "httpupgrade", error = %e, "httpupgrade inbound: 单连接级 accept 错误，继续监听");
-                        },
-                        AcceptErrorKind::Unknown => {
-                            tracing::warn!(tag = "httpupgrade", local = %local, error = %e, "httpupgrade inbound: accept 错误（未知类别），继续监听");
-                        },
-                    }
-                    continue;
-                },
-            };
-
-            // PROXY protocol（可选）
-            if accept_proxy {
-                match xray_transport::read_proxy_protocol(&mut tcp).await {
-                    Ok(Some(real_addr)) => remote = real_addr,
-                    Ok(None) => {},
-                    Err(e) => {
-                        tracing::debug!("HTTPUpgrade PROXY protocol parse error: {e}");
-                        continue;
-                    },
-                }
-            }
-
-            // finalmask（bd dppv）：Go httpupgrade/hub.go:145-147 WrapListener——
-            // mask 在 TLS/HTTP upgrade 之下、最贴近 wire（首字节 = mask 头而非
-            // GET）；wrap 失败丢弃该 conn 继续 accept。空 manager = 恒等。
-            let conn: Box<dyn Connection> =
-                match xray_transport::finalmask::wrap_conn_server_into_connection(
-                    &tcpmask,
-                    Box::new(xray_transport::connection::TcpConnection::new(tcp)),
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::debug!("HTTPUpgrade tcpmask wrap error: {e}");
-                        continue;
-                    },
-                };
-            // Go hub.go:39-41：SetReadDeadline(+4s) 在 TLS wrap 前设置——4s 覆盖
-            // TLS 惰性握手 + GET 读取全程（升级完成 defer 清零）。整段限时：
-            // 半开/分片 ClientHello 的连接超时丢弃，accept 循环永不被单个连接
-            // 堵死（串行 accept 下一次无超时的 rustls accept 即瘫痪全 inbound，
-            // 生产 P0 实锤：半个 ClientHello 挂死 5 小时）。
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(4),
-                do_handshake(conn, &server, tls_config.clone(), remote),
-            )
-            .await
-            {
-                Ok(Ok(conn)) => handler(conn),
-                Ok(Err(e)) => {
-                    tracing::debug!("HTTPUpgrade handshake error: {e}");
-                },
-                Err(_) => {
-                    tracing::debug!("HTTPUpgrade handshake timeout (4s, Go SetReadDeadline)");
-                },
-            }
-        }
+    // accept 泵的停机信号：close() 唤醒循环，parked 在 accept() 上的泵被确定性解除，
+    // TcpListener drop 即释放端口（对齐 Go hub.go Close()）。
+    // 握手闸（判据 3）：并发有界 + 满即 fail-fast（不排队）；上界核算见
+    // `xray_transport::handshake_gate::MAX_INFLIGHT_HANDSHAKES`。
+    let gate = HandshakeGate::new(xray_transport::handshake_gate::effective_inflight_limit());
+    // 握手任务托管口（CLAUDE.md §3.5.6 ①）：stop 面 = transport 族关闸档
+    // （ADR-0004 §2.2 Q1）：close 只拒新握手，不杀已建立连接（Go 26.10.17
+    // `listener.Close()` 口径，在途服务到 EOF）；无 drain 面 ⇒ 不声称 abort；
+    // Drop 不作中止保证（ADR-0004 §2.2 Q3）。
+    let scope = ComponentScope::new(format!("httpupgrade-accept:{local}"));
+    // accept 泵住在同一本账（bd 29sgj）⇒ 泵内再 spawn 只持弱引用句柄（B2 破环）。
+    let loop_scope = scope.downgrade();
+    let ctx = Arc::new(HandshakeCtx {
+        accept_proxy,
+        tcpmask,
+        server,
+        tls_config,
+        gate,
+        tag: "httpupgrade",
+        handler,
     });
+    // 停机信号：`close()` 唤醒 ⇒ 泵退出并 drop TcpListener（端口释放）。
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stop_loop = Arc::clone(&stop);
+    let accept_task = scope
+        .spawn(async move {
+            let ident = local.to_string();
+            loop {
+                // 只 accept 裸连接（零握手）；None = accept 瞬时错误已分类退避。
+                let accepted = tokio::select! {
+                    r = accept_raw_upgrade_conn(&source, "httpupgrade", &ident) => r,
+                    _ = stop_loop.notified() => break,
+                };
+                let Some(raw) = accepted else {
+                    continue;
+                };
 
-    let abort = accept_task.abort_handle();
-    // 意外退出监控：循环只应经 close() 的 abort 退出；panic 会静默杀掉监听。
-    tokio::spawn(xray_transport::accept_policy::supervise_accept_loop(
-        "httpupgrade",
-        local.to_string(),
-        accept_task,
-    ));
+                // 握手移出 accept 循环（Go `keepAccepting` 的 `go s.Handle(conn)`）：
+                // 单条只连不握手的探测连接不再独占循环（bd 0wvne：好连接曾等 3696ms，
+                // PROXY 档无界）。闸满 ⇒ fail-fast 丢弃（drop = 对端见 FIN/RST）。
+                let Some(permit) = ctx.gate.try_admit() else {
+                    ctx.gate.record_reject("httpupgrade");
+                    continue;
+                };
+                let ctx = Arc::clone(&ctx);
+                // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
+                // 与计数归持有件（ScopeRef → ComponentScope 共享分流件，R3/S7）；
+                // 拒发即连接随 raw 释放（对端 EOF）。
+                let _ = loop_scope.spawn(async move {
+                    let _permit = permit;
+                    run_handshake_task(raw, ctx).await;
+                });
+            }
+        })
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁「进程活着、入站死了」的半启动）。
+        .map_err(|err| {
+            io::Error::other(format!("httpupgrade {local}: accept loop spawn rejected: {err}"))
+        })?;
 
-    Ok(Box::new(HttpUpgradeListener { local, abort }) as Box<dyn TransportListener>)
+    // 意外退出监控（同账）：循环只应经 close() 的停机信号退出；panic 会静默杀掉监听。
+    scope
+        .spawn(xray_transport::accept_policy::supervise_accept_loop(
+            "httpupgrade",
+            local.to_string(),
+            accept_task.join(),
+        ))
+        .map_err(|err| {
+            io::Error::other(format!("httpupgrade {local}: supervise spawn rejected: {err}"))
+        })?;
+
+    Ok(Box::new(HttpUpgradeListener { local, stop, scope }) as Box<dyn TransportListener>)
+}
+
+/// unix 路径 HTTPUpgrade 监听（对应 Go hub.go:134-139 `port == net.Port(0)`
+/// 分支：`net.UnixAddr` → `internet.ListenSystem`，TLS/握手层全复用）。
+///
+/// Go 该分支支持 `FinalMask.Listen(ctx, unixAddr)`；Rust tcpmask 为 TCP 语义
+/// 载体，unix 上无对应能力——非空显式拒绝而非静默忽略（对齐 tcp/ws hub unix
+/// finalmask 拒绝惯例）。
+#[cfg(unix)]
+async fn listen_unix_httpupgrade(
+    path: String,
+    settings: StreamSettings,
+    sockopt: SocketOptions,
+    handler: ConnHandler,
+) -> io::Result<Box<dyn TransportListener>> {
+    if settings.finalmask_json.as_ref().is_some_and(|v| !v.is_null()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "finalmask is not supported on unix listeners; remove the finalmask key",
+        ));
+    }
+    let config = parse_httpupgrade_config(settings.transport_json.as_ref())?;
+    let listener =
+        xray_transport::system_listener::UnixListener::bind(&path, sockopt.clone()).await?;
+    let local = SocketAddr::from(([0, 0, 0, 0], 0));
+    let source = UpgradeSource::Unix(listener);
+
+    let tls_config = build_tls_server_config(&settings)?;
+    // 恒等 manager 占位（unix 无 finalmask，入口已拒绝非空配置）。
+    let tcpmask = default_tcpmask();
+
+    let mut server = HttpUpgradeServer::new(config);
+    server.trusted_x_forwarded_for = sockopt.trusted_x_forwarded_for;
+    // 日志标识进块（supervise_accept_loop 另需 path 所有权）。
+    let log_ident = path.clone();
+    // 启动期拒发的错误文案标签（`log_ident`/`path` 都会 move 进任务或监督壳）。
+    let spawn_label = path.clone();
+    let gate = HandshakeGate::new(xray_transport::handshake_gate::effective_inflight_limit());
+    // 握手任务托管口：stop 面 = transport 族关闸档（ADR-0004 §2.2 Q1，同 TCP 路径）。
+    let scope = ComponentScope::new(format!("httpupgrade-unix-accept:{log_ident}"));
+    // accept 泵住在同一本账 ⇒ 泵内再 spawn 只持弱引用句柄（B2 破环）。
+    let loop_scope = scope.downgrade();
+    let ctx = Arc::new(HandshakeCtx {
+        accept_proxy: false,
+        tcpmask,
+        server,
+        tls_config,
+        gate,
+        tag: "httpupgrade-unix",
+        handler,
+    });
+    // 停机信号：`close()` 唤醒 ⇒ 泵退出并 drop unix listener（socket 释放）。
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stop_loop = Arc::clone(&stop);
+    let accept_task = scope
+        .spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    r = accept_raw_upgrade_conn(&source, "httpupgrade-unix", &log_ident) => r,
+                    _ = stop_loop.notified() => break,
+                };
+                let Some(raw) = accepted else {
+                    continue;
+                };
+                // 握手移出 accept 循环（Go `go s.Handle(conn)`）；闸满 fail-fast 丢弃。
+                let Some(permit) = ctx.gate.try_admit() else {
+                    ctx.gate.record_reject("httpupgrade-unix");
+                    continue;
+                };
+                let ctx = Arc::clone(&ctx);
+                // 拒发分流与限频 WARN 归持有件（R3/S7 共享件）；拒发即连接随 raw 释放。
+                let _ = loop_scope.spawn(async move {
+                    let _permit = permit;
+                    run_handshake_task(raw, ctx).await;
+                });
+            }
+        })
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发 ⇒ 干净报错拒起（R3/F-2）。
+        .map_err(|err| {
+            io::Error::other(format!(
+                "httpupgrade-unix {spawn_label}: accept loop spawn rejected: {err}"
+            ))
+        })?;
+
+    // 意外退出监控（同账）：panic 静默杀掉监听 ⇒ error! 留痕（accept_policy 铁律 3）。
+    scope
+        .spawn(xray_transport::accept_policy::supervise_accept_loop(
+            "httpupgrade-unix",
+            path,
+            accept_task.join(),
+        ))
+        .map_err(|err| {
+            io::Error::other(format!(
+                "httpupgrade-unix {spawn_label}: supervise spawn rejected: {err}"
+            ))
+        })?;
+
+    Ok(Box::new(HttpUpgradeListener { local, stop, scope }) as Box<dyn TransportListener>)
+}
+
+/// unix 监听无 finalmask（入口已拒绝非空配置）：恒等空 manager 占位。
+#[cfg(unix)]
+fn default_tcpmask() -> Arc<xray_transport::finalmask::TcpmaskManager> {
+    Arc::new(xray_transport::finalmask::TcpmaskManager::new(Vec::new()))
 }
 
 async fn do_handshake(
@@ -224,18 +526,36 @@ fn build_tls_server_config(
 /// HTTPUpgrade transport listener 句柄。
 struct HttpUpgradeListener {
     local: SocketAddr,
-    abort: tokio::task::AbortHandle,
+    /// accept 泵停机信号（`close()` 唤醒 ⇒ 泵退出并 drop 监听 socket）。泵住在
+    /// 本 listener 的账本里 ⇒ 不强持 `Spawned`（禁双份账本）。
+    stop: Arc<tokio::sync::Notify>,
+    /// 在途握手任务的托管口：`close()` 关闸（拒新 spawn，放行在途）。stop 面 =
+    /// transport 族关闸档（ADR-0004 §2.2 Q1）：不杀已建立连接；Drop 不作中止
+    /// 保证（ADR-0004 §2.2 Q3）。
+    scope: ComponentScope,
 }
 
 impl TransportListener for HttpUpgradeListener {
     fn close(&self) -> io::Result<()> {
-        // 取消 accept task：正在 accept()/握手 await 中的循环被打断，端口释放。
-        self.abort.abort();
+        // 唤醒 accept 泵：循环退出 ⇒ 监听 socket drop，端口释放。
+        self.stop.notify_one();
+        // 握手托管口关闸：停机后拒新握手任务（transport 族关闸档：在途按 Go 口径
+        // 服务到 EOF，ADR-0004 §2.2 Q1；Drop 不作中止保证，§2.2 Q3）。
+        self.scope.close_gate();
         Ok(())
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local)
+    }
+}
+
+impl Drop for HttpUpgradeListener {
+    fn drop(&mut self) {
+        // v7nqa：停机只 drop 监听句柄 → 不取消 accept task 则其继续持有 socket
+        // （Go worker.close 显式 hub.Close()，worker.go:151-158；httpupgrade 侧
+        // hub.go:30-32 `Close()` = `innnerListener.Close()`）。
+        let _ = TransportListener::close(self);
     }
 }
 
@@ -420,26 +740,34 @@ fn parse_httpupgrade_config(json: Option<&serde_json::Value>) -> io::Result<Conf
         obj.get("acceptProxyProtocol").and_then(|x| x.as_bool()).unwrap_or(false);
 
     // header / headers 二选一（proto JSON 用 "header"，用户配置常写 "headers"）。
-    let header = parse_headers(obj.get("header"))
-        .or_else(|| parse_headers(obj.get("headers")))
-        .unwrap_or_default();
+    let header = match parse_headers(obj.get("header"))? {
+        Some(h) => h,
+        None => parse_headers(obj.get("headers"))?.unwrap_or_default(),
+    };
 
     Ok(Config { host, path, header, accept_proxy_protocol, ed })
 }
 
 /// 把 JSON 子对象解析为 `HashMap<String, String>`。非 object 或缺失返回 `None`。
+///
+/// 非 string 值 → 硬错：Go `HttpUpgradeConfig.Headers map[string]string`
+/// （infra/conf/transport_method.go:663）在 JSON 解码期就失败；静默丢 header
+/// 会让伪装/鉴权头在 wire 上凭空消失（bd x0f0r）。
 fn parse_headers(
     v: Option<&serde_json::Value>,
-) -> Option<std::collections::HashMap<String, String>> {
-    let obj = v?.as_object()?;
+) -> io::Result<Option<std::collections::HashMap<String, String>>> {
+    let Some(obj) = v.and_then(serde_json::Value::as_object) else { return Ok(None) };
     let mut map = std::collections::HashMap::with_capacity(obj.len());
     for (k, val) in obj {
-        if let Some(s) = val.as_str() {
-            map.insert(k.clone(), s.to_string());
-        }
-        // 非 string 值跳过（与 Go proto JSON 解析对未知字段的容忍一致）。
+        let Some(s) = val.as_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("httpupgradeSettings header {k:?} must be a string, got {val}"),
+            ));
+        };
+        map.insert(k.clone(), s.to_string());
     }
-    Some(map)
+    Ok(Some(map))
 }
 
 /// 读 `tlsSettings.fingerprint`（空 = 未配置）。Go `tls.GetFingerprint` 的
@@ -576,12 +904,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_httpupgrade_config_skips_non_string_header_values() {
+    fn parse_httpupgrade_config_rejects_non_string_header_values() {
+        // bd x0f0r：Go `Headers map[string]string` 解码即失败 → Rust 硬错，
+        // 不再静默丢 header（wire 上头凭空消失）。
         let v: serde_json::Value =
             serde_json::from_str(r#"{"headers":{"good":"v","bad":123}}"#).unwrap();
-        let cfg = parse_httpupgrade_config(Some(&v)).unwrap();
-        assert_eq!(cfg.header.len(), 1);
-        assert_eq!(cfg.header.get("good").unwrap(), "v");
+        let err = parse_httpupgrade_config(Some(&v)).expect_err("non-string header must reject");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("\"bad\""), "error must name the key: {err}");
     }
 
     #[test]
@@ -607,6 +937,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：mock HTTPUpgrade server 任务")]
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -652,6 +983,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：mock HTTPUpgrade server 任务")]
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -721,6 +1053,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：mock HTTPUpgrade server 任务")]
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
@@ -811,6 +1144,7 @@ mod tests {
         };
 
         let handler: ConnHandler = Arc::new(|conn| {
+            #[allow(clippy::disallowed_methods, reason = "测试：echo handler 任务")]
             tokio::spawn(async move {
                 let mut conn = conn;
                 let mut buf = [0u8; 1024];
@@ -863,6 +1197,129 @@ mod tests {
             got.extend_from_slice(&buf[..n]);
         }
         assert_eq!(&got, payload);
+    }
+
+    /// ③ transport 级 unix 监听 roundtrip（bd lfrg③）：注册 → listen_unix →
+    /// UDS 建连 → 真实 HTTP upgrade 握手（`HttpUpgradeClient::dial_over_io`
+    /// over UDS）→ 字节 echo 往返 → close 后 socket 释放新连接被拒。对应 Go
+    /// hub.go:134-139 `port == net.Port(0)` 分支。unix-only。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listen_unix_httpupgrade_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = register_unix_listener();
+
+        let path = std::env::temp_dir().join(format!(
+            "xray-hu-unix-hub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&path_str);
+
+        let handler: ConnHandler = Arc::new(|mut conn| {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "测试：UDS echo handler 任务（unix 门控路径，Windows 不编译）"
+            )]
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if conn.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        },
+                    }
+                }
+            });
+        });
+
+        let settings = StreamSettings {
+            protocol: "httpupgrade".to_string(),
+            transport_json: Some(serde_json::json!({"path": "/hu"})),
+            ..StreamSettings::tcp()
+        };
+        let listener = xray_transport::listener_registry::listen_unix(
+            &path_str,
+            settings,
+            SocketOptions::default(),
+            handler,
+        )
+        .await
+        .expect("listen_unix(httpupgrade) 失败");
+        // unix listener 无 SocketAddr：全零占位（对齐 tcp/ws hub unix 契约）。
+        assert_eq!(
+            listener.local_addr().expect("local_addr 失败"),
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        );
+
+        // 客户端：UDS 建连 → 真实 HTTP upgrade 握手 → 字节 echo 往返。
+        let uds = tokio::net::UnixStream::connect(&path_str).await.expect("UDS connect 失败");
+        let client = crate::client::HttpUpgradeClient::new(
+            "localhost".to_string(),
+            crate::config::Config { path: "/hu".into(), ..Default::default() },
+        );
+        let (mut conn, _leftover) = client.dial_over_io(uds).await.expect("HTTP upgrade 握手失败");
+
+        conn.write_all(b"ping-unix").await.expect("write 失败");
+        let payload = b"ping-unix";
+        let mut got = Vec::with_capacity(payload.len());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while got.len() < payload.len() {
+            let mut buf = [0u8; 64];
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let n = tokio::time::timeout(budget, conn.read(&mut buf))
+                .await
+                .expect("echo 超时")
+                .expect("read 失败");
+            assert!(n > 0, "echo closed early at {}/{} bytes", got.len(), payload.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&got, payload);
+
+        listener.close().expect("close 失败");
+        // close 后 socket 释放，新连接被拒（close_rejects_new_connections 同款轮询）。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match tokio::net::UnixStream::connect(&path_str).await {
+                Err(_) => break,
+                Ok(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "close 后 unix socket 仍接受连接（abort 通知丢失/循环未退出）"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                },
+            }
+        }
+        let _ = std::fs::remove_file(&path_str);
+    }
+
+    /// unix 监听 finalmask 拒绝路径（对齐 tcp/ws hub unix 惯例：非空显式拒绝，
+    /// 不静默忽略）。错误在 bind 前返回——但被测函数本身 cfg(unix)，测试随行。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listen_unix_httpupgrade_rejects_finalmask() {
+        let settings = StreamSettings {
+            protocol: "httpupgrade".to_string(),
+            finalmask_json: Some(serde_json::json!({"enabled": true})),
+            ..StreamSettings::tcp()
+        };
+        let handler: ConnHandler = Arc::new(|_| {});
+        let result = listen_unix_httpupgrade(
+            "/tmp/xray-hu-unix-finalmask-reject.sock".into(),
+            settings,
+            SocketOptions::default(),
+            handler,
+        )
+        .await;
+        let Err(e) = result else { panic!("expected finalmask rejection, got a listener") };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("finalmask is not supported on unix listeners"));
     }
 
     #[test]
@@ -925,5 +1382,158 @@ mod tests {
                 },
             }
         }
+    }
+
+    /// v7nqa 回归锚：停机只 drop 监听句柄、不显式 close()——无 `Drop → close`
+    /// 兜底时 accept task 继续持有 socket，端口在进程内继续 accept（改前必挂）。
+    #[tokio::test]
+    async fn drop_without_close_rejects_new_connections() {
+        use std::time::Duration;
+        let settings =
+            StreamSettings { protocol: "httpupgrade".to_string(), ..StreamSettings::tcp() };
+        let handler: ConnHandler = Arc::new(|_| {});
+        let listener = listen_httpupgrade(
+            "127.0.0.1:0".parse().unwrap(),
+            &settings,
+            &SocketOptions::default(),
+            handler,
+        )
+        .await
+        .expect("listen_httpupgrade");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::net::TcpStream::connect(addr).await.expect("drop 前应可连接");
+
+        drop(listener); // 只 drop，不调 close——走 Drop 兜底
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Err(_) => break,
+                Ok(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "drop 后端口仍接受连接（Drop→close 未生效/accept task 未终止）"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                },
+            }
+        }
+    }
+
+    /// x8ozl：accept_proxy 开启后「只连不发 PROXY 头」的连接不堵 accept 循环。
+    /// 两段式机制（bd 0wvne 已落地，本票钉行为）：accept 循环只取裸连接（零
+    /// 握手），PROXY 解析在 spawn 出的握手任务里受首字节窗（1s）+ 合并窗（4s）
+    /// 约束——静默连接被清，正常客户端（PROXY 头 + GET upgrade）仍被立即服务。
+    /// 缺陷形态（解析回 accept 循环内裸 read_exact）= A 占死循环，B 永不被
+    /// accept → 8s 保险伞触发红。
+    #[tokio::test]
+    async fn accept_proxy_silent_conn_does_not_block_upgrade_loop() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::{Duration, Instant},
+        };
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let settings = StreamSettings {
+            protocol: "httpupgrade".to_string(),
+            transport_json: Some(serde_json::json!({
+                "acceptProxyProtocol": true,
+                "path": "/ws"
+            })),
+            ..StreamSettings::tcp()
+        };
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+        let served_c = std::sync::Arc::clone(&served);
+        let handler: ConnHandler = Arc::new(move |_| {
+            served_c.fetch_add(1, Ordering::SeqCst);
+        });
+        let listener = listen_httpupgrade(
+            "127.0.0.1:0".parse().unwrap(),
+            &settings,
+            &SocketOptions::default(),
+            handler,
+        )
+        .await
+        .expect("listen_httpupgrade");
+        let addr = listener.local_addr().expect("local_addr");
+
+        // 坏连接 A：连上不发任何字节，且保持打开（forget = 不发 FIN——EOF 会立即
+        // 解除读阻塞，测不出「无界等头」）。
+        let silent = tokio::net::TcpStream::connect(addr).await.expect("connect A");
+        std::mem::forget(silent);
+
+        // 好连接 B：完整 PROXY v2 头 + GET upgrade。
+        let fake_src: SocketAddr = "198.51.100.20:40000".parse().unwrap();
+        let mut good = tokio::net::TcpStream::connect(addr).await.expect("connect B");
+        good.write_all(&xray_transport::build_proxy_header(2, fake_src, addr)).await.unwrap();
+        good.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        // B 必须被立即服务（101 响应）；缺陷形态下 B 永不被 accept → 伞触发红。
+        let started = Instant::now();
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(8), good.read(&mut buf))
+            .await
+            .expect("B 未被静默连接堵住（accept 循环被 PROXY 解析占死，8s 保险伞触发）")
+            .expect("server closed early");
+        let elapsed = started.elapsed();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 101"), "非 101 响应: {resp:?}");
+        assert!(elapsed < Duration::from_secs(4), "B 被拖慢: {elapsed:?}");
+
+        // 等 A 的首字节窗（1s）走完：A 不进 handler，恰好 B 一条被服务。
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            1,
+            "只有 B 进 handler（A 被首字节窗清掉，未被误服务）"
+        );
+
+        listener.close().expect("close");
+    }
+
+    /// ADR-0004 §2.6 A2（transport 族关闸档）：`TransportListener::close()` 关闸
+    /// 后拒新握手任务，**且**在途握手任务不由此口中止——放行后照样跑完。
+    ///
+    /// 反证：若 `close()` 把在途任务一起中止（或闸没关），本测试的「拒发」或
+    /// 「放行后跑完」必红。
+    #[tokio::test]
+    async fn httpupgrade_listener_scope_a2_gate_closes_but_keeps_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // accept 泵停机信号：本测试不跑泵，只验 close() 的关闸面。
+        let listener = HttpUpgradeListener {
+            local: "127.0.0.1:0".parse().expect("addr"),
+            stop: Arc::new(tokio::sync::Notify::new()),
+            scope: ComponentScope::new("httpupgrade-accept:a2-test"),
+        };
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let (task_release, task_finished) = (Arc::clone(&release), Arc::clone(&finished));
+        listener
+            .scope
+            .spawn(async move {
+                task_release.notified().await;
+                task_finished.store(true, Ordering::SeqCst);
+            })
+            .expect("新建 scope 必须受理握手任务");
+
+        TransportListener::close(&listener).expect("close");
+        assert!(listener.scope.spawn(async {}).is_err(), "关闸后必须拒新握手任务");
+        assert_eq!(listener.scope.in_flight(), 1, "在途握手任务关闸后仍在账本内");
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !finished.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("关闸不得中止在途任务：放行后必须跑完（超时 = 被 abort 或被饿死）");
     }
 }

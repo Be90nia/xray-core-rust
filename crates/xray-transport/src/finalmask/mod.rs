@@ -15,10 +15,11 @@
 //! `slices.Backward`）。
 
 use std::{
+    collections::HashMap,
     io,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -31,7 +32,10 @@ use tokio::{
     task::JoinHandle,
 };
 
+// hot-log 归口（能力收敛方案 §2 面 4）: PacketIoConn 每包收发队列满/关闭记录
+// —— 经 crate::HOT_LOG 栈缓冲门面（先过滤后格式化，级别未命中零格式化零分配）
 pub mod custom;
+pub mod filter;
 pub mod fragment;
 pub mod mkcp;
 pub mod noise;
@@ -42,6 +46,7 @@ pub mod sudoku;
 pub mod udphop;
 pub mod xdns;
 pub mod xicmp;
+mod xicmp_sock;
 pub mod xmc;
 
 /// UDP 读缓冲区大小（对应 Go `finalmask.UDPSize = 4096`）。
@@ -52,6 +57,10 @@ pub const UDP_SIZE: usize = 4096;
 /// UDP 语义：对端黑洞且本端 socket 发送缓冲长期满时，满载即丢弃并计数——
 /// 对齐内核 socket 缓冲满时的丢包行为，杜绝 unbounded 队列无界增长。
 const PACKET_QUEUE_CAP: usize = 128;
+
+/// send worker 失败留痕限频窗（首条 + 每 N 条）：逐包路径的故障证据必须可见，
+/// 但不随 UDP ICMP 风暴逐包刷屏（handshake_gate::LOG_EVERY 同形态，bd u0pe2 ①）。
+const SEND_FAIL_LOG_EVERY: u64 = 256;
 
 /// `AsyncRead + AsyncWrite + Send + Unpin` 的组合 trait（用于 trait object）。
 ///
@@ -118,11 +127,47 @@ pub trait Udpmask: Send + Sync {
     ) -> io::Result<Box<dyn UdpIo>>;
 }
 
+/// 连接两端地址（mask 侧 `local_*` / `remote_*` metadata 的来源）。
+///
+/// 对应 Go `net.Conn.LocalAddr()/RemoteAddr()`——Go 的 mask 直接从 `net.Conn` 取，
+/// Rust 这边 [`AsyncIo`] 是没有地址面的 marker trait，只能由连接来源（`Connection`
+/// 或 accept 返回值）显式带下来（bd qsk77）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnAddrs {
+    pub local: Option<SocketAddr>,
+    pub remote: Option<SocketAddr>,
+}
+
 /// TCP 伪装接口（对应 Go `Tcpmask`）。
 pub trait Tcpmask: Send + Sync {
     fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>>;
 
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>>;
+
+    /// 带连接地址的 client 侧包装。
+    ///
+    /// 默认丢弃地址转调 [`Self::wrap_conn_client`]：只有会用
+    /// `local_port`/`remote_ip4_u32` 类 metadata 的 mask（`header/custom`）需要
+    /// 覆盖它（bd qsk77）。
+    fn wrap_conn_client_with_addrs(
+        &self,
+        raw: Box<dyn AsyncIo>,
+        addrs: ConnAddrs,
+    ) -> io::Result<Box<dyn AsyncIo>> {
+        let _ = addrs;
+        self.wrap_conn_client(raw)
+    }
+
+    /// 带连接地址的 server 侧包装（默认语义同
+    /// [`Self::wrap_conn_client_with_addrs`]）。
+    fn wrap_conn_server_with_addrs(
+        &self,
+        raw: Box<dyn AsyncIo>,
+        addrs: ConnAddrs,
+    ) -> io::Result<Box<dyn AsyncIo>> {
+        let _ = addrs;
+        self.wrap_conn_server(raw)
+    }
 }
 
 /// UDP 伪装管理器（对应 Go `UdpmaskManager`）。
@@ -169,30 +214,28 @@ impl TcpmaskManager {
         Self { tcpmasks }
     }
 
-    pub fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
+    pub fn wrap_conn_client(
+        &self,
+        raw: Box<dyn AsyncIo>,
+        addrs: ConnAddrs,
+    ) -> io::Result<Box<dyn AsyncIo>> {
         let mut raw = raw;
         for mask in self.tcpmasks.iter().rev() {
-            raw = mask.wrap_conn_client(raw)?;
+            raw = mask.wrap_conn_client_with_addrs(raw, addrs)?;
         }
         Ok(raw)
     }
 
-    pub fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
+    pub fn wrap_conn_server(
+        &self,
+        raw: Box<dyn AsyncIo>,
+        addrs: ConnAddrs,
+    ) -> io::Result<Box<dyn AsyncIo>> {
         let mut raw = raw;
         for mask in self.tcpmasks.iter().rev() {
-            raw = mask.wrap_conn_server(raw)?;
+            raw = mask.wrap_conn_server_with_addrs(raw, addrs)?;
         }
         Ok(raw)
-    }
-}
-
-/// TCP 伪装连接标记（对应 Go `TcpMaskConn` interface）。
-pub trait TcpMaskConn: AsyncIo {
-    fn raw_conn(&self) -> Option<&dyn AsyncIo> {
-        None
-    }
-    fn splice(&self) -> bool {
-        false
     }
 }
 
@@ -202,8 +245,15 @@ pub trait TcpMaskConn: AsyncIo {
 /// （`AsyncIo = AsyncRead + AsyncWrite + Send + Sync + Unpin`），但 Rust 不允许
 /// `Box<dyn Connection>` → `Box<dyn AsyncIo>` 自动 upcast（vtable 顺序不同）。
 /// 用 newtype 包装 + Pin 投影转接 AsyncRead/AsyncWrite forward。
-fn conn_to_asyncio(conn: Box<dyn crate::connection::Connection>) -> Box<dyn AsyncIo> {
-    Box::new(ConnAsAsyncIo(conn))
+fn conn_to_asyncio(conn: Box<dyn crate::connection::Connection>) -> (Box<dyn AsyncIo>, ConnAddrs) {
+    // 地址必须在装箱前取：`AsyncIo` 是 marker trait，装箱后地址面就丢了（bd qsk77）。
+    // `Connection::local_addr/remote_addr` 本身是 `Result<Option<..>>`（Unix 连接无
+    // SocketAddr）⇒ 失败与「没有地址」同样折叠成 `None`。
+    let addrs = ConnAddrs {
+        local: conn.local_addr().ok().flatten(),
+        remote: conn.remote_addr().ok().flatten(),
+    };
+    (Box::new(ConnAsAsyncIo(conn)), addrs)
 }
 
 /// newtype 包装 `Box<dyn Connection>` 为 `Box<dyn AsyncIo>`，forward AsyncRead/AsyncWrite。
@@ -262,8 +312,8 @@ pub fn wrap_conn_client_into_connection(
     if mgr.tcpmasks.is_empty() {
         return Ok(conn);
     }
-    let raw: Box<dyn AsyncIo> = conn_to_asyncio(conn);
-    let wrapped = apply_tcpmasks(&mgr.tcpmasks, raw, true)?;
+    let (raw, addrs) = conn_to_asyncio(conn);
+    let wrapped = apply_tcpmasks(&mgr.tcpmasks, raw, true, addrs)?;
     Ok(Box::new(AsyncIoConn(wrapped)))
 }
 
@@ -275,8 +325,8 @@ pub fn wrap_conn_server_into_connection(
     if mgr.tcpmasks.is_empty() {
         return Ok(conn);
     }
-    let raw: Box<dyn AsyncIo> = conn_to_asyncio(conn);
-    let wrapped = apply_tcpmasks(&mgr.tcpmasks, raw, false)?;
+    let (raw, addrs) = conn_to_asyncio(conn);
+    let wrapped = apply_tcpmasks(&mgr.tcpmasks, raw, false, addrs)?;
     Ok(Box::new(AsyncIoConn(wrapped)))
 }
 
@@ -360,12 +410,63 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for MaybeTcpMaskConn<C> {
 pub fn maybe_mask_server<C: AsyncIo + 'static>(
     mgr: &TcpmaskManager,
     conn: C,
+    addrs: ConnAddrs,
 ) -> io::Result<MaybeTcpMaskConn<C>> {
     if mgr.tcpmasks.is_empty() {
         return Ok(MaybeTcpMaskConn::Plain(conn));
     }
     let raw: Box<dyn AsyncIo> = Box::new(conn);
-    Ok(MaybeTcpMaskConn::Masked(apply_tcpmasks(&mgr.tcpmasks, raw, false)?))
+    Ok(MaybeTcpMaskConn::Masked(apply_tcpmasks(&mgr.tcpmasks, raw, false, addrs)?))
+}
+
+/// 已构建 manager 缓存上界（键 = 配置内容；每条约 <2KiB ⇒ <128KiB）。
+///
+/// 真实配置只有 1~5 段 finalmask；溢出（多 outbound 各配不同 mask）整体清空
+/// ——配置变更路径，不在连接热路径上。
+const MANAGER_CACHE_CAP: usize = 64;
+
+/// finalmask 配置内容 → 已构建 manager（进程级，跨拨号复用）。
+static MANAGER_CACHE: LazyLock<Mutex<HashMap<String, Arc<TcpmaskManager>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 按配置内容复用 [`TcpmaskManager`]：首次解析构建，后续返回同一 `Arc`。
+///
+/// Go 侧 `streamSettings.TcpmaskManager` 在 conf 期只建一次；本仓
+/// `TransportDialFn` 只拿得到 `&StreamSettings`（无装配期钩子）⇒ 等价落点是
+/// 「首次拨号构建 + 按配置内容复用」。xmc 的 `derive_rsa_key(password)` 实测
+/// 67ms/次（bd nzli6）⇒ 命中即抹掉该成本。
+///
+/// 缓存键 = **整段** `finalmask` JSON：masks 是纯配置对象（`wrap_conn_*` 收
+/// `&self`，per-conn 状态在返回的包装器里），跨连接共享安全；但私钥由 password
+/// 派生 ⇒ 键必须含 password/type/全部 settings，不得跨 password 复用。
+pub fn shared_tcpmask_manager_from_json(
+    json: Option<&serde_json::Value>,
+) -> io::Result<Arc<TcpmaskManager>> {
+    let empty = || Arc::new(TcpmaskManager::new(Vec::new()));
+    let Some(v) = json else { return Ok(empty()) };
+    if v.get("tcp").and_then(|x| x.as_array()).is_none_or(|arr| arr.is_empty()) {
+        // 未配 mask（生产现状）：空 manager 零成本，不必进缓存（省序列化）。
+        return Ok(empty());
+    }
+    let Ok(key) = serde_json::to_string(v) else {
+        // `Value` 序列化不可失败（map 键恒为 String）；万一发生则降级直构，
+        // 不静默返回空 manager（错 manager = 协议失配）。
+        return Ok(Arc::new(build_tcpmask_manager_from_json(Some(v))?));
+    };
+    {
+        let cache = MANAGER_CACHE.lock();
+        if let Some(hit) = cache.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    // 构建在锁外（xmc 67ms 不许持锁）；并发首发各自构建一次、后写覆盖，无害。
+    let built = Arc::new(build_tcpmask_manager_from_json(Some(v))?);
+    let mut cache = MANAGER_CACHE.lock();
+    if cache.len() >= MANAGER_CACHE_CAP {
+        cache.clear();
+    }
+    let entry = cache.entry(key).or_insert_with(|| Arc::clone(&built));
+    Ok(Arc::clone(entry))
 }
 
 /// 便捷入口（TCP 系 transport dial 路径用）：从 `StreamSettings.finalmask_json`
@@ -379,7 +480,7 @@ pub fn wrap_conn_client_from_settings(
     settings: &crate::dialer::StreamSettings,
     conn: Box<dyn crate::connection::Connection>,
 ) -> io::Result<Box<dyn crate::connection::Connection>> {
-    let mgr = build_tcpmask_manager_from_json(settings.finalmask_json.as_ref())?;
+    let mgr = shared_tcpmask_manager_from_json(settings.finalmask_json.as_ref())?;
     if mgr.tcpmasks.is_empty() {
         return Ok(conn);
     }
@@ -410,6 +511,8 @@ pub fn wrap_packet_conn_client_into_connection(
 ///
 /// `remote_addr` 在 server 方向语义弱（UDP 不记录 peer，但传入供 caller 记录上下文）。
 /// 默认返回 `Ok(None)`，因 server 真正 peer 来自下一次 recv。
+// 生产链路当前未消费；保留 = finalmask udp mask Connection 形态的 server 侧半边，
+// 由本文件 mod tests 的 mask roundtrip 用例消费（与 client 侧对称成对验证 wire 语义）
 pub fn wrap_packet_conn_server_into_connection(
     udpio: Box<dyn UdpIo>,
     _remote_hint: SocketAddr,
@@ -426,9 +529,14 @@ fn apply_tcpmasks(
     masks: &[Box<dyn Tcpmask>],
     mut raw: Box<dyn AsyncIo>,
     is_client: bool,
+    addrs: ConnAddrs,
 ) -> io::Result<Box<dyn AsyncIo>> {
     for mask in masks.iter().rev() {
-        raw = if is_client { mask.wrap_conn_client(raw)? } else { mask.wrap_conn_server(raw)? };
+        raw = if is_client {
+            mask.wrap_conn_client_with_addrs(raw, addrs)?
+        } else {
+            mask.wrap_conn_server_with_addrs(raw, addrs)?
+        };
     }
     Ok(raw)
 }
@@ -536,6 +644,10 @@ impl PacketIoConn {
         let dropped = Arc::new(AtomicU64::new(0));
         let driver_inner = Arc::clone(&inner);
         let dropped_driver = Arc::clone(&dropped);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（PacketIo recv 有界队列泵）；数据面泵：寿命 = 该 PacketIo（recv 有界队列关闭即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+        )]
         let driver = tokio::spawn(async move {
             let mut buf = vec![0u8; UDP_SIZE];
             while let Ok((n, _src)) = driver_inner.recv_from(&mut buf).await {
@@ -544,9 +656,9 @@ impl PacketIoConn {
                     Ok(()) => {},
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         let total = dropped_driver.fetch_add(1, Ordering::Relaxed) + 1;
-                        tracing::debug!(
-                            dropped = total,
-                            "PacketIoConn recv queue full, packet dropped"
+                        crate::hot_log!(
+                            DEBUG,
+                            "dropped={total} PacketIoConn recv queue full, packet dropped"
                         );
                     },
                     Err(mpsc::error::TrySendError::Closed(_)) => break, // 读端已 drop
@@ -554,12 +666,25 @@ impl PacketIoConn {
             }
         });
         let worker_inner = Arc::clone(&inner);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面泵任务（PacketIo send 泵）；数据面泵：寿命 = 该 PacketIo（send 队列关闭即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
+        )]
         let worker = tokio::spawn(async move {
+            // 限频计数（首条 + 每 SEND_FAIL_LOG_EVERY 条，不重置：UDP ICMP 风暴
+            // 间歇成功时重置会造成每窗首条重复刷屏，bd u0pe2 ①）。
+            let mut send_fails: u64 = 0;
             while let Some(data) = snd_rx.recv().await {
                 // ponytail: send 失败仅记日志——Connection 写入 UDP 失败无 caller 同步点，
                 // UDP 写错误由 socket 层 NAT/ICMP 反馈呈现（Go PacketConn.WriteTo 同）。
                 if let Err(e) = worker_inner.send_to(&data, remote_addr).await {
-                    tracing::debug!(error = %e, "PacketIoConn send_to failed");
+                    send_fails += 1;
+                    if send_fails == 1 || send_fails % SEND_FAIL_LOG_EVERY == 0 {
+                        crate::hot_log!(
+                            tracing::Level::WARN,
+                            "fails={send_fails} error={e} PacketIoConn send_to failed"
+                        );
+                    }
                 }
             }
         });
@@ -647,10 +772,13 @@ impl AsyncWrite for PacketIoConn {
             Ok(()) => {},
             Err(mpsc::error::TrySendError::Full(_)) => {
                 let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::debug!(dropped = total, "PacketIoConn send queue full, packet dropped");
+                crate::hot_log!(
+                    DEBUG,
+                    "dropped={total} PacketIoConn send queue full, packet dropped"
+                );
             },
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                tracing::debug!("PacketIoConn send queue closed, packet dropped");
+                crate::hot_log!(DEBUG, "PacketIoConn send queue closed, packet dropped");
             },
         }
         std::task::Poll::Ready(Ok(n))
@@ -764,11 +892,13 @@ pub fn build_udpmask_manager(config: &FinalmaskConfig) -> io::Result<UdpmaskMana
 /// - `sudoku` —— `SudokuConfig`（UDP/TCP 共用同一配置形态）
 /// - `xdns` —— `xdns::Config{ domains, resolvers, extra_poll }`（DNS-over-UDP 隧道，v26.9.30 形态）
 /// - `xicmp` —— `XicmpConfig{ ips, dgram }`（wrap 时仅允许最外层）
-/// - `realm` —— `realm::Config`（STUN/HTTP NAT 穿透，settings 从 `url` 解析）
+/// - `realm` —— `realm::Config`（STUN/HTTP NAT 穿透，settings 从 `url` 解析； `tlsConfig` 结构化
+///   TLS，`portMapping` 网关 UDP 端口映射）
 /// - `udphop` —— `udphop::UdphopConfig`（UDP 端口跳跃，client-only；Go 三模式
 ///   intervallocal/intervalremote/perconnremote + remoteIPs 前缀随机 + remotePorts
 ///   轮换，interval>=5s 双层校验）
 /// - `header-custom` —— `custom::Config`（自定义 UDP 头，`mode`=prefix/standalone）
+/// - `filter` —— `filter::FilterConfig`（源 IP 准入，服务端 `recv_from` 丢包）
 ///
 /// 未知 mask 类型返回 `InvalidInput`（不静默丢配置）。`None` 或空 `udp` 数组返回
 /// 空 manager（无 mask 行为不变）。
@@ -846,6 +976,8 @@ fn build_udpmask_entry(entry: &serde_json::Value) -> io::Result<Box<dyn Udpmask>
             let (udp, udp_standalone) = build_custom_udp(&settings)?;
             Ok(Box::new(custom::Config { udp, udp_standalone, ..custom::Config::default() }))
         },
+        // 源 IP 准入（Go `filter`）：Go 侧同时是 UDPMask 与 TCPMask。
+        "filter" => build_filter_config(&settings).map(|c| Box::new(c) as Box<dyn Udpmask>),
         // 票 4kq9：client-only 连接级包装（Go udphop/config.go WrapPacketConnServer
         // 报 client only，server 侧同构拒绝；interval>=5 双层校验在模块内）。
         "udphop" => build_udphop_config(&settings).map(|c| Box::new(c) as Box<dyn Udpmask>),
@@ -908,8 +1040,13 @@ fn build_mkcp_legacy_udpmask(settings: &serde_json::Value) -> io::Result<Box<dyn
 /// - `sudoku` —— `SudokuConfig`（与 UDP 同一配置形态）
 /// - `xmc` —— `xmc::Config`（Minecraft 握手伪装，profiles + password 派生 RSA）
 /// - `header-custom` —— `custom::Config`（自定义 TCP 序列 clients/servers/errors）
+/// - `filter` —— `filter::FilterConfig`（源 IP 准入，服务端 accept 后拒；排首位 即为最外层，见
+///   [`filter`] 模块注释）
 ///
 /// 未知 mask 类型返回 `InvalidInput`。`None` / 缺失 `tcp` 键 / 空数组 → 空 manager。
+///
+/// ⚠️ 连接拨号路径请用 [`shared_tcpmask_manager_from_json`]（按配置内容复用同一
+/// `Arc`，xmc 的 RSA 派生 67ms 只付一次）；本函数每次调用都重建（bd nzli6）。
 pub fn build_tcpmask_manager_from_json(
     json: Option<&serde_json::Value>,
 ) -> io::Result<TcpmaskManager> {
@@ -943,6 +1080,7 @@ fn build_tcpmask_entry(entry: &serde_json::Value) -> io::Result<Box<dyn Tcpmask>
             Box::new(custom::Config { tcp: Some(tcp), ..custom::Config::default() })
                 as Box<dyn Tcpmask>
         }),
+        "filter" => build_filter_config(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("finalmask: unsupported tcp mask type {other:?}"),
@@ -952,8 +1090,44 @@ fn build_tcpmask_entry(entry: &serde_json::Value) -> io::Result<Box<dyn Tcpmask>
 
 // ===== JSON settings → 各 mask 模块 Config（对齐 Go `infra/conf/transport_finalmask.go`）=====
 
+/// 构造配置期错误：名字里的 `mask` 指 finalmask 子系统（不是 masking），但**确实会**
+/// 对文本里的 URL 做结构剥离——配置里的 URL 常把凭据写在 userinfo
+/// （`realm://token@host:port/id`）或 query（`?key=…`），整串进错误文本等于随
+/// 「配置装配失败」把凭据外送（bd rjcu4 + bd dqxy3）。
+///
+/// 剥离 = 命中 `scheme://` 后只保留 `scheme://host[:port]`（同
+/// `xdns::doh::url_label` 口径）；调用方已自行剥过的位置同样安全（幂等）。
 fn mask_err(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+    io::Error::new(io::ErrorKind::InvalidInput, redact_urls(&msg.into()))
+}
+
+/// 把文本里每个 `scheme://…` 收敛成 `scheme://host[:port]`，其余字符原样保留。
+fn redact_urls(msg: &str) -> String {
+    fn is_url_char(c: char) -> bool {
+        !(c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';'))
+    }
+
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find("://") {
+        // scheme 起点：`://` 前紧邻的 scheme 字符段（缺 scheme 的 `x://` 也算）。
+        let scheme_start = rest[..idx]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+            .map_or(0, |i| i + 1);
+        out.push_str(&rest[..scheme_start]);
+        out.push_str(&rest[scheme_start..idx + 3]);
+
+        let tail = &rest[idx + 3..];
+        let end = tail.find(|c: char| !is_url_char(c)).unwrap_or(tail.len());
+        let authority = &tail[..end];
+        // 去 userinfo（含口令/令牌）再截掉 path/query/fragment。
+        let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let hostport_end = hostport.find(['/', '?', '#']).unwrap_or(hostport.len());
+        out.push_str(&hostport[..hostport_end]);
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn json_str<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
@@ -1242,6 +1416,53 @@ fn build_custom_udp(
     Ok(if mode == "standalone" { (None, Some(cfg)) } else { (Some(cfg), None) })
 }
 
+/// Go `Filter.Build`（`infra/conf/transport_finalmask.go:107-114`）→ [`filter::FilterConfig`]。
+///
+/// 键名取 Go 的 `blockedSourceIPs` / `allowedSourceIPs`，兼收 proto 字段名
+/// `blocked_source_ips` / `allowed_source_ips`（同 `fragment` 的双名惯例）。
+/// 规则字符串由 [`filter::FilterConfig::from_rules`] 解析（`!` 反向 / CIDR / 非法硬错）。
+///
+/// **未知键硬错**：filter 是安全控制，键名写错（如 `blockedSourceIp`）若被静默忽略
+/// = 以为拦了实际全放行——与 bd 5w5z0（规则被静默丢弃后语义翻转）同族。
+fn build_filter_config(settings: &serde_json::Value) -> io::Result<filter::FilterConfig> {
+    let blocked_keys = ["blockedSourceIPs", "blocked_source_ips"];
+    let allowed_keys = ["allowedSourceIPs", "allowed_source_ips"];
+    if !settings.is_null() {
+        let obj = settings
+            .as_object()
+            .ok_or_else(|| mask_err("finalmask: filter: \"settings\" must be an object"))?;
+        for key in obj.keys() {
+            if !blocked_keys.contains(&key.as_str()) && !allowed_keys.contains(&key.as_str()) {
+                return Err(mask_err(format!(
+                    "finalmask: filter: unknown settings key {key:?} (expected \"blockedSourceIPs\" \
+                     / \"allowedSourceIPs\")"
+                )));
+            }
+        }
+    }
+    let read_rules = |keys: &[&str; 2], label: &str| -> io::Result<Option<Vec<String>>> {
+        let Some(value) = keys.iter().find_map(|key| settings.get(key)) else {
+            return Ok(None);
+        };
+        let items = value.as_array().ok_or_else(|| {
+            mask_err(format!("finalmask: filter: \"{label}\" must be an array of IP rules"))
+        })?;
+        items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    mask_err(format!("finalmask: filter: \"{label}\" entries must be strings"))
+                })
+            })
+            .collect::<io::Result<Vec<String>>>()
+            .map(Some)
+    };
+    filter::FilterConfig::from_rules(
+        read_rules(&blocked_keys, "blockedSourceIPs")?.as_deref(),
+        read_rules(&allowed_keys, "allowedSourceIPs")?.as_deref(),
+    )
+}
+
 /// Go `NoiseMask.Build` → `noise::NoiseConfig`。
 fn build_noise_config(settings: &serde_json::Value) -> io::Result<noise::NoiseConfig> {
     // Go NoiseMask.script（transport_finalmask.go:313）走 xlua 编译的噪声脚本；
@@ -1451,12 +1672,10 @@ fn build_sudoku_config(settings: &serde_json::Value) -> sudoku::SudokuConfig {
     }
 }
 
-/// Go `XDNS.Build` → `xdns::Config`（bd 2ktp ④ 对齐 v26.9.30：domains 为对象
-/// 数组（lenLimit/labelLimit 缺省 255/63），resolvers 为 `{type,settings.addr}`，
-/// extraPoll 0-3；`domain` 键已废弃）。resolver `settings` 内 `addr` 以外的键
-/// （worker/tlsConfig/quicConfig 等）本 JSON 层不支持，显式报错不静默丢弃
-/// （Go conf 层由 `XDNSResolver` 展开为 `ResolverProto` 字段，Rust conf 层
-/// 尚未实现该形态，见 bd o7ns D4 能力边界）。
+/// Go `XDNS.Build` → `xdns::Config`（对齐 Go v26.10.17 `transport_finalmask.go:815-911`）：
+/// domains 为对象数组（`names[]` 展开，lenLimit/labelLimit 缺省 255/63），resolvers 为
+/// Go 形态 `{addrs[], worker, tlsConfig, quicConfig}`（`type` 由 scheme 决定，见
+/// [`xdns::build_resolver_configs`]），extraPoll 0-3；`domain` 键已废弃。
 fn build_xdns_config(settings: &serde_json::Value) -> io::Result<xdns::Config> {
     if settings.get("domain").is_some_and(|x| !x.is_null()) {
         return Err(mask_err(
@@ -1469,50 +1688,7 @@ fn build_xdns_config(settings: &serde_json::Value) -> io::Result<xdns::Config> {
             domains.extend(xdns::build_domain_config(d)?);
         }
     }
-    let mut resolvers = Vec::new();
-    if let Some(serde_json::Value::Array(arr)) = settings.get("resolvers") {
-        for r in arr {
-            let obj = r.as_object().ok_or_else(|| mask_err("xdns: resolver must be an object"))?;
-            let rtype = obj
-                .get("type")
-                .and_then(|t| t.as_str())
-                .ok_or_else(|| mask_err("xdns: resolver missing type"))?;
-            let resolver_settings = obj
-                .get("settings")
-                .and_then(|s| s.as_object())
-                .ok_or_else(|| mask_err("xdns: resolver missing settings"))?;
-            let addr = resolver_settings
-                .get("addr")
-                .and_then(|a| a.as_str())
-                .ok_or_else(|| mask_err("xdns: resolver missing settings.addr"))?;
-            for key in resolver_settings.keys() {
-                if key != "addr" {
-                    return Err(mask_err(format!(
-                        "xdns: resolver setting {key:?} not supported (only addr)"
-                    )));
-                }
-            }
-            let kind = match rtype {
-                "udp" => xdns::ResolverKind::Udp,
-                "tcp" => xdns::ResolverKind::Tcp,
-                "https" => {
-                    return Err(mask_err(
-                        "xdns: DOH (https) resolver not supported (UDP-only stack)",
-                    ));
-                },
-                other => {
-                    return Err(mask_err(format!("xdns: unknown resolver type {other:?}")));
-                },
-            };
-            resolvers.push(xdns::ResolverConfig {
-                kind,
-                addr: addr.to_string(),
-                worker: 0,
-                tls_config: None,
-                quic_config: None,
-            });
-        }
-    }
+    let resolvers = xdns::build_resolver_configs(settings)?;
     let extra_poll = match settings.get("extraPoll") {
         Some(x) if !x.is_null() => {
             x.as_i64().ok_or_else(|| mask_err("xdns: invalid extraPoll"))? as i32
@@ -1539,8 +1715,11 @@ fn build_xicmp_config(settings: &serde_json::Value) -> io::Result<xicmp::XicmpCo
 /// scheme `realm`→https、`realm+http`→http；信令 TLS 为结构化 [`realm::tls::TlsConfig`]）。
 fn build_realm_config(settings: &serde_json::Value) -> io::Result<realm::Config> {
     let url = json_str(settings, "url");
-    let (raw_scheme, rest) =
-        url.split_once("://").ok_or_else(|| mask_err(format!("realm: invalid url {url:?}")))?;
+    // 缺 scheme 时**不回显原串**：畸形串里没有 `://` 可给剥离器定位，原样入错等于
+    // 把 `token@host` 直接写进日志（bd dqxy3）。
+    let (raw_scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| mask_err("realm: invalid url (expected scheme://token@host:port/id)"))?;
     let scheme = match raw_scheme {
         "realm" => "https",
         "realm+http" => "http",
@@ -1582,9 +1761,8 @@ fn build_realm_config(settings: &serde_json::Value) -> io::Result<realm::Config>
         }
     }
     // Go RealmConfig.ipMode（transport_finalmask.go:1012；消费 realm/client.go:39、
-    // server.go:63）与 portMapping（:1013，NAT 端口映射）：Rust 端均无对应能力
-    // （票 5std M16/M17），非缺省值显式拒绝而非静默忽略。ipMode=""/null、
-    // portMapping.enabled=false/缺省在 Go 侧同为无操作，放行不构成静默丢。
+    // server.go:63）：Rust 端无 IP 族选择能力（票 5std M16），非缺省值显式拒绝而非
+    // 静默忽略。ipMode=""/null 在 Go 侧为无操作，放行不构成静默丢。
     if let Some(m) = settings.get("ipMode") {
         let requested = match m {
             serde_json::Value::String(x) => !x.is_empty(),
@@ -1597,26 +1775,66 @@ fn build_realm_config(settings: &serde_json::Value) -> io::Result<realm::Config>
             ));
         }
     }
-    if let Some(pm) = settings.get("portMapping") {
-        let requested = match pm {
-            serde_json::Value::Object(o) => {
-                o.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false)
-            },
-            serde_json::Value::Null => false,
-            _ => true,
-        };
-        if requested {
-            return Err(mask_err(
-                "realm: \"portMapping\" is not supported by this build; remove the key or set enabled=false",
-            ));
-        }
-    }
+    // Go RealmConfig.PortMapping（transport_finalmask.go:1013，proto 字段 9；
+    // 消费 realm/client.go:47-56 + portmap.go NPortMapper，见 realm/portmap）：
+    // enabled/timeout/lifetime（秒，proto int64）；非对象或字段类型不符 → 硬错，
+    // 不静默丢配置。负数在运行期由 PortMapConfig 拒绝（Go withDefaults 同语义：
+    // 配置可过、映射初始化失败并记日志）。
+    let port_mapping = parse_realm_port_mapping(settings.get("portMapping"))?;
     // Go RealmConfig.TlsConfig（transport_finalmask.go:1011，Build :1064-1072；
     // 消费 realm/http.go:84-90 `tr.TLSClientConfig = tlsConfig.GetTLSConfig()`）：
     // 解析为结构化 realm::tls::TlsConfig 并在 new_client 应用（字段对齐表见
     // realm/tls.rs）。缺省/null → None（reqwest 默认 rustls 路径，与旧行为一致）。
     let tls = realm::tls::parse_tls_config(settings.get("tlsConfig"), &host)?;
-    Ok(realm::Config { scheme: scheme.to_string(), host, port, token, id, stun_servers, tls })
+    Ok(realm::Config {
+        scheme: scheme.to_string(),
+        host,
+        port,
+        token,
+        id,
+        stun_servers,
+        tls,
+        port_mapping,
+    })
+}
+
+/// JSON `portMapping` → [`realm::PortMapping`]（Go proto 字段 9；缺省/null = `None`）。
+///
+/// `timeout`/`lifetime` 单位为秒（proto int64）。字段类型不符报错而非取默认值——
+/// Go protojson 同样会拒绝错类型。
+fn parse_realm_port_mapping(
+    value: Option<&serde_json::Value>,
+) -> io::Result<Option<realm::PortMapping>> {
+    let object = match value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Object(object)) => object,
+        Some(other) => {
+            return Err(mask_err(format!("realm: \"portMapping\" must be an object, got {other}")));
+        },
+    };
+    let enabled = match object.get("enabled") {
+        None => false,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(other) => {
+            return Err(mask_err(format!(
+                "realm: \"portMapping.enabled\" must be a boolean, got {other}"
+            )));
+        },
+    };
+    let secs = |key: &str| -> io::Result<i64> {
+        match object.get(key) {
+            None => Ok(0),
+            Some(serde_json::Value::Number(number)) => number.as_i64().ok_or_else(|| {
+                mask_err(format!("realm: \"portMapping.{key}\" must be an integer, got {number}"))
+            }),
+            Some(other) => Err(mask_err(format!(
+                "realm: \"portMapping.{key}\" must be an integer, got {other}"
+            ))),
+        }
+    };
+    let timeout_secs = secs("timeout")?;
+    let lifetime_secs = secs("lifetime")?;
+    Ok(Some(realm::PortMapping { enabled, timeout_secs, lifetime_secs }))
 }
 
 /// `udphop` settings → [`udphop::UdphopConfig`]（对齐 Go `UDPHop.Build`，
@@ -2058,6 +2276,31 @@ mod tests {
     fn empty_managers_construct() {
         let _tcp = TcpmaskManager::new(vec![]);
         let _udp = UdpmaskManager::new(vec![]);
+    }
+
+    /// bd nzli6：(c) 同配置复用同一 manager（`Arc::ptr_eq`）——拨号路径不再
+    /// 每次重建（xmc 时每次 67ms）；配置内容不同必须各建（私钥由 password
+    /// 派生，跨 password 复用 = 鉴权绕过）。
+    #[test]
+    fn shared_manager_reused_per_config_content() {
+        let cfg = serde_json::json!({"tcp": [{"type": "fragment", "settings": {
+            "packets_from": 1, "packets_to": 2,
+            "length": {"from": 8, "to": 16}, "interval": {"from": 0, "to": 0}
+        }}]});
+        let first = shared_tcpmask_manager_from_json(Some(&cfg)).unwrap();
+        let second = shared_tcpmask_manager_from_json(Some(&cfg)).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "同配置必须复用同一 manager");
+
+        let other_cfg = serde_json::json!({"tcp": [{"type": "fragment", "settings": {
+            "packets_from": 1, "packets_to": 3,
+            "length": {"from": 8, "to": 16}, "interval": {"from": 0, "to": 0}
+        }}]});
+        let other = shared_tcpmask_manager_from_json(Some(&other_cfg)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other), "配置内容不同不得复用");
+
+        // 未配 mask（生产现状）：空 manager，不进缓存也不需序列化。
+        let unset = shared_tcpmask_manager_from_json(None).unwrap();
+        assert!(unset.tcpmasks.is_empty());
     }
 
     #[test]
@@ -2524,11 +2767,13 @@ mod tests {
         assert_eq!(legacy.padding_min, 10);
     }
 
+    /// Go `XDNS.Build`（`transport_finalmask.go:833-911`）全字段：Go 形态
+    /// `resolvers[{addrs[],worker,tlsConfig,quicConfig}]`，`type` 由每个 addrs 项的
+    /// scheme 决定（bd zg6eg P0-1：此前强制 `type`+`settings` 形态，Go 配置读不进来）。
     #[test]
     fn parse_json_xdns_config_fields_and_validations() {
-        // v26.9.30 形态（bd 2ktp ④）：domains 对象数组 + resolvers {type,settings}
-        let cfg = build_xdns_config(&fm(r#"{"domains":[{"name":"t.example.com","types":[16]}],
-                "resolvers":[{"type":"udp","settings":{"addr":"1.1.1.1:53"}}],
+        let cfg = build_xdns_config(&fm(r#"{"domains":[{"names":["t.example.com"],"types":[16]}],
+                "resolvers":[{"addrs":["1.1.1.1:53"],"worker":8}],
                 "extraPoll":1}"#))
         .unwrap();
         assert_eq!(cfg.domains.len(), 1);
@@ -2537,38 +2782,37 @@ mod tests {
         assert_eq!(cfg.domains[0].types, vec![16]);
         assert_eq!(cfg.resolvers[0].kind, xdns::ResolverKind::Udp);
         assert_eq!(cfg.resolvers[0].addr, "1.1.1.1:53");
+        assert_eq!(cfg.resolvers[0].worker, 8);
         assert_eq!(cfg.extra_poll, 1);
         // 已废弃 domain 键报错（对齐 Go PrintRemovedFeatureError）
         assert!(build_xdns_config(&fm(r#"{"domain":"x.com"}"#)).is_err());
         // extraPoll 越界报错（对齐 Go Build 校验）
         assert!(build_xdns_config(&fm(r#"{"extraPoll":4}"#)).is_err());
-        // resolver 未知 type 报错
-        assert!(
-            build_xdns_config(&fm(
-                r#"{"resolvers":[{"type":"quic","settings":{"addr":"1.1.1.1:53"}}]}"#
-            ))
-            .is_err()
-        );
-        // https（DOH）已知 type 但 Rust 栈未实现 → 显式报错（bd o7ns D4）
-        assert!(
-            build_xdns_config(&fm(
-                r#"{"resolvers":[{"type":"https","settings":{"addr":"dns.google"}}]}"#
-            ))
-            .is_err()
-        );
-        // settings 未知键显式报错，不静默丢弃（bd o7ns D4）
-        assert!(
-            build_xdns_config(&fm(
-                r#"{"resolvers":[{"type":"udp","settings":{"addr":"1.1.1.1:53","worker":8}}]}"#
-            ))
-            .is_err()
-        );
+        // quic:// scheme 本身 Go 亦拒（同 Go transport_finalmask.go:901-902 "invalid
+        // protocol"）；DoH-over-QUIC 落地形态 = https:// + tlsConfig.alpn ["h3"]
+        // （bd lf69h）⇒ 配置期点名指路 https://（不是静默降级）。
+        let Err(e) = build_xdns_config(&fm(r#"{"resolvers":[{"addrs":["quic://1.1.1.1:53"]}]}"#))
+        else {
+            panic!("DoH-over-QUIC must reject");
+        };
+        assert!(e.to_string().contains("DoH-over-QUIC"), "{e}");
+        // https（DOH）本栈已实现（bd lf69h）→ 配置期可读入，kind = Doh
+        let cfg =
+            build_xdns_config(&fm(r#"{"resolvers":[{"addrs":["https://dns.google/dns-query"]}]}"#))
+                .unwrap();
+        assert_eq!(cfg.resolvers[0].kind, xdns::ResolverKind::Doh);
+        assert_eq!(cfg.resolvers[0].addr, "https://dns.google/dns-query");
+        assert!(cfg.resolvers[0].doh.is_some());
+        // Rust 旧方言（type/settings）硬错指路，禁静默失效
+        let Err(e) = build_xdns_config(&fm(
+            r#"{"resolvers":[{"type":"udp","settings":{"addr":"1.1.1.1:53"}}]}"#,
+        )) else {
+            panic!("legacy dialect must reject");
+        };
+        assert!(e.to_string().contains("addrs"), "{e}");
         // tcp resolver 可解析（wrap 期报 UDP-only 不支持）
         assert!(
-            build_xdns_config(&fm(
-                r#"{"resolvers":[{"type":"tcp","settings":{"addr":"1.1.1.1:53"}}]}"#
-            ))
-            .is_ok()
+            build_xdns_config(&fm(r#"{"resolvers":[{"addrs":["tcp://1.1.1.1:53"]}]}"#)).is_ok()
         );
     }
 
@@ -2605,12 +2849,11 @@ mod tests {
         assert!(build_realm_config(&fm(r#"{"url":"realm://t@h.com/id"}"#)).is_err());
     }
 
-    /// 票 5std M16/M17：realm `ipMode` / `portMapping` 非缺省值硬错（Rust 无
-    /// 对应能力，静默忽略 = NAT 打洞/IP 模式行为与配置意图不符）；
-    /// ipMode="" 与 portMapping.enabled=false 在 Go 侧同为无操作，放行。
+    /// realm `ipMode`（Rust 无 IP 族能力）非缺省值硬错；`portMapping`（本仓已实装，
+    /// 见 realm/portmap）解析为结构化字段，字段类型不符仍硬错不静默丢。
     #[test]
     #[allow(clippy::err_expect)] // 存量清零批次：测试断言期 expect（realm::Config 无 Debug，禁 expect_err）
-    fn parse_json_realm_ip_mode_and_port_mapping_rejected_loudly() {
+    fn parse_json_realm_ip_mode_rejected_and_port_mapping_parsed() {
         let base = r#"{"url":"realm://tok@h.example.com/id","stunServers":["s:1"]}"#;
         // ipMode 非空 → 拒（Go IPMode 消费点 realm/client.go:39）
         let e = build_realm_config(&fm(
@@ -2619,20 +2862,40 @@ mod tests {
         .err()
         .expect("non-empty ipMode must reject");
         assert!(e.to_string().contains("ipMode"), "{e}");
-        // portMapping.enabled=true → 拒（Go NAT 端口映射）
-        let e = build_realm_config(&fm(
-            r#"{"url":"realm://tok@h.example.com/id","stunServers":["s:1"],"portMapping":{"enabled":true}}"#,
+        // portMapping.enabled=true → 解析生效（Go NAT 端口映射，本仓 realm/portmap）
+        let cfg = build_realm_config(&fm(
+            r#"{"url":"realm://tok@h.example.com/id","stunServers":["s:1"],
+                "portMapping":{"enabled":true,"timeout":5,"lifetime":120}}"#,
         ))
-        .err()
-        .expect("portMapping enabled=true must reject");
-        assert!(e.to_string().contains("portMapping"), "{e}");
-        // 非对象类型手误 → 同样拒启，不静默丢
+        .unwrap();
+        let pm = cfg.port_mapping.expect("portMapping parsed");
+        assert!(pm.enabled);
+        assert_eq!((pm.timeout_secs, pm.lifetime_secs), (5, 120));
+        // 缺省值语义：enabled 缺省 false、timeout/lifetime 缺省 0（→ 运行期取 Go 缺省）
+        let cfg = build_realm_config(&fm(
+            r#"{"url":"realm://tok@h.example.com/id","stunServers":["s:1"],"portMapping":{}}"#,
+        ))
+        .unwrap();
+        let pm = cfg.port_mapping.expect("empty object still yields a struct");
+        assert!(!pm.enabled && pm.timeout_secs == 0 && pm.lifetime_secs == 0);
+        // 非对象类型手误 → 拒启，不静默丢
         let e = build_realm_config(&fm(
             r#"{"url":"realm://tok@h.example.com/id","stunServers":["s:1"],"portMapping":1}"#,
         ))
         .err()
         .expect("non-object portMapping must reject");
         assert!(e.to_string().contains("portMapping"), "{e}");
+        // 字段类型不符 → 拒启（protojson 同款）
+        for bad in [
+            r#"{"url":"realm://t@h.com/id","stunServers":["s:1"],"portMapping":{"enabled":"yes"}}"#,
+            r#"{"url":"realm://t@h.com/id","stunServers":["s:1"],"portMapping":{"timeout":"5"}}"#,
+            r#"{"url":"realm://t@h.com/id","stunServers":["s:1"],"portMapping":{"lifetime":1.5}}"#,
+        ] {
+            assert!(
+                build_realm_config(&fm(bad)).is_err(),
+                "must reject malformed portMapping: {bad}"
+            );
+        }
         // Go 缺省语义放行：ipMode="" / enabled=false / 缺省
         build_realm_config(&fm(
             r#"{"url":"realm://tok@h.example.com/id","stunServers":["s:1"],"ipMode":"","portMapping":{"enabled":false}}"#,
@@ -2726,13 +2989,14 @@ mod tests {
         let json = fm(r#"{"udp":[
                 {"type":"noise","settings":{"reset":{"from":1,"to":2}}},
                 {"type":"sudoku","settings":{"password":"p"}},
-                {"type":"xdns","settings":{"domains":[{"name":"t.example.com","types":[16]}],"resolvers":[{"type":"udp","settings":{"addr":"1.1.1.1:53"}}]}},
+                {"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16]}],"resolvers":[{"addrs":["1.1.1.1:53"]}]}},
                 {"type":"xicmp","settings":{"ips":["10.0.0.1"]}},
                 {"type":"realm","settings":{"url":"realm://t@h.example.com/i","stunServers":["s.example.com:3478"]}},
-                {"type":"header-custom","settings":{"client":[]}}
+                {"type":"header-custom","settings":{"client":[]}},
+                {"type":"filter","settings":{"blockedSourceIPs":["192.0.2.0/24"]}}
             ]}"#);
         let mgr = build_udpmask_manager_from_json(Some(&json)).unwrap();
-        assert_eq!(mgr.udpmasks.len(), 6);
+        assert_eq!(mgr.udpmasks.len(), 7);
     }
 
     /// Go Salamander.PacketSize（transport_finalmask.go:747-760）：to>0 切 Gecko
@@ -2775,7 +3039,8 @@ mod tests {
     /// （reqwest 默认路径 = 旧行为）；allowInsecure 按 Go 移除语义硬错；
     /// serverName 覆盖 ≠ url host 硬错。
     #[test]
-    #[allow(clippy::err_expect)] // 同 parse_json_realm_ip_mode_and_port_mapping_rejected_loudly：realm::Config 无 Debug，禁 expect_err
+    #[allow(clippy::err_expect)] // 同 parse_json_realm_ip_mode_rejected_and_port_mapping_parsed：realm::Config 无 Debug，禁
+    // expect_err
     fn realm_tls_config_structured_parses_defaults_pass_and_rejects_loudly() {
         let absent = build_realm_config(&fm(
             r#"{"url":"realm://t@h.example.com/i","stunServers":["s.example.com:3478"]}"#,
@@ -2828,13 +3093,13 @@ mod tests {
     }
 
     /// Go XDNSDomain.Names[]（transport_finalmask.go:813，Build :841-858）：一项
-    /// names 展开多条域；Rust 旧方言 name 兜底。
+    /// names 展开多条域（单数 `name` 是 Rust 旧方言，已删）。
     #[test]
     fn xdns_names_array_expands_domains() {
         let cfg = build_xdns_config(&fm(r#"{"domains":[
                 {"names":["a.example.com","b.example.com"],"types":[16]},
-                {"name":"c.example.com","types":[1]}
-            ],"resolvers":[{"type":"udp","settings":{"addr":"1.1.1.1:53"}}]}"#))
+                {"names":["c.example.com"],"types":[1]}
+            ],"resolvers":[{"addrs":["1.1.1.1:53"]}]}"#))
         .unwrap();
         assert_eq!(cfg.domains.len(), 3);
         assert_eq!(cfg.domains[0].name, "a.example.com");
@@ -2851,10 +3116,35 @@ mod tests {
                 {"type":"sudoku","settings":{"password":"p"}},
                 {"type":"xmc","settings":{"password":"mc-pass","hostname":"h",
                     "profiles":[{"username":"steve_1","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","texturesValue":"v","texturesSignature":"s"}]}},
-                {"type":"header-custom","settings":{"clients":[]}}
+                {"type":"header-custom","settings":{"clients":[]}},
+                {"type":"filter","settings":{"allowedSourceIPs":["192.0.2.0/24"]}}
             ]}"#);
         let mgr = build_tcpmask_manager_from_json(Some(&json)).unwrap();
-        assert_eq!(mgr.tcpmasks.len(), 4);
+        assert_eq!(mgr.tcpmasks.len(), 5);
+    }
+
+    /// Go `Filter.Build`（`transport_finalmask.go:107-114`）：Go 原名与 proto 字段名
+    /// 都认；空表 / 缺键 = 该表 nil；未知键与非法规则一律硬错（filter 是安全控制，
+    /// 静默丢表 = 以为拦了实际全放行，bd 5w5z0 同族）。
+    #[test]
+    fn filter_config_parses_keys_and_rejects_unknown() {
+        for s in [
+            r#"{"blockedSourceIPs":["192.0.2.0/24"]}"#,
+            r#"{"blocked_source_ips":["192.0.2.0/24"]}"#,
+            r#"{"allowedSourceIPs":["198.51.100.0/24"]}"#,
+            r#"{"blockedSourceIPs":["192.0.2.0/24"],"allowedSourceIPs":["198.51.100.0/24"]}"#,
+            r#"{"blockedSourceIPs":[],"allowedSourceIPs":[]}"#,
+            "{}",
+        ] {
+            build_filter_config(&fm(s)).unwrap_or_else(|e| panic!("{s} should parse: {e}"));
+        }
+        // 未知键硬错（`blockedSourceIp` 少个 S 是"整表被静默丢弃"的典型笔误）。
+        let err = build_filter_config(&fm(r#"{"blockedSourceIp":["192.0.2.0/24"]}"#)).unwrap_err();
+        assert!(err.to_string().contains("unknown settings key"), "{err}");
+        // 类型错 / 非法规则硬错。
+        assert!(build_filter_config(&fm(r#"{"blockedSourceIPs":"192.0.2.0/24"}"#)).is_err());
+        assert!(build_filter_config(&fm(r#"{"blockedSourceIPs":[24]}"#)).is_err());
+        assert!(build_filter_config(&fm(r#"{"blockedSourceIPs":["192.0.2.0/33"]}"#)).is_err());
     }
 
     #[test]
@@ -3018,6 +3308,29 @@ mod tests {
             Ok(_) => panic!("expected unsupported tcp mask type error"),
         };
         assert!(err.contains("unsupported tcp mask type"), "got: {err}");
+    }
+
+    /// bd dqxy3：错误文本里的 URL 必须剥掉 userinfo 与 path/query（凭据不外送）。
+    #[test]
+    fn mask_err_redacts_url_credentials() {
+        let e = mask_err(
+            "realm: invalid url \"realm://s3cr3t-token@example.com:8443/id?key=abc\" rejected",
+        );
+        let msg = e.to_string();
+        assert!(!msg.contains("s3cr3t-token"), "userinfo 泄漏: {msg}");
+        assert!(!msg.contains("key=abc"), "query 泄漏: {msg}");
+        assert!(msg.contains("realm://example.com:8443"), "host 应保留: {msg}");
+        assert!(msg.contains("rejected"), "非 URL 文本应原样保留: {msg}");
+    }
+
+    /// 无 `://` 的文本与已剥过的 URL 都不得被二次加工（幂等 + 不动普通文案）。
+    #[test]
+    fn mask_err_redaction_is_idempotent() {
+        let plain = "unsupported tcp mask type: \"bogus\"";
+        assert_eq!(mask_err(plain).to_string(), plain);
+        let once = mask_err("see https://u:p@h.example:443/p?q=1").to_string();
+        assert_eq!(once, "see https://h.example:443");
+        assert_eq!(mask_err(once.clone()).to_string(), once);
     }
 
     /// 票 b2og：PacketIoConn 发送队列有界——worker 卡死在 send_to（对端黑洞）

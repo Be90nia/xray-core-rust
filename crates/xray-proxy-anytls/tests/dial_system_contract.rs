@@ -6,20 +6,20 @@
 //! 返回 127.0.0.1 完成真实建链——fake.seen 记录即 sockopt 可观测证据。
 
 #![cfg(test)]
-
+#![cfg_attr(test, allow(clippy::disallowed_macros))] // 测试脚手架：直印进度；spawn 走 xray_common::testing（L3 闸不豁免）
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_rustls::TlsAcceptor;
 use xray_features::dns::{DnsClient, DnsError, IpOption};
 use xray_proxy_anytls::{
     client::{AnytlsClient, ClientConfig},
     server::AnytlsMockServer,
     socks::SocksAddr,
 };
+use xray_tls::inbound_acceptor::InboundTlsAcceptor;
 use xray_transport::{
     sockopt::{DomainStrategy, SocketOptions},
     system_dialer::set_dns_client,
@@ -47,10 +47,10 @@ impl DnsClient for FakeDns {
 async fn start_echo_server() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    xray_common::testing::spawn("anytls-echo-accept-loop", async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { break };
-            tokio::spawn(async move {
+            xray_common::testing::spawn("anytls-echo-conn", async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match sock.read(&mut buf).await {
@@ -104,7 +104,7 @@ async fn dial_routes_through_dial_system_and_carries_sockopt() {
     let (server_config, cert_der) = make_server_config("anytls.test");
     let anytls_server = AnytlsMockServer::start(
         "127.0.0.1:0".parse().unwrap(),
-        TlsAcceptor::from(Arc::new(server_config)),
+        Arc::new(InboundTlsAcceptor::Rustls(Arc::new(server_config).into())),
         None,
     )
     .await
@@ -122,7 +122,10 @@ async fn dial_routes_through_dial_system_and_carries_sockopt() {
         make_client_config(&cert_der),
     )
     .with_sockopt(sockopt);
-    let client = AnytlsClient::new(client_config);
+    let client = AnytlsClient::new(
+        client_config,
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+    );
 
     let target = SocksAddr::ipv4(std::net::Ipv4Addr::LOCALHOST, echo_addr.port());
     let mut conn = tokio::time::timeout(Duration::from_secs(10), client.dial(&target))
@@ -139,7 +142,7 @@ async fn dial_routes_through_dial_system_and_carries_sockopt() {
     let seen = fake.seen.lock().clone();
     set_dns_client(None);
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 
     assert!(
         seen.iter().any(|(d, v4, v6)| d == "anytls.test" && *v4 && !*v6),

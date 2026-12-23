@@ -24,7 +24,6 @@
 //! `WebSocketConfig::max_message_size` 配置上限，避免恶意大帧 OOM。
 
 use std::{
-    collections::VecDeque,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -32,13 +31,16 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Mutex,
-    task::JoinHandle,
 };
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, protocol::frame::coding::CloseCode},
+};
 use xray_transport::connection::Connection;
 
 /// 桥接 WebSocket 帧流为字节流。
@@ -52,8 +54,10 @@ pub struct WsConnection<S> {
     /// 写半部：发消息到 WS。`Arc<Mutex<..>>` 包装让心跳任务共享写权限
     /// （对应 Go `conn.WriteControl(PingMessage,...)` 共享底层 `*websocket.Conn`）。
     pub(crate) write: Arc<Mutex<SplitSinkOwned<S>>>,
-    /// 当前未消费完的消息字节（一条 Binary 消息可能跨多次 poll_read）。
-    pub(crate) read_buf: VecDeque<u8>,
+    /// 当前未消费完的消息（一条 Binary 消息可能跨多次 poll_read）。
+    pub(crate) read_msg: Option<Bytes>,
+    /// `read_msg` 内已交付给调用方的字节数。
+    pub(crate) read_pos: usize,
     /// 已 `start_send` 进 tungstenite、但对调用方尚未回报的消息长度。
     /// `Some(len)` = 有在途数据：下次 `poll_write` 只能推进 flush（绝不二次
     /// `start_send`），flush 完成后按 `len` 回报 `Ok`。见 `poll_write` 步骤 2。
@@ -62,8 +66,9 @@ pub struct WsConnection<S> {
     pub(crate) remote: Option<SocketAddr>,
     /// 本端地址。
     pub(crate) local: Option<SocketAddr>,
-    /// 心跳 ping 任务句柄；`Drop` 时 abort 防泄漏（对应 Go heartbeat goroutine 生命周期）。
-    pub(crate) heartbeat_handle: Option<JoinHandle<()>>,
+    /// 心跳 ping 任务中止器（托管 spawn 句柄的取消面）；drop 时经此中止防泄漏
+    /// （对应 Go heartbeat goroutine 生命周期）。
+    pub(crate) heartbeat_abort: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 // 类型别名：让签名可读。tokio-tungstenite::WebSocketStream::split 返回：
@@ -88,11 +93,12 @@ impl<S> WsConnection<S> {
         Self {
             read,
             write: Arc::new(Mutex::new(write)),
-            read_buf: VecDeque::new(),
+            read_msg: None,
+            read_pos: 0,
             write_queued: None,
             remote,
             local,
-            heartbeat_handle: None,
+            heartbeat_abort: None,
         }
     }
 
@@ -125,16 +131,17 @@ where
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            // 1. 先吐 read_buf（上一条消息的剩余字节）。
-            if !self.read_buf.is_empty() {
-                let n = std::cmp::min(self.read_buf.len(), buf.remaining());
-                // 从 VecDeque 连续段直拷进 ReadBuf（跨环形回绕时 front+back 各
-                // 一次），无中间分配；drain 仅推进游标。
-                let (front, back) = self.read_buf.as_slices();
-                let take_front = n.min(front.len());
-                buf.put_slice(&front[..take_front]);
-                buf.put_slice(&back[..n - take_front]);
-                self.read_buf.drain(..n);
+            // 1. 先吐上一条消息的剩余字节。`Bytes` 只按偏移前进、尾段不拷贝（GH #209）：
+            //    整条消息消费完即 drop，大消息的底层分配随手释放，不在连接上留水位。
+            if let Some(msg) = self.read_msg.take() {
+                let n = std::cmp::min(msg.len() - self.read_pos, buf.remaining());
+                buf.put_slice(&msg[self.read_pos..self.read_pos + n]);
+                self.read_pos += n;
+                if self.read_pos < msg.len() {
+                    self.read_msg = Some(msg);
+                } else {
+                    self.read_pos = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
             // 2. 拉下一条消息。
@@ -144,12 +151,12 @@ where
                         if data.is_empty() {
                             continue; // 空消息：跳过拿下一条
                         }
-                        // 数据大时可一次填满 buf，剩余留 read_buf。
-                        let data: Vec<u8> = data.into(); // Bytes/Vec 统一
+                        // 数据大时可一次填满 buf，剩余留在整条 `Bytes` 里按偏移读。
                         let n = std::cmp::min(data.len(), buf.remaining());
                         buf.put_slice(&data[..n]);
                         if n < data.len() {
-                            self.read_buf.extend(&data[n..]);
+                            self.read_msg = Some(data);
+                            self.read_pos = n;
                         }
                         return Poll::Ready(Ok(()));
                     },
@@ -157,9 +164,23 @@ where
                         // tungstenite 自动回 Pong；控制帧对字节流透明。
                         continue;
                     },
-                    Ok(Message::Close(_)) => {
-                        // 对端关闭：返回 EOF（Ok + 0 bytes）。
-                        return Poll::Ready(Ok(()));
+                    Ok(Message::Close(frame)) => {
+                        // Go connection.go:49-55：正常关闭 1000 与无状态码（1005）= EOF，
+                        // 其它关闭码保留错误语义（含码值）。
+                        // 1005 只以"空关闭载荷"形态到达（None 分支）——tungstenite 的
+                        // do_close 会把不合规码（含 CloseCode::Status）归一成 Protocol，
+                        // 读路径上不会出现 Status 变体。
+                        match frame {
+                            None => return Poll::Ready(Ok(())),
+                            Some(f) if f.code == CloseCode::Normal => return Poll::Ready(Ok(())),
+                            Some(f) => {
+                                return Poll::Ready(Err(io::Error::other(format!(
+                                    "websocket closed with code {}: {}",
+                                    u16::from(f.code),
+                                    f.reason.as_str()
+                                ))));
+                            },
+                        }
                     },
                     Ok(Message::Text(_)) => {
                         return Poll::Ready(Err(io::Error::new(
@@ -308,8 +329,12 @@ where
             return;
         }
         let write = Arc::clone(&self.write);
-        let handle = tokio::spawn(async move {
+        // §3.5.6 ①类托管：心跳循环归进程级托管 scope（compat::spawn）——寿命仍由
+        // 本连接持有 abort 面绑定（Drop 拆任务）；闸关（进程收尾）即不启。
+        match xray_frame::compat::spawn(async move {
             let mut interval = tokio::time::interval(period);
+            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // 跳过首次立即 tick（对齐 Go time.Sleep 先睡后 ping）。
             interval.tick().await;
             loop {
@@ -321,18 +346,24 @@ where
                     break;
                 }
             }
-        });
-        if let Some(old) = self.heartbeat_handle.take() {
-            old.abort();
+        }) {
+            Ok(handle) => {
+                if let Some(old) = self.heartbeat_abort.take() {
+                    old();
+                }
+                self.heartbeat_abort = Some(Box::new(move || handle.abort()));
+            },
+            Err(_) => {
+                crate::LOG.debug("ws heartbeat: process scope closed at shutdown, not started");
+            },
         }
-        self.heartbeat_handle = Some(handle);
     }
 }
 
 impl<S> Drop for WsConnection<S> {
     fn drop(&mut self) {
-        if let Some(h) = self.heartbeat_handle.take() {
-            h.abort();
+        if let Some(abort) = self.heartbeat_abort.take() {
+            abort();
         }
     }
 }
@@ -359,6 +390,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        #[allow(clippy::disallowed_methods, reason = "测试：ws mock server 任务")]
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -367,7 +399,7 @@ mod tests {
             conn.start_heartbeat(Duration::from_millis(20));
             // 保活 200ms 让心跳发出几个 Ping。
             tokio::time::sleep(Duration::from_millis(200)).await;
-            // conn drop → Drop::drop abort heartbeat task。
+            // conn 丢弃 → Drop::drop 中止 heartbeat 任务。
         });
 
         // 2. Client: 连接并读 Ping 帧。
@@ -417,6 +449,72 @@ mod tests {
         }
     }
 
+    /// bd ldmmy（Go connection.go:49-55）：正常关闭 1000 与无状态码 1005 = EOF，
+    /// 1001/1011 等其它码仍报错。旧实现一律 EOF（异常关闭被伪装成正常结束）。
+    #[tokio::test]
+    async fn close_code_normal_and_no_status_are_eof() {
+        use std::time::Duration;
+
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, coding::CloseCode};
+
+        for frame in [
+            Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }),
+            None, // 无状态码 = 1005
+        ] {
+            let mut conn = pair_with_peer_close(frame).await;
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+                .await
+                .expect("close frame must be delivered")
+                .expect("1000/1005 close must be EOF, not an error");
+            assert_eq!(n, 0, "EOF delivers 0 bytes");
+        }
+    }
+
+    /// 对照：1001（Away）/1011（Error）不得伪装成 EOF——错误须带关闭码。
+    #[tokio::test]
+    async fn close_code_abnormal_surfaces_error_with_code() {
+        use std::time::Duration;
+
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, coding::CloseCode};
+
+        for (code, expected) in [(CloseCode::Away, "1001"), (CloseCode::Error, "1011")] {
+            let mut conn =
+                pair_with_peer_close(Some(CloseFrame { code, reason: "bye".into() })).await;
+            let mut buf = [0u8; 16];
+            let err = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+                .await
+                .expect("close frame must be delivered")
+                .expect_err("abnormal close must surface an error");
+            let msg = err.to_string();
+            assert!(msg.contains(expected), "error must carry close code {expected}: {msg}");
+        }
+    }
+
+    /// 起一对 ws（duplex）：服务端握手后发 Close 帧（`None` = 无状态码），
+    /// 返回客户端侧桥接连接。
+    async fn pair_with_peer_close(
+        frame: Option<tokio_tungstenite::tungstenite::protocol::frame::CloseFrame>,
+    ) -> WsConnection<tokio::io::DuplexStream> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        #[allow(clippy::disallowed_methods, reason = "测试：ws mock peer 任务")]
+        let _server = tokio::spawn(async move {
+            let ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let (mut sink, _read) = ws.split();
+            sink.send(Message::Close(frame)).await.unwrap();
+            // 保 sink 存活到测试读完：提前 drop 会让底流 EOF 抢在 Close 消息之前。
+            std::future::pending::<()>().await;
+        });
+
+        let req = "ws://localhost/".into_client_request().unwrap();
+        let (ws, _resp) = tokio_tungstenite::client_async(req, client_io).await.unwrap();
+        WsConnection::from_stream(ws, None, None)
+    }
+
     /// 经 4 KiB duplex 的 ws 对端搬运 `payload`（每片一次 `poll_write`），
     /// 返回 (`收到的字节`, `收到的 Binary 帧数`)。
     async fn transfer_in_chunks(payload: &[u8], chunk: usize) -> (Vec<u8>, usize) {
@@ -427,6 +525,7 @@ mod tests {
 
         let len = payload.len();
         let (client_io, server_io) = tokio::io::duplex(4096);
+        #[allow(clippy::disallowed_methods, reason = "测试：ws mock server 任务")]
         let server = tokio::spawn(async move {
             let ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
             let (_sink, mut read) = ws.split(); // 保 sink 存活，别让对端收到 Close
@@ -463,5 +562,73 @@ mod tests {
             .await
             .expect("peer never received the tail: data left in ws write buffer")
             .expect("server task")
+    }
+
+    /// GH #209：大 Binary 消息分多次读时，尾段按**原消息缓冲区 + 偏移**保留
+    /// （零拷贝），整条消费完即刻释放，不在连接上留水位。
+    ///
+    /// 旧实现把尾段拷进 `VecDeque<u8>` 且容量留在连接生命周期上：一条大消息
+    /// 之后的每条小消息连接都背着这份高水位分配。
+    #[tokio::test]
+    async fn large_binary_tail_retained_by_reference_then_released() {
+        use std::time::Duration;
+
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        const LARGE: usize = 1024 * 1024;
+        let payload: Vec<u8> = (0..LARGE).map(|i| (i % 251) as u8).collect();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let sent = payload.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：ws mock peer 任务")]
+        let _server = tokio::spawn(async move {
+            let ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let (mut sink, _read) = ws.split();
+            sink.send(Message::Binary(Bytes::from(sent))).await.unwrap();
+            sink.send(Message::binary("small")).await.unwrap();
+            sink.flush().await.unwrap();
+            // 保 sink 存活到测试读完（提前 drop 会 EOF 抢在消息之前）。
+            std::future::pending::<()>().await;
+        });
+
+        let req = "ws://localhost/".into_client_request().unwrap();
+        let (ws, _resp) = tokio_tungstenite::client_async(req, client_io).await.unwrap();
+        let mut conn: WsConnection<tokio::io::DuplexStream> =
+            WsConnection::from_stream(ws, None, None);
+
+        // 首次只读 4 KiB：尾段必须仍指向整条消息（`Bytes` + 偏移），不是拷贝。
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        assert_eq!(n, buf.len(), "first read should fill the caller buffer");
+        assert_eq!(&buf[..], &payload[..n]);
+        assert_eq!(
+            conn.read_msg.as_ref().expect("large tail must be retained").len(),
+            LARGE,
+            "tail must keep the original message buffer (no copy, offset instead)"
+        );
+        assert_eq!(conn.read_pos, n, "read position must track consumed bytes");
+
+        let mut got = buf;
+        let mut rest = vec![0u8; LARGE - n];
+        tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut rest))
+            .await
+            .expect("tail read timeout")
+            .expect("tail read");
+        got.extend_from_slice(&rest);
+        assert_eq!(got, payload, "large message payload corrupted");
+        assert!(conn.read_msg.is_none(), "consumed message must release its buffer");
+
+        // 紧随其后的小消息照常读到，且不复制上一轮的任何残留。
+        let mut small = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut small))
+            .await
+            .expect("small read timeout")
+            .expect("small read");
+        assert_eq!(&small, b"small");
+        assert!(conn.read_msg.is_none());
     }
 }

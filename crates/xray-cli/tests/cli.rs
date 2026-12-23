@@ -337,3 +337,178 @@ fn cli_base64_help_matches_go_usage_lines() {
     let bare = run_xray_with_stdin(&["base64"], b"");
     assert_eq!(bare.status.code(), Some(2), "bare `xray base64` must exit 2 like Go PrintUsage");
 }
+
+/// run -test 辅助：把配置写入临时文件并以 `xray run -test -c <path>` 执行。
+fn run_test_mode_config(config: &str) -> std::process::Output {
+    let mut tmp = tempfile::NamedTempFile::with_suffix(".json").expect("temp config");
+    std::io::Write::write_all(&mut tmp, config.as_bytes()).expect("write config");
+    std::io::Write::flush(&mut tmp).expect("flush config");
+    Command::new(xray_bin())
+        .args(["run", "-test", "-c"])
+        .arg(tmp.path())
+        .output()
+        .expect("spawn xray")
+}
+
+/// GH #574：合法配置（含入站/出站构造）经运行期构造预检后仍输出
+/// Configuration OK 并退出 0。
+#[test]
+fn cli_run_test_mode_legal_config_reports_ok() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 18555,
+                      "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }"#;
+    let output = run_test_mode_config(cfg);
+    assert!(
+        output.status.success(),
+        "legal config must pass -test: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Configuration OK."),
+        "stdout must report Configuration OK.: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// GH #574：畸形入站协议设置（VLESS 不支持的 flow）必须在打印
+/// Configuration OK 之前被预检拒绝并非零退出。
+#[test]
+fn cli_run_test_mode_rejects_malformed_inbound_settings() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "bad-in", "listen": "127.0.0.1", "port": 18556,
+                      "protocol": "vless",
+                      "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                                "flow": "not-a-supported-flow"}],
+                                   "decryption": "none"}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }"#;
+    let output = run_test_mode_config(cfg);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "malformed inbound must fail -test: stderr={stderr}");
+    assert!(!stdout.contains("Configuration OK"), "must not report OK: {stdout}");
+    assert!(
+        stderr.contains("inbound preflight failed"),
+        "stderr must name preflight failure: {stderr}"
+    );
+}
+
+/// GH #574：畸形出站构造（mux via 指向未注册出站）必须在打印 Configuration OK
+/// 之前被预检拒绝并非零退出。
+#[test]
+fn cli_run_test_mode_rejects_malformed_outbound_construction() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "outbounds": [
+            {"tag": "mux-out", "protocol": "mux", "settings": {"via": "missing-outbound"}},
+            {"tag": "direct", "protocol": "freedom"}
+        ]
+    }"#;
+    let output = run_test_mode_config(cfg);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "malformed outbound must fail -test: stderr={stderr}");
+    assert!(!stdout.contains("Configuration OK"), "must not report OK: {stdout}");
+    assert!(
+        stderr.contains("missing-outbound"),
+        "stderr must name the unresolved outbound dependency: {stderr}"
+    );
+}
+
+/// bd 55bur + bd 2k2yd：带 framework-assembly feature 时，同布局重复 tag 的配置
+/// 必须被 `-test` 拒绝（生产 preflight 先以 Go `existing tag found: <tag>` 拒启），
+/// `xray run` 框架路同样拒绝（`duplicate tag within the same layout namespace`）；
+/// 两条路都必须 fail-visible 并点名重复 tag。
+#[cfg(feature = "framework-assembly")]
+#[test]
+fn cli_run_test_mode_rejects_duplicate_tags_like_run() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 18577,
+                      "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"},
+                      {"tag": "direct", "protocol": "blackhole"}]
+    }"#;
+    let test_output = run_test_mode_config(cfg);
+    let test_stdout = String::from_utf8_lossy(&test_output.stdout);
+    let test_stderr = String::from_utf8_lossy(&test_output.stderr);
+    assert!(
+        !test_output.status.success(),
+        "duplicate tag must fail -test: stdout={test_stdout} stderr={test_stderr}"
+    );
+    assert!(!test_stdout.contains("Configuration OK"), "must not report OK: {test_stdout}");
+
+    // 对照组：同一配置 `xray run` 在框架路装配期拒起（零绑定、立即退出）。
+    // 带超时守护——若 run 回归为不拒起（开始监听）则 30s 后杀掉并判失败。
+    let mut tmp = tempfile::NamedTempFile::with_suffix(".json").expect("temp config");
+    std::io::Write::write_all(&mut tmp, cfg.as_bytes()).expect("write config");
+    std::io::Write::flush(&mut tmp).expect("flush config");
+    let mut child = Command::new(xray_bin())
+        .args(["run", "-c"])
+        .arg(tmp.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn xray run");
+    // 30s 守护 = 300 × 100ms 轮询计数（裸 Instant::now 被 disallowed-methods
+    // 门禁禁止；测试进程不接 clock 端口，轮次计数近似超时即可）。
+    let mut polls = 0usize;
+    let status = loop {
+        match child.try_wait().expect("poll xray run") {
+            Some(status) => break Some(status),
+            None if polls >= 300 => break None,
+            None => {
+                polls += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            },
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("xray run must reject duplicate-tag config at assembly time (not start serving)");
+    };
+    assert!(!status.success(), "run must reject duplicate-tag config");
+    let run_output = child.wait_with_output().expect("collect run output");
+    let run_stderr = String::from_utf8_lossy(&run_output.stderr);
+    let run_line = run_stderr
+        .lines()
+        .find(|l| l.contains("duplicate tag"))
+        .expect("run stderr must name the duplicate tag");
+    let test_line = test_stderr
+        .lines()
+        .find(|l| l.contains("existing tag found: direct"))
+        .expect("-test stderr must report Go existing tag found for the duplicate tag");
+    assert!(run_line.contains("direct"), "run stderr must name the duplicate tag: {run_line}");
+    assert!(test_line.contains("direct"), "-test stderr must name the duplicate tag: {test_line}");
+}
+
+/// bd 55bur：`-test` 的框架路装配校验不得绑定端口/起长期任务——测试进程先
+/// 占住配置端口，`-test` 仍须 OK（装配路径若尝试绑定会因端口占用而失败）；
+/// `output()` 返回即进程已退出 ⇒ 无残留任务。
+#[cfg(feature = "framework-assembly")]
+#[test]
+fn cli_run_test_mode_framework_check_binds_no_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let port = listener.local_addr().expect("local addr").port();
+    let cfg = format!(
+        r#"{{
+        "log": {{"loglevel": "warning"}},
+        "inbounds": [{{"tag": "in", "listen": "127.0.0.1", "port": {port},
+                      "protocol": "socks", "settings": {{}}}}],
+        "outbounds": [{{"tag": "direct", "protocol": "freedom"}}]
+    }}"#
+    );
+    let output = run_test_mode_config(&cfg);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("Configuration OK."),
+        "-test must pass while the port is held elsewhere (no bind attempt): stdout={stdout} stderr={stderr}"
+    );
+}

@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{sync::Mutex, task::JoinHandle};
+use skeleton_infra::fx::{FxScope, Spawned};
+use tokio::sync::Mutex;
 
 /// UDP NAT 会话超时（对应 Go `udp.Dispatcher.cleanupInterval = 1min`）。
 const UDP_NAT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -48,14 +49,13 @@ pub struct ConnEntry {
 }
 
 impl ConnEntry {
-    /// 创建新的 NAT 会话。
     pub fn new(source: SocketAddr, destination: SocketAddr) -> Self {
-        Self { last_activity: Instant::now(), destination, source }
+        Self { last_activity: xray_frame::compat::clock().now_instant(), destination, source }
     }
 
     /// 更新最后活动时间。
     pub fn touch(&mut self) {
-        self.last_activity = Instant::now();
+        self.last_activity = xray_frame::compat::clock().now_instant();
     }
 
     /// 是否已过期。
@@ -88,21 +88,31 @@ pub struct UdpDispatcher {
     /// NAT 表：(source, destination) → ConnEntry。
     entries: Arc<Mutex<HashMap<NatKey, ConnEntry>>>,
     /// 清理 task handle。
-    cleanup_handle: Option<JoinHandle<()>>,
+    cleanup_handle: Option<Spawned<()>>,
+    /// B6（bd t975）：清理 task 唯一托管口（坑约束 5）。scope 随 dispatcher
+    /// drop 兜底 abort；显式停机走 [`Self::close`]（close 内读 `fx.close()`）。
+    fx: Arc<FxScope>,
 }
 
 impl UdpDispatcher {
     /// 创建新的 UDP Dispatcher。
     pub fn new() -> Self {
         let entries: Arc<Mutex<HashMap<NatKey, ConnEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+        let fx = Arc::new(FxScope::new());
 
         // 启动清理 task。
         let entries_clone = Arc::clone(&entries);
-        let handle = tokio::spawn(async move {
-            Self::cleanup_loop(entries_clone).await;
-        });
+        // 拒发（bd 4l6c6）：计数 + 留痕；清理未起则 cleanup_handle 为 None（不 panic）。
+        let handle = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "udp dispatcher cleanup",
+            async move {
+                Self::cleanup_loop(entries_clone).await;
+            },
+        );
 
-        Self { entries, cleanup_handle: Some(handle) }
+        Self { entries, cleanup_handle: handle, fx }
     }
 
     /// 注册或刷新一个 NAT 会话。
@@ -124,12 +134,10 @@ impl UdpDispatcher {
             let before = entries.len();
             entries.retain(|_, e| !e.is_expired());
             let removed = before - entries.len();
-            tracing::debug!(
-                before,
-                removed,
-                after = entries.len(),
-                "UDP NAT table full, cleaned expired entries"
-            );
+            crate::LOG.debug(format!(
+                "before={before} removed={removed} after={} UDP NAT table full, cleaned expired entries",
+                entries.len()
+            ));
 
             if entries.len() >= MAX_NAT_ENTRIES {
                 return Err(io::Error::new(
@@ -190,6 +198,8 @@ impl UdpDispatcher {
         if let Some(handle) = self.cleanup_handle.take() {
             handle.abort();
         }
+        // accepting 闸关：close 后拒新托管 spawn（当前无其他 spawn 点，防御性收口）。
+        self.fx.close();
     }
 
     /// 清理循环。
@@ -203,12 +213,10 @@ impl UdpDispatcher {
             let removed = before - guard.len();
 
             if removed > 0 {
-                tracing::debug!(
-                    before,
-                    removed,
-                    after = guard.len(),
-                    "UDP NAT cleanup: removed expired entries"
-                );
+                crate::LOG.debug(format!(
+                    "before={before} removed={removed} after={} UDP NAT cleanup: removed expired entries",
+                    guard.len()
+                ));
             }
         }
     }
@@ -293,7 +301,8 @@ mod tests {
             let mut entries = dispatcher.entries.lock().await;
             let mut expired_entry = ConnEntry::new(src, dst);
             // 设置 last_activity 为 2 分钟前（超过 60s 超时）。
-            expired_entry.last_activity = Instant::now() - Duration::from_secs(120);
+            expired_entry.last_activity =
+                xray_frame::compat::clock().now_instant() - Duration::from_secs(120);
             entries.insert((src, dst), expired_entry);
         }
 

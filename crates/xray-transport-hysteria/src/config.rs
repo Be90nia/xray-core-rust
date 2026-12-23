@@ -16,6 +16,31 @@ pub const CLOSE_ERR_CODE_OK: u64 = 0x100;
 #[allow(non_upper_case_globals)] // 对齐 Go 协议字面命名
 pub const CLOSE_ERR_CODE_PROTOCOL_ERROR: u64 = 0x101;
 
+// ===== 服务端有界性常量（bd ral6w / nm37b） =====
+
+/// 入站 h3 认证阶段的读超时（bd ral6w，**加固**：Go 侧同样无 deadline）。
+///
+/// 未认证连接可开一条 h3 请求后不发完 HEADERS 即挂住，长期占用 server task 与流；
+/// 取 10s：真实客户端毫秒级送达请求头，慢链路余量充足。
+///
+/// GH #223：同一时限也包住 masq 面的**整个 body 聚合循环**（总时限，不是每次读
+/// 重置）——否则客户端发完 HEADERS 后不发 body（或逐字节滴灌）可无限期占住
+/// auth task / h3 流 / body Vec；到期按预认证失败关连接。
+pub const AUTH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 反代（masq）面**预认证**阶段的请求体聚合上限（bd nm37b）。
+///
+/// Go 把 `r.Body` 直接流式交给反代；本栈 h3 路径需先把数据帧汇总成 `Vec<u8>`
+/// （`MasqueradeHandler::serve_request` 的 body 是 `Vec<u8>`），原实现无上限 ⇒
+/// 恶意客户端可用大 body × 并发放大约 8MiB/流。超限回 413 并停止读流。
+pub const MAX_MASQ_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// masq 文件体流式写出的单块上限（GH #238）。
+///
+/// GET 静态文件按本尺寸逐块读+写：每请求常驻内存 = 一块（外加 h3 流控窗），
+/// 与文件大小无关；64 KiB 是吞吐/唤醒的常规折中。
+pub const MASQ_STREAM_CHUNK: usize = 64 * 1024;
+
 // ===== HTTP 头部常量 =====
 
 /// HTTP Host（对应 Go `URLHost = "hysteria"`）。
@@ -64,6 +89,45 @@ pub const FrameTypeTCPRequest: u64 = 0x401;
 #[allow(dead_code)] // Go 协议字面对齐：wire 常量全集保留（部分 header 当前链路未触达）
 #[allow(non_upper_case_globals)] // 对齐 Go 协议字面命名
 pub const MaxDatagramFrameSize: usize = 1200;
+
+/// quinn datagram 收包窗口的非帧记账开销（`size_of::<quinn_proto::frame::Datagram>()`，
+/// 该结构只含一个 `Bytes`：4 字 = 32B）。
+pub const QUINN_DATAGRAM_RX_OVERHEAD: usize = 32;
+
+/// 对端单包 datagram payload 上限（最大 MTU 1500 − 1RTT 头 29 − 帧界 9）。
+pub const PEER_MAX_DATAGRAM_PAYLOAD: usize = 1500 - 29 - 9;
+
+/// 单个 wire datagram 缓冲上限（字节）：QUIC `max_udp_payload_size` 上限 64 KiB +
+/// 混淆开销（salamander salt 8B）。
+///
+/// finalmask socket 家族（salamander / gecko / 通用链桥）收发包缓冲的**唯一事实源**；
+/// 预算门按它派生每端点混淆队列账面上界（GH #230），改本值即账面跟着变。
+pub const MAX_WIRE_DATAGRAM_BYTES: usize = 64 * 1024 + 8;
+
+/// 交给 quinn 的 datagram 收包窗口 = TP `max_datagram_frame_size` 广告值。
+///
+/// **不能直接取 [`MaxDatagramFrameSize`]（bd x8vsd）**：quinn 的收包判据是
+/// `payload + size_of::<Datagram>() > 窗口` 即 `PROTOCOL_VIOLATION("oversized datagram")`
+/// 拆连（`vendor/quinn-proto/src/connection/datagrams.rs:145-149`），同一个窗口值又作为
+/// TP 广告决定对端 payload 上限 `min(窗口-3, 对端MTU-37)`。取 1200 时实际可收 payload
+/// 只有 1168，对端按 1200 发的满帧（payload ≤1197）就会拆连。
+///
+/// 取值 = [`PEER_MAX_DATAGRAM_PAYLOAD`] + [`QUINN_DATAGRAM_RX_OVERHEAD`]：可收 payload
+/// 上限恰好等于对端物理上限，判据永不误伤。
+pub const DATAGRAM_RECEIVE_WINDOW: usize = PEER_MAX_DATAGRAM_PAYLOAD + QUINN_DATAGRAM_RX_OVERHEAD;
+
+/// quinn DATAGRAM 接收**队列总预算**（每 QUIC 连接，字节；GH #231）。
+///
+/// 与 [`DATAGRAM_RECEIVE_WINDOW`]（单帧上限，经 vendor patch 的
+/// `TransportConfig::max_datagram_frame_size` 独立下发给 quinn）分离：单帧上限必须
+/// 恰好覆盖对端物理满帧，而队列预算要容纳「应用接收泵两次调度之间到达的突发」。
+/// 上游 quinn 两用同一个值 ⇒ 单帧窗口下一个 GRO 批次/背靠背两包就会把先到的包挤掉
+/// （`DatagramState::received` 丢最旧），故审批票据要求拆成两个旋钮。
+///
+/// 64 KiB ≈ 44 个满帧（1462B payload）或 1024 个最小帧（含每帧 32B 记账）；quinn 按
+/// 实际入队字节惰性占用，常态远小于此值。hysteria 的 UDP 下行本就是有损语义
+/// （UDP relay），该预算只保证「一次突发不被应用泵调度延迟误杀」。
+pub const DATAGRAM_RECEIVE_QUEUE_BUDGET: usize = 64 * 1024;
 
 /// UDP session channel 缓冲大小（对应 Go `udpMessageChanSize = 1024`）。
 #[allow(non_upper_case_globals)] // 对齐 Go 协议字面命名

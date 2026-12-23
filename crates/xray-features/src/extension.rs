@@ -84,8 +84,14 @@ impl DefaultContextReceiver {
     }
 
     /// 把 ctx 分发给所有 receiver。
+    ///
+    /// 先取快照、锁外逐个回调：`ContextReceiver::inject_context` 是外部实现，
+    /// 若在持锁时回调，receiver 内部再 `add_receiver` / `len` 即自死锁
+    /// （`parking_lot::Mutex` 不可重入）。快照语义 = 本轮已快照者全部收到，
+    /// 注入期间新注册者从**下一次**注入起生效（写入不回滚进本轮）。
     pub fn inject(&self, ctx: &Context) {
-        for r in self.receivers.lock().iter() {
+        let snapshot: Vec<std::sync::Arc<dyn ContextReceiver>> = self.receivers.lock().clone();
+        for r in &snapshot {
             r.inject_context(ctx);
         }
     }
@@ -248,5 +254,53 @@ mod tests {
         let dispatcher = DefaultContextReceiver::new();
         dispatcher.inject(&Context::new()); // 不 panic 即通过
         assert!(dispatcher.is_empty());
+    }
+
+    /// 注入期间 `add_receiver`：持锁回调会自死锁（gh #595），快照后锁外回调
+    /// 必须存活；新注册者本轮**不**被回调，下一次注入起生效。
+    struct SelfRegisteringReceiver {
+        dispatcher: std::sync::Arc<DefaultContextReceiver>,
+        child: std::sync::Arc<CountingReceiver>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ContextReceiver for SelfRegisteringReceiver {
+        fn inject_context(&self, _ctx: &Context) {
+            // 持锁回调时此调用挂死；同时验证 `len()` 这类读锁入口同样可重入。
+            let registered = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if registered == 0 {
+                self.dispatcher.add_receiver(self.child.clone());
+                assert_eq!(self.dispatcher.len(), 2, "写法已生效（快照不阻塞写入）");
+            }
+        }
+    }
+
+    #[test]
+    fn test_context_receiver_registered_during_inject_waits_for_next_round() {
+        let dispatcher = std::sync::Arc::new(DefaultContextReceiver::new());
+        let child = std::sync::Arc::new(CountingReceiver::new());
+        let parent = std::sync::Arc::new(SelfRegisteringReceiver {
+            dispatcher: dispatcher.clone(),
+            child: child.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        dispatcher.add_receiver(parent.clone());
+
+        let ctx = Context::new();
+        dispatcher.inject(&ctx);
+        assert_eq!(parent.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            child.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "本轮快照不含注入期新注册者"
+        );
+
+        dispatcher.inject(&ctx);
+        assert_eq!(parent.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            child.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "下一轮起新注册者参与分发"
+        );
     }
 }

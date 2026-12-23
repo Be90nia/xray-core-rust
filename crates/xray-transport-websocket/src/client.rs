@@ -34,7 +34,6 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, client_async_tls_with_config,
     tungstenite::{
         client::IntoClientRequest, handshake::client::Request as WsRequest, http::HeaderValue,
-        protocol::WebSocketConfig,
     },
 };
 use xray_common::{browser::try_default_headers_with, net::destination::Destination};
@@ -73,6 +72,9 @@ pub struct DialOptions<'a> {
     /// dialer.go:49-62：`NetDial`/`NetDialTLSContext` 里 `FinalMask.DialTCP` 包
     /// 裸 TCP，TLS/WS 握手跑在 mask 内——首字节是 mask 头而非 GET。
     pub tcpmask: Option<&'a xray_transport::finalmask::TcpmaskManager>,
+    /// `socketSettings`（bd w5jhf：显式 `receiveBufferSize` 随拨号下发；缺省
+    /// 0 = 不设置，r5j96 缺省语义不变）。
+    pub sockopt: &'a xray_transport::sockopt::SocketOptions,
 }
 
 /// 完成 WS 握手并返回字节流包装。
@@ -83,6 +85,10 @@ pub struct DialOptions<'a> {
 pub async fn dial(
     opts: DialOptions<'_>,
 ) -> Result<WsConnection<MaybeTlsStream<Box<dyn xray_transport::connection::Connection>>>> {
+    // bd w5jhf：显式 `receiveBufferSize` 预算闸**先于拨号**判定（超限 ⇒ 终态失败，
+    // 不进重试/不建 socket）——统一口在 sockopt 机制面（三 transport 共用）。
+    xray_transport::sockopt::check_explicit_receive_buffer_size(opts.sockopt)
+        .map_err(WsError::Io)?;
     // TLS 自管时 URI 也必须用 ws://：tungstenite 的 uri_mode 按 scheme 判断，
     // wss + Connector::Plain 会报 "TLS support not compiled in"。
     let uri = build_request_uri(opts.config, opts.destination, false);
@@ -94,8 +100,10 @@ pub async fn dial(
         opts.early_data,
     )?;
 
-    // ponytail: WebSocketConfig 默认 64 MiB max_message_size 足够代理流量。
-    let ws_cfg = WebSocketConfig::default();
+    // bd i37bz：缓冲统一走 [`crate::config::ws_config`]（read/write 32 KiB；
+    // 旧默认 128 KiB 是每连接常驻大头，64 在线 × 256 KiB ≈ 16 MiB。
+    // max_message_size 默认 64 MiB 保持——代理流量协议 OOM 防线不动）。
+    let ws_cfg = crate::config::ws_config();
 
     // 自管 TCP + TLS：tokio-tungstenite 的 connect_async_tls_with_config 用
     // URI authority 做 SNI，而 CDN/argo 场景 URI authority（拨号目标）与
@@ -105,9 +113,9 @@ pub async fn dial(
     let port = opts.destination.port().value();
     let tcp = xray_transport::sockopt::dial_client_tcp((host.as_str(), port)).await?;
     tcp.set_nodelay(true).ok();
-    // bd 88m0/0kqj 客户端侧：下行 SO_RCVBUF 缺省 16MB（窗钉修复；失败即拨号失败，
-    // 对齐 dial_system sockopt 语义）。
+    // bd 88m0/0kqj 客户端侧：缺省**不设置**下行 SO_RCVBUF（交 OS autotune）。
     xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
+    xray_transport::sockopt::apply_explicit_receive_buffer_size(&tcp, opts.sockopt)?;
     // Bug-B（bd cqyj）：ws 拨号此前绕过 sockopt（裸 connect 无 keepalive）——
     // NAT/CDN 静默切断后成半开死链。45s 对齐 SocketOptions::default。
     {
@@ -201,6 +209,9 @@ pub struct DialParams {
     /// finalmask TCP 伪装（bd dppv；`None`/空 manager = 恒等）——随拨号进
     /// [`dial`]，在 TLS/WS 握手前套上（Go dialer.go:49-62 层序）。
     pub tcpmask: Option<Arc<xray_transport::finalmask::TcpmaskManager>>,
+    /// `socketSettings`（bd w5jhf：显式 `receiveBufferSize` 随拨号下发；缺省
+    /// 0 = 不设置，r5j96 缺省语义不变）。
+    pub sockopt: xray_transport::sockopt::SocketOptions,
 }
 
 /// 用 owned 参数拨号（内部组 [`DialOptions`] 调 [`dial`]）。
@@ -217,6 +228,7 @@ pub async fn dial_with_params(
         fingerprint,
         security_json,
         tcpmask,
+        sockopt,
     } = params;
     dial(DialOptions {
         config: &config,
@@ -227,6 +239,7 @@ pub async fn dial_with_params(
         fingerprint,
         security_json,
         tcpmask: tcpmask.as_deref(),
+        sockopt: &sockopt,
     })
     .await
 }
@@ -245,7 +258,7 @@ pub type DialFactory = Arc<dyn Fn(Option<Vec<u8>>) -> DialFuture + Send + Sync>;
 ///   到拨号完成；被握手吸收则 `Ready(Ok(len))`，超 Ed 则不带 early
 ///   data、原包落帧写（`dialer.go:178-198`）。
 /// - `poll_read`：未拨号时等待拨号完成（`dialed` channel 语义，`dialer.go:200-212`）。
-/// - 关闭/drop：abort 未完成的拨号任务（`cancel()` 语义，`dialer.go:214-221`）。
+/// - 关闭：取消未完成的拨号任务（`cancel()` 语义，drop 时生效，`dialer.go:214-221`）。
 pub struct DelayDialConn {
     ed: u32,
     factory: DialFactory,
@@ -313,6 +326,11 @@ impl AsyncRead for DelayDialConn {
 }
 
 impl AsyncWrite for DelayDialConn {
+    // joining 赋值表达式语句位挂属性在本工具链 E0658（无 stmt_expr_attributes），故挂 fn 位。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "数据面连接任务（首写触发拨号 joining，句柄存 joining 由 DelayDialConn 终结）；显式脱管：ctx 不可达（transport 层无 PluginContext）+ 赋值语句位挂不了属性（E0658）故挂 fn 位（bd hj3jf）"
+    )]
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -512,6 +530,10 @@ mod tests {
         // 再把虚拟时钟推进过 8s deadline。
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试：沉默 server 任务（HandshakeTimeout 验证）"
+        )]
         tokio::spawn(async move {
             let (_sock, _) = listener.accept().await.unwrap();
             // 沉默服务端：持有 socket、永不回 101（虚拟 sleep 只为持有）。
@@ -525,7 +547,9 @@ mod tests {
             fingerprint: None,
             security_json: None,
             tcpmask: None,
+            sockopt: Default::default(),
         };
+        #[allow(clippy::disallowed_methods, reason = "测试：dial 任务")]
         let dial_task = tokio::spawn(dial_with_params(params, None));
         for _ in 0..400 {
             tokio::time::advance(std::time::Duration::from_millis(50)).await;
@@ -687,8 +711,10 @@ mod tests {
         // 真实 ws 握手（本地 listener + accept_async），dial 后心跳任务句柄存在。
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：ws mock accept 泵")]
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                #[allow(clippy::disallowed_methods, reason = "测试：ws mock 每连接泵")]
                 tokio::spawn(async move {
                     if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
                         // 保活片刻让客户端完成 dial + 断言。
@@ -710,10 +736,11 @@ mod tests {
             fingerprint: None,
             security_json: None,
             tcpmask: None,
+            sockopt: &Default::default(),
         })
         .await
         .unwrap();
-        assert!(conn.heartbeat_handle.is_some(), "heartbeatPeriod>0 → 客户端心跳任务已启动");
+        assert!(conn.heartbeat_abort.is_some(), "heartbeatPeriod>0 → 客户端心跳任务已启动");
 
         // 对照：period=0（显式关闭）不启动。Bug-B 后 Default=30，须显式 0。
         let cfg = Config { heartbeat_period: 0, ..Config::default() };
@@ -726,10 +753,11 @@ mod tests {
             fingerprint: None,
             security_json: None,
             tcpmask: None,
+            sockopt: &Default::default(),
         })
         .await
         .unwrap();
-        assert!(conn.heartbeat_handle.is_none());
+        assert!(conn.heartbeat_abort.is_none());
     }
 
     // -------------------------------------------------------------------
@@ -767,6 +795,7 @@ mod tests {
     async fn hello_for(fingerprint: Option<&str>, alpn: Option<Vec<&str>>) -> Vec<u8> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let d = dest("127.0.0.1", listener.local_addr().unwrap().port());
+        #[allow(clippy::disallowed_methods, reason = "测试：ClientHello 捕获 server 任务")]
         let server = tokio::spawn(capture_client_hello(listener));
 
         let mut sec = serde_json::json!({});
@@ -789,6 +818,7 @@ mod tests {
             fingerprint: fingerprint.map(String::from),
             security_json: Some(sec),
             tcpmask: None,
+            sockopt: &Default::default(),
         })
         .await;
         assert!(result.is_err(), "capture server drops conn → dial must fail");
@@ -986,5 +1016,50 @@ mod tests {
         assert!(recorded(&record).is_empty(), "shutdown must not dial");
         let err = conn.write(b"x".as_slice()).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// bd w5jhf 预算闸（统一口在 sockopt 机制面）：显式 `receiveBufferSize`
+    /// ≤ 1 MiB 生效；**超限 ⇒ 拨号失败且错误点名上限值**（fail-visible，禁静默
+    /// 钳制）。超限判定发生在拨号**之前**（dial 入口），故无需对端服务。
+    #[tokio::test]
+    async fn explicit_receive_buffer_budget_gate_blocks_dial() {
+        let d = dest("127.0.0.1", 1);
+        let cfg = Config::default();
+
+        // 显式 4 MiB（免确认档）：判定通过（真实生效由机制面契约测试覆盖）。
+        let ok_opts = xray_transport::sockopt::SocketOptions {
+            receive_buffer_size: xray_transport::sockopt::SO_RCVBUF_FREE_TIER_MAX as i32,
+            ..Default::default()
+        };
+        xray_transport::sockopt::check_explicit_receive_buffer_size(&ok_opts)
+            .expect("4 MiB = 免确认档，判定须通过");
+
+        // 显式大档（16 MiB，未确认）：dial 立即失败（不建 socket），错误点名确认开关。
+        let over_opts = xray_transport::sockopt::SocketOptions {
+            receive_buffer_size: 16 * 1024 * 1024,
+            ..Default::default()
+        };
+        let err = match dial(DialOptions {
+            config: &cfg,
+            destination: &d,
+            early_data: None,
+            tls_config: None,
+            tls_server_name: None,
+            fingerprint: None,
+            security_json: None,
+            tcpmask: None,
+            sockopt: &over_opts,
+        })
+        .await
+        {
+            Ok(_) => panic!("未确认的大档 receiveBufferSize 必须让拨号失败（不得静默钳制）"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains(xray_transport::sockopt::ALLOW_LARGE_RCVBUF_ENV),
+            "错误须点名确认开关 {}：{msg}",
+            xray_transport::sockopt::ALLOW_LARGE_RCVBUF_ENV
+        );
     }
 }

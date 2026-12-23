@@ -23,8 +23,8 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use xray_app_dispatcher::default::DialFn;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use xray_app_dispatcher::{default::DialFn, udp_session::XudpWireConn};
 use xray_common::net::{address::Address, destination::Destination};
 use xray_transport::connection::Connection;
 
@@ -37,43 +37,47 @@ use crate::{
 ///
 /// `remote_addr` / `local_addr` 返 `None`：anytls session 池不暴露底层
 /// socket 地址，dispatcher bridge 不依赖这两个字段做转发。
+///
+/// `inner` 用 `Mutex` 包一层：`Connection` 要求 `Sync`，而 `AnytlsConn` 的
+/// 在途-future 槽位（`Pin<Box<dyn Future + Send>>`）只保证 `Send`。锁只在
+/// `poll_*` 的一瞬间持有（不跨 await、无嵌套），8 KiB 块粒度下开销可忽略。
 pub struct AnytlsConnection {
-    inner: AnytlsConn,
+    inner: parking_lot::Mutex<AnytlsConn>,
 }
 
 impl AnytlsConnection {
     /// 包装已有 AnytlsConn。
     #[must_use]
     pub fn new(inner: AnytlsConn) -> Self {
-        Self { inner }
+        Self { inner: parking_lot::Mutex::new(inner) }
     }
 }
 
 impl AsyncRead for AnytlsConnection {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for AnytlsConnection {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_shutdown(cx)
     }
 }
 
@@ -119,7 +123,23 @@ pub fn make_dial_fn(client: Arc<AnytlsClient>) -> DialFn {
                 return Box::pin(async move { Err(e) });
             },
         };
+        let is_udp = dest.is_udp();
+        let udp_dest = dest.clone();
         Box::pin(async move {
+            if is_udp {
+                // UoT v2（bd yfcnr）：以 magic 目标建 TCP 会话 → 写 Request
+                // （isConnect=true + 真实目标）→ 之后每包 `[2B len][payload]`。
+                // 规范见 crate::uot 模块头。
+                let magic = SocksAddr::domain(crate::uot::MAGIC_ADDRESS, 0);
+                let conn =
+                    client.dial(&magic).await.map_err(|e| format!("anytls uot dial: {e}"))?;
+                let mut conn = AnytlsConnection::new(conn);
+                let request = crate::uot::encode_request(true, &socks)
+                    .map_err(|e| format!("anytls uot request: {e}"))?;
+                conn.write_all(&request).await.map_err(|e| format!("anytls uot request: {e}"))?;
+                conn.flush().await.map_err(|e| format!("anytls uot request: {e}"))?;
+                return Ok(Box::new(XudpWireConn::new(conn, udp_dest)) as Box<dyn Connection>);
+            }
             let conn = client.dial(&socks).await.map_err(|e| format!("anytls dial: {e}"))?;
             Ok(Box::new(AnytlsConnection::new(conn)) as Box<dyn Connection>)
         })

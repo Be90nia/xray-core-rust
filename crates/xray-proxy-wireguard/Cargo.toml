@@ -20,13 +20,36 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 boringtun = { workspace = true }
 hex = "0.4"
-smoltcp = { workspace = true }
+# async：smoltcp per-socket waker 注册面（`register_recv_waker`/`register_send_waker`，
+# bd jgan9 阶段二——中继下行/发送空间事件唤醒）。零新依赖；`async` feature 门控 waker
+# 字段与 wake 调用点（0.13.1 tcp.rs 的 `#[cfg(feature="async")]` 段），并额外提供注册
+# API；不注册 waker 的消费方（如 xray-proxy-tun 自带栈）行为不变。
+smoltcp = { workspace = true, features = ["async"] }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 bytes = { workspace = true }
 
-[dev-dependencies]
+# P2 插件化：L1/L4 面来自装配框架（src/plugin.rs impl xray_frame::Plugin 是生产
+# 代码——cargo 模型下必须生产依赖；xray-frame 不依赖协议 crate，无环，拍板 P2.1）。
+xray-frame = { path = "../xray-frame" }
+# B6（bd t975）：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
+# path 形态同 xray-app-dns（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# bd 9zxyl：DNS TTL 缓存（udf-std-ext cache::TtlCache）与查询 deadline 时间源
+#（udf-skeleton clock 契约）。path 形态同上（udf-frame 仓内工作副本即改即用；
+# CI 由 fetch-udf 拉料，不锁 rev）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
+udf-std-ext = { path = "../udf-frame/std-ext" }
+# plugin.rs 段路由解析（settings → DeviceConfig，同规 xray-core
+# parse_wireguard_config / parse_wireguard_inbound_config）。
 serde_json = { workspace = true }
+# Go ParseWireGuardKey：base64 密钥/PSK 归一为 hex（bd ttni 同源）。
+base64 = "0.22"
+
+[dev-dependencies]
 # Go↔Rust pb 互通 hex fixture 测试用（encode_to_vec/decode 需要 prost::Message trait）
 prost = { workspace = true }
+# 虚拟时钟用例（`#[tokio::test(start_paused = true)]`，bd jgan9 阶段二的中继事件唤醒
+# 断言）：tokio `full` 不含 `test-util`；仅测试构建生效，不进生产依赖树。
+tokio = { workspace = true, features = ["test-util"] }

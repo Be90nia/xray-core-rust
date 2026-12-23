@@ -23,6 +23,11 @@ pub enum HysteriaError {
     #[error("unknown masq type: {0}")]
     UnknownMasqType(String),
 
+    /// masquerade `string` 状态码非法：Go `net/http` 只接受 100..=999
+    /// （`checkWriteHeaderCode` 越界 panic），`0` 是"未配置 → 200"的默认值。
+    #[error("invalid masquerade string status code {0}: must be 0 (default 200) or 100..=999")]
+    InvalidMasqStatusCode(i32),
+
     /// 鉴权失败（HTTP 状态码非 233）。
     #[error("auth failed code {0}")]
     AuthFailed(u16),
@@ -30,6 +35,11 @@ pub enum HysteriaError {
     /// 连接已关闭。
     #[error("connection closed")]
     ConnectionClosed,
+
+    /// 客户端已退役：服务端地址变更后由 `ClientManager` 关闭并移出缓存
+    /// （GH #241），持有旧 `Arc` 的拨号方不再重连旧地址。
+    #[error("client retired: hysteria server address changed")]
+    Retired,
 
     /// UDP hop 参数非法。
     #[error("invalid udphop parameters: {0}")]
@@ -57,6 +67,10 @@ mod tests {
             "unknown masq type: foo"
         );
         assert_eq!(HysteriaError::AuthFailed(403).to_string(), "auth failed code 403");
+        assert_eq!(
+            HysteriaError::InvalidMasqStatusCode(1000).to_string(),
+            "invalid masquerade string status code 1000: must be 0 (default 200) or 100..=999"
+        );
         assert_eq!(HysteriaError::ConnectionClosed.to_string(), "connection closed");
     }
 

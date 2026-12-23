@@ -26,6 +26,8 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::error::{Result, SplitHttpError};
 
+// hot-log 归口（能力收敛方案 §2 面 4）: split upload 每包 seq 失序丢弃 trace
+// —— 经 crate::HOT_LOG 栈缓冲门面（先过滤后格式化，级别未命中零格式化零分配）
 /// 单个上传分包。对应 Go `uploadQueue.Packet`。
 #[derive(Debug, Clone)]
 pub struct Packet {
@@ -77,6 +79,9 @@ struct Inner {
     current: Option<Packet>,
     /// 是否已 Close。
     closed: bool,
+    /// 上传流在完整结束前的终止错误（HTTP 请求体中途失败）。`read` 在已收字节
+    /// 耗尽后返回它而不是干净 EOF——截断上传不得被上层当成正常半关闭（issue #42）。
+    failed: Option<String>,
     /// reorder 缓冲上限（防恶意客户端耗尽内存）。
     max_packets: usize,
 }
@@ -91,12 +96,14 @@ pub struct UploadQueue {
 impl UploadQueue {
     /// 构造新的 reorder 队列。
     ///
-    /// `max_packets` 是 reorder 缓冲上限。当乱序 packet 累计超过此值时
-    /// `read` 返回 `PacketQueueTooLarge` 错误（对齐 Go 行为：tear down）。
+    /// `max_packets` 同时是 ingress channel 容量与 reorder 堆上限（对齐 Go
+    /// `NewUploadQueue`：`make(chan Packet, maxPackets)` 一份值管两处）。当乱序
+    /// packet 累计超过此值时 `read` 返回 `PacketQueueTooLarge` 错误（对齐 Go
+    /// 行为：tear down）。
     #[must_use]
     pub fn new(max_packets: usize) -> Self {
-        // ponytail: channel buffer 独立于 max_packets（max_packets 是 heap 上限）
-        let (tx, rx) = mpsc::channel(64);
+        // tokio mpsc 不接受 0 容量（panic）⇒ 下界取 1；Go 的 0 即无缓冲 channel。
+        let (tx, rx) = mpsc::channel(max_packets.max(1));
         Self {
             inner: Mutex::new(Inner {
                 heap: BinaryHeap::new(),
@@ -104,6 +111,7 @@ impl UploadQueue {
                 next_seq: 0,
                 current: None,
                 closed: false,
+                failed: None,
                 max_packets,
             }),
             push_tx: tx,
@@ -114,15 +122,39 @@ impl UploadQueue {
     /// 推送一个分包（HTTP server 收到 POST 后调用）。
     ///
     /// # Errors
-    /// - [`SplitHttpError::QueueClosed`]：队列已关闭（push 在 close 后调用）
+    /// - [`SplitHttpError::QueueClosed`]：队列已关闭。send 本身成功、但 close
+    ///   竞态先落时也返回此错误——被 close 丢弃的包绝不能被 ack 成功（issue #49）。
     pub async fn push(&self, packet: Packet) -> Result<()> {
+        // 发送全程不持锁（硬不变量：不得跨有界通道 .await 持锁）。
         self.push_tx.send(packet).await.map_err(|_| SplitHttpError::QueueClosed)?;
+        // issue #49 线性化复检：close 的 drain→置位→drop receiver 全程持 inner 锁，
+        // 本复检取同一把锁 ⇒ 两者全序。排序点 = 复检读到 `closed == false` 的瞬间：
+        // - 复检先拿到锁 ⇒ close 关键区尚未开跑。本包 send 程序序先于复检，亦先于 drain ⇒ drain
+        //   必收走本包（或已被 read 侧搬入堆）→ Ok 成立；
+        // - close 先拿到锁 ⇒ 本包要么已被 drain 收走（保守报错：与 Go upload_queue.go
+        //   同语义，重传的迟到重复由 read 的 stale-seq 路径静默自愈），要么在 drain
+        //   观察空之后才入缓冲、已随 receiver 一起被丢弃 → 必须报 QueueClosed，绝不返回 Ok。
+        if self.inner.lock().await.closed {
+            return Err(SplitHttpError::QueueClosed);
+        }
         self.notify.notify_one();
         Ok(())
     }
 
     /// 关闭 push 端（不再接受新分包）。后续 `read` 在缓冲耗尽后返回 EOF。
     pub async fn close(&self) {
+        self.shutdown(None).await;
+    }
+
+    /// 标记上传流在完整结束前失败（HTTP 请求体中途读错，issue #42）：已收字节
+    /// 仍按序可读，耗尽后 `read` 返回 [`SplitHttpError::StreamBodyError`] 而不是
+    /// 干净 EOF。与 [`Self::close`] 一样设置 closed 并唤醒所有等待者。
+    pub async fn fail(&self, message: String) {
+        self.shutdown(Some(message)).await;
+    }
+
+    /// 关闭并（可选）记录终止错误；幂等，已有终止错误不会被 `close` 清掉。
+    async fn shutdown(&self, failure: Option<String>) {
         let mut inner = self.inner.lock().await;
         // 先把 channel 里已 push 的 packet drain 出来（避免与 inner.heap 同时 borrow）
         let mut drained: Vec<Packet> = Vec::new();
@@ -132,11 +164,19 @@ impl UploadQueue {
             }
         }
         for packet in drained {
+            // issue #34：drain 同样丢弃 next_seq 之前的过期重复包（Go Read 先 pop
+            // 再比较，stale 项自然落空丢弃；混入堆会堵住堆头）。
+            if packet.seq < inner.next_seq {
+                continue;
+            }
             if packet.seq == inner.next_seq && inner.current.is_none() {
                 inner.current = Some(packet);
             } else {
                 inner.heap.push(BySeq(Reverse(packet.seq), packet));
             }
+        }
+        if let Some(failure) = failure {
+            inner.failed = Some(failure);
         }
         inner.closed = true;
         inner.pushed = None;
@@ -177,7 +217,8 @@ impl UploadQueue {
             {
                 let mut inner = self.inner.lock().await;
                 if let Some(by_seq) = inner.heap.peek() {
-                    if by_seq.0.0 == inner.next_seq {
+                    let seq = by_seq.0.0;
+                    if seq == inner.next_seq {
                         // 命中 nextSeq，pop 出来
                         let packet = inner.heap.pop().expect("peek() returned Some above").1;
                         drop(inner);
@@ -185,6 +226,14 @@ impl UploadQueue {
                             let mut inner = self.inner.lock().await;
                             inner.current = Some(packet);
                         }
+                        continue;
+                    }
+                    if seq < inner.next_seq {
+                        // issue #34：堆头是 next_seq 之前的过期重复包。Go Read 先 pop
+                        // 最小项再比较，stale 项自然丢弃；这里不弹出会永久堵住堆头
+                        // （后续正常 seq 永远轮不到，还会误触 max_packets 拆会话）。
+                        let _stale = inner.heap.pop().expect("peek() returned Some above");
+                        drop(inner);
                         continue;
                     }
                     if inner.heap.len() > inner.max_packets {
@@ -204,7 +253,12 @@ impl UploadQueue {
                 let receiver_opt = inner.pushed.as_mut();
                 match receiver_opt {
                     None => {
-                        // 已 close：heap 没匹配 packet → gap（客户端漏发）返 EOF
+                        // 已 close：heap 没匹配 packet → gap（客户端漏发）返 EOF。
+                        // 若上传流中途失败，把终止错误交给读侧（issue #42），
+                        // 不把截断伪装成干净 EOF。
+                        if let Some(message) = inner.failed.take() {
+                            return Err(SplitHttpError::StreamBodyError(message));
+                        }
                         return Ok(0);
                     },
                     Some(rx) => {
@@ -217,10 +271,11 @@ impl UploadQueue {
                                     // 4taf：迟到重复 packet（Go `seq < nextSeq` 静默丢弃自愈）。
                                     // 之前无条件 push 入堆使头位永不就位，直到 max_packets
                                     // 溢出拆会话（恶意客户端发 `seq=0` + 大流量即被打挂）。
-                                    tracing::trace!(
-                                        packet_seq = packet.seq,
-                                        next_seq = inner.next_seq,
-                                        "split upload_queue dropping stale packet"
+                                    crate::hot_log!(
+                                        tracing::Level::TRACE,
+                                        "packet_seq={} next_seq={} split upload_queue dropping stale packet",
+                                        packet.seq,
+                                        inner.next_seq
                                     );
                                     drop(packet);
                                 } else {
@@ -360,19 +415,55 @@ mod tests {
 
     #[tokio::test]
     async fn read_too_large_heap_errors() {
-        // max_packets=2，乱序 push 5 个，触发 PacketQueueTooLarge
-        let q = UploadQueue::new(2);
-        for seq in 1..=4 {
-            q.push(Packet::new(vec![seq as u8], seq)).await.unwrap();
-        }
+        // max_packets=2 同时是 channel 容量（GH #570）⇒ 4 个乱序包必须边 push
+        // 边 read 才能灌满堆（生产形态：push 由 HTTP POST 任务驱动）。
+        let q = std::sync::Arc::new(UploadQueue::new(2));
+        let pusher = {
+            let q = std::sync::Arc::clone(&q);
+            tokio::spawn(async move {
+                for seq in 1..=4u64 {
+                    if q.push(Packet::new(vec![seq as u8], seq)).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
         let mut buf = [0u8; 32];
         let err = q.read(&mut buf).await.unwrap_err();
+        pusher.abort();
         match err {
             SplitHttpError::PacketQueueTooLarge { max, current } => {
                 assert_eq!(max, 2);
                 assert!(current > 2);
             },
             other => panic!("expected PacketQueueTooLarge, got {other:?}"),
+        }
+    }
+
+    /// GH #570：ingress channel 容量必须取 `max_packets`（Go `make(chan Packet,
+    /// maxPackets)`），不是硬编码 64——消费者停摆时第 `cap+1` 个 push 必须挂起。
+    /// 确定性判定：手动 poll 一次，channel 满 ⇒ send Pending（无 timing）。
+    #[tokio::test]
+    async fn push_blocks_at_configured_ingress_capacity() {
+        // 1/2/4 = 显式小值；缺省值走 hub 同一消费口（scMaxBufferedPosts 未设 = 30）。
+        let default_cap = crate::config::Config::default()
+            .sc_max_buffered_posts_limit()
+            .expect("default config is valid");
+        assert_eq!(default_cap, 30);
+        for cap in [1usize, 2, 4, default_cap] {
+            let q = UploadQueue::new(cap);
+            for i in 0..cap {
+                q.push(Packet::new(vec![0u8], i as u64)).await.unwrap();
+            }
+            // 消费者停摆：channel 已满，第 cap+1 个 push 必须挂起在 send 上。
+            let mut racing = Box::pin(q.push(Packet::new(vec![1u8], cap as u64)));
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                matches!(racing.as_mut().poll(&mut cx), std::task::Poll::Pending),
+                "max_packets={cap}：第 {} 个 push 必须阻塞（旧实现恒允许 64）",
+                cap + 1
+            );
         }
     }
 
@@ -396,6 +487,146 @@ mod tests {
         // 再读应返回 0（gap，没匹配），且不触发 PacketQueueTooLarge
         let n = q.read(&mut buf).await.unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// issue #34：过期重复包若已在 reorder heap 里（乱序到达），堆头是 stale 时
+    /// 必须弹出丢弃——修前直接跳过（既不 pop 也不消费），4 次读后堆头恒 stale
+    /// 且 channel 已关 → Read 永久空转，会话挂死。
+    #[tokio::test]
+    async fn read_discards_stale_duplicate_at_heap_head() {
+        // 容量取 64（**非**容量语义）：#850 起 `new(max_packets)` 的 ingress channel
+        // 容量 = max_packets；本用例没有读端、连推 4 个包，容量给小了第 3 个 push
+        // 就会永久阻塞（挂死）。断言只看 stale 丢弃与堆清空，与该值无关。
+        let q = UploadQueue::new(64);
+        // 先乱序收到两份 seq=2（重复），再补 0、1
+        q.push(Packet::new(b"two".to_vec(), 2)).await.unwrap();
+        q.push(Packet::new(b"two".to_vec(), 2)).await.unwrap();
+        q.push(Packet::new(b"zero".to_vec(), 0)).await.unwrap();
+        q.push(Packet::new(b"one".to_vec(), 1)).await.unwrap();
+        q.close().await;
+
+        let mut buf = [0u8; 8];
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let n = q.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"zeroonetwo".to_vec(), "seq 0,1,2 必须各交付一次");
+
+        // 堆里剩 seq=2 的重复包 → 必须被丢弃并返 EOF（不得挂死 / 不得 PacketQueueTooLarge）
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), q.read(&mut buf))
+            .await
+            .expect("stale heap head must be discarded, not spin")
+            .expect("stale duplicate must not raise PacketQueueTooLarge");
+        assert_eq!(n, 0, "stale duplicate discarded → EOF");
+
+        let inner = q.inner.lock().await;
+        assert!(inner.heap.is_empty(), "stale duplicate must not remain in the heap");
+        assert_eq!(inner.next_seq, 3);
+    }
+
+    /// issue #34 对照：stale 堆头被清掉后，其后更大的 seq 仍可被消费
+    /// （Go Read 先 pop 最小项再比较的语义）。
+    #[tokio::test]
+    async fn stale_heap_head_does_not_block_later_seq() {
+        // 同上：连推 5 个包、无读端 ⇒ 容量必须给足（非容量语义）。
+        let q = UploadQueue::new(64);
+        q.push(Packet::new(b"three".to_vec(), 3)).await.unwrap();
+        q.push(Packet::new(b"three".to_vec(), 3)).await.unwrap();
+        for (seq, payload) in [(0u64, &b"zero"[..]), (1, b"one"), (2, b"two")] {
+            q.push(Packet::new(payload.to_vec(), seq)).await.unwrap();
+        }
+        q.close().await;
+
+        let mut buf = [0u8; 8];
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            let n = q.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"zeroonetwothree".to_vec());
+
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), q.read(&mut buf))
+            .await
+            .expect("stale duplicate must be discarded, not spin")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// issue #42：上传流中途失败 → 已收字节仍按序可读，耗尽后返回终止错误而非
+    /// 干净 EOF；错误只呈现一次，随后回到正常 EOF。
+    #[tokio::test]
+    async fn fail_surfaces_terminal_error_after_buffered_bytes() {
+        let q = UploadQueue::new(4);
+        q.push(Packet::new(b"abc".to_vec(), 0)).await.unwrap();
+        q.fail("request body reset".into()).await;
+
+        let mut buf = [0u8; 8];
+        let n = q.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"abc");
+
+        match q.read(&mut buf).await {
+            Err(SplitHttpError::StreamBodyError(message)) => {
+                assert!(message.contains("request body reset"), "got {message}")
+            },
+            other => panic!("truncated upload must surface StreamBodyError, got {other:?}"),
+        }
+        assert_eq!(q.read(&mut buf).await.unwrap(), 0, "error is delivered once, then EOF");
+    }
+
+    /// issue #42：`fail` 之后的 `close`（stream-up 泵的收尾顺序）不得清掉终止错误。
+    #[tokio::test]
+    async fn close_after_fail_keeps_terminal_error() {
+        let q = UploadQueue::new(4);
+        q.fail("boom".into()).await;
+        q.close().await;
+        let mut buf = [0u8; 8];
+        assert!(matches!(
+            q.read(&mut buf).await,
+            Err(SplitHttpError::StreamBodyError(message)) if message == "boom"
+        ));
+    }
+
+    /// issue #35 判别：并发 close 下，所有被 ack 成功（`push` 返回 Ok）的分包都必须
+    /// 在读侧交付，绝不能被 close 丢弃后仍报成功。
+    #[tokio::test]
+    async fn acknowledged_pushes_survive_concurrent_close() {
+        let q = std::sync::Arc::new(UploadQueue::new(128));
+        // 内置 channel cap = 64：顺序填满，全部必然 Ok
+        const FILL: u64 = 64;
+        for seq in 0..FILL {
+            q.push(Packet::new(vec![seq as u8], seq)).await.unwrap();
+        }
+        // 阻塞生产者：channel 满 → send 挂起，close 后才被唤醒（必然 Err 或保留）
+        let blocked = {
+            let q = std::sync::Arc::clone(&q);
+            tokio::spawn(async move { q.push(Packet::new(vec![0xEE], FILL)).await })
+        };
+        q.close().await;
+        let blocked_result = blocked.await.unwrap();
+
+        let mut buf = [0u8; 8];
+        let mut got = Vec::new();
+        loop {
+            let n = q.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        let mut expected: Vec<u8> = (0..FILL as u8).collect();
+        // 前 64 个 ack 成功的包必须全量按序交付
+        assert!(got.starts_with(&expected), "acknowledged packets lost: got {got:?}");
+        match blocked_result {
+            Ok(()) => {
+                expected.push(0xEE);
+                assert_eq!(got, expected, "acknowledged blocked push must be delivered too");
+            },
+            Err(_) => assert!(
+                got == expected || got.last() == Some(&0xEE),
+                "rejected push may be conservatively retained but never reorder: got {got:?}"
+            ),
+        }
     }
 
     #[tokio::test]
@@ -436,5 +667,41 @@ mod tests {
         for (i, &byte) in result.iter().enumerate() {
             assert_eq!(byte, (i / 2) as u8);
         }
+    }
+
+    /// issue #49 判别性回归（旧实现此测试红）：push 的 send 在 close 关键区进行中
+    /// 完成入缓冲（drain 已观察空、rx 未 drop、flip 未落），旧实现当场返回 Ok——
+    /// 包随后随 receiver 一起被丢弃，却被 ack 成功。新实现 send 后必须取 inner 锁
+    /// 复检 closed：close 关键区全程持锁 ⇒ 本包复检排在 flip 之后 ⇒ 必报 QueueClosed。
+    #[tokio::test]
+    async fn push_send_landing_inside_close_critical_section_must_error() {
+        let q = std::sync::Arc::new(UploadQueue::new(4));
+        // 占住 inner 锁 = 模拟 close 关键区进行中（drain 已过、rx 未 drop）
+        let mut guard = q.inner.lock().await;
+
+        let mut racing = Box::pin(q.push(Packet::new(b"raced".to_vec(), 0)));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // channel 有空位 ⇒ 一次 poll 即 send 入缓冲完成；随后复检在锁上排队 →
+        // Pending。旧实现此 poll 直接 Ready(Ok(()))（缺陷形态：未复检即 ack）。
+        assert!(
+            matches!(racing.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "send 完成后必须等 close 关键区结束再复检 closed（旧实现此处已错误返回 Ok）"
+        );
+
+        // close 关键区收尾：flip + drop receiver —— 刚入缓冲的包被丢弃
+        guard.closed = true;
+        guard.pushed = None;
+        drop(guard);
+
+        match racing.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(SplitHttpError::QueueClosed)) => {},
+            other => {
+                panic!("close 关键区内入缓冲的包被丢弃，push 必须报 QueueClosed，got {other:?}")
+            },
+        }
+        // 包确实未保留：读侧 EOF
+        let mut buf = [0u8; 8];
+        assert_eq!(q.read(&mut buf).await.unwrap(), 0, "被丢弃的包绝不能出现在读侧");
     }
 }

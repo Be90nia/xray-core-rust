@@ -50,8 +50,10 @@ const MAX_FEATURE_ENTRIES: usize = 1024;
 
 /// 注册一个 Feature 工厂到全局表。
 ///
-/// 对应 Go `common.RegisterConfig(configType, creator)`。同 `type_url`
-/// 二次注册会覆盖前一个（与 Go 行为一致，便于测试重置）。
+/// 对应 Go `common.RegisterConfig(configType, creator)`：同 `type_url` 二次注册
+/// **拒绝**并报冲突名（Go 返回 `"<Type> is already registered"`，feature `init()`
+/// 经 `common.Must` 变成启动期 panic）。查重与写入在同一把写锁内完成——并发注册
+/// 同一 `type_url` 只有一个成功，构造器不会随注册顺序被静默替换。
 ///
 /// 通常在程序入口（或 feature crate 的显式 init 函数）调用一次。
 ///
@@ -60,12 +62,18 @@ const MAX_FEATURE_ENTRIES: usize = 1024;
 /// - `type_url`：prost `Any::type_url`，如 `"type.googleapis.com/xray.app.dns.Config"`。 必须是
 ///   `'static str`（保证注册表生命周期无界）。
 /// - `factory`：闭包，输入 `&[u8]`（prost Any value），输出 `Arc<dyn Feature>`。
+///
+/// # Errors
+///
+/// - [`FeatureError::AlreadyRegistered`]：`type_url` 已被注册（错误携带冲突名）。
+/// - [`FeatureError::RegistryFull`]：注册表已满（`MAX_FEATURE_ENTRIES`）且 `type_url` 为新键。
 pub fn register_feature(type_url: &'static str, factory: FeatureFactory) -> Result<()> {
     let mut reg = registry().write();
-    if reg.len() >= MAX_FEATURE_ENTRIES && !reg.contains_key(type_url) {
-        return Err(FeatureError::NotFound {
-            name: format!("registry full ({MAX_FEATURE_ENTRIES})"),
-        });
+    if reg.contains_key(type_url) {
+        return Err(FeatureError::AlreadyRegistered { name: type_url });
+    }
+    if reg.len() >= MAX_FEATURE_ENTRIES {
+        return Err(FeatureError::RegistryFull { max: MAX_FEATURE_ENTRIES });
     }
     reg.insert(type_url, factory);
     Ok(())
@@ -145,6 +153,53 @@ mod tests {
         assert_eq!(feat.feature_name(), "hello");
     }
 
+    /// Go `common.RegisterConfig` 对同类型二次注册返回 "already registered"；
+    /// 这里必须同样拒绝并点名冲突的 `type_url`——静默覆盖会让构造器随注册顺序变化。
+    /// 反向自检：把 `register_feature` 改回 `reg.insert`（覆盖）⇒ 本用例必红。
+    #[test]
+    fn duplicate_registration_rejected_with_conflict_name() {
+        let _g = TEST_LOCK.lock();
+        clear_registry_for_test();
+        let key = "type.googleapis.com/test.Duplicate";
+        register_feature(key, Arc::new(stub_factory)).expect("首次注册成功");
+
+        let err = register_feature(key, Arc::new(stub_factory))
+            .expect_err("重复注册必须拒绝（Go RegisterConfig 语义）");
+        assert!(
+            matches!(err, FeatureError::AlreadyRegistered { name } if name == key),
+            "必须报 AlreadyRegistered 且携带冲突名: {err:?}"
+        );
+        assert!(err.to_string().contains("test.Duplicate"), "{err}");
+        clear_registry_for_test();
+    }
+
+    /// 查重与写入在同一把写锁内：并发注册同一 `type_url` 只允许一个成功。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：并发注册竞争需多 OS 线程同时进入写锁；线程在测试内 join，无托管面"
+    )]
+    #[test]
+    fn concurrent_duplicate_registration_has_exactly_one_winner() {
+        let _g = TEST_LOCK.lock();
+        clear_registry_for_test();
+        let key = "type.googleapis.com/test.Concurrent";
+        let factory: FeatureFactory = Arc::new(stub_factory);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let factory = factory.clone();
+                std::thread::spawn(move || register_feature(key, factory).is_ok())
+            })
+            .collect();
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().expect("注册线程不得 panic"))
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(winners, 1, "同一 type_url 并发注册只允许一个成功（查重+写入在写锁内）");
+        clear_registry_for_test();
+    }
+
     #[test]
     fn create_unregistered_returns_not_found() {
         let _g = TEST_LOCK.lock();
@@ -170,6 +225,9 @@ mod tests {
 
     #[test]
     fn registry_is_process_wide_singleton() {
+        // 持锁：与本文件所有触及全局 registry 的测试互斥（registry_full 测试的
+        // clear/灌满窗会吞掉无锁注册 ⇒ 无锁即 flake，2026-11-07 实测）。
+        let _g = TEST_LOCK.lock();
         // 不 clear，验证注册表跨测试调用持久（仅作可观察性检查，不依赖顺序）。
         let before = is_registered("type.googleapis.com/test.Stub");
         let _ = register_feature(
@@ -178,5 +236,48 @@ mod tests {
         );
         assert!(is_registered("type.googleapis.com/test.SingletonCheck"));
         let _ = before; // 不 assert，避免依赖测试执行顺序
+    }
+
+    #[test]
+    fn registry_full_returns_registry_full_error() {
+        let _g = TEST_LOCK.lock();
+        clear_registry_for_test();
+
+        // 灌满注册表，再注册新键必须报 **RegistryFull**（满表语义换代：不再伪装
+        // NotFound，bd u0pe2 ③）。反向自检：把 `register_feature` 满表分支改回
+        // `FeatureError::NotFound { name: format!("registry full (…)") }` ⇒ 下方
+        // matches! 断言必红。
+        for i in 0..MAX_FEATURE_ENTRIES {
+            let key: &'static str =
+                Box::leak(format!("type.googleapis.com/test.Full{i}").into_boxed_str());
+            register_feature(
+                key,
+                Arc::new(|_| Ok(Arc::new(StubFeature { tag: "full" }) as Arc<dyn Feature>)),
+            )
+            .expect("灌满阶段不得失败");
+        }
+        let err = register_feature(
+            "type.googleapis.com/test.Overflow",
+            Arc::new(|_| Ok(Arc::new(StubFeature { tag: "overflow" }) as Arc<dyn Feature>)),
+        )
+        .expect_err("满表后注册新键必须失败");
+        assert!(
+            matches!(err, FeatureError::RegistryFull { max } if max == MAX_FEATURE_ENTRIES),
+            "满表必须报 RegistryFull（旧指纹 NotFound registry full）: {err:?}"
+        );
+        assert!(err.to_string().contains("registry full"), "{err}");
+
+        // 重复注册先于满表判定拒绝（Go RegisterConfig 先查重再写入）。
+        let err = register_feature(
+            "type.googleapis.com/test.Full0",
+            Arc::new(|_| Ok(Arc::new(StubFeature { tag: "x" }) as Arc<dyn Feature>)),
+        )
+        .expect_err("重复注册必须拒绝（满表与否无关）");
+        assert!(
+            matches!(err, FeatureError::AlreadyRegistered { .. }),
+            "满表时重复注册仍须报 AlreadyRegistered: {err:?}"
+        );
+
+        clear_registry_for_test();
     }
 }

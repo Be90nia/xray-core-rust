@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::BytesMut;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -173,6 +174,10 @@ impl Connection {
             mss as usize + DATA_SEGMENT_OVERHEAD,
         );
 
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "连接创建时刻锚点（since 字段）；Clock 端口注入待 bd 39hko"
+        )]
         let inner = Arc::new(ConnectionInner {
             meta,
             state: AtomicI32::new(State::Active as i32),
@@ -554,12 +559,17 @@ impl Connection {
         while written < b.len() {
             let end = (written + mss).min(b.len());
             let chunk = &b[written..end];
-            let mut buf = xray_buf::buffer::Buffer::new();
-            buf.write_from(chunk);
+            // 按本段长度取块：`mtu` 无上界（Go 侧也只校验下界 21），默认 8KB 块装不下
+            // 时 `write_from` 静默少写，而下面按 `end` 记账 ⇒ 谎报写入量 + 线上截断段。
+            // `new_pooled` 对任意尺寸都保证 `free() >= 请求量`（超最大层走裸分配）。
+            let mut buf = xray_buf::buffer::Buffer::new_pooled(chunk.len());
+            let staged = buf.write_from(chunk);
+            assert_eq!(staged, chunk.len(), "kcp 写块按本段长度取块");
             let state = self.state();
             if !self.inner.sending_worker.push(buf, state) {
                 break;
             }
+            // 前提：上面的断言保证整段已入 buf ⇒ 记账值 == 实际入段字节数。
             written = end;
         }
         if written > 0 {
@@ -645,6 +655,14 @@ impl Connection {
 /// 时间读全部走 tokio 时钟（[`tokio::time::Instant`]）：与 `tokio::time::pause`
 /// 确定性测试对齐；生产（无 pause）下与 std 时钟等价。deadline 在等待开始时读取
 /// 一次（Go 同样不因等待中途改 deadline 而唤醒 waiter）。
+// 713x6 语义判定：保留 tokio 虚拟钟预算面。deadline 判定必须与 tokio::time::pause
+// 确定性测试对齐（std 时钟在 pause 下不推进 → 过期判定不可测），且 duration 最终
+// 喂给 tokio::time::sleep（只收 tokio Instant）——与 std/Clock 面禁混换，故不迁。
+// 尾表达式位不可挂语句属性（E0658），allow 上移 fn 级。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "713x6 语义判定保留：tokio 虚拟钟预算面（deadline 判定须与 tokio::time::pause 确定性对齐，且 duration 喂 tokio::time::sleep 只收 tokio Instant），与 std/Clock 面禁混换故不迁；Clock 端口注入待 bd 39hko"
+)]
 async fn wait_for_data(notify: &Notify, deadline: &Mutex<Option<Instant>>) -> Result<()> {
     // 快速路径：permit 已可用立即返回。自旋期间 permit 迟到也不丢——Notified 已
     // 注册，落到下方 select 分支照样被唤醒。
@@ -719,7 +737,10 @@ pub struct KcpConn {
     write_state: parking_lot::Mutex<Option<CachedWait>>,
     /// poll_read 持久 scratch（vision read_tmp 同型）：虚假唤醒重 poll 不再
     /// 逐次堆分配（原 `vec![0u8; remaining]` 每 poll 一次，P1 F7）。
-    read_scratch: Vec<u8>,
+    ///
+    /// 存储走 `xray_buf` 分层池（bd 0ux3t C18）：`alloc(need)` 取层块、容量恒等
+    /// tier ⇒ 连接销毁时 `release` 可回收（归零点 = [`Drop`]）。
+    read_scratch: BytesMut,
 }
 
 impl KcpConn {
@@ -730,7 +751,7 @@ impl KcpConn {
             inner,
             read_state: parking_lot::Mutex::new(None),
             write_state: parking_lot::Mutex::new(None),
-            read_scratch: Vec::new(),
+            read_scratch: BytesMut::new(),
         }
     }
 
@@ -738,6 +759,13 @@ impl KcpConn {
     #[must_use]
     pub fn inner(&self) -> &Arc<Connection> {
         &self.inner
+    }
+}
+
+impl Drop for KcpConn {
+    fn drop(&mut self) {
+        // 归零点：连接销毁时 scratch 回分层池（容量恒等 tier 才回收，见 alloc::release）
+        xray_buf::alloc::release(std::mem::take(&mut self.read_scratch));
     }
 }
 
@@ -762,9 +790,12 @@ impl tokio::io::AsyncRead for KcpConn {
         // 调用参数），唤醒后用本次 poll 的 buf 重读。
         let this = self.get_mut();
         let need = buf.remaining();
-        if this.read_scratch.len() < need {
-            this.read_scratch.resize(need, 0);
+        if this.read_scratch.capacity() < need {
+            // 换层块（旧块可能因 caller 缩小 buf 而闲置；换掉才不让小块占着大请求）
+            xray_buf::alloc::release(std::mem::take(&mut this.read_scratch));
+            this.read_scratch = xray_buf::alloc::alloc(need);
         }
+        this.read_scratch.resize(need, 0);
         loop {
             match this.inner.read(&mut this.read_scratch[..need]) {
                 Ok(0) => {},
@@ -893,9 +924,10 @@ mod tests {
             let size = seg.byte_size();
             let mut buf = vec![0u8; size];
             seg.serialize(&mut buf);
-            if let Some((kind, _)) = crate::segment::read_segment(&buf) {
-                self.segments.lock().push(kind);
-            }
+            // 写出的段必须能被解析器收回：Go 对端会拒收收不回的帧（如 14 字节零长 Data 头）。
+            let (kind, _) = crate::segment::read_segment(&buf)
+                .unwrap_or_else(|| panic!("written segment must parse back: {} bytes", buf.len()));
+            self.segments.lock().push(kind);
             Ok(())
         }
     }
@@ -1026,6 +1058,33 @@ mod tests {
         assert_eq!(conn.state(), State::PeerClosed);
     }
 
+    /// GH #588 对拍：未知 cmd 按 Go `Input` 的 CmdOnly 分支处理——不改状态，
+    /// 但更新窗口（receiving_next 清发送窗）与 ACK 队列（sending_next 清待确认）。
+    #[test]
+    fn input_unknown_cmd_updates_window_and_acks_like_go() {
+        let (conn, _) = make_connection(1);
+        let data = make_data(1, 0, b"x");
+        conn.input(vec![SegmentKind::Data(data)]);
+        assert!(conn.inner.receiving_worker.update_necessary(), "收到数据后应有待发 ACK");
+
+        conn.write(b"hello").unwrap();
+        assert!(!conn.inner.sending_worker.is_empty(), "写入后发送窗有待确认段");
+
+        let mut cmd = make_cmd(1, Command::Unknown(99));
+        cmd.sending_next = 1;
+        cmd.receiving_next = 1;
+        cmd.peer_rto = 555;
+        conn.input(vec![SegmentKind::Cmd(cmd)]);
+
+        assert_eq!(conn.state(), State::Active, "未知 cmd 不得触发 Terminate 状态迁移");
+        assert!(
+            !conn.inner.receiving_worker.update_necessary(),
+            "sending_next 必须清空已确认的 ACK 队列"
+        );
+        assert!(conn.inner.sending_worker.is_empty(), "receiving_next 必须推进并释放发送窗");
+        assert_eq!(conn.inner.sending_worker.first_unacknowledged(), 1);
+    }
+
     #[test]
     fn ping_writes_cmd_only_segment() {
         let (conn, writer) = make_connection(7);
@@ -1082,6 +1141,38 @@ mod tests {
         assert_eq!(writer.count(), 0);
     }
 
+    /// 大 mtu（> 默认 8KB 块）+ 跨段载荷：写入必须完整入段，不得静默少写（qgdgh）。
+    /// `mtu` 无上界（Go 也只校验下界 21），旧实现用 8KB 默认块 + 丢弃 `write_from`
+    /// 返回值却按 `end` 记账 ⇒ 段载荷被截断、回报值却仍是全长。
+    #[test]
+    fn write_large_mtu_keeps_every_segment_payload_whole() {
+        let writer = CollectWriter::new();
+        let mut config = default_config();
+        config.mtu = 9000;
+        let conn = Connection::new_without_updater(
+            ConnMetadata::new(9),
+            writer.clone(),
+            Arc::new(NoopCloser),
+            Arc::new(config),
+        );
+        let mss = 9000 - DATA_SEGMENT_OVERHEAD;
+        let payload: Vec<u8> = (0..mss * 2 + 100).map(|i| (i % 251) as u8).collect();
+
+        assert_eq!(conn.write(&payload).unwrap(), payload.len(), "回报写入量 = 全长");
+        writer.take();
+        conn.flush();
+
+        let mut got = Vec::new();
+        for seg in writer.take() {
+            if let SegmentKind::Data(d) = seg {
+                let b = d.payload.as_ref().expect("data segment carries payload");
+                assert!(b.len() <= mss, "段载荷 {} 超过 mss {mss}", b.len());
+                got.extend_from_slice(b.bytes());
+            }
+        }
+        assert_eq!(got, payload, "跨段载荷必须逐字节完整入段");
+    }
+
     #[test]
     fn flush_after_write_sends_data_segment() {
         let (conn, writer) = make_connection(1);
@@ -1123,6 +1214,124 @@ mod tests {
             segs.iter().any(|s| matches!(s, SegmentKind::Ack(_))),
             "flush should send AckSegment for received data"
         );
+    }
+
+    /// 会话状态快照：状态机 / 接收序号 / 接收窗口 / 待 ACK 队列非空 / 重传窗口首序号与
+    /// 是否为空。
+    fn snapshot(conn: &Connection) -> (State, u32, bool, bool, u32, bool) {
+        let receiving = &conn.inner.receiving_worker;
+        let sending = &conn.inner.sending_worker;
+        (
+            conn.state(),
+            receiving.next_number(),
+            receiving.is_data_available(),
+            receiving.update_necessary(),
+            sending.first_unacknowledged(),
+            sending.is_empty(),
+        )
+    }
+
+    /// 被拒帧不得推进接收序号、待 ACK 队列或重传状态：经真实收包入口 `fetch_input`
+    /// 喂入后，状态快照与拒绝前逐项相等，随后 flush 上线的 ACK / 数据段也只含合法
+    /// 历史（GH #588）。帧内字段取「若被误收就会改状态」的值。
+    #[test]
+    fn rejected_datagrams_leave_receive_and_retransmit_state_untouched() {
+        struct OnePacket(Option<Vec<u8>>);
+        impl crate::dialer::PacketInput for OnePacket {
+            fn read_packet(&mut self) -> Option<Vec<u8>> {
+                self.0.take()
+            }
+        }
+        fn raw_frame(cmd: u8, fields: &[&[u8]]) -> Vec<u8> {
+            let mut frame = Vec::with_capacity(20);
+            frame.extend_from_slice(&42u16.to_be_bytes());
+            frame.push(cmd);
+            frame.push(0);
+            for field in fields {
+                frame.extend_from_slice(field);
+            }
+            frame
+        }
+        use crate::{
+            dialer::fetch_input,
+            io::{KCPPacketReader, PacketReader},
+        };
+        let num = u32::to_be_bytes;
+
+        let (conn, writer) = make_connection(42);
+        conn.write(b"p0").unwrap();
+        conn.write(b"p1").unwrap();
+        // 合法历史：收到 #0（待 ACK 队列 = [0]，数据在窗未读）。
+        let history = make_data(42, 0, b"a");
+        let mut packet = vec![0u8; history.byte_size()];
+        history.serialize(&mut packet);
+        fetch_input(&mut OnePacket(Some(packet)), &KCPPacketReader::new(), &conn);
+        let before = snapshot(&conn);
+        assert_eq!(before, (State::Active, 0, true, true, 0, false));
+
+        let rejected: [(&str, Vec<u8>); 8] = [
+            (
+                "零长 Data 头：number=5、sending_next=MAX",
+                raw_frame(1, &[&num(0), &num(5), &num(u32::MAX), &[0, 0]]),
+            ),
+            ("Data 声明 1 字节载荷却没带", raw_frame(1, &[&num(0), &num(5), &num(0), &[0, 1]])),
+            (
+                "Data 声明 5 字节只带 2 字节：number=0",
+                raw_frame(1, &[&num(0), &num(0), &num(0), &[0, 5], &[0, 0]]),
+            ),
+            (
+                "ACK 截断在 12 字节：receiving_window=MAX",
+                raw_frame(0, &[&num(u32::MAX), &num(0), &num(0)]),
+            ),
+            (
+                "ACK count=2 只带 1 个号：#0",
+                raw_frame(0, &[&num(0), &num(0), &num(0), &[2], &num(0)]),
+            ),
+            (
+                "Ping 截断在 11 字节：receiving_next=MAX",
+                raw_frame(3, &[&num(0), &num(u32::MAX), &[0, 0, 0]]),
+            ),
+            ("Terminate 截断在 11 字节", raw_frame(2, &[&[0; 11]])),
+            ("非法 command 99（body 11 字节）", raw_frame(99, &[&[0; 11]])),
+        ];
+        let reader = KCPPacketReader::new();
+        for (name, datagram) in &rejected {
+            assert!(reader.read(datagram).is_empty(), "{name}：解析器必须拒");
+            fetch_input(&mut OnePacket(Some(datagram.clone())), &reader, &conn);
+            assert_eq!(snapshot(&conn), before, "{name}");
+        }
+
+        // 终态取证：待 ACK 队列只剩合法历史的 #0；重传窗口仍是完整的 #0、#1。
+        let acks = conn.inner.receiving_worker.flush(1_000, conn.state());
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].number_list, vec![0]);
+        conn.inner.sending_worker.flush_with_writer(1_000, &*writer, conn.state());
+        let on_wire: Vec<(u32, Vec<u8>)> = writer
+            .take()
+            .into_iter()
+            .map(|seg| match seg {
+                SegmentKind::Data(d) => {
+                    (d.number, d.payload.as_ref().map_or(vec![], |b| b.bytes().to_vec()))
+                },
+                other => panic!("expected Data, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(on_wire, vec![(0, b"p0".to_vec()), (1, b"p1".to_vec())]);
+        let mut buf = [0u8; 8];
+        assert_eq!(conn.read(&mut buf).unwrap(), 1, "合法历史的数据仍可读出");
+        assert_eq!(buf[0], b'a');
+    }
+
+    /// 空应用写是 no-op：不建段，flush 后线上也没有帧（Go `writeMultiBufferInternal`
+    /// 读到 0 字节时 `ReadFrom` 返回 EOF 即 return，connection.go:405-410）。对齐 Go 的
+    /// 15 字节阈值后，零载荷 Data 段上线即被对端拒收 ⇒ 发送窗口永远等不到 ACK。
+    #[test]
+    fn empty_write_creates_no_segment_like_go() {
+        let (conn, writer) = make_connection(1);
+        assert_eq!(conn.write(b"").unwrap(), 0);
+        assert!(conn.inner.sending_worker.is_empty(), "空写不得进发送窗口");
+        conn.flush();
+        assert_eq!(writer.count(), 0, "空写 flush 后不得上线任何段");
     }
 
     #[test]
@@ -1310,6 +1519,10 @@ mod tests {
 
     /// 用 tokio 时钟构造 std deadline：pause 下 std::Instant 不随 advance 走，
     /// tokio 即时值 into_std 保证比较全程在同一时钟域（零偏移、确定性）。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：deadline 构造锚点（tokio 虚拟钟域 → std deadline 换算）"
+    )]
     fn deadline_after(secs: u64) -> std::time::Instant {
         tokio::time::Instant::now()
             .checked_add(Duration::from_secs(secs))
@@ -1317,6 +1530,10 @@ mod tests {
             .into_std()
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：deadline 构造锚点（tokio 虚拟钟域 → std deadline 换算）"
+    )]
     fn deadline_before(secs: u64) -> std::time::Instant {
         tokio::time::Instant::now()
             .checked_sub(Duration::from_secs(secs))
@@ -1330,6 +1547,7 @@ mod tests {
     async fn g7a_no_deadline_16s_expiry_returns_ok_not_error() {
         let (conn, _) = make_connection(1);
         let inner = Arc::clone(&conn.inner);
+        #[allow(clippy::disallowed_methods, reason = "测试：deadline 等待任务")]
         let waiter = tokio::spawn(async move { wait_for_data_input(&inner).await });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(15)).await;
@@ -1345,6 +1563,7 @@ mod tests {
         let (conn, _) = make_connection(1);
         conn.set_read_deadline(Some(deadline_after(3))).unwrap();
         let inner = Arc::clone(&conn.inner);
+        #[allow(clippy::disallowed_methods, reason = "测试：deadline 等待任务")]
         let waiter = tokio::spawn(async move { wait_for_data_input(&inner).await });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1355,6 +1574,11 @@ mod tests {
 
     /// G7-c：rd 已过期 → 立即返回 `IoTimeout`，不推进时钟不阻塞。
     #[tokio::test(start_paused = true)]
+    // assert_eq! 是宏调用，属性挂宏语句位被忽略（unused attribute），allow 上移 fn 位。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：过期 deadline 判定锚点（tokio 虚拟钟域，pause 确定性）"
+    )]
     async fn g7c_expired_deadline_returns_immediately_without_waiting() {
         let (conn, _) = make_connection(1);
         conn.set_read_deadline(Some(deadline_before(60))).unwrap();
@@ -1371,6 +1595,7 @@ mod tests {
         let (conn, _) = make_connection(1);
         let conn = Arc::new(conn);
         conn.set_read_deadline(Some(deadline_after(60))).unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：数据注入生产者任务")]
         let producer = tokio::spawn({
             let conn = Arc::clone(&conn);
             async move {
@@ -1394,6 +1619,7 @@ mod tests {
         conn.set_read_deadline(Some(deadline_before(60))).unwrap();
         conn.set_read_deadline(None).unwrap();
         let inner = Arc::clone(&conn.inner);
+        #[allow(clippy::disallowed_methods, reason = "测试：deadline 等待任务")]
         let waiter = tokio::spawn(async move { wait_for_data_input(&inner).await });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(15)).await;
@@ -1404,6 +1630,11 @@ mod tests {
 
     /// G7 写侧同构：wd 已过期 → 立即 `IoTimeout`（Go waitForDataOutput 对称）。
     #[tokio::test(start_paused = true)]
+    // assert_eq! 是宏调用，属性挂宏语句位被忽略（unused attribute），allow 上移 fn 位。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：过期 write deadline 判定锚点（tokio 虚拟钟域，pause 确定性）"
+    )]
     async fn g7_write_deadline_expiry_returns_io_timeout_immediately() {
         let (conn, _) = make_connection(1);
         conn.set_write_deadline(Some(deadline_before(60))).unwrap();
@@ -1421,6 +1652,7 @@ mod tests {
         let (conn, _) = make_connection(1);
         let mut kcp = KcpConn::new(Arc::new(conn));
         kcp.inner().set_read_deadline(Some(deadline_after(2))).unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：读路径任务")]
         let reader = tokio::spawn(async move {
             let mut buf = [0u8; 64];
             kcp.read(&mut buf).await
@@ -1439,6 +1671,7 @@ mod tests {
         let (conn, _) = make_connection(1);
         let conn = Arc::new(conn);
         let mut kcp = KcpConn::new(conn.clone());
+        #[allow(clippy::disallowed_methods, reason = "测试：读路径任务")]
         let reader = tokio::spawn(async move {
             use tokio::io::AsyncReadExt as _;
             let mut buf = [0u8; 16];

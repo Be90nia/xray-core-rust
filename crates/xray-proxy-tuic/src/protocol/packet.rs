@@ -31,6 +31,13 @@ use crate::error::{Result, TuicError};
 /// UDP 包最大负载（bi-stream 模式下为合理上限，避免恶意 client 请求超大分配）。
 pub const MAX_PACKET_PAYLOAD: usize = 16 * 1024;
 
+/// 单个 UDP 数据报载荷上限（IPv4 头 20B + UDP 头 8B → 65535−28）。
+///
+/// 与 [`MAX_PACKET_PAYLOAD`] 分工：**分片路径的总负载**以此为界（分片后每片
+/// 仍受 [`MAX_PACKET_PAYLOAD`] 约束），单片路径仍按 [`MAX_PACKET_PAYLOAD`]。
+/// UDP 数据报本身不可能超过该值，故不构成新的无界分配面。
+pub const MAX_UDP_PAYLOAD: usize = 65_507;
+
 /// TUIC v5 Packet 帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
@@ -59,15 +66,48 @@ impl Packet {
     /// 序列化（不含 VER + TYPE，由调用方先写）。
     ///
     /// 布局：`ASSOC_ID(2) + PKT_ID(2) + FRAG_TOTAL(1) + FRAG_ID(1) + SIZE(2) + ADDR + DATA`。
-    pub fn write_payload<B: BufMut>(&self, buf: &mut B) {
+    ///
+    /// # Errors
+    ///
+    /// - [`TuicError::PacketTooLarge`]：`data.len()` 超过 u16 可编码上限（65535）， SIZE
+    ///   字段无法如实表达 → 拒绝写出（历史饱和截断会静默丢尾）。
+    pub fn write_payload<B: BufMut>(&self, buf: &mut B) -> Result<()> {
+        self.write_payload_with(buf, &self.data)
+    }
+
+    /// 同 [`Packet::write_payload`]，但载荷由调用方**借用**给出（`self.data` 忽略）。
+    ///
+    /// 线格式单一来源：两者写出的字节完全一致（SIZE 字段取 `data.len()`）。
+    /// 用途：调用方手上已是 `&[u8]`（如 UDP 收包缓冲）时，省掉
+    /// 「先拥有化成 `Bytes` 再拷进帧缓冲」的中转拷贝。
+    ///
+    /// # Errors
+    ///
+    /// - [`TuicError::PacketTooLarge`]：`data.len()` 超过 u16 可编码上限（65535）。
+    pub fn write_payload_with<B: BufMut>(&self, buf: &mut B, data: &[u8]) -> Result<()> {
+        self.write_header(buf, data.len())?;
+        buf.put_slice(data);
+        Ok(())
+    }
+
+    /// 只写帧头（`ASSOC_ID + PKT_ID + FRAG_TOTAL + FRAG_ID + SIZE + ADDR`），
+    /// `data_len` 为载荷长度（写进 SIZE 字段）。
+    ///
+    /// 与 [`Packet::write_payload`] / [`Packet::write_payload_with`] 同源——
+    /// 三者写出的头部字节完全一致（wire 格式单一来源）。
+    ///
+    /// # Errors
+    ///
+    /// - [`TuicError::PacketTooLarge`]：`data_len` 超过 u16 可编码上限（65535）。
+    pub fn write_header<B: BufMut>(&self, buf: &mut B, data_len: usize) -> Result<()> {
+        let size = u16::try_from(data_len).map_err(|_| TuicError::PacketTooLarge(data_len))?;
         buf.put_u16(self.assoc_id);
         buf.put_u16(self.pkt_id);
         buf.put_u8(self.frag_total);
         buf.put_u8(self.frag_id);
-        let size = u16::try_from(self.data.len()).unwrap_or(u16::MAX);
         buf.put_u16(size);
         self.addr.write_to(buf);
-        buf.put_slice(&self.data[..size as usize]);
+        Ok(())
     }
 
     /// 序列化所需字节数（含 VER + TYPE 头部 2 字节）。
@@ -117,6 +157,10 @@ impl Packet {
 ///
 /// spec：客户端将 >MTU 的 UDP 包拆成 `frag_total` 个分片（同 `pkt_id`），
 /// 每个分片带 `frag_id`（0-based）和 `size`（本片字节数）。
+/// 单包最大分片数（bd 039nq）：线路字段是 u8（上界 255），但真实 MTU 分片 ≤~16。
+/// 放宽只是给内存放大留口子（单 assoc 槽位 = frag_total × 32B）。
+pub const MAX_FRAG_TOTAL: u8 = 16;
+
 /// 接收端缓存分片直到全部到达，按 `frag_id` 升序拼接为完整 UDP 负载。
 ///
 /// ## 行为
@@ -162,6 +206,15 @@ impl FragmentAssembler {
             return Ok(Some(pkt));
         }
         if pkt.frag_total == 0 || pkt.frag_id >= pkt.frag_total {
+            return Err(TuicError::UnsupportedFragment {
+                frag_total: pkt.frag_total,
+                frag_id: pkt.frag_id,
+            });
+        }
+        // bd 039nq：线路 frag_total 是 u8（上界 255）⇒ 单 assoc 光槽位就 255×32B ≈ 8KB，
+        // 乘 65536 个 assoc_id 可常驻 ~510MiB。真实客户端分片数 ≤~16（MTU 分片），
+        // 超出的按非法分片拒绝（fail-visible，调用方会记日志丢包）。
+        if pkt.frag_total > MAX_FRAG_TOTAL {
             return Err(TuicError::UnsupportedFragment {
                 frag_total: pkt.frag_total,
                 frag_id: pkt.frag_id,
@@ -220,7 +273,7 @@ mod tests {
         let mut buf = Vec::with_capacity(pkt.encoded_len());
         buf.put_u8(VERSION);
         buf.put_u8(crate::protocol::command::type_code::PACKET);
-        pkt.write_payload(&mut buf);
+        pkt.write_payload(&mut buf).expect("encode");
         assert_eq!(buf.len(), pkt.encoded_len());
 
         // 解析：先消费 VER+TYPE
@@ -277,6 +330,51 @@ mod tests {
         // VER+TYPE(2) + ASSOC(2) + PKT(2) + FRAG_TOTAL(1) + FRAG_ID(1) + SIZE(2)
         // + ADDR(1+4+2=7) + DATA(50) = 67
         assert_eq!(pkt.encoded_len(), 2 + 2 + 2 + 1 + 1 + 2 + 7 + 50);
+    }
+
+    /// u16 清偿边界钉：合法值（512/1332/65535 上限）字节与改前快照逐字节一致。
+    /// 帧布局 = ASSOC(2)+PKT(2)+FRAG_TOTAL(1)+FRAG_ID(1)+SIZE(2) + ADDR(Ipv4=7) + DATA。
+    #[test]
+    fn write_payload_u16_boundary_bytes() {
+        for payload_len in [512usize, 1332, 65535] {
+            let data = Bytes::from(vec![0x5Au8; payload_len]);
+            let pkt = Packet::new(
+                0x1122,
+                0x3344,
+                Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4), 53),
+                data.clone(),
+            );
+            let mut buf = Vec::new();
+            pkt.write_payload(&mut buf).expect("encode");
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&0x1122u16.to_be_bytes());
+            expected.extend_from_slice(&0x3344u16.to_be_bytes());
+            expected.push(1); // FRAG_TOTAL
+            expected.push(0); // FRAG_ID
+            expected.extend_from_slice(&(payload_len as u16).to_be_bytes());
+            expected.push(0x01); // ATYP_IPV4
+            expected.extend_from_slice(&[1, 2, 3, 4]);
+            expected.extend_from_slice(&53u16.to_be_bytes());
+            expected.extend_from_slice(&data);
+            assert_eq!(buf, expected, "payload_len={payload_len}");
+            // encoded_len 含 VER+TYPE 2 字节，write_payload 产出不含
+            assert_eq!(buf.len() + 2, pkt.encoded_len());
+        }
+    }
+
+    /// 65536 → 显式 Err（非截断、非 panic），且不产出脏帧。
+    #[test]
+    fn write_payload_over_u16_rejected() {
+        let pkt = Packet::new(
+            0x1122,
+            0x3344,
+            Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4), 53),
+            Bytes::from(vec![0u8; 65536]),
+        );
+        let mut buf = Vec::new();
+        let err = pkt.write_payload(&mut buf).unwrap_err();
+        assert!(matches!(err, TuicError::PacketTooLarge(65536)));
+        assert!(buf.is_empty(), "failed encode must not leave partial bytes");
     }
 
     #[test]
@@ -406,7 +504,7 @@ mod tests {
 
         // 序列化 f0
         let mut buf = vec![VERSION, crate::protocol::command::type_code::PACKET];
-        f0.write_payload(&mut buf);
+        f0.write_payload(&mut buf).expect("encode fragment");
         let mut cur = &buf[..];
         let _ = crate::protocol::parse_header(&mut cur).unwrap();
         let p0 = Packet::read_payload(&mut cur).unwrap();
@@ -416,7 +514,7 @@ mod tests {
 
         // 序列化 f1
         let mut buf = vec![VERSION, crate::protocol::command::type_code::PACKET];
-        f1.write_payload(&mut buf);
+        f1.write_payload(&mut buf).expect("encode fragment");
         let mut cur = &buf[..];
         let _ = crate::protocol::parse_header(&mut cur).unwrap();
         let p1 = Packet::read_payload(&mut cur).unwrap();

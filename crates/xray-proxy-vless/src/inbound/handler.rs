@@ -9,15 +9,10 @@
 //! - **完整实现**：[`FallbackPolicy`]（`napfb[name][alpn][path]` 三级 map）+
 //!   [`extract_path_from_first_bytes`]（从 first buffer 字节 4 位置提取 path）。
 //!   这两个是纯算法，可独立单元测试。
-//! - **trait stub**：[`InboundProcessor::process`]（依赖 `xray_buf::BufferedReader`
-//!   + `tls.Conn` + `reality.ConnConnectionState` + retry + dispatcher 全链路）。
+//!
+//! 入站主流程的实装在 [`crate::inbound::server`]；本模块只留 fallback 策略。
 
-use std::{collections::HashMap, sync::Arc};
-
-use crate::{
-    error::{Result, VlessError},
-    validator::Validator,
-};
+use std::collections::HashMap;
 
 /// Fallback 路由策略：`name → alpn → path → FallbackDest` 三级 map。
 ///
@@ -32,7 +27,7 @@ pub struct FallbackPolicy {
 /// 一条 fallback 目标：`dest`（"host:port"）+ PROXY protocol `xver`（0/1/2）。
 #[derive(Debug, Clone)]
 pub struct FallbackDest {
-    /// 目标地址字符串（直接 `TcpStream::connect`）。
+    /// 目标地址字符串（`xray_transport::fallback::fallback_to_dest` 拨，可含域名）。
     pub dest: String,
     /// PROXY protocol 版本（0=无，1=v1 文本，2=v2 二进制）。
     pub xver: u8,
@@ -85,15 +80,30 @@ impl FallbackPolicy {
     /// 6. ("", alpn, "")
     /// 7. ("", "", path)
     /// 8. ("", "", "")
+    ///
+    /// `name`/`alpn` 先 ASCII 小写（Go `strings.ToLower`）。name 精确未命中时按
+    /// Go 语义扫配置名做**最长子串匹配**（SNI `www.example.com` 命中配置
+    /// `example.com`；多个命中取最长），全落空才转空名通配。
     #[must_use]
     pub fn find_with_fallback(&self, name: &str, alpn: &str, path: &str) -> Option<&FallbackDest> {
+        let name = name.to_ascii_lowercase();
+        let alpn = alpn.to_ascii_lowercase();
+        let name: &str = if name.is_empty() || self.entries.contains_key(&name) {
+            &name
+        } else {
+            self.entries
+                .keys()
+                .filter(|n| !n.is_empty() && name.contains(n.as_str()))
+                .max_by_key(|n| n.len())
+                .map_or("", String::as_str)
+        };
         for (n, a, p) in [
-            (name, alpn, path),
-            (name, alpn, ""),
+            (name, alpn.as_str(), path),
+            (name, alpn.as_str(), ""),
             (name, "", path),
             (name, "", ""),
-            ("", alpn, path),
-            ("", alpn, ""),
+            ("", alpn.as_str(), path),
+            ("", alpn.as_str(), ""),
             ("", "", path),
             ("", "", ""),
         ] {
@@ -122,63 +132,6 @@ impl FallbackPolicy {
 pub use xray_transport::fallback::extract_path_from_first_bytes;
 
 // ---------------------------------------------------------------------------
-
-/// 入站主流程 trait（占位）。
-///
-/// 实际实现需要：
-/// - 从 `xray_buf::BufferedReader` 预读首字节，判断是否 VLESS 请求
-/// - 解码请求头（[`crate::encoding::server::decode_request_header`]）
-/// - 解码响应头（[`crate::encoding::decode_response_header`]）
-/// - 桥接到 dispatcher
-/// - XRV flow：调用 `proxy.NewVisionWriter`
-/// - 失败时走 [`FallbackPolicy`] 路由
-///
-/// 当前所有实现返回 [`VlessError::NotImplemented`]。
-pub trait InboundProcessor: Send + Sync {
-    fn process(
-        &self,
-        conn: Box<dyn xray_transport::connection::Connection>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>;
-}
-
-/// 默认 stub 处理器。
-#[derive(Debug, Default)]
-pub struct StubProcessor;
-
-impl InboundProcessor for StubProcessor {
-    fn process(
-        &self,
-        _conn: Box<dyn xray_transport::connection::Connection>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async {
-            Err(VlessError::NotImplemented("inbound Process requires full transport stack".into()))
-        })
-    }
-}
-
-/// 真实入站处理器：委托给 `handle_connection` 执行 VLESS 握手 + dispatch。
-///
-/// ponytail: fallback IO replay 未实现——需要 RecordingConnection 包装。
-/// 当前握手失败时直接返回错误。
-pub struct VlessInboundProcessor {
-    pub validator: Arc<dyn Validator>,
-    pub handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
-}
-
-impl InboundProcessor for VlessInboundProcessor {
-    fn process(
-        &self,
-        conn: Box<dyn xray_transport::connection::Connection>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
-        let validator = Arc::clone(&self.validator);
-        let handler = Arc::clone(&self.handler);
-        Box::pin(async move {
-            crate::inbound::server::handle_connection(conn, &handler, &validator, None, None)
-                .await
-                .map_err(crate::error::VlessError::Io)
-        })
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -291,5 +244,42 @@ mod tests {
         let bytes = b"GET /longpath";
         let path = extract_path_from_first_bytes(bytes).unwrap();
         assert_eq!(path, "/longpath");
+    }
+
+    /// GH #50：Go `inbound.go` 的 SNI 选择 = 精确优先，未命中时取配置名的
+    /// **最长子串**（`strings.Contains(name, n)` + `len(n) > len(match)`）。
+    #[test]
+    fn fallback_policy_sni_substring_longest_match() {
+        let mut p = FallbackPolicy::new();
+        p.add("example.com", "", "", sample_dest("long.local", 1));
+        p.add("ample.com", "", "", sample_dest("short.local", 2));
+        p.add("", "", "", sample_dest("default.local", 3));
+
+        // 精确键优先于任何子串候选
+        assert_eq!(p.find_with_fallback("example.com", "", "").unwrap().dest, "long.local:1");
+        // www.example.com 同时含 example.com / ample.com → 最长者胜
+        assert_eq!(p.find_with_fallback("www.example.com", "", "").unwrap().dest, "long.local:1");
+        // 接收侧 SNI 归一化为小写（Go strings.ToLower）
+        assert_eq!(p.find_with_fallback("WWW.EXAMPLE.COM", "", "").unwrap().dest, "long.local:1");
+        // 只含短候选
+        assert_eq!(p.find_with_fallback("a.ample.com", "", "").unwrap().dest, "short.local:2");
+        // 无子串命中 → 空名通配
+        assert_eq!(p.find_with_fallback("other.net", "", "").unwrap().dest, "default.local:3");
+    }
+
+    /// GH #50：无子串命中且无空名条目 → 未命中（Go `napfb[""]` 缺失报错）；
+    /// alpn 同样按 Go 小写化后再查。
+    #[test]
+    fn fallback_policy_sni_no_match_and_alpn_case() {
+        let mut p = FallbackPolicy::new();
+        p.add("example.com", "h2", "", sample_dest("h2.local", 1));
+        assert!(p.find_with_fallback("other.net", "h2", "").is_none());
+        assert_eq!(p.find_with_fallback("www.example.com", "H2", "").unwrap().dest, "h2.local:1");
+
+        // 配置项本身比 SNI 更长的精确键仍然优先（非子串路径）
+        let mut q = FallbackPolicy::new();
+        q.add("x.example.com", "", "", sample_dest("exact.local", 1));
+        q.add("example.com", "", "", sample_dest("sub.local", 2));
+        assert_eq!(q.find_with_fallback("x.example.com", "", "").unwrap().dest, "exact.local:1");
     }
 }

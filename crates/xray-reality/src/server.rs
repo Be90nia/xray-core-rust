@@ -12,13 +12,97 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use btls::ssl::SslRef;
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use xray_tls::btls_reality::{RealityHooks, RealitySslPtr};
 
 use crate::{
     error::RealityError,
-    mitm::{build_server_config, generate_reality_ed25519_cert},
+    mitm::{
+        build_server_config, generate_reality_ed25519_cert,
+        generate_reality_ed25519_cert_mldsa65_hmac,
+    },
 };
+
+/// 外发 Certificate 消息里叶子 DER 的起始偏移：
+/// `type(1) + len(3) + cert_request_context len(1，服务端恒 0) + cert_list len(3) + leaf len(3)`。
+const CERTIFICATE_MSG_LEAF_START: usize = 11;
+
+/// 服务端 ML-DSA-65 证书签发握手钩子（bd b62b5，Go xtls/reality
+/// handshake_server_tls13.go pickCertificate 块 mldsa65 分支的 Rust 编排）。
+///
+/// BoringSSL REALITY patch 在两个窗口回调：
+/// 1. [`RealityHooks::on_server_hello`]——`do_send_server_hello` 出站 ServerHello 入队前（ECH
+///    确认信号已填充），拿线上原始字节；
+/// 2. [`RealityHooks::rewrite_client_hello_msg`]——外发 Certificate 消息 序列化后、计入
+///    transcript/flight 前（`ssl_add_message_cbb`，C 侧过滤 `ssl->server` + type 11），此时 1
+///    已就绪，把 `ML-DSA-65(HMAC-SHA512(auth_key, pub ‖ CH.Raw ‖ SH.Raw))` 原位写进 叶子证书的 OID
+///    0.0 扩展占位区。改写发生在 transcript 计入前 ⇒ CertificateVerify（对 transcript
+///    签名）与线上字节一致——Go fork （`copy(cert[126:], sig)` 后才编码 Certificate）同窗口同语义。
+struct MldsaServerHooks {
+    auth_key: [u8; 32],
+    /// 本连接 ClientHello handshake message（accept 前置验证已重组）。
+    client_hello_raw: Vec<u8>,
+    mldsa65_seed: [u8; 32],
+    /// 模板 Ed25519 公钥（HMAC 消息首段，Go `ed25519Priv[32:]`）。
+    template_pub: [u8; 32],
+    /// 叶子 DER 内签名落点（OID 0.0 扩展 value 区偏移，accept 期定位）。
+    sig_off: usize,
+    server_hello_raw: Mutex<Option<Vec<u8>>>,
+}
+
+impl RealityHooks for MldsaServerHooks {
+    /// 服务端不使用 BIO 层改写（transcript 一致性要求走 message 窗口）。
+    fn rewrite_client_hello(&self, _ssl: &SslRef, _record: &mut [u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "REALITY: server hooks only sign Certificate messages (transcript window)",
+        ))
+    }
+
+    fn rewrite_client_hello_msg(
+        &self,
+        _ssl_ptr: RealitySslPtr,
+        msg: &mut [u8],
+    ) -> std::io::Result<()> {
+        // 非 Certificate（EncryptedExtensions 等）直接放行；C 侧已过滤
+        // ssl->server，这里再守消息形态。
+        if msg.len() < CERTIFICATE_MSG_LEAF_START || msg[0] != 11 || msg[4] != 0 {
+            return Ok(());
+        }
+        let Some(sh) = self.server_hello_raw.lock().clone() else {
+            return Err(std::io::Error::other(
+                "REALITY: ServerHello not captured before Certificate message (hook ordering bug)",
+            ));
+        };
+        let msg_digest = crate::crypto::hmac_reality_message(
+            &self.auth_key,
+            &self.template_pub,
+            &self.client_hello_raw,
+            &sh,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let sig = crate::crypto::sign_mldsa65_signature(&self.mldsa65_seed, &msg_digest)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let start = CERTIFICATE_MSG_LEAF_START + self.sig_off;
+        let end = start + sig.len();
+        if end > msg.len() {
+            return Err(std::io::Error::other(format!(
+                "REALITY: Certificate message too short for mldsa65 signature splice \
+                 (need {end}, have {})",
+                msg.len()
+            )));
+        }
+        msg[start..end].copy_from_slice(&sig);
+        Ok(())
+    }
+
+    fn on_server_hello(&self, msg: &[u8]) -> std::io::Result<()> {
+        *self.server_hello_raw.lock() = Some(msg.to_vec());
+        Ok(())
+    }
+}
 
 /// bd tce2：REALITY 握手成功后的 TLS 流（rustls 默认 / btls opt-in）。
 ///
@@ -501,11 +585,18 @@ struct VerifiedHandshake {
 /// REALITY 前置验证（rustls/btls 两路共享语义，bd tce2）：
 /// parse → SNI 前置门 → session_id verify → probe 查表。
 ///
+/// `handshake` 是 [`read_client_hello`] 重组出的 handshake message 字节
+/// （不含 record 头；跨 record 分片的 ClientHello 已在读取层拼接）。
+///
 /// Err = REALITY 验证失败（调用方转 [`RealityServerOutcome::Invalid`] 走
 /// fallback）；不返回 Err 的约定由各 server_tls* 函数保持。
 #[allow(clippy::too_many_arguments)] // Go 装配 API 参数面直译，打包结构属 API 变更
+#[allow(
+    clippy::disallowed_methods,
+    reason = "replay window 判据必须真实挂钟（wire timestamp 与本地 now 比对；mock 钟会破互通）；本函数是 record 级纯函数无 ctx.clock() 注入面 → 待 REALITY 握手面接 Clock 后迁"
+)]
 fn verify_and_probe(
-    record: &[u8],
+    handshake: &[u8],
     server_private_key: &[u8; 32],
     allowed_short_ids: &[[u8; 8]],
     max_diff: u32,
@@ -514,7 +605,7 @@ fn verify_and_probe(
     server_names: &[String],
     probe: Option<&ProbeContext>,
 ) -> Result<VerifiedHandshake, RealityError> {
-    let parsed = parse_client_hello(record)?;
+    let parsed = parse_handshake(handshake)?;
     // t38j：SNI 白名单前置门。Go xtls/reality tls.go:211 `!config.ServerNames[
     // serverName]` → break（steal-oneself fallback），在 short_id/timestamp
     // 校验之前；精确匹配（map 查找），无 SNI 视为不匹配。
@@ -560,10 +651,30 @@ fn verify_and_probe(
     Ok(VerifiedHandshake { auth_key, max_useless_records, mirror_record_lens })
 }
 
+/// REALITY 服务端握手窗（bd 5lmcm）：未认证连接不得无限占用握手 task。
+///
+/// TLS/h3/quic 家族都已立闸（`tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT` 4s /
+/// `QUIC_HANDSHAKE_TIMEOUT` 8s），唯 REALITY 监听路径原来裸等——连上不发或
+/// 发一半 ClientHello 的 slowloris 可无限堆积握手 task。这里复用同族 4s 窗，
+/// 超时按 [`RealityError::TlsHandshake`] 返回（调用方连接级失败，不污染入站）。
+async fn within_handshake_window<T>(
+    fut: impl Future<Output = std::io::Result<T>>,
+    what: &str,
+) -> std::result::Result<T, RealityError> {
+    let within = xray_transport::tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT;
+    match tokio::time::timeout(within, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(RealityError::TlsHandshake(format!("{what}: {e}"))),
+        Err(_) => Err(RealityError::TlsHandshake(format!(
+            "{what}: timed out after {within:?} (unauthenticated peer held the handshake task)"
+        ))),
+    }
+}
+
 /// REALITY 服务端握手（rustls 默认路径）。
 ///
 /// 流程：
-/// 1. [`read_tls_record`] 读 ClientHello record
+/// 1. `read_client_hello` 读并重组 ClientHello（handshake message 可跨多条 record）
 /// 2. `verify_and_probe` 验证（parse/SNI 门/verify/查表）
 /// 3. 成功：[`generate_reality_ed25519_cert`] + [`build_server_config`] + rustls TLS 握手
 /// 4. 失败：返回 [`RealityServerOutcome::Invalid`]，调用方决定 fallback
@@ -588,7 +699,7 @@ fn verify_and_probe(
 ///
 /// # Errors
 ///
-/// - [`read_tls_record`] IO 错误 → [`RealityError::TlsHandshake`]
+/// - ClientHello 读取/重组 IO 错误 → [`RealityError::TlsHandshake`]
 /// - 证书生成 / ServerConfig 构建失败 → [`RealityError::CertGenerate`]
 /// - TLS 握手失败 → [`RealityError::TlsHandshake`]
 ///
@@ -608,14 +719,13 @@ pub async fn server_tls<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let record = read_tls_record(&mut conn)
-        .await
-        .map_err(|e| RealityError::TlsHandshake(format!("read ClientHello: {e}")))?;
+    let (record, handshake) =
+        within_handshake_window(read_client_hello(&mut conn), "read ClientHello").await?;
     // bd frxi：探测 key 需 sni + alpn，verify 失败路径（Invalid）不查表——
     // Go 侧消费点在 REALITY 握手成功分支内（tls.go:410-437），fallback 连接
     // 走原样转发，无消费。
     let verified = match verify_and_probe(
-        &record,
+        &handshake,
         server_private_key,
         allowed_short_ids,
         max_diff,
@@ -636,13 +746,11 @@ where
     let server_config = build_server_config(cert_der, key_der)?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let prefixed = PrefixedReader::new(record, conn);
-    match acceptor.accept(prefixed).await {
-        Ok(tls) => Ok(RealityServerOutcome::Verified {
-            tls: RealityTlsStream::Rustls(tls),
-            max_useless_records: verified.max_useless_records,
-        }),
-        Err(e) => Err(RealityError::TlsHandshake(e.to_string())),
-    }
+    let tls = within_handshake_window(acceptor.accept(prefixed), "tls accept").await?;
+    Ok(RealityServerOutcome::Verified {
+        tls: RealityTlsStream::Rustls(tls),
+        max_useless_records: verified.max_useless_records,
+    })
 }
 
 /// dest 后握手记录长度列表探测可用性（Go `GlobalPostHandshakeRecordsLens`
@@ -683,10 +791,24 @@ where
 /// 被空记录重试路径吞掉（utls conn.go:766-768），对应用层不可见——与 Go
 /// tls.go:417-426 逐字节同构。rustls 路径维持不发（Go 也仅 btls 形态等价）。
 ///
+/// # bd b62b5：`mldsa65_seed` 参数
+///
+/// `Some(seed)`（32 字节服务端 `mldsa65Seed`，Go `Mldsa65Key` 派生源）=
+/// ML-DSA-65 变体证书路径：accept 装配变体模板
+/// （[`crate::mitm::generate_reality_ed25519_cert_mldsa65_hmac`]，HMAC 尾 +
+/// 3309B OID 0.0 占位扩展），握手内经 `MldsaServerHooks` 在 ServerHello
+/// 出站捕获后把签名原位写进外发 Certificate 消息（Go
+/// handshake_server_tls13.go 同窗口，改写先于 transcript 计入）。
+/// `None` = 标准 REALITY 路径，行为与改动前一致（不注册钩子）。rustls
+/// acceptor 拿不到 ServerHello，`mldsa65Seed` + 非 btls 组合在配置解析层
+/// 拒启，不会走到这里。
+///
 /// # Errors
 ///
-/// - [`read_tls_record`] IO 错误 → [`RealityError::TlsHandshake`]
+/// - ClientHello 读取/重组 IO 错误 → [`RealityError::TlsHandshake`]
 /// - 证书生成失败 → [`RealityError::CertGenerate`]
+/// - mldsa65 签名钩子失败（ServerHello 未捕获 / 落点越界）→
+///   [`RealityError::TlsHandshake`]（握手中止，fail-visible）
 /// - btls 握手失败 → [`RealityError::TlsHandshake`]
 ///
 /// 验证失败不返回 Err，返回 [`RealityServerOutcome::Invalid`]（同 [`server_tls`]）。
@@ -701,15 +823,18 @@ pub async fn server_tls_btls<C>(
     max_client_ver: &[u8],
     server_names: &[String],
     probe: Option<&ProbeContext>,
+    // `mldsa65Seed`（bd b62b5）：`Some` = ML-DSA-65 变体（Go `Mldsa65Key`）。
+    // 由 `MldsaServerHooks` 在握手内签名（ServerHello 捕获窗口）；配置层
+    // 保证非 btls acceptor 不会走到这里（rustls + seed 配置期拒启）。
+    mldsa65_seed: Option<&[u8]>,
 ) -> std::result::Result<RealityServerOutcome<C>, RealityError>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let record = read_tls_record(&mut conn)
-        .await
-        .map_err(|e| RealityError::TlsHandshake(format!("read ClientHello: {e}")))?;
+    let (record, handshake) =
+        within_handshake_window(read_client_hello(&mut conn), "read ClientHello").await?;
     let verified = match verify_and_probe(
-        &record,
+        &handshake,
         server_private_key,
         allowed_short_ids,
         max_diff,
@@ -724,11 +849,37 @@ where
         },
     };
 
-    let (cert_der, key_der) = generate_reality_ed25519_cert(&verified.auth_key)?;
+    // bd b62b5：`mldsa65Seed` 路径换 mldsa65 变体模板（Go `signedCertMldsa65`
+    // 等价：HMAC 尾已写、3309B OID 0.0 扩展签名占位全零），并在 SSL 上注册
+    // 握手钩子——ServerHello 出站捕获 + Certificate 消息原位签名。无 seed
+    // 路径行为与改动前逐字节一致（不注册钩子）。
+    let (cert_der, key_der, hooks) = match mldsa65_seed {
+        Some(seed) => {
+            let seed: [u8; 32] = seed
+                .try_into()
+                .map_err(|_| RealityError::InvalidMldsa65SeedLen { actual: seed.len() })?;
+            let info = generate_reality_ed25519_cert_mldsa65_hmac(&verified.auth_key)?;
+            let hooks = Arc::new(MldsaServerHooks {
+                auth_key: verified.auth_key,
+                client_hello_raw: handshake,
+                mldsa65_seed: seed,
+                template_pub: info.public_key_raw,
+                sig_off: info.ext_value_off,
+                server_hello_raw: Mutex::new(None),
+            });
+            (info.cert_der, info.key_der, Some(hooks as Arc<dyn RealityHooks>))
+        },
+        None => {
+            let (cert_der, key_der) = generate_reality_ed25519_cert(&verified.auth_key)?;
+            (cert_der, key_der, None)
+        },
+    };
     let prefixed = PrefixedReader::new(record, conn);
-    let mut tls = xray_tls::btls_server::accept(prefixed, &cert_der, &key_der)
-        .await
-        .map_err(|e| RealityError::TlsHandshake(format!("btls accept: {e}")))?;
+    let mut tls = within_handshake_window(
+        xray_tls::btls_server::accept_with_hooks(prefixed, &cert_der, &key_der, hooks),
+        "btls accept",
+    )
+    .await?;
 
     // bd z32z：mirror 发送体恢复——字节级等价形态（Go tls.go:417-426 镜像）。
     // 每条 dest 记录长度 L 构造 inner plaintext = [0x17] + (L-22) 个全零，
@@ -788,10 +939,18 @@ where
 /// TLS record 最大长度（RFC 5246: 2^14 bytes，防止恶意 OOM）。
 const MAX_TLS_RECORD_LEN: usize = 16384;
 
+/// ClientHello handshake message 体长上限 = Go `crypto/tls` `maxHandshake`
+/// （65536；协议 24-bit 长度最大 16 MB，Go 握手读取器在服务端收敛到该值）。
+const MAX_CLIENT_HELLO_HANDSHAKE_LEN: usize = 65536;
+
+/// 读取 ClientHello 期间允许累计的 wire 字节上限（握手消息上限 + 一条最大
+/// record）：有界缓冲，防零长度 handshake record 无限堆积。
+const MAX_CLIENT_HELLO_WIRE_LEN: usize = MAX_CLIENT_HELLO_HANDSHAKE_LEN + MAX_TLS_RECORD_LEN + 5;
+
 /// 从流读取一个完整 TLS record（5 字节 header + payload），返回完整 record 字节。
 ///
 /// 翻译自 Go `common/protocol/tls/sniff.go::ReadClientHello` 的 record 读取部分。
-/// 用于 REALITY 服务端：先读到完整 ClientHello record，再 [`parse_client_hello`] + verify。
+/// REALITY 服务端经内部重组读取器消费（handshake message 可跨多条 record）。
 pub async fn read_tls_record<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut header = [0u8; 5];
@@ -808,6 +967,71 @@ pub async fn read_tls_record<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::R
     record.resize(5 + length, 0);
     reader.read_exact(&mut record[5..]).await?;
     Ok(record)
+}
+
+/// 读取并重组 ClientHello：TLS 允许 handshake message 跨多条 handshake record
+/// （RFC 8446 §5.1），Go `crypto/tls::readHandshakeBytes` 同样重组。
+///
+/// 返回 `(record, handshake)`：
+/// - `record` = 已读原始 wire 字节（按序，含 record 头）——回灌 TLS 后端； Invalid 时交
+///   `fallback_to_dest` 原样转发。末尾 record 中超出 ClientHello 的字节原样保留。
+/// - `handshake` = 去掉 record 头的 handshake 消息字节（REALITY AEAD AAD 取其 中完整 ClientHello
+///   消息）。
+///
+/// 首条非 handshake record / 非 ClientHello 时提前返回不完整 `handshake`，由
+/// [`parse_handshake`] 判 [`RealityError::InvalidConnection`] 走 fallback——与
+/// 改动前「单 record 解析失败即 Invalid」语义一致。声明体长超 Go
+/// `maxHandshake`、或 wire 累计超限则显式报错（对齐 Go 拒绝超限握手）。
+async fn read_client_hello<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut record = Vec::new();
+    let mut handshake = Vec::new();
+    let mut needed: Option<usize> = None;
+    loop {
+        let chunk = read_tls_record(reader).await?;
+        if record.len() + chunk.len() > MAX_CLIENT_HELLO_WIRE_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "ClientHello wire exceeds {MAX_CLIENT_HELLO_WIRE_LEN} bytes without a complete handshake message"
+                ),
+            ));
+        }
+        record.extend_from_slice(&chunk);
+        // 非 handshake record：交 parse 层显式拒绝（fallback 转发已读 wire）。
+        if chunk[0] != 0x16 {
+            return Ok((record, handshake));
+        }
+        handshake.extend_from_slice(&chunk[5..]);
+        if needed.is_none() {
+            // handshake 头本身也可被拆到多条 record：攒够 4 字节再读声明长度。
+            if handshake.len() < 4 {
+                continue;
+            }
+            if handshake[0] != 0x01 {
+                return Ok((record, handshake));
+            }
+            let hs_len = ((handshake[1] as usize) << 16)
+                | ((handshake[2] as usize) << 8)
+                | (handshake[3] as usize);
+            if hs_len > MAX_CLIENT_HELLO_HANDSHAKE_LEN {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "ClientHello handshake length {hs_len} exceeds max {MAX_CLIENT_HELLO_HANDSHAKE_LEN}"
+                    ),
+                ));
+            }
+            needed = Some(4 + hs_len);
+        }
+        let Some(needed_len) = needed else { continue };
+        if handshake.len() >= needed_len {
+            // 末条 record 可带 ClientHello 之后的字节：wire 保留，AAD 只取消息体。
+            handshake.truncate(needed_len);
+            return Ok((record, handshake));
+        }
+    }
 }
 
 /// 先返回 `prefix` 字节，耗尽后转发到 `inner` 的 [`AsyncRead`]；写操作直接转发到 `inner`。
@@ -914,6 +1138,405 @@ mod tests {
         let mut reader = &record[..];
         let err = read_tls_record(&mut reader).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    // ===== GH #504：ClientHello 跨 record 重组 =====
+
+    /// 把 handshake message 分片装成连续 TLS handshake record（type 0x16）。
+    fn handshake_records(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for payload in payloads {
+            out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    fn test_client_hello() -> Vec<u8> {
+        build_test_client_hello(&[0x55u8; 32], &[0x77u8; 32], &[0x88u8; 32], Some("example.com"))
+    }
+
+    /// 单 record ClientHello 行为不变：wire 原样、handshake = record payload。
+    #[tokio::test]
+    async fn read_client_hello_single_record_unchanged() {
+        let record = test_client_hello();
+        let mut reader = &record[..];
+        let (wire, handshake) = read_client_hello(&mut reader).await.unwrap();
+        assert_eq!(wire, record);
+        assert_eq!(handshake, record[5..]);
+        assert_eq!(parse_handshake(&handshake).unwrap().session_id, [0x77u8; 32]);
+    }
+
+    /// 在 ClientHello 的**每个**边界切成两条 record：重组结果与单 record 逐字节一致。
+    #[tokio::test]
+    async fn read_client_hello_reassembles_at_every_split() {
+        let record = test_client_hello();
+        let hs = &record[5..];
+        for split in 1..hs.len() {
+            let wire = handshake_records(&[&hs[..split], &hs[split..]]);
+            let mut reader = &wire[..];
+            let (got_wire, got_hs) = read_client_hello(&mut reader).await.unwrap();
+            assert_eq!(got_wire, wire, "split {split}: wire must be replayed verbatim");
+            assert_eq!(got_hs, hs, "split {split}: handshake message must be reassembled");
+            let parsed = parse_handshake(&got_hs).unwrap();
+            assert_eq!(parsed.key_share_x25519, Some([0x88u8; 32]), "split {split}");
+            assert_eq!(parsed.server_name.as_deref(), Some("example.com"), "split {split}");
+        }
+    }
+
+    /// 三段分片（header / session_id / key_share 边界附近）同样重组。
+    #[tokio::test]
+    async fn read_client_hello_reassembles_three_records() {
+        let record = test_client_hello();
+        let hs = &record[5..];
+        for (a, b) in [(1usize, 2usize), (3, 40), (4, 41), (hs.len() / 2, hs.len() - 1)] {
+            let wire = handshake_records(&[&hs[..a], &hs[a..b], &hs[b..]]);
+            let mut reader = &wire[..];
+            let (got_wire, got_hs) = read_client_hello(&mut reader).await.unwrap();
+            assert_eq!(got_wire, wire, "split {a}/{b}");
+            assert_eq!(got_hs, hs, "split {a}/{b}");
+        }
+    }
+
+    /// 末条 record 中 ClientHello 之后的字节：wire 保留全部，AAD 只到消息体末尾。
+    #[tokio::test]
+    async fn read_client_hello_preserves_trailing_bytes() {
+        let record = test_client_hello();
+        let hs = &record[5..];
+        let mut payload = hs.to_vec();
+        payload.extend_from_slice(b"trailing-handshake-data");
+        let wire = handshake_records(&[&payload]);
+        let mut reader = &wire[..];
+        let (got_wire, got_hs) = read_client_hello(&mut reader).await.unwrap();
+        assert_eq!(got_wire, wire, "wire beyond ClientHello must not be dropped");
+        assert_eq!(got_hs, hs, "AAD must stop at the handshake message end");
+    }
+
+    /// 首条非 handshake record：返回已读 wire + 不完整 handshake，由 parse 判
+    /// Invalid（dest fallback 语义与改动前一致）。
+    #[tokio::test]
+    async fn read_client_hello_non_handshake_record_falls_back_to_parse_error() {
+        let wire = vec![0x17, 0x03, 0x01, 0x00, 0x03, b'a', b'b', b'c'];
+        let mut reader = &wire[..];
+        let (got_wire, handshake) = read_client_hello(&mut reader).await.unwrap();
+        assert_eq!(got_wire, wire);
+        assert!(handshake.is_empty());
+        assert!(parse_handshake(&handshake).is_err());
+    }
+
+    /// 声明握手体长超 Go maxHandshake（65536）→ 显式 InvalidData。
+    #[tokio::test]
+    async fn read_client_hello_rejects_oversized_declared_handshake() {
+        // body len = 0x010001 = 65537
+        let wire = handshake_records(&[&[0x01, 0x01, 0x00, 0x01]]);
+        let mut reader = &wire[..];
+        let err = read_client_hello(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// 零长度 handshake record 无限堆积 → wire 上限显式报错（有界缓冲）。
+    #[tokio::test]
+    async fn read_client_hello_rejects_unbounded_empty_records() {
+        let mut wire = Vec::new();
+        for _ in 0..(MAX_CLIENT_HELLO_WIRE_LEN / 5 + 2) {
+            wire.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x00]);
+        }
+        let mut reader = &wire[..];
+        let err = read_client_hello(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// session_id / key_share 跨 record 分片：REALITY AAD 重组后解密验证仍通过
+    /// （字节不一致则 GCM tag 必失败）。
+    #[tokio::test]
+    async fn read_client_hello_fragmented_session_id_verifies() {
+        let random = [0x55u8; 32];
+        let server_priv = [0x11u8; 32];
+        let client_priv = [0x22u8; 32];
+        let short_id = [0xaa; 8];
+        let now = 1_700_000_000u32;
+        let record =
+            build_reality_client_hello(&random, &server_priv, &client_priv, now, &short_id, None);
+        let hs = &record[5..];
+        // 39 = session_id 起点（handshake header 4 + version 2 + random 32 + sid_len 1）；
+        // 40/45 = session_id 内部；len-3 = key_share 尾部。
+        for split in [1usize, 40, 45, hs.len() - 3] {
+            let wire = handshake_records(&[&hs[..split], &hs[split..]]);
+            let mut reader = &wire[..];
+            let (_, got_hs) = read_client_hello(&mut reader).await.unwrap();
+            let parsed = parse_handshake(&got_hs).unwrap();
+            verify_reality_client_hello(&parsed, &server_priv, now, 43200, &[short_id], &[], &[])
+                .unwrap_or_else(|e| panic!("split {split}: REALITY verify failed: {e:?}"));
+        }
+    }
+
+    /// 残缺的分片 ClientHello（声明体长未补齐）不得无限占用握手 task。
+    #[tokio::test(start_paused = true)]
+    async fn server_tls_incomplete_fragmented_client_hello_hits_timeout() {
+        use tokio::io::{AsyncWriteExt, duplex};
+        use xray_transport::tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT;
+
+        // 声明体长 16，只给 6 字节 payload。
+        let record = handshake_records(&[&[0x01, 0x00, 0x00, 0x10, 0x03, 0x03]]);
+        let (mut client, server) = duplex(64);
+        client.write_all(&record).await.unwrap();
+
+        let t0 = tokio::time::Instant::now();
+        let result =
+            server_tls(server, &[0x11u8; 32], &[[0xaa; 8]], 43200, &[], &[], &[], None).await;
+        let waited = t0.elapsed();
+        drop(client);
+
+        let err = match result {
+            Ok(_) => panic!("incomplete ClientHello must not hold the handshake task"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, RealityError::TlsHandshake(_)), "got {err:?}");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(waited >= TLS_HANDSHAKE_TIMEOUT, "gate fired too early: {waited:?}");
+    }
+
+    /// 跨 record 分片 ClientHello 的真实握手 loopback：客户端（uTLS/btls 指纹）
+    /// → 代理把首条 ClientHello record 在 `split_at` 处拆成两条 handshake record
+    /// → 服务端（rustls 或 btls 同一共享重组路径）。
+    async fn fragmented_client_hello_loopback(
+        split_at: usize,
+        use_btls: bool,
+        mldsa65_seed: Option<[u8; 32]>,
+    ) -> (
+        Result<
+            Result<
+                crate::client::RealityTlsStream<xray_transport::connection::DuplexConnection>,
+                RealityError,
+            >,
+            tokio::time::error::Elapsed,
+        >,
+        Result<RealityServerOutcome<tokio::io::DuplexStream>, RealityError>,
+    ) {
+        ensure_crypto_provider();
+        use std::time::Duration;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        use x25519_dalek::{PublicKey, StaticSecret};
+        use xray_proto::transport::internet::reality::Config as ProtoConfig;
+
+        use crate::{
+            client::{UConnState, u_client},
+            config::RealityConfig,
+        };
+
+        let server_priv_array = [0x11u8; 32];
+        let short_id = [0xaa; 8];
+        let server_secret = StaticSecret::from(server_priv_array);
+        let server_pub = PublicKey::from(&server_secret);
+
+        let mut proto = ProtoConfig {
+            fingerprint: "chrome".into(),
+            public_key: server_pub.as_bytes().to_vec(),
+            server_name: "example.com".into(),
+            short_id: short_id.to_vec(),
+            ..Default::default()
+        };
+        // bd b62b5：服务端配 mldsa65Seed 时客户端配对应 mldsa65Verify
+        // （1952B 公钥；对齐 Go 客户端配置面）。
+        let mldsa65_verify =
+            mldsa65_seed.map(|seed| crate::crypto::derive_mldsa65_pubkey(&seed).unwrap());
+        if let Some(verify) = &mldsa65_verify {
+            proto.mldsa65_verify = verify.clone();
+        }
+        let reality_config = RealityConfig::from_proto(&proto).unwrap();
+        let state = UConnState::new(reality_config).unwrap();
+
+        let (client, mut proxy_client) = duplex(65536);
+        let (mut proxy_server, server) = duplex(65536);
+
+        #[allow(clippy::disallowed_methods, reason = "测试：ClientHello 分片代理任务")]
+        tokio::spawn(async move {
+            let mut header = [0u8; 5];
+            proxy_client.read_exact(&mut header).await.unwrap();
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let mut payload = vec![0u8; len];
+            proxy_client.read_exact(&mut payload).await.unwrap();
+            let split = split_at.clamp(1, payload.len().saturating_sub(1));
+            for part in [&payload[..split], &payload[split..]] {
+                let mut record = header.to_vec();
+                record[3..5].copy_from_slice(&(part.len() as u16).to_be_bytes());
+                record.extend_from_slice(part);
+                proxy_server.write_all(&record).await.unwrap();
+            }
+            let _ = tokio::io::copy_bidirectional(&mut proxy_client, &mut proxy_server).await;
+        });
+
+        let names = ["example.com".to_string()];
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
+        let server_task = tokio::spawn(async move {
+            if use_btls {
+                server_tls_btls(
+                    server,
+                    &server_priv_array,
+                    &[short_id],
+                    43200,
+                    &[],
+                    &[],
+                    &names,
+                    None,
+                    mldsa65_seed.as_ref().map(|s| &s[..]),
+                )
+                .await
+            } else {
+                server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &names, None)
+                    .await
+            }
+        });
+
+        let client = xray_transport::connection::DuplexConnection::new(client);
+        let client_result =
+            tokio::time::timeout(Duration::from_secs(10), u_client(client, state)).await;
+        let server_result = server_task.await.unwrap();
+        (client_result, server_result)
+    }
+
+    /// rustls 路径：分片 ClientHello 仍完成 REALITY 验证 + full TLS 握手。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_tls_handshake_succeeds_with_fragmented_client_hello() {
+        for split_at in [1usize, 40] {
+            let (client_result, server_result) =
+                fragmented_client_hello_loopback(split_at, false, None).await;
+            match server_result {
+                Ok(RealityServerOutcome::Verified { .. }) => {},
+                Ok(_) => panic!("split {split_at}: server returned Invalid"),
+                Err(e) => panic!("split {split_at}: server error: {e:?}"),
+            }
+            match client_result {
+                Ok(Ok(_)) => {},
+                Ok(Err(e)) => panic!("split {split_at}: client u_client failed: {e:?}"),
+                Err(_) => panic!("split {split_at}: client handshake timeout"),
+            }
+        }
+    }
+
+    /// bd b62b5 端到端：btls 服务端 `mldsa65Seed` 路径 ↔ btls REALITY 客户端
+    /// `mldsa65Verify` 验签。覆盖真实 BoringSSL 窗口——ServerHello 出站捕获
+    /// （`ssl_reality_server_hello_out_maybe`）+ Certificate 消息原位签名
+    /// （`ssl_reality_rewrite_maybe` 服务端 Certificate 放行）+ 客户端扩展
+    /// 验签（cm97）。签名/验签任一侧失配都会让本测试红。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_tls_btls_mldsa65_loopback_signs_and_client_verifies() {
+        let (client_result, server_result) =
+            fragmented_client_hello_loopback(40, true, Some([0x07u8; 32])).await;
+        match server_result {
+            Ok(RealityServerOutcome::Verified { tls, .. }) => {
+                assert!(matches!(tls, RealityTlsStream::Btls(_)));
+            },
+            Ok(_) => panic!("server returned Invalid (mldsa65 signing hook must not fail)"),
+            Err(e) => panic!("server error: {e:?}"),
+        }
+        match client_result {
+            Ok(Ok(_)) => {},
+            Ok(Err(e)) => {
+                panic!("client u_client failed (mldsa65 verify rejected the server): {e:?}")
+            },
+            Err(_) => panic!("client handshake timeout"),
+        }
+    }
+
+    /// 合成外发 Certificate 消息（leaf + 空 extensions；BoringSSL 编码形态）。
+    fn build_certificate_message(leaf_der: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(CERTIFICATE_MSG_LEAF_START + leaf_der.len() + 2);
+        msg.push(11); // handshake type = Certificate
+        let body_len = 1 + 3 + 3 + leaf_der.len() + 2;
+        msg.extend_from_slice(&(body_len as u32).to_be_bytes()[1..]);
+        msg.push(0); // certificate_request_context length（服务端恒 0）
+        let list_len = 3 + leaf_der.len() + 2;
+        msg.extend_from_slice(&(list_len as u32).to_be_bytes()[1..]);
+        msg.extend_from_slice(&(leaf_der.len() as u32).to_be_bytes()[1..]);
+        msg.extend_from_slice(leaf_der);
+        msg.extend_from_slice(&[0, 0]); // extensions length = 0
+        msg
+    }
+
+    /// bd b62b5 钩子契约：ServerHello 捕获后 Certificate 消息原位写入的
+    /// 签名 == 离线契约函数（`generate_reality_ed25519_cert_mldsa65`）产出；
+    /// 非 Certificate 消息透传；ServerHello 未捕获时 Err（fail-visible）。
+    #[test]
+    fn mldsa_server_hooks_sign_certificate_message_in_place() {
+        let auth_key = [0x42u8; 32];
+        let seed = [0x07u8; 32];
+        let ch = vec![0x11u8; 256];
+        let sh = vec![0x22u8; 90];
+
+        let info = crate::mitm::generate_reality_ed25519_cert_mldsa65_hmac(&auth_key).unwrap();
+        let hooks = MldsaServerHooks {
+            auth_key,
+            client_hello_raw: ch.clone(),
+            mldsa65_seed: seed,
+            template_pub: info.public_key_raw,
+            sig_off: info.ext_value_off,
+            server_hello_raw: Mutex::new(None),
+        };
+
+        // ServerHello 未捕获 → Err（握手中止，不得静默发出未签名证书）
+        let mut msg = build_certificate_message(&info.cert_der);
+        assert!(
+            hooks.rewrite_client_hello_msg(std::ptr::null_mut(), &mut msg).is_err(),
+            "missing ServerHello capture must fail the hook"
+        );
+
+        hooks.on_server_hello(&sh).unwrap();
+        let mut msg = build_certificate_message(&info.cert_der);
+        hooks.rewrite_client_hello_msg(std::ptr::null_mut(), &mut msg).unwrap();
+
+        // 原位签名结果 == 离线全链契约函数（同一 (auth_key, pub, CH, SH, seed)）
+        let (expected_cert, _) =
+            crate::mitm::generate_reality_ed25519_cert_mldsa65(&auth_key, &ch, &sh, &seed).unwrap();
+        let leaf_end = CERTIFICATE_MSG_LEAF_START + expected_cert.len();
+        assert_eq!(&msg[CERTIFICATE_MSG_LEAF_START..leaf_end], &expected_cert[..]);
+
+        // 客户端视角重验（cm97 验签函数）：扩展签名必须通过
+        let (off, len) = crate::util::find_oid_0_0_extension(&expected_cert).unwrap();
+        let ext_sig = &expected_cert[off..off + len];
+        let digest =
+            crate::crypto::hmac_reality_message(&auth_key, &info.public_key_raw, &ch, &sh).unwrap();
+        let pubkey = crate::crypto::derive_mldsa65_pubkey(&seed).unwrap();
+        assert!(crate::crypto::verify_mldsa65_signature(&pubkey, &digest, ext_sig).unwrap());
+
+        // 非 Certificate 消息（EncryptedExtensions 形态）透传不改动
+        let mut ee = vec![8u8, 0, 0, 1, 0];
+        hooks.rewrite_client_hello_msg(std::ptr::null_mut(), &mut ee).unwrap();
+        assert_eq!(ee, vec![8u8, 0, 0, 1, 0]);
+
+        // 篡改 ServerHello（模拟对端上下文失配）→ 重算签名不同 → 客户端验签必败
+        let hooks2 = MldsaServerHooks {
+            auth_key,
+            client_hello_raw: ch,
+            mldsa65_seed: seed,
+            template_pub: info.public_key_raw,
+            sig_off: info.ext_value_off,
+            server_hello_raw: Mutex::new(None),
+        };
+        hooks2.on_server_hello(&[0x23u8; 90]).unwrap();
+        let mut msg2 = build_certificate_message(&info.cert_der);
+        hooks2.rewrite_client_hello_msg(std::ptr::null_mut(), &mut msg2).unwrap();
+        assert_ne!(&msg[CERTIFICATE_MSG_LEAF_START..leaf_end], &msg2[11..leaf_end]);
+    }
+
+    /// btls 路径走同一共享重组：分片 ClientHello 仍完成 REALITY 验证 + full 握手。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_tls_btls_handshake_succeeds_with_fragmented_client_hello() {
+        let (client_result, server_result) = fragmented_client_hello_loopback(40, true, None).await;
+        match server_result {
+            Ok(RealityServerOutcome::Verified { tls, .. }) => {
+                assert!(matches!(tls, RealityTlsStream::Btls(_)));
+            },
+            Ok(_) => panic!("server returned Invalid"),
+            Err(e) => panic!("server error: {e:?}"),
+        }
+        match client_result {
+            Ok(Ok(_)) => {},
+            Ok(Err(e)) => panic!("client u_client failed: {e:?}"),
+            Err(_) => panic!("client handshake timeout"),
+        }
     }
 
     #[tokio::test]
@@ -1597,6 +2220,7 @@ mod tests {
         );
 
         let (client, server) = duplex(65536);
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &[0x11u8; 32], &[[0xaa; 8]], 43200, &[], &[], &[], None).await
         });
@@ -1745,10 +2369,13 @@ mod tests {
     }
 
     /// min..max 区间内 → 通过，且 payload.version 原样返回。
+    ///
+    /// fixture 用 `[26,5,0]`（与真实客户端声明版本无关：客户端侧版本头取自
+    /// `xray_common::version`，见 `client::REALITY_VERSION`）。
     #[test]
     fn fs0o_in_range_version_passes() {
-        let payload = ft0g_verify_with_ver([26, 7, 28], &[26, 3, 27], &[26, 9, 9]).unwrap();
-        assert_eq!(payload.version, [26, 7, 28]);
+        let payload = ft0g_verify_with_ver([26, 5, 0], &[26, 3, 27], &[26, 9, 9]).unwrap();
+        assert_eq!(payload.version, [26, 5, 0]);
     }
 
     /// ft0g 回归：门控不再读 legacy_version——TLS1.3 恒 [0x03,0x03]，旧实现下
@@ -1812,6 +2439,7 @@ mod tests {
         let server_priv = [0x11u8; 32];
         let short_id = [0xaa; 8];
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv, &[short_id], 43200, &[], &[], &[], None).await
         });
@@ -1847,6 +2475,7 @@ mod tests {
         let server_priv = [0x11u8; 32];
         let whitelist = vec!["other.com".to_string()];
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv, &[[0xaa; 8]], 43200, &[], &[], &whitelist, None).await
         });
@@ -1878,6 +2507,7 @@ mod tests {
         let server_priv = [0x11u8; 32];
         let whitelist = vec!["example.com".to_string()];
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv, &[[0xaa; 8]], 43200, &[], &[], &whitelist, None).await
         });
@@ -1907,6 +2537,31 @@ mod tests {
             matches!(result, Err(RealityError::TlsHandshake(_))),
             "expected Err(TlsHandshake) on EOF"
         );
+    }
+
+    /// bd 5lmcm：连上不发一个字节的对端必须在同族握手窗内被清掉（slowloris 防护）。
+    ///
+    /// 改前 `read_tls_record` 裸等 ⇒ 未认证连接可无限占用握手 task。窗口取
+    /// `xray_transport::tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT`（TLS/h3/quic 同族 4s）。
+    #[tokio::test(start_paused = true)]
+    async fn server_tls_half_open_peer_hits_handshake_timeout() {
+        use tokio::io::duplex;
+        use xray_transport::tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT;
+
+        let (client, server) = duplex(64); // client 只保持连接，不发 ClientHello
+        let t0 = tokio::time::Instant::now();
+        let result =
+            server_tls(server, &[0x11u8; 32], &[[0xaa; 8]], 43200, &[], &[], &[], None).await;
+        let waited = t0.elapsed();
+        drop(client);
+
+        let err = match result {
+            Ok(_) => panic!("half-open peer must not hold the handshake task"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, RealityError::TlsHandshake(_)), "got {err:?}");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(waited >= TLS_HANDSHAKE_TIMEOUT, "gate fired too early: {waited:?}");
     }
 
     /// verify 通过后进入 acceptor.accept 阶段（成功分支标志）。
@@ -1939,6 +2594,7 @@ mod tests {
         );
 
         let (mut client, server) = duplex(8192);
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv, &[short_id], 43200, &[], &[], &[], None).await
         });
@@ -1997,6 +2653,7 @@ mod tests {
         let client = xray_transport::connection::DuplexConnection::new(client);
 
         // spawn server_tls
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], None).await
         });
@@ -2060,6 +2717,7 @@ mod tests {
         let (client, server) = duplex(65536);
         let client = xray_transport::connection::DuplexConnection::new(client);
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], None).await
         });
@@ -2121,6 +2779,7 @@ mod tests {
         let (client, server) = duplex(65536);
         let client = xray_transport::connection::DuplexConnection::new(client);
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], None).await
         });
@@ -2135,6 +2794,92 @@ mod tests {
             (Ok(Ok(_)), Err(e)) => panic!("[{fp}] server error: {e:?}"),
             (Ok(Err(e)), _) => panic!("[{fp}] client u_client failed: {e:?}"),
             (Err(_timeout), _) => panic!("[{fp}] client u_client timeout"),
+        }
+    }
+
+    /// bd f6mc9：firefox 系 / edge 变体的**实测归类**（取代"firefox 有独立兼容性
+    /// 问题、EOF 先于门禁"的旧注释）。
+    ///
+    /// 实测（2026-11-07，本机 loopback，rustls 服务端 + btls 客户端）：
+    /// - `firefox` / `safari` 预设：**REALITY 全链通过**（client ok + server `Verified`） ⇒
+    ///   旧注释的 EOF 现象已不复现，不需与 Go 侧再对照（无缺陷可对照）。
+    /// - `hellofirefox_120` / `edge`：服务端在 key_share 门禁处 reject （`key_share extension
+    ///   missing or no X25519 entry`）⇒ 与 Go 对非 MLKEM ClientHello 的 reject→forward 同一分类（见
+    ///   `server_tls_pure_x25519_ch_invalid_for_fallback`），非 firefox 特有缺陷。
+    #[tokio::test]
+    async fn fingerprint_firefox_family_classified() {
+        use std::time::Duration;
+
+        use tokio::io::duplex;
+        use x25519_dalek::{PublicKey, StaticSecret};
+        use xray_proto::transport::internet::reality::Config as ProtoConfig;
+
+        use crate::{
+            client::{UConnState, u_client},
+            config::RealityConfig,
+        };
+
+        let short_id = [0xaa; 8];
+        let server_priv_array = [0x11u8; 32];
+        let server_pub = PublicKey::from(&StaticSecret::from(server_priv_array));
+        let state_for = |fp: &str| {
+            let proto = ProtoConfig {
+                fingerprint: fp.to_string(),
+                public_key: server_pub.as_bytes().to_vec(),
+                server_name: "example.com".into(),
+                short_id: short_id.to_vec(),
+                ..Default::default()
+            };
+            UConnState::new(RealityConfig::from_proto(&proto).unwrap()).unwrap()
+        };
+
+        // ① 全链通过组。
+        for fp in ["firefox", "safari"] {
+            let (client, server) = duplex(65536);
+            let client = xray_transport::connection::DuplexConnection::new(client);
+            #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
+            let server_task = tokio::spawn(async move {
+                server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], None)
+                    .await
+            });
+            let client_result =
+                tokio::time::timeout(Duration::from_secs(10), u_client(client, state_for(fp)))
+                    .await;
+            let server_result = server_task.await.unwrap();
+            assert!(
+                matches!(client_result, Ok(Ok(_))),
+                "[{fp}] firefox-family preset must complete the REALITY handshake"
+            );
+            assert!(
+                matches!(&server_result, Ok(RealityServerOutcome::Verified { .. })),
+                "[{fp}] server must report Verified"
+            );
+        }
+
+        // ② 门禁 reject 组（Go 一致分类，不做全链断言——客户端只会等超时）。
+        for fp in ["hellofirefox_120", "edge"] {
+            let (client, server) = duplex(65536);
+            let client = xray_transport::connection::DuplexConnection::new(client);
+            #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
+            let server_task = tokio::spawn(async move {
+                server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], None)
+                    .await
+            });
+            // 客户端只需推进到"发出 ClientHello"；门禁拒绝后服务端立即返回。
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), u_client(client, state_for(fp)))
+                    .await;
+            let server_result = server_task.await.unwrap();
+            match server_result {
+                Ok(RealityServerOutcome::Invalid { reason, .. }) => assert!(
+                    reason.to_string().contains("key_share"),
+                    "[{fp}] expected key_share gate rejection, got {reason}"
+                ),
+                Ok(RealityServerOutcome::Verified { .. }) => {
+                    panic!("[{fp}] expected Invalid(key_share), got Verified")
+                },
+                Err(e) => panic!("[{fp}] expected Invalid(key_share), got Err: {e}"),
+            }
         }
     }
 
@@ -2166,8 +2911,13 @@ mod tests {
     /// - PASS（4）：chrome / android / hellochrome_131 / hellochrome_133 —— 已摘为上方 active 矩阵
     ///   [`reality_fingerprint_matrix_btls_mlkem`]；
     /// - FAIL（17）：非 MLKEM 模板。服务端按 Go 语义 reject→forward（正确行为）， 客户端等不到
-    ///   ServerHello → 10s timeout（edge/360/qq/safari/100/99 系） 或 EOF（firefox 系——rustls
-    ///   服务端对 firefox CH 另有兼容性问题，EOF 先于门禁发生，属既有独立问题）。
+    ///   ServerHello → 10s timeout（edge/360/qq/safari/100/99 系）。
+    ///
+    /// **bd f6mc9 更正（2026-11-07 实测）**：旧注释的"firefox 系 EOF 先于门禁发生、
+    /// 属独立兼容性问题"**已不复现**——`firefox` / `safari` 预设现在完整走通 REALITY
+    /// 全链（client ok + server `Verified`）；`hellofirefox_120` / `edge` 在
+    /// key_share 门禁处 reject（非 firefox 特有）。归类由
+    /// `fingerprint_firefox_family_classified` 锁定。
     ///
     /// **ignore 根因更新**：旧注释声称的"btls transcript mismatch → DECODE_ERROR"
     /// 已不复现（chrome 全链实测通过）；当前保留 ignore 是因为矩阵混合
@@ -2413,6 +3163,7 @@ mod tests {
 
         let (client, server) = duplex(65536);
         let client = xray_transport::connection::DuplexConnection::new(client);
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], Some(&ctx))
                 .await
@@ -2464,6 +3215,7 @@ mod tests {
 
         let (client, server) = duplex(65536);
         let client = xray_transport::connection::DuplexConnection::new(client);
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls(server, &server_priv_array, &[short_id], 43200, &[], &[], &[], None).await
         });
@@ -2606,6 +3358,7 @@ mod tests {
             }
         });
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
             server_tls_btls(
                 server,
@@ -2616,6 +3369,7 @@ mod tests {
                 &[],
                 &["example.com".to_string()],
                 probe_ctx.as_ref(),
+                None,
             )
             .await
         });
@@ -2795,8 +3549,10 @@ mod tests {
         let server_priv = [0x11u8; 32];
         let short_id = [0xaa; 8];
 
+        #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
-            server_tls_btls(server, &server_priv, &[short_id], 43200, &[], &[], &[], None).await
+            server_tls_btls(server, &server_priv, &[short_id], 43200, &[], &[], &[], None, None)
+                .await
         });
         client.write_all(&record).await.unwrap();
 

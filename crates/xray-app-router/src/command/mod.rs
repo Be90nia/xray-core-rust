@@ -72,8 +72,10 @@ impl RoutingService {
         self.router()?.remove_rule(tag)
     }
 
-    /// 列出规则 tag。委托 [`Router::list_rules`]。
-    pub fn list_rule(&self) -> Result<Vec<String>, RouterError> {
+    /// 列出当前规则的 `(出站 tag, 规则 tag)`。委托 [`Router::list_rules`]。
+    ///
+    /// 对应 Go `Router.ListRule`：balancer 规则出站 tag 为空串（Go 同款）。
+    pub fn list_rule(&self) -> Result<Vec<(String, String)>, RouterError> {
         Ok(self.router()?.list_rules())
     }
 
@@ -99,6 +101,19 @@ impl RoutingService {
         proto: xray_proto::xray::app::router::RoutingRule,
     ) -> Result<(), RouterError> {
         self.router()?.add_rule(rule_tag, proto)
+    }
+
+    /// 按整份 `router.Config` 重载规则（Go `routingServer.AddRule` 的真语义）。
+    ///
+    /// bd 9c8k6 ①②：gRPC `AddRuleRequest.config` 是 `xray.app.router.Config`
+    /// （rule[] + balancingRule[]），不是单条 `RoutingRule`；`should_append=false`
+    /// = **整体替换**规则集，`true` = 追加。委托 [`Router::reload_rules`]。
+    pub fn add_rules(
+        &self,
+        config: &xray_proto::xray::app::router::Config,
+        should_append: bool,
+    ) -> Result<(), RouterError> {
+        self.router()?.reload_rules(config, should_append)
     }
 
     /// 获取平衡器原则目标（对应 Go `routingServer.GetBalancerInfo` 之 principle
@@ -134,17 +149,17 @@ mod tests {
 
     #[test]
     fn with_router_list_rule_returns_empty() {
-        use crate::balancing::{NotImplementedSelector, OutboundHandlerSelector};
-        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(NotImplementedSelector);
+        use crate::balancing::{OutboundHandlerSelector, SimpleSelector};
+        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(SimpleSelector::default());
         let router = Router::empty(ohm, None);
         let s = RoutingService::with_router(router);
-        assert_eq!(s.list_rule().unwrap(), Vec::<String>::new());
+        assert_eq!(s.list_rule().unwrap(), Vec::<(String, String)>::new());
     }
 
     #[test]
     fn with_router_get_balancer_info_unknown_tag() {
-        use crate::balancing::{NotImplementedSelector, OutboundHandlerSelector};
-        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(NotImplementedSelector);
+        use crate::balancing::{OutboundHandlerSelector, SimpleSelector};
+        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(SimpleSelector::default());
         let router = Router::empty(ohm, None);
         let s = RoutingService::with_router(router);
         assert!(s.get_balancer_info("nonexistent").is_err());
@@ -153,10 +168,10 @@ mod tests {
     #[test]
     fn test_route_without_matching_rule_returns_no_clue() {
         use crate::{
-            balancing::{NotImplementedSelector, OutboundHandlerSelector},
+            balancing::{OutboundHandlerSelector, SimpleSelector},
             context::RoutingData,
         };
-        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(NotImplementedSelector);
+        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(SimpleSelector::default());
         let router = Router::empty(ohm, None);
         let s = RoutingService::with_router(router);
         let ctx = RoutingData::new();
@@ -172,8 +187,8 @@ mod tests {
             common::geodata::{Domain, DomainRule, domain::Type as DomainType},
         };
 
-        use crate::balancing::{NotImplementedSelector, OutboundHandlerSelector};
-        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(NotImplementedSelector);
+        use crate::balancing::{OutboundHandlerSelector, SimpleSelector};
+        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(SimpleSelector::default());
         let router = Router::empty(ohm, None);
         let s = RoutingService::with_router(router);
         let proto = RoutingRule {
@@ -190,15 +205,20 @@ mod tests {
             ..RoutingRule::default()
         };
         s.add_rule("rule-1".to_string(), proto).expect("add_rule");
-        let tags = s.list_rule().unwrap();
-        assert!(tags.contains(&"rule-1".to_string()));
+        let rules = s.list_rule().unwrap();
+        assert!(rules.iter().any(|(_, rt)| rt == "rule-1"));
+        // bd o1a9p：出站 tag 随规则一并返回（对齐 Go ListRuleItem{tag, ruleTag}）。
+        assert!(
+            rules.iter().any(|(tag, rt)| tag == "out-A" && rt == "rule-1"),
+            "outbound tag must round-trip, got {rules:?}"
+        );
     }
 
     /// get_principle_target: unknown balancer → BalancerNotFound 错误。
     #[test]
     fn get_principle_target_unknown_balancer_errors() {
-        use crate::balancing::{NotImplementedSelector, OutboundHandlerSelector};
-        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(NotImplementedSelector);
+        use crate::balancing::{OutboundHandlerSelector, SimpleSelector};
+        let ohm: Arc<dyn OutboundHandlerSelector> = Arc::new(SimpleSelector::default());
         let router = Router::empty(ohm, None);
         let s = RoutingService::with_router(router);
         assert!(s.get_principle_target("missing").is_err());

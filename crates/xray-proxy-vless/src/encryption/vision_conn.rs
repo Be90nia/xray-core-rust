@@ -1,4 +1,5 @@
-#![allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr)] // FRDBG/VCDBG 临时诊断埋点（VISIONMAC 战役），随战役收官票清除
+// 仅测试诊断（tap2/tap3/chop 现场打印）；生产面裸 print/tracing 宏 0 处，豁免面收窄到 cfg(test)
+#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout, clippy::print_stderr))]
 //! XTLS-Vision 连接包装（对应 Go `proxy/proxy.go` 的 VisionReader/VisionWriter）。
 //!
 //! 在 [`CommonConn`]（AEAD 加密层）之上提供 Vision padding：
@@ -20,6 +21,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
+use xray_frame::redline::{self, RedlineSite};
 use xray_transport::connection::Connection;
 
 use crate::encryption::{
@@ -81,8 +83,19 @@ pub struct VisionConn<C> {
     /// unpadding 后待返回的 content。
     downlink_pending: Vec<u8>,
     downlink_pending_pos: usize,
+    /// 初始 Vision 头（uuid16 + 5 字节 header）的跨 read 暂存长度（GH #36）。
+    /// AsyncRead 只保证 ≥1 字节：不足 16 无法判 uuid、不足 21 无法解 header。
+    /// 暂存字节留在 `read_tmp` 头部，长度记本字段（上限 21）。
+    prefix_stage_len: usize,
+    /// 初始前缀已判定非 Vision（前 16 字节 ≠ uuid）：此后直通不再暂存
+    /// （否则非 Vision 流的每次短 read 都会被无谓扣留到 16 字节）。
+    prefix_not_vision: bool,
     /// padding 块待写入底层（padded, sent_in_padded, original_buf_len）。
     uplink_pending: VecDeque<UpFrame>,
+    /// 在途批次（`uplink_pending` 所属那一次 write 的全部字节数）：帧逐帧出队后
+    /// 总量必须留存，直到整批写完才报数——否则整批中途 Pending 后按剩余队内容
+    /// 报量会少报前缀帧，caller 把剩余字节当新数据重发（GH #33 同类损坏）。
+    uplink_batch_total: usize,
     /// padding 模式标志（command=End 后关闭）。
     uplink_padding: bool,
     downlink_padding: bool,
@@ -116,32 +129,33 @@ pub struct VisionConn<C> {
     /// 上线。commit（flush Ready → `uplink_padding=false`）之前 branch 2
     /// 不可达——未成帧明文永不逃逸，switch 帧绝不丢失。
     end_commit: bool,
-    /// 角色标记（new=client / new_server=server），预留诊断。
-    #[allow(dead_code)] // 角色标记预留诊断埋点（FRDBG 类），当前仅构造赋值
+    /// 角色标记（new=client / new_server=server）：写侧 TLS 过滤按角色选
+    /// 流量状态（client 过滤下行 / server 过滤上行）。
     is_server: bool,
     /// raw 写入起步闸：arm 后首个 raw 写延迟 RAW_WRITE_ARM_DELAY，等对端
     /// 读完 DIRECT 帧（其 rustls 的同 recv 过读会把紧随的 raw 字节当隧道
     /// 记录解密 → BadRecordMac fatal alert → 双端皆死，macOS #08 实测）。
     /// 定时器到期后清 None，后续 raw 写零开销。
     raw_write_gate: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// [VISIONMAC 诊断] XRAY_FRDBG 读路径轮询计数（临时埋点）。
-    frdbg_polls: u64,
+    /// 写侧 splice 观测（bd fwnr7 / LF-12）：整批含完整 record 组（DIRECT/END 可
+    /// 触发）的批数。
+    splice_complete_batches: u64,
+    /// 写侧 splice 观测（bd fwnr7 / LF-12）：批被切碎（已是 TLS app-data 且 TLS
+    /// 已识别，但不是完整 record 组）⇒ DIRECT 静默不触发的批数。「vision 开着
+    /// 但吞吐像 padding 态」的唯一现场证据（判定逻辑本身不改）。
+    splice_fragmented_batches: u64,
+    /// DIRECT 之后的明文透传指令（ENC 组合专用，bd tgf3v）：vision 在既有 DIRECT
+    /// 点翻转对应位，ENC 层（`CommonConn`）见位即停止帧化 ⇒ payload 走 ENC 之上
+    /// 的连接（对齐 Go `UnwrapRawConn`）。非 ENC 组合为 `None`（零影响）。
+    splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
 }
 
-fn frdbg_micros() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() % 1_000_000_000)
-        .unwrap_or(0)
-}
-
-/// 上行待写帧：padded 帧字节 + 已写偏移 + 该帧对应的 caller 消费量 + 提交闸类别。
+/// 上行待写帧：padded 帧字节 + 已写偏移 + 提交闸类别。
 /// 多帧队列 = GO MultiBuffer 批语义（批内 Continue，末帧 End/Direct）。
 #[derive(Default)]
 struct UpFrame {
     padded: Vec<u8>,
     sent: usize,
-    orig_len: usize,
     gate: UpGate,
 }
 
@@ -158,6 +172,12 @@ enum UpGate {
 /// raw 起步闸延迟：覆盖对端「收 DIRECT 帧 → 处理 → 切 raw 读」的调度
 /// 延迟。实测恶性窗口 ~1.5ms（loopback 合流），5ms=3x 余量；arm 受
 /// is_none 守卫仅建立一次，每次 splice 切换仅首个上游写承担一次。
+///
+/// **口径（bd fwnr7 / LF-11）**：这是 **每连接一次的墙钟延迟下限**——短连接
+/// （一次请求即断）的上行 TTFB 恒 +5ms，属刻意换正确性的代价，不是可优化
+/// 噪音。两条例外：①半关闭（`poll_shutdown`）时闸被取消，不再白等；②闸到期
+/// 即清（`raw_write_gate = None`），后续 raw 写零开销。**下探常数必须先实测**
+/// （1.5ms 窗口来自一次实测的余量推导，没有第二次独立实测前禁降到 2ms）。
 const RAW_WRITE_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 #[allow(private_interfaces)] // InnerRawClone 为 crate 内实现细节，随公开方法泄露属刻意
@@ -181,7 +201,10 @@ where
             downlink_state: DirectionState::default(),
             downlink_pending: Vec::new(),
             downlink_pending_pos: 0,
+            prefix_stage_len: 0,
+            prefix_not_vision: false,
             uplink_pending: VecDeque::new(),
+            uplink_batch_total: 0,
             uplink_padding: true,
             downlink_padding: true,
             rng: StdRng::from_os_rng(),
@@ -196,7 +219,9 @@ where
             end_commit: false,
             is_server: false,
             raw_write_gate: None,
-            frdbg_polls: 0,
+            splice_complete_batches: 0,
+            splice_fragmented_batches: 0,
+            splice_directives: None,
         }
     }
 
@@ -210,11 +235,43 @@ where
         self
     }
 
+    /// 注入 DIRECT 之后的明文透传指令（ENC 组合用，bd tgf3v）。
+    ///
+    /// 装上后：读侧收到对端 DIRECT、写侧自家 DIRECT 帧确认上线时，各自翻转对应位，
+    /// ENC 层随即停止帧化 ⇒ payload 走 ENC 之上的连接（Go `UnwrapRawConn` 语义，
+    /// proxy/proxy.go:719-729）。非 ENC 组合不调用（保持 `None`）。
+    #[must_use]
+    pub fn with_splice_directives(
+        mut self,
+        directives: std::sync::Arc<crate::encryption::SpliceDirectives>,
+    ) -> Self {
+        self.splice_directives = Some(directives);
+        self
+    }
+
     /// server 模式构造（vision splice）：accept 层在 TLS accept 消费 socket 前
     /// dup 出的裸 TCP 克隆。仅 DIRECT 帧（双向都切裸流）后启用；END 只关
     /// padding 不切 raw——对端仍在安全层内说话，提前直通裸流会读到密文。
     #[must_use]
     pub fn new_server(conn: C, user_uuid: Vec<u8>, raw_tcp: TcpStream) -> Self {
+        Self::new_server_with_raw(conn, user_uuid, Some(raw_tcp))
+    }
+
+    /// server 模式但**不给 splice 裸通道**：VLESS ENC（`CommonConn`）在场时使用。
+    ///
+    /// Go `UnwrapRawConn` 在 ENC 下返回的是 `commonConn.Conn`（**ENC 之上**的 TLS
+    /// 连接，proxy.go:719-729 `isEncryption` 跳过 TLS 解包），双向都按该层切直通；
+    /// 本仓 splice 通道只有「裸 TCP」一种形态，无法表达「ENC 之上的连接」这第二个
+    /// 持有者。若仍给裸通道，DIRECT 后 payload 会写到外层 TLS **之下** → 对端
+    /// 外层 TLS `BAD_DECRYPT`（bd ci3uy 实测形态）。无 raw 通道时 DIRECT 语义退化为
+    /// 「只关 padding」：payload 继续经 `CommonConn` 帧化，双端对称、功能正确，代价
+    /// 仅是没有 splice 优化的每字节拷贝。
+    #[must_use]
+    pub fn new_server_no_splice(conn: C, user_uuid: Vec<u8>) -> Self {
+        Self::new_server_with_raw(conn, user_uuid, None)
+    }
+
+    fn new_server_with_raw(conn: C, user_uuid: Vec<u8>, raw_tcp: Option<TcpStream>) -> Self {
         let uplink_uuid_pending = Some(user_uuid.clone());
         Self {
             inner: conn,
@@ -224,7 +281,10 @@ where
             downlink_state: DirectionState::default(),
             downlink_pending: Vec::new(),
             downlink_pending_pos: 0,
+            prefix_stage_len: 0,
+            prefix_not_vision: false,
             uplink_pending: VecDeque::new(),
+            uplink_batch_total: 0,
             uplink_padding: true,
             downlink_padding: true,
             rng: StdRng::from_os_rng(),
@@ -232,14 +292,16 @@ where
             uplink_traffic: TrafficState::new(user_uuid.clone()),
             downlink_traffic: TrafficState::new(user_uuid.clone()),
             raw_fallback: None,
-            raw_tcp: Some(raw_tcp),
+            raw_tcp,
             read_tmp: Vec::with_capacity(16 * 1024),
             padding_scratch: Vec::with_capacity(2048), // vision::BUF_SIZE
             splice_armed: false,
             end_commit: false,
             is_server: true,
             raw_write_gate: None,
-            frdbg_polls: 0,
+            splice_complete_batches: 0,
+            splice_fragmented_batches: 0,
+            splice_directives: None,
         }
     }
 
@@ -304,35 +366,7 @@ where
                 if let Some(raw) = this.raw_fallback.as_mut() {
                     return Pin::new(raw).poll_read(cx, buf);
                 }
-                let res = Pin::new(&mut this.inner).poll_read(cx, buf);
-                if std::env::var("XRAY_FRDBG").is_ok() {
-                    this.frdbg_polls += 1;
-                    match &res {
-                        Poll::Pending => {
-                            if this.frdbg_polls % 4096 == 0 {
-                                eprintln!(
-                                    "[VCDBG:{}MS] raw-inner Pending polls={}",
-                                    frdbg_micros(),
-                                    this.frdbg_polls
-                                );
-                            }
-                        },
-                        Poll::Ready(Ok(())) => {
-                            let n = buf.filled().len();
-                            if n == 0 {
-                                eprintln!(
-                                    "[VCDBG:{}MS] raw-inner EOF polls={}",
-                                    frdbg_micros(),
-                                    this.frdbg_polls
-                                );
-                            }
-                        },
-                        Poll::Ready(Err(e)) => {
-                            eprintln!("[VCDBG:{}MS] raw-inner ERR {e}", frdbg_micros());
-                        },
-                    }
-                }
-                return res;
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
             // 3. padding 模式 → CommonConn read + unpadding。临时缓冲提升为 struct
             //    字段（read_tmp）避免每 poll_read 16KB 栈帧；栈帧不被 编译器复用 →
@@ -344,13 +378,45 @@ where
             }
             // ReadBuf::new 接收可变借用，poll_read 期间独占 read_tmp 切片。
             // borrow 结束后 n = rb.filled().len() 可读回已填充字节。
-            let mut rb = ReadBuf::new(&mut this.read_tmp[..]);
+            // GH #36：初始 Vision 头可跨多次 read（AsyncRead 只保证 ≥1 字节）。
+            // 未决前缀留在 read_tmp 头部（长度 = prefix_stage_len），内层续读其
+            // 后空间 ⇒ read_tmp[..staged + 新读] 仍是「暂存 + 新读」连续切片。
+            let staged = this.prefix_stage_len;
+            let mut rb = ReadBuf::new(&mut this.read_tmp[staged..]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    if n == 0 {
+                    let new = rb.filled().len();
+                    if new == 0 {
+                        // 无新字节 = EOF。初始前缀未决即断流：半截 uuid/header
+                        // 绝不当明文吐给上层（GH #36）；已决流正常 EOF。
+                        if staged > 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "vision: EOF inside initial header prefix",
+                            )));
+                        }
                         return Poll::Ready(Ok(()));
                     }
+                    let n = staged + new;
+                    // 初始状态：不足 16 字节无法判 uuid；命中 uuid 后不足 21 字节
+                    // 不得解析（header 会截断）。暂存不外泄，直到能判定。
+                    let initial = this.downlink_state.remaining_command == -1
+                        && this.downlink_state.remaining_content == -1
+                        && this.downlink_state.remaining_padding == -1;
+                    if initial && this.user_uuid.len() == 16 && !this.prefix_not_vision {
+                        if n < 16 {
+                            this.prefix_stage_len = n;
+                            continue;
+                        }
+                        if this.read_tmp[..16] != this.user_uuid[..] {
+                            // 非 Vision 流：已判定，此后直通（不等第 21 字节）。
+                            this.prefix_not_vision = true;
+                        } else if n < 21 {
+                            this.prefix_stage_len = n;
+                            continue;
+                        }
+                    }
+                    this.prefix_stage_len = 0;
                     // unpadding 直写 downlink_pending（scratch 复用：消费完
                     // clear 保留容量，跨帧零分配）。
                     this.downlink_pending.clear();
@@ -373,13 +439,15 @@ where
                         && this.downlink_state.remaining_padding <= 0
                         && cmd != 0;
                     if frames_done {
-                        if std::env::var("XRAY_FRDBG").is_ok() {
-                            eprintln!("[VCDBG:{}MS] frame done cmd={}", frdbg_micros(), cmd);
-                        }
                         if cmd == COMMAND_PADDING_END as i32 {
                             this.downlink_padding = false;
                         } else if cmd == COMMAND_PADDING_DIRECT as i32 {
                             this.downlink_padding = false;
+                            // DIRECT：payload 改走 ENC 之上的连接（Go `UnwrapRawConn`）。
+                            // 无 raw 通道（ENC 组合）时这就是唯一生效的切换点。
+                            if let Some(directives) = this.splice_directives.as_ref() {
+                                directives.engage_read();
+                            }
                             if this.raw_fallback.is_none() {
                                 this.raw_fallback = this
                                     .raw_tcp
@@ -410,6 +478,21 @@ where
                             // 该尾段仍不可达——需 record-framer 级改造（对齐 Go
                             // readFromUntil 精确读形态）方可根治，概率远低于
                             // 写侧激活竞态（本轮 macOS #08 实测定罪为写侧）。
+                            //
+                            // **建链契约（bd fwnr7 / LF-13，翻转即不可逆）**：读侧
+                            // 翻转的正确性依赖 inner 之下的读腿已按 **record 边界**
+                            // 聚合（`xray-transport/src/bridge.rs` 的 record 对齐读腿
+                            // 形态，即 `RecordFramer` 垫在 TLS 之下）。本层无类型化
+                            // 约束——任何新增/替换装配点若拿掉该读腿，尾段字节会
+                            // 静默丢失（不是报错，是永久停摆）。
+                            redline::event(
+                                RedlineSite::VisionSpliceEvent,
+                                tracing::Level::DEBUG,
+                                format_args!(
+                                    "vision downlink DIRECT flip: raw channel engaged \
+                                     (irreversible; requires record-aligned reader below TLS)"
+                                ),
+                            );
                         }
                     }
                     if !this.downlink_pending.is_empty() {
@@ -425,7 +508,14 @@ where
                 Poll::Ready(Err(e)) => {
                     // 结构化观测：TLS 层 fatal（如对端安全层误解 raw 流的
                     // BadRecordMac）是 splice 边界问题的第一现场。
-                    tracing::warn!(error = %e, "vision inner read error");
+                    // 面 5 红线受控入口（nn8os 2b → 台账 RedlineSite::VisionSpliceEvent）：
+                    // target/level 由站点钉死（= 原裸 event! 的模块 target → 订阅者过滤串不变）；
+                    // redline::event 只承载单条 message，原结构化字段 error 折叠进 message 尾部。
+                    redline::event(
+                        RedlineSite::VisionSpliceEvent,
+                        tracing::Level::WARN,
+                        format_args!("vision inner read error: error={e}"),
+                    );
                     return Poll::Ready(Err(e));
                 },
                 Poll::Pending => return Poll::Pending,
@@ -459,169 +549,160 @@ where
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        loop {
-            // 1. 先写完 pending 队首（switch 帧在途时，caller 后续写入在此串行化）
-            if let Some(frame) = this.uplink_pending.front_mut() {
-                if frame.sent < frame.padded.len() {
-                    match Pin::new(&mut this.inner).poll_write(cx, &frame.padded[frame.sent..]) {
-                        Poll::Ready(Ok(0)) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "inner conn accepted 0 bytes",
-                            )));
-                        },
-                        Poll::Ready(Ok(n)) => {
-                            frame.sent += n;
-                            if frame.sent < frame.padded.len() {
-                                // 底层 Ready，continue 继续写剩余
-                                continue;
-                            }
-                        },
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-                // 帧已全量写入：过提交闸（尾帧 gate）或直接完成
-                let (orig_len, gate) = (frame.orig_len, frame.gate);
-                match gate {
-                    UpGate::None => {
-                        this.pop_frame_recycle();
-                        return Poll::Ready(Ok(orig_len));
-                    },
-                    UpGate::DirectArm => match this.poll_arm_gate(cx) {
-                        Poll::Ready(Ok(())) => {
-                            this.pop_frame_recycle();
-                            return Poll::Ready(Ok(orig_len));
-                        },
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    },
-                    UpGate::EndCommit => match Pin::new(&mut this.inner).poll_flush(cx) {
-                        Poll::Ready(Ok(())) => {
-                            this.uplink_padding = false;
-                            this.end_commit = false;
-                            this.pop_frame_recycle();
-                            return Poll::Ready(Ok(orig_len));
-                        },
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    },
-                }
-            }
-
-            // 2. padding 关闭 → 裸 TCP 直写（Direct commit 后）或 inner 直写 （End commit 后，无
-            //    raw 通道不 splice）。vectored 聚合直透。
-            if !this.uplink_padding {
-                if let Some(raw) = this.raw_fallback.as_mut() {
-                    // raw 起步闸：等对端消费 DIRECT 帧（见 raw_write_gate 注释）。
-                    if let Some(sleep) = this.raw_write_gate.as_mut() {
-                        if sleep.as_mut().poll(cx).is_pending() {
-                            return Poll::Pending;
-                        }
-                        this.raw_write_gate = None;
-                    }
-                    return Pin::new(raw).poll_write_vectored(cx, bufs);
-                }
-                return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
-            }
-
-            // 3. padding 模式 → 批级 TLS 检测 + 整批分帧入队（GO MultiBuffer 批语义：整批 = 完整
-            //    0x17 record 组才升格；末帧携 End/Direct， 其余帧 Continue。整批 = 整个 vectored
-            //    批（对齐 Go 对整个 MultiBuffer 做 IsCompleteRecord），8KB 单缓冲粒度判定是 Direct
-            //    触发不足的写侧半边（bd VISIONMAC）。
-            let total: usize = bufs.iter().map(|s| s.len()).sum();
-            if total == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            // TLS filter（过滤窗口内；探针取批首 ≤2KB，跨片拷贝，对齐 GO 按缓冲计数）
-            let probe_end = total.min(MAX_PADDING_CONTENT);
-            let mut probe = [0u8; MAX_PADDING_CONTENT];
-            copy_io_slice_span(bufs, 0, probe_end, &mut probe[..probe_end]);
-            if this.uplink_traffic.number_of_packet_to_filter > 0 {
-                xtls_filter_tls(&[&probe[..probe_end]], &mut this.uplink_traffic);
-            }
-            let write_side =
-                if this.is_server { &this.uplink_traffic } else { &this.downlink_traffic };
-            let is_app_data =
-                total >= 3 && probe[0] == 0x17 && probe[1] == 0x03 && probe[2] == 0x03;
-            let whole_complete =
-                is_app_data && write_side.is_tls && is_complete_record_slices(bufs);
-            let is_early_end =
-                !write_side.is_tls12_or_above && write_side.number_of_packet_to_filter <= 1;
-            let batch_command = if whole_complete && write_side.enable_xtls {
-                COMMAND_PADDING_DIRECT
-            } else if whole_complete || is_early_end {
-                COMMAND_PADDING_END
-            } else {
-                COMMAND_PADDING_CONTINUE
+        // 1. 上次调用留下的批次（底层背压 ⇒ 上一 poll 返回 Pending，帧仍在队）：整批写完
+        //    才报数，返回量 = 整个批次的提交字节数。绝不「报部分量 + 留着未上报后缀」—— caller
+        //    有权改用未报字节重试（AsyncWrite partial-write 契约，GH #33），
+        //    留着旧后缀会把陈旧字节当新数据发上线。
+        if !this.uplink_pending.is_empty() {
+            let total = this.uplink_batch_total;
+            return match this.poll_drain_pending(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
             };
-            let long_padding = if whole_complete {
-                true
-            } else {
-                this.uplink_traffic.is_tls || this.downlink_traffic.is_tls
-            };
-            // 整批分帧：≤MAX_PADDING_CONTENT 逐片 Continue；末片携 End/Direct。
-            // early_end 时末片即 End 帧，commit 后 caller 余量经 branch 2 inner
-            // 直写（= GO break 后剩余缓冲 unpadded 的等价时序）。跨片片段
-            // 拷入栈缓冲（xtls_padding 随后仍要拷入 padded 帧，双拷贝仅跨片
-            // 发生）。
-            let mut off = 0usize;
-            while off < total {
-                let end = (off + MAX_PADDING_CONTENT).min(total);
-                let is_last = end == total;
-                let (piece_cmd, piece_gate) = if is_last {
-                    match batch_command {
-                        COMMAND_PADDING_DIRECT => (COMMAND_PADDING_DIRECT, UpGate::DirectArm),
-                        COMMAND_PADDING_END => (COMMAND_PADDING_END, UpGate::EndCommit),
-                        _ => (COMMAND_PADDING_CONTINUE, UpGate::None),
+        }
+
+        // 2. padding 关闭 → 裸 TCP 直写（Direct commit 后）或 inner 直写 （End commit 后，无 raw
+        //    通道不 splice）。vectored 聚合直透。
+        if !this.uplink_padding {
+            if let Some(raw) = this.raw_fallback.as_mut() {
+                // raw 起步闸：等对端消费 DIRECT 帧（见 raw_write_gate 注释）。
+                if let Some(sleep) = this.raw_write_gate.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
                     }
-                } else {
-                    (COMMAND_PADDING_CONTINUE, UpGate::None)
-                };
-                let plen = end - off;
-                // 片段落在单个 IoSlice 内 → 直接借用批内切片传 xtls_padding
-                //（免跨片栈中转整片拷贝）；跨片片段仍拷入栈缓冲拼接。
-                let mut piece = [0u8; MAX_PADDING_CONTENT];
-                let content: &[u8] = match locate_io_slice_span(bufs, off, end) {
-                    Some(span) => span,
-                    None => {
-                        copy_io_slice_span(bufs, off, end, &mut piece[..plen]);
-                        &piece[..plen]
-                    },
-                };
-                xtls_padding(
-                    Some(content),
-                    piece_cmd,
-                    &mut this.uplink_uuid_pending,
-                    long_padding,
-                    &this.padding_seed,
-                    &mut this.rng,
-                    &mut this.padding_scratch,
-                );
-                let orig = end - off;
-                // mem::take：帧缓冲拥有所有权入队；scratch 容量由出队回收流转
-                //（pop_frame_recycle），批内多帧时 Vec 自动扩容兜底。
-                let padded = std::mem::take(&mut this.padding_scratch);
-                this.uplink_pending.push_back(UpFrame {
-                    padded,
-                    sent: 0,
-                    orig_len: orig,
-                    gate: piece_gate,
-                });
-                off = end;
+                    this.raw_write_gate = None;
+                }
+                return Pin::new(raw).poll_write_vectored(cx, bufs);
             }
-            // 尾帧 Direct/End 的模式翻转推迟到提交（commit-record）
-            match batch_command {
-                COMMAND_PADDING_DIRECT => this.splice_armed = true,
-                COMMAND_PADDING_END => this.end_commit = true,
-                _ => {},
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        }
+
+        // 3. padding 模式 → 批级 TLS 检测 + 整批分帧入队（GO MultiBuffer 批语义：整批 = 完整 0x17
+        //    record 组才升格；末帧携 End/Direct， 其余帧 Continue。整批 = 整个 vectored 批（对齐 Go
+        //    对整个 MultiBuffer 做 IsCompleteRecord），8KB 单缓冲粒度判定是 Direct
+        //    触发不足的写侧半边（bd VISIONMAC）。
+        let total: usize = bufs.iter().map(|s| s.len()).sum();
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        // TLS filter（过滤窗口内；探针取批首 ≤2KB，跨片拷贝，对齐 GO 按缓冲计数）
+        let probe_end = total.min(MAX_PADDING_CONTENT);
+        let mut probe = [0u8; MAX_PADDING_CONTENT];
+        copy_io_slice_span(bufs, 0, probe_end, &mut probe[..probe_end]);
+        if this.uplink_traffic.number_of_packet_to_filter > 0 {
+            xtls_filter_tls(&[&probe[..probe_end]], &mut this.uplink_traffic);
+        }
+        let write_side = if this.is_server { &this.uplink_traffic } else { &this.downlink_traffic };
+        let is_app_data = total >= 3 && probe[0] == 0x17 && probe[1] == 0x03 && probe[2] == 0x03;
+        let whole_complete = is_app_data && write_side.is_tls && is_complete_record_slices(bufs);
+        // 观测（bd fwnr7 / LF-12）：批被切碎时 DIRECT 静默不触发，现象是「vision
+        // 开着但吞吐像 padding 态」而全链路无任何告警。只计数 + 首现/每 1024 批
+        // 记一次 debug（逐批记会在高吞吐连接上刷屏）。判定逻辑本身不动。
+        if is_app_data && write_side.is_tls {
+            if whole_complete {
+                this.splice_complete_batches += 1;
+            } else {
+                this.splice_fragmented_batches += 1;
+                let fragmented = this.splice_fragmented_batches;
+                if fragmented == 1 || fragmented % 1024 == 0 {
+                    redline::event(
+                        RedlineSite::VisionSpliceEvent,
+                        tracing::Level::DEBUG,
+                        format_args!(
+                            "vision DIRECT not triggered: fragmented batch (batch_bytes={total}, \
+                                 complete_batches={}, fragmented_batches={fragmented})",
+                            this.splice_complete_batches
+                        ),
+                    );
+                }
             }
-            // continue → branch 1 从队首开始写
+        }
+        let is_early_end =
+            !write_side.is_tls12_or_above && write_side.number_of_packet_to_filter <= 1;
+        let batch_command = if whole_complete && write_side.enable_xtls {
+            COMMAND_PADDING_DIRECT
+        } else if whole_complete || is_early_end {
+            COMMAND_PADDING_END
+        } else {
+            COMMAND_PADDING_CONTINUE
+        };
+        let long_padding = if whole_complete {
+            true
+        } else {
+            this.uplink_traffic.is_tls || this.downlink_traffic.is_tls
+        };
+        // 整批分帧：≤MAX_PADDING_CONTENT 逐片 Continue；末片携 End/Direct。
+        // early_end 时末片即 End 帧，commit 后 caller 余量经 branch 2 inner
+        // 直写（= GO break 后剩余缓冲 unpadded 的等价时序）。跨片片段
+        // 拷入栈缓冲（xtls_padding 随后仍要拷入 padded 帧，双拷贝仅跨片
+        // 发生）。
+        let mut off = 0usize;
+        while off < total {
+            let end = (off + MAX_PADDING_CONTENT).min(total);
+            let is_last = end == total;
+            let (piece_cmd, piece_gate) = if is_last {
+                match batch_command {
+                    COMMAND_PADDING_DIRECT => (COMMAND_PADDING_DIRECT, UpGate::DirectArm),
+                    COMMAND_PADDING_END => (COMMAND_PADDING_END, UpGate::EndCommit),
+                    _ => (COMMAND_PADDING_CONTINUE, UpGate::None),
+                }
+            } else {
+                (COMMAND_PADDING_CONTINUE, UpGate::None)
+            };
+            let plen = end - off;
+            // 片段落在单个 IoSlice 内 → 直接借用批内切片传 xtls_padding
+            //（免跨片栈中转整片拷贝）；跨片片段仍拷入栈缓冲拼接。
+            let mut piece = [0u8; MAX_PADDING_CONTENT];
+            let content: &[u8] = match locate_io_slice_span(bufs, off, end) {
+                Some(span) => span,
+                None => {
+                    copy_io_slice_span(bufs, off, end, &mut piece[..plen]);
+                    &piece[..plen]
+                },
+            };
+            xtls_padding(
+                Some(content),
+                piece_cmd,
+                &mut this.uplink_uuid_pending,
+                long_padding,
+                &this.padding_seed,
+                &mut this.rng,
+                &mut this.padding_scratch,
+            );
+            // mem::take：帧缓冲拥有所有权入队；scratch 容量由出队回收流转
+            //（pop_frame_recycle），批内多帧时 Vec 自动扩容兜底。
+            let padded = std::mem::take(&mut this.padding_scratch);
+            this.uplink_pending.push_back(UpFrame { padded, sent: 0, gate: piece_gate });
+            off = end;
+        }
+        // 尾帧 Direct/End 的模式翻转推迟到提交（commit-record）
+        match batch_command {
+            COMMAND_PADDING_DIRECT => this.splice_armed = true,
+            COMMAND_PADDING_END => this.end_commit = true,
+            _ => {},
+        }
+        // 整批字节数留在结构上：中途 Pending 后重入必须仍按全批报数（帧出队会
+        // 丢掉前缀帧的 orig_len）。
+        this.uplink_batch_total = total;
+        // 4. 推进队列到写不动为止：全批上线才报数（= total）；底层背压 ⇒ Pending，
+        //    批次留在队里（frame.sent 续写，不重复投递），caller 按契约重递同一批。
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // 先排空已入队帧（GH #29）：flush 必须覆盖适配器自己缓冲的数据，不能只
+        // flush 底层把在途帧尾（含 Vision 命令/content/padding 尾）留在队里。
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
         if let Some(raw) = this.raw_fallback.as_mut() {
             return Pin::new(raw).poll_flush(cx);
         }
@@ -630,9 +711,22 @@ where
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // 先排空已入队帧（GH #29）：半关闭前必须把已接受/成帧中的字节全部交付，
+        // 否则 END/DIRECT 尾帧或普通 CONTINUE 内容会被静默截断（对端停在半条
+        // 帧头/命令上）。
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
         if let Some(raw) = this.raw_fallback.as_mut() {
             // splice 后对端已拆外层 TLS：半关闭通知必须走裸 TCP（inner 的
             // TLS close_notify 会被对端当 raw bytes 转发污染下游流）。
+            //
+            // 起步闸在此取消（bd fwnr7）：闸保护的是「首个 raw **数据**写」不被
+            // 对端 TLS 栈同段过读吞掉；半关闭不承载 raw 数据，且已经是终态
+            // （此后再写必然 EPIPE）⇒ 不再白等剩余时长。
+            this.raw_write_gate = None;
             return Pin::new(raw).poll_shutdown(cx);
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -669,6 +763,57 @@ impl<C> VisionConn<C>
 where
     C: InnerRawClone + AsyncWrite + Unpin,
 {
+    /// 把 `uplink_pending` 的帧按序写完（含逐帧提交闸）；队空才 `Ready(Ok(()))`。
+    ///
+    /// `Pending` 时队首帧留在队里：`frame.sent` 记录已写偏移，重入不重复投递；
+    /// 提交闸（DIRECT arm / END commit）只在帧全量写入后才过，闸未过时
+    /// `uplink_padding` / `raw_fallback` 不动（VISIONMAC commit-record 契约）。
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let Some(frame) = self.uplink_pending.front_mut() else {
+                // 整批写完：批次总量复位（下一次 write 重新记账）。
+                self.uplink_batch_total = 0;
+                return Poll::Ready(Ok(()));
+            };
+            if frame.sent < frame.padded.len() {
+                match Pin::new(&mut self.inner).poll_write(cx, &frame.padded[frame.sent..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "inner conn accepted 0 bytes",
+                        )));
+                    },
+                    Poll::Ready(Ok(n)) => {
+                        frame.sent += n;
+                        if frame.sent < frame.padded.len() {
+                            continue;
+                        }
+                    },
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            // 帧已全量写入：过提交闸（尾帧 gate）或直接完成
+            match frame.gate {
+                UpGate::None => self.pop_frame_recycle(),
+                UpGate::DirectArm => match self.poll_arm_gate(cx) {
+                    Poll::Ready(Ok(())) => self.pop_frame_recycle(),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                },
+                UpGate::EndCommit => match Pin::new(&mut self.inner).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.uplink_padding = false;
+                        self.end_commit = false;
+                        self.pop_frame_recycle();
+                    },
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                },
+            }
+        }
+    }
+
     /// 写侧 splice 激活闸门：DIRECT 帧写完 → 先确认 inner 安全层密文全部
     /// 落 socket → 才 arm raw。返回 `Ready(Ok(()))` = 已（或无需）激活。
     ///
@@ -718,6 +863,11 @@ where
             self.splice_armed = false;
             // Direct commit：switch 帧已确认上线，此后 caller 写入走裸流
             self.uplink_padding = false;
+            // ENC 组合：让 ENC 层停止帧化，payload 直接落到 ENC 之上（Go
+            // VisionWriter 切 `buf.NewWriter(UnwrapRawConn(conn))` 的等价形态）。
+            if let Some(directives) = self.splice_directives.as_ref() {
+                directives.engage_write();
+            }
             // 仅首次 arm（结构保证）：重复置位不得重建/重置起步闸计时——
             // 5ms 余量收紧后重置会把 raw 写背压拖过 1.5ms 恶性窗口数倍。
             if self.raw_write_gate.is_none() {
@@ -770,6 +920,8 @@ fn locate_io_slice_span<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -1233,7 +1385,7 @@ mod tests {
         let mut chunk = rec(&vec![0xA0u8; 8103]);
         chunk.extend_from_slice(&rec(&[0xB7u8; 79]));
         assert_eq!(chunk.len(), 8192);
-        let pump = tokio::spawn(async move {
+        let pump = xray_common::testing::spawn("inner-raw-tcp-clone", async move {
             for _ in 0..6u8 {
                 server.write_all(&chunk).await.expect("pump write");
                 server.flush().await.expect("pump flush");
@@ -1627,7 +1779,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let uuid_srv = uuid.clone();
-        let server = tokio::spawn(async move {
+        let server = xray_common::testing::spawn("supported-verify-schemes-accept", async move {
             let (stream, _) = listener.accept().await.unwrap();
             let raw = dup_tcp_stream(&stream).unwrap();
             let framer = xray_transport::record_framer::RecordFramer::new(stream);
@@ -1809,7 +1961,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let uuid_srv = uuid.clone();
-        let server = tokio::spawn(async move {
+        let server = xray_common::testing::spawn("supported-verify-schemes-accept", async move {
             let (stream, _) = listener.accept().await.unwrap();
             let raw = dup_tcp_stream(&stream).unwrap();
             let framer = xray_transport::record_framer::RecordFramer::new(stream);
@@ -1822,7 +1974,7 @@ mod tests {
             let (mut sr, mut sw) = tokio::io::split(vision);
             // 上行汇：并发读 VisionConn 读半（含 DIRECT 后 raw 切换），防止客户端
             // 上行无汇导致的缓冲填满假死
-            let sink = tokio::spawn(async move {
+            let sink = xray_common::testing::spawn("supported-verify-schemes", async move {
                 let mut tmp = [0u8; 16384];
                 let mut total = 0usize;
                 let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1867,7 +2019,7 @@ mod tests {
         cvision.downlink_traffic.is_tls12_or_above = true;
 
         let (mut cr, mut cw) = tokio::io::split(cvision);
-        let upump = tokio::spawn(async move {
+        let upump = xray_common::testing::spawn("supported-verify-schemes", async move {
             for _ in 0..3u8 {
                 let chunk = make_chunk(0x40);
                 cw.write_all(&chunk).await.expect("cli uplink write");
@@ -1997,7 +2149,7 @@ mod tests {
 
         // 真 TLS 服务端：End 模式（plain content，写侧早 End 后裸 payload 直出）。
         let uuid_srv = uuid.clone();
-        let server = tokio::spawn(async move {
+        let server = xray_common::testing::spawn("supported-verify-schemes-accept", async move {
             let (stream, _) = back.accept().await.unwrap();
             let raw = dup_tcp_stream(&stream).unwrap();
             let framer = xray_transport::record_framer::RecordFramer::new(stream);
@@ -2022,38 +2174,39 @@ mod tests {
         });
 
         // 切碎器：front←accept / back←connect 裸字节搬运。上行直通；下行随机小片 + 微停顿。
-        let front_conn = tokio::spawn(async move {
-            let (sock_front, _) = front.accept().await.unwrap();
-            let sock_back = tokio::net::TcpStream::connect(back_addr).await.unwrap();
-            let (mut fr, mut fw) = tokio::io::split(sock_front);
-            let (mut br, mut bw) = tokio::io::split(sock_back);
-            // 上行直通
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut fr, &mut bw).await;
-            });
-            // 下行切碎
-            let mut rng = StdRng::seed_from_u64(0xC0FFEE);
-            let mut buf = vec![0u8; 65536];
-            loop {
-                let n = match br.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                let mut off = 0;
-                while off < n {
-                    let piece = rng.random_range(200..=3000).min(n - off);
-                    if fw.write_all(&buf[off..off + piece]).await.is_err() {
-                        return;
+        let front_conn =
+            xray_common::testing::spawn("supported-verify-schemes-accept", async move {
+                let (sock_front, _) = front.accept().await.unwrap();
+                let sock_back = tokio::net::TcpStream::connect(back_addr).await.unwrap();
+                let (mut fr, mut fw) = tokio::io::split(sock_front);
+                let (mut br, mut bw) = tokio::io::split(sock_back);
+                // 上行直通
+                xray_common::testing::spawn("supported-verify-schemes-echo", async move {
+                    let _ = tokio::io::copy(&mut fr, &mut bw).await;
+                });
+                // 下行切碎
+                let mut rng = StdRng::seed_from_u64(0xC0FFEE);
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let n = match br.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let mut off = 0;
+                    while off < n {
+                        let piece = rng.random_range(200..=3000).min(n - off);
+                        if fw.write_all(&buf[off..off + piece]).await.is_err() {
+                            return;
+                        }
+                        let _ = fw.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_micros(
+                            rng.random_range(80..=400),
+                        ))
+                        .await;
+                        off += piece;
                     }
-                    let _ = fw.flush().await;
-                    tokio::time::sleep(std::time::Duration::from_micros(
-                        rng.random_range(80..=400),
-                    ))
-                    .await;
-                    off += piece;
                 }
-            }
-        });
+            });
 
         let csock = tokio::net::TcpStream::connect(front_addr).await.unwrap();
         // 等 TLS 服务端就绪：chopper 已把 front↔back 桥好，直连 back_addr 的
@@ -2126,7 +2279,7 @@ mod tests {
         let cvision_box: Box<dyn xray_transport::connection::Connection> =
             Box::new(ConnShim(cvision));
         // 桥任务独立运行，测试以读侧进度判定，JoinHandle 即弃（detached）。
-        tokio::spawn(async move {
+        xray_common::testing::spawn("local-addr", async move {
             let policy = xray_features::policy::TimeoutPolicy::default();
             xray_transport::bridge::bridge_link_with_stream_full(link, cvision_box, &policy).await
         });
@@ -2215,8 +2368,8 @@ mod tests {
     }
 
     /// 6odi（Go f926ee4a / issue #4878）：DIRECT 帧仍 in-flight 时，写侧
-    /// splice 通道不得激活——poll_shutdown 探针必须走 inner，raw 腿零触碰。
-    /// 激活只允许发生在 pending 帧完整写入之后。
+    /// splice 通道不得激活；且 half-close 必须先排空在途帧（GH #29）——raw
+    /// 腿零触碰。激活只允许发生在 pending 帧完整写入之后。
     #[tokio::test]
     async fn splice_activation_deferred_until_write_completes() {
         let (raw_peer, raw_own) = make_std_tcp_pair();
@@ -2248,10 +2401,14 @@ mod tests {
         // 判定已完成但写未完成：raw 通道必须仍未激活（f926ee4a 契约本体）
         assert!(server.splice_armed, "DIRECT judged but not armed");
         assert!(server.raw_fallback.is_none(), "raw must stay unactivated while write in-flight");
-        // 探针：in-flight 期间 half-close 必须走 inner；激活提前则此处会
-        // shutdown raw → 对端读到 EOF → 红票
+        // 探针：in-flight 期间 half-close 必须先排空在途帧（GH #29：不得丢弃
+        // 已成帧字节直接半关闭）；更不得提前切 raw。raw 对端必须零感知。
         let poll = Pin::new(&mut server).poll_shutdown(&mut cx);
-        assert!(matches!(poll, Poll::Ready(Ok(()))), "shutdown via inner should be ready");
+        assert!(
+            matches!(poll, Poll::Pending),
+            "shutdown must drain the in-flight frame first, got {poll:?}"
+        );
+        assert!(server.raw_fallback.is_none(), "raw must stay unactivated while write in-flight");
         let mut probe = [0u8; 1];
         match raw_peer.try_read(&mut probe) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
@@ -2554,6 +2711,131 @@ mod tests {
         assert!(!client.splice_armed, "repeated arm still consumes the flag");
     }
 
+    /// 极简 tracing 订阅者：只捕获 event 的 message 字段（断言 debug 事件确实发射）。
+    struct CaptureEvents {
+        sink: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for CaptureEvents {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut msg = Msg(String::new());
+            event.record(&mut msg);
+            if let Ok(mut sink) = self.sink.lock() {
+                sink.push(msg.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// bd fwnr7 / LF-12：批被切碎（TLS app-data 但整批不含完整 record 组）⇒
+    /// DIRECT 静默不触发。此前该退化「无日志、无计数」——现场只剩「vision 开着
+    /// 但吞吐像 padding 态」。契约：切碎必须可见（计数 + debug 事件），而
+    /// 完整批必须照旧触发 DIRECT（判定逻辑不变）。
+    #[tokio::test]
+    async fn fragmented_batch_skips_direct_with_counter_and_event() {
+        let mock = DeferredFlushMock { flush_polls: 0 };
+        let mut client = VisionConn::new(mock, vec![0xABu8; 16]);
+        client.downlink_traffic.enable_xtls = true;
+        client.downlink_traffic.is_tls = true;
+        client.downlink_traffic.is_tls12_or_above = true;
+        let app = build_tls_app_data(b"GET / HTTP/1.1\r\n\r\n");
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        // current_thread 测试运行时：thread-local 订阅者跨 await 有效。
+        let _guard = tracing::subscriber::set_default(CaptureEvents { sink: Arc::clone(&events) });
+        // bd w8ez8：本 callsite 的 interest 是**进程级**缓存，只在首次执行时计算。若首次
+        // 执行落在没有 thread-local 订阅者的并发兄弟用例线程（tracing `Rebuilder::JustOne`
+        // 用调用线程的 default 判定 ⇒ NoSubscriber ⇒ `Interest::never`），此后 `event!`
+        // 直接短路——本用例再装订阅者也只捕到空（停顿/低核机器上 1/300）。故先在**本线程**
+        // 预热一条同 callsite 事件把注册抢下来（此刻 default = 本用例订阅者 ⇒ always，
+        // 与别的订阅者 AND 后也只会是 sometimes：两种都会在发射时问本线程的订阅者）。
+        redline::event(
+            RedlineSite::VisionSpliceEvent,
+            tracing::Level::DEBUG,
+            format_args!("warmup: register this callsite on the test thread"),
+        );
+
+        // 切碎批：record 头声明的长度大于批内实际字节 ⇒ is_complete_record_slices false
+        client.write_all(&app[..app.len() - 1]).await.unwrap();
+        assert_eq!(client.splice_fragmented_batches, 1, "切碎批必须计数");
+        assert_eq!(client.splice_complete_batches, 0, "切碎批不算完整批");
+        assert!(!client.splice_armed, "切碎批不得判 DIRECT");
+        assert!(client.raw_fallback.is_none(), "切碎批不得激活 raw");
+        let captured = events.lock().unwrap().clone();
+        println!("[fwnr7] captured events after fragmented batch: {captured:?}");
+        assert!(
+            captured.iter().any(|m| m.contains("fragmented batch")),
+            "切碎必须发 debug 事件（此前静默），实际捕获: {captured:?}"
+        );
+
+        // 完整 record 组：照旧触发 DIRECT（判定逻辑未被本票改动）。
+        // DeferredFlushMock 的 poll_flush 首 poll 返回 Pending 且不注册 waker（模拟
+        // WouldBlock），因此这里不能 `await write_all`——按既有用例形态逐次 poll。
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let poll = Pin::new(&mut client).poll_write(&mut cx, &app);
+        assert!(matches!(poll, Poll::Pending), "inner flush 未就绪时不得报写完成, got {poll:?}");
+        let poll = Pin::new(&mut client).poll_write(&mut cx, &app);
+        assert!(
+            matches!(poll, Poll::Ready(Ok(n)) if n == app.len()),
+            "闸门过后写必须完成, got {poll:?}"
+        );
+        assert_eq!(client.splice_complete_batches, 1, "完整批必须计入 complete");
+        assert_eq!(client.splice_fragmented_batches, 1, "完整批不得误计为切碎");
+        assert!(client.raw_fallback.is_some(), "完整批必须照旧翻转 DIRECT");
+    }
+
+    /// bd fwnr7 / LF-11：raw 起步闸可取消 —— 连接在半关闭时不再白等闸剩余时长
+    /// （闸保护的是首个 raw **数据**写，shutdown 不承载数据；此后再写必然 EPIPE）。
+    #[tokio::test]
+    async fn raw_write_gate_cancelled_by_shutdown() {
+        let mock = DeferredFlushMock { flush_polls: 0 };
+        let mut client = VisionConn::new(mock, vec![0xABu8; 16]);
+        client.downlink_traffic.enable_xtls = true;
+        client.downlink_traffic.is_tls = true;
+        client.downlink_traffic.is_tls12_or_above = true;
+        let app = build_tls_app_data(b"GET / HTTP/1.1\r\n\r\n");
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        // DIRECT 判定 → inner flush #1 Pending（DeferredFlushMock 不注册 waker）→ Pending
+        let poll = Pin::new(&mut client).poll_write(&mut cx, &app);
+        assert!(matches!(poll, Poll::Pending), "flush 未就绪时必须 Pending, got {poll:?}");
+        // flush #2 Ready → arm（建立起步闸）→ 写完成
+        let poll = Pin::new(&mut client).poll_write(&mut cx, &app);
+        assert!(matches!(poll, Poll::Ready(Ok(_))), "arm 后写必须完成, got {poll:?}");
+        assert!(client.raw_write_gate.is_some(), "arm 后起步闸必须建立");
+
+        let poll = Pin::new(&mut client).poll_shutdown(&mut cx);
+        assert!(matches!(poll, Poll::Ready(Ok(()))), "shutdown 不得停在起步闸上等待，got {poll:?}");
+        assert!(client.raw_write_gate.is_none(), "半关闭必须取消起步闸");
+    }
+
     /// 帧感知读取对端 CommonConn 流上的 vision 帧，返回 (command, content)。
     /// 帧布局 `[uuid?][cmd][content_len 2B][padding_len 2B][content][padding]`；
     /// `first_frame` = true 时帧带 16B uuid 前缀（writeOnceUserUUID 语义）。
@@ -2702,5 +2984,255 @@ mod tests {
         let mut raw = vec![0u8; tail.len()];
         peer.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, tail, "post-End writes must bypass padding");
+    }
+
+    /// 有界内层写替身：`quota` 字节内如实接受，耗尽即 Pending（模拟 socket 背压）。
+    /// `out` = 实际上线字节；`shutdown` = 半关闭是否落到内层。不注册 waker（测试
+    /// 自己驱动轮询）。
+    struct QuotaWriter {
+        out: Vec<u8>,
+        quota: usize,
+        shutdown: bool,
+    }
+    impl AsyncRead for QuotaWriter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for QuotaWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.quota == 0 {
+                return Poll::Pending;
+            }
+            let n = buf.len().min(this.quota);
+            this.out.extend_from_slice(&buf[..n]);
+            this.quota -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().shutdown = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl InnerRawClone for QuotaWriter {}
+
+    /// GH #33：整批成帧后**全批写完才报数**。底层只收前缀 ⇒ 本次 poll 返回
+    /// Pending（报 0 = 未消费），重递同一批按 `frame.sent` 续写、不重复投递；
+    /// 全批上线才返回整批量（绝不以首帧 orig_len 冒充部分消费）。
+    #[tokio::test]
+    async fn vectored_write_reports_only_fully_written_batch() {
+        let uuid = vec![0xABu8; 16];
+        let mut conn = VisionConn::new(
+            QuotaWriter { out: Vec::new(), quota: 3000, shutdown: false },
+            uuid.clone(),
+        );
+        // 5000B 跨 3 帧（2027 / 2027 / 946），且跨 2 个 IoSlice（片边界落在第 2 帧内）
+        let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let (head, tail) = payload.split_at(2500);
+        let bufs = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // 首 poll：底层只收 3000B（帧 2 写一半）⇒ Pending，且不报任何数
+        match Pin::new(&mut conn).poll_write_vectored(&mut cx, &bufs) {
+            Poll::Pending => {},
+            other => panic!("partial inner write must surface as Pending, got {other:?}"),
+        }
+        assert_eq!(conn.inner.out.len(), 3000, "only the accepted prefix is on the wire");
+        assert!(!conn.uplink_pending.is_empty(), "unwritten frames must stay queued");
+
+        // 重递同一批（契约：Pending = 零消费）：已上线字节不得重发
+        match Pin::new(&mut conn).poll_write_vectored(&mut cx, &bufs) {
+            Poll::Pending => {},
+            other => panic!("still blocked must stay Pending, got {other:?}"),
+        }
+        assert_eq!(conn.inner.out.len(), 3000, "retry must not duplicate bytes");
+
+        // 解除背压：全批一次写完，返回量 = 整批量（而非首帧 2027）
+        conn.inner.quota = usize::MAX;
+        let n = loop {
+            match Pin::new(&mut conn).poll_write_vectored(&mut cx, &bufs) {
+                Poll::Ready(Ok(n)) => break n,
+                Poll::Ready(Err(e)) => panic!("write failed: {e}"),
+                Poll::Pending => continue,
+            }
+        };
+        assert_eq!(n, payload.len(), "Ready count must cover the whole submitted batch");
+        assert!(conn.uplink_pending.is_empty(), "Ready count must not leave frames queued");
+
+        let mut st = DirectionState::default();
+        let mut got = Vec::new();
+        xtls_unpadding(&conn.inner.out, &mut st, &uuid, &mut got);
+        assert_eq!(got, payload, "peer must receive exactly the submitted bytes once");
+    }
+
+    /// GH #29：写 future 在 Pending 处被放弃（caller 不再重写）后，`flush` 必须把
+    /// 队列里半写的 padding 帧排空——否则对端停在半条帧上，内容/命令/padding 尾
+    /// 永久缺失；已发字节不得重复。
+    #[tokio::test]
+    async fn flush_drains_frames_left_by_cancelled_write() {
+        let uuid = vec![0xABu8; 16];
+        let mut conn = VisionConn::new(
+            QuotaWriter { out: Vec::new(), quota: 2500, shutdown: false },
+            uuid.clone(),
+        );
+        let payload: Vec<u8> = (0..4000u32).map(|i| (i % 97) as u8).collect();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(&mut conn).poll_write(&mut cx, &payload) {
+            Poll::Pending => {},
+            other => panic!("expected backpressure Pending, got {other:?}"),
+        }
+        assert_eq!(conn.inner.out.len(), 2500, "frame 2 must be mid-flight");
+
+        // caller 放弃这次写：直接 flush
+        conn.inner.quota = usize::MAX;
+        conn.flush().await.unwrap();
+        assert!(conn.uplink_pending.is_empty(), "flush must drain every queued frame");
+
+        let mut st = DirectionState::default();
+        let mut got = Vec::new();
+        xtls_unpadding(&conn.inner.out, &mut st, &uuid, &mut got);
+        assert_eq!(got, payload, "flush must deliver the complete frames exactly once");
+    }
+
+    /// GH #29：END 提交闸未过时 `shutdown` 不得直接半关闭底层——先排空 End 帧
+    /// 并过闸（`uplink_padding` 翻转），再半关闭；对端在 EOF 前收齐完整帧。
+    #[tokio::test]
+    async fn shutdown_drains_end_frame_before_half_close() {
+        let uuid = vec![0xABu8; 16];
+        let mut conn = VisionConn::new(
+            QuotaWriter { out: Vec::new(), quota: 1000, shutdown: false },
+            uuid.clone(),
+        );
+        // early_end：非 TLS12+ 且过滤窗口将尽 ⇒ 尾帧即 END
+        conn.downlink_traffic.number_of_packet_to_filter = 1;
+        conn.downlink_traffic.is_tls12_or_above = false;
+        let payload = vec![0x22u8; 3000];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(&mut conn).poll_write(&mut cx, &payload) {
+            Poll::Pending => {},
+            other => panic!("expected backpressure Pending, got {other:?}"),
+        }
+        assert!(conn.uplink_padding, "padding must stay on until the End frame commits");
+
+        conn.inner.quota = usize::MAX;
+        conn.shutdown().await.unwrap();
+        assert!(conn.inner.shutdown, "half-close must reach the inner after draining");
+        assert!(!conn.uplink_padding, "End commit must flip padding off before half-close");
+
+        let mut st = DirectionState::default();
+        let mut got = Vec::new();
+        xtls_unpadding(&conn.inner.out, &mut st, &uuid, &mut got);
+        assert_eq!(got, payload, "every accepted byte must precede the half-close");
+        assert_eq!(st.current_command, COMMAND_PADDING_END as i32);
+    }
+
+    /// GH #36：模拟 AsyncRead 的任意短读——每次 poll 最多吐 `chunk` 字节。
+    struct ShortReadMock {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+    }
+    impl AsyncRead for ShortReadMock {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let n = (this.data.len() - this.pos).min(this.chunk).min(buf.remaining());
+            buf.put_slice(&this.data[this.pos..this.pos + n]);
+            this.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for ShortReadMock {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl InnerRawClone for ShortReadMock {}
+
+    /// 首帧线上字节：`uuid + cmd + content_len + padding_len(0) + content`。
+    fn vision_first_frame(uuid: &[u8], command: u8, content: &[u8]) -> Vec<u8> {
+        let mut v = uuid.to_vec();
+        v.push(command);
+        v.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        v.extend_from_slice(&0u16.to_be_bytes());
+        v.extend_from_slice(content);
+        v
+    }
+
+    /// GH #36：首个 poll_read 只拿到 1..20 字节（TCP/TLS 分片）时，初始
+    /// uuid+header 前缀必须暂存，不得先当明文外泄。1..=20 每个切分点都要
+    /// 解出与整片读取逐字节相同的 content。
+    #[tokio::test]
+    async fn initial_vision_prefix_survives_short_reads() {
+        let uuid = vec![0xABu8; 16];
+        let content: Vec<u8> = (0u8..=255).cycle().take(300).collect();
+        let wire = vision_first_frame(&uuid, COMMAND_PADDING_CONTINUE, &content);
+        for chunk in 1..=20usize {
+            let mut conn =
+                VisionConn::new(ShortReadMock { data: wire.clone(), pos: 0, chunk }, uuid.clone());
+            let mut got = vec![0u8; content.len()];
+            conn.read_exact(&mut got)
+                .await
+                .unwrap_or_else(|e| panic!("chunk={chunk}: initial header must decode: {e}"));
+            assert_eq!(got, content, "chunk={chunk}: fragmented prefix must not corrupt/leak");
+        }
+    }
+
+    /// GH #36：前 16 字节已与 uuid 不符 ⇒ 立即判定非 Vision 直通，不得为凑
+    /// 21 字节继续扣留（后续流也不再暂存）。
+    #[tokio::test]
+    async fn initial_non_vision_prefix_passes_through_at_uuid_mismatch() {
+        let uuid = vec![0xABu8; 16];
+        let mut data = vec![0xCDu8; 16];
+        data.extend_from_slice(b"tail");
+        let mut conn = VisionConn::new(ShortReadMock { data, pos: 0, chunk: 16 }, uuid);
+        let mut got = vec![0u8; 20];
+        tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_exact(&mut got))
+            .await
+            .expect("non-vision passthrough must not wait for byte 21")
+            .unwrap();
+        assert_eq!(&got[..16], &[0xCDu8; 16][..]);
+        assert_eq!(&got[16..], b"tail");
+    }
+
+    /// GH #36：uuid 命中但连接在 21 字节 header 前关闭 ⇒ 明确报错，半截前缀
+    /// 绝不当明文吐给上层。
+    #[tokio::test]
+    async fn initial_vision_prefix_truncated_before_21_is_error() {
+        let uuid = vec![0xABu8; 16];
+        let mut conn =
+            VisionConn::new(ShortReadMock { data: uuid.clone(), pos: 0, chunk: 8 }, uuid);
+        let mut got = [0u8; 32];
+        let err = conn.read(&mut got).await.expect_err("truncated header must not become payload");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

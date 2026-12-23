@@ -3,12 +3,17 @@
 //! 业务核心独立可测，仅依赖 `xray_geodata::matcher::domain::{DomainMatcher,
 //! DomainRule, DomainType, MphDomainMatcher}`。
 //!
-//! ygxy：matcher 用 `MphDomainMatcher` + `DomainType::Domain` 规则构建——注册
-//! `example.com` 的条目应同时匹配 `example.com` / `foo.example.com` /
-//! `a.b.example.com`（后缀匹配，对齐 Go `MphDomainMatcher.Match` 的
-//! Domain 语义）。旧 `InMemoryMatcher` 仅 exact match 导致子域漏配。
+//! P2-16：无前缀 key 注册为 `DomainType::Full` **精确匹配**，与 Go 对齐——
+//! Go hosts key 统一过 `geodata.ParseDomainRule(rule, geodata.Domain_Full)`
+//! （config: `infra/conf/dns.go:263`；系统 hosts: `dns.go:461`），无前缀落
+//! `domain.Type = defaultType`（`common/geodata/rule_parser.go:258`）。
+//! `domain:` 等前缀分流语义不变（`rule_parser.go:234-236` Domain_Domain）。
 
-use std::net::IpAddr;
+use std::{
+    io::Read,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
 use xray_common::net::address::Address;
 use xray_features::dns::DnsError as FeaturesDnsError;
@@ -23,7 +28,7 @@ use crate::{config::IpOption, error::DnsError};
 /// - 否则为重定向目标域名。
 #[derive(Debug, Clone)]
 pub struct HostMapping {
-    /// 匹配的源域名（`matcher_rules` 为空时按 Domain 后缀匹配注册）。
+    /// 匹配的源域名（`matcher_rules` 为空时按 Domain_Full 精确匹配注册）。
     pub domain: String,
     /// 匹配返回的 IP 列表（与 `proxied_domain` 互斥）。
     pub ips: Vec<IpAddr>,
@@ -85,17 +90,18 @@ impl StaticHosts {
             responses.push(reps);
         }
 
-        // 构造 matcher：每个 hosts 条目用 `DomainType::Domain`（后缀匹配）
-        // 注册——注册 `example.com` 同时匹配 `example.com` / `foo.example.com`
-        // 等所有子域（对齐 Go `MphDomainMatcher.Match` 的 Domain 语义）。
-        // 旧 `InMemoryMatcher` 仅 exact match 导致子域漏配（ygxy）。
+        // 构造 matcher：无 `matcher_rules` 的条目（系统 hosts / 直构裸域名）按
+        // `DomainType::Full` 精确匹配注册——与 Go 对齐：Go hosts key 统一过
+        // `ParseDomainRule(rule, geodata.Domain_Full)`（infra/conf/dns.go:263
+        // config / dns.go:461 系统 hosts），无前缀落 defaultType（rule_parser.go:258），
+        // Full 等值判定 = map 查 `matchers[input]`（geodata/strmatcher/matcherset_full.go:21-23）。
         let rules: Vec<DomainRule> = mappings
             .iter()
             .enumerate()
             .flat_map(|(i, m)| {
                 if m.matcher_rules.is_empty() {
-                    // 无前缀 key：Domain 后缀匹配（example.com 匹配自身与全部子域）。
-                    vec![DomainRule::domain(m.domain.to_lowercase(), i as u32)]
+                    // 无前缀 key：Domain_Full 精确匹配（example.com 仅命中自身）。
+                    vec![DomainRule::full(m.domain.to_lowercase(), i as u32)]
                 } else {
                     m.matcher_rules
                         .iter()
@@ -135,8 +141,13 @@ impl StaticHosts {
         let lower = domain.to_lowercase();
         let matched_ids = matcher.match_domain(&lower);
 
+        // GH #256：区分「无规则命中」与「命中但规则无响应条目」。Go
+        // hosts.go::lookupInternal 对每个命中规则置 found=true，空映射也返回
+        // 非 nil 空切片 ⇒ 上层短路 EmptyResponse 而非继续走 upstream。
+        let mut matched = false;
         let mut entries: Vec<&ResponseEntry> = Vec::new();
         for id in matched_ids {
+            matched = true;
             let idx = id as usize;
             if idx < self.responses.len() {
                 for e in &self.responses[idx] {
@@ -146,7 +157,7 @@ impl StaticHosts {
         }
 
         if entries.is_empty() {
-            return Ok(None);
+            return Ok(matched.then(Vec::new));
         }
 
         // 先处理首个 RCode（Go 行为：单返回匹配返回 rcode）。
@@ -176,23 +187,71 @@ impl StaticHosts {
     }
 }
 
+/// 系统 hosts 文件加载错误；保留路径与底层 I/O 错误（Go `readSystemHosts`
+/// 返回的 `os.Open`/scanner 错误链）。
+#[derive(Debug, thiserror::Error)]
+pub enum HostsLoadError {
+    /// 打开或读取 hosts 文件失败。
+    #[error("failed to read system hosts file {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+// `io::Error` 不可 Clone；错误聚合浅克隆只需保留路径 + 错误类别与文案。
+impl Clone for HostsLoadError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Read { path, source } => Self::Read {
+                path: path.clone(),
+                source: std::io::Error::new(source.kind(), source.to_string()),
+            },
+        }
+    }
+}
+
+/// 平台系统 hosts 文件路径（Go `infra/conf/dns.go::readSystemHosts`）：
+/// Windows `%SystemRoot%\System32\drivers\etc\hosts`（`SystemRoot` 缺失时同 Go
+/// 得到相对路径 → open 失败，不静默回退到 `C:\Windows`），其他 `/etc/hosts`。
+#[must_use]
+pub fn system_hosts_path() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("System32")
+            .join("drivers")
+            .join("etc")
+            .join("hosts")
+    } else {
+        PathBuf::from("/etc/hosts")
+    }
+}
+
 /// 读取系统 hosts 文件（98g，对应 Go `readSystemHosts`）。
 ///
-/// Windows：`%SystemRoot%\System32\drivers\etc\hosts`；其他：`/etc/hosts`。
-/// 文件不存在/不可读返回空列表（Go 在 config build 报错，但作为运行时
-/// 容错读不到就跳过更合理——Go 行为在 conf 层 fail-fast，此处等价：
-/// build 阶段调用，缺失即空）。
-pub fn read_system_hosts() -> Vec<HostMapping> {
-    let path = if cfg!(windows) {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        std::path::Path::new(&root).join("System32/drivers/etc/hosts")
-    } else {
-        std::path::PathBuf::from("/etc/hosts")
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(content) => parse_system_hosts(&content),
-        Err(_) => Vec::new(),
-    }
+/// 缺失/不可读/非 UTF-8/读取失败返回显式错误（不再静默当空表——否则
+/// `useSystemHosts` 启用的本地映射全部失效且无人知晓）。
+pub fn read_system_hosts() -> Result<Vec<HostMapping>, HostsLoadError> {
+    read_system_hosts_from_path(&system_hosts_path())
+}
+
+/// 从指定路径读取系统 hosts 文件（路径注入缝；行为同 [`read_system_hosts`]）。
+pub fn read_system_hosts_from_path(path: &Path) -> Result<Vec<HostMapping>, HostsLoadError> {
+    let file = std::fs::File::open(path)
+        .map_err(|source| HostsLoadError::Read { path: path.to_path_buf(), source })?;
+    read_system_hosts_from(file)
+        .map_err(|source| HostsLoadError::Read { path: path.to_path_buf(), source })
+}
+
+/// 从 reader 读取并解析 hosts 文本（对应 Go `readSystemHostsFrom` 的 reader 缝）。
+/// 读错误/非 UTF-8 直接返回错误，不返回部分结果。
+pub fn read_system_hosts_from<R: Read>(mut reader: R) -> std::io::Result<Vec<HostMapping>> {
+    let mut content = String::new();
+    reader.read_to_string(&mut content)?;
+    Ok(parse_system_hosts(&content))
 }
 
 /// 解析 hosts 文件内容（对应 Go `readSystemHostsFrom`）：
@@ -243,10 +302,8 @@ fn filter_ip_entries(entries: &[&ResponseEntry], option: IpOption) -> Vec<Addres
     out
 }
 
-/// ygxy：hosts 表语义上"前缀键"= 子域匹配。`example.com` 条目同时匹配
-/// `example.com` / `foo.example.com` / `a.b.example.com`，由
-/// `MphDomainMatcher` 配合 `DomainType::Domain` 规则承担。删除旧的 exact-only
-/// `InMemoryMatcher`（见 commit 之前逻辑）。
+/// P2-16：hosts 无前缀 key = Domain_Full 精确匹配（Go infra/conf/dns.go:263/:461
+/// 统一 `ParseDomainRule(rule, Domain_Full)`）；`domain:` 前缀键子域语义不变。
 // Address 构造辅助。
 trait AddressExt {
     fn ipv4_or_v6(ip: IpAddr) -> Self;
@@ -380,6 +437,65 @@ mod tests {
         }
     }
 
+    /// GH #260：可读空文件是合法空 hosts 源；不可读/缺失/中途读错显式报错。
+    #[test]
+    fn read_system_hosts_from_seams() {
+        // 空内容 → Ok(空表)
+        assert!(read_system_hosts_from(&b""[..]).unwrap().is_empty());
+        // 合法内容 → 正常解析（含别名/注释/非法行跳过）
+        let got = read_system_hosts_from(&b"# c\n127.0.0.1 localhost aliases.test\nbad line\n"[..])
+            .unwrap();
+        assert_eq!(got.len(), 2);
+
+        // 中途读错 → Err（不产出半张表）
+        struct FailingReader {
+            data: &'static [u8],
+            done: bool,
+        }
+        impl Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.done {
+                    return Err(std::io::Error::other("mid-stream read failure"));
+                }
+                self.done = true;
+                let n = self.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                Ok(n)
+            }
+        }
+        let mut reader = FailingReader { data: b"127.0.0.1 localhost\n", done: false };
+        let err = read_system_hosts_from(&mut reader).unwrap_err();
+        assert!(err.to_string().contains("mid-stream read failure"), "{err}");
+    }
+
+    /// GH #260：路径注入缝——缺失路径 → 显式错误并保留路径；临时文件可读。
+    #[test]
+    fn read_system_hosts_from_path_open_failure_and_valid_file() {
+        let dir = std::env::temp_dir().join(format!("xray-dns-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing-hosts");
+        let err = read_system_hosts_from_path(&missing).unwrap_err();
+        match &err {
+            HostsLoadError::Read { path, source } => {
+                assert_eq!(path, &missing);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            },
+        }
+        assert!(err.to_string().contains(&missing.display().to_string()), "{err}");
+
+        let empty = dir.join("empty-hosts");
+        std::fs::write(&empty, "").unwrap();
+        assert!(read_system_hosts_from_path(&empty).unwrap().is_empty());
+
+        let valid = dir.join("valid-hosts");
+        std::fs::write(&valid, "10.1.2.3 sys.example.test\n").unwrap();
+        let mappings = read_system_hosts_from_path(&valid).unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].domain, "sys.example.test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 98g：系统 hosts 解析（对齐 Go readSystemHostsFrom 语义）。
     #[test]
     fn parse_system_hosts_merges_and_normalizes() {
@@ -398,24 +514,40 @@ mod tests {
         assert!(mappings.iter().all(|m| m.domain != "skip.me"));
     }
 
-    /// ygxy：hosts 表"前缀键"= 子域匹配。注册 `example.com` 应同时匹配
-    /// `example.com` / `foo.example.com` / `a.b.example.com`（对齐 Go
-    /// `MphDomainMatcher.Match` 的 Domain 语义）。旧 `InMemoryMatcher`
-    /// 仅 exact match 导致子域漏配。
+    /// P2-16 Go 行为对拍 fixture（Xray-core v26.10.17）：
+    /// - hosts key 统一 `geodata.ParseDomainRule(rule, geodata.Domain_Full)`： config
+    ///   `infra/conf/dns.go:263`、系统 hosts `dns.go:461`；无前缀落 `domain.Type =
+    ///   defaultType`（`common/geodata/rule_parser.go:258`）。
+    /// - `domain:` 前缀 → Domain_Domain（`rule_parser.go:234-236`）。
+    /// - Full 等值判定 = map 查 `matchers[input]`
+    ///   （`common/geodata/strmatcher/matcherset_full.go:21-23`）。
+    /// - 查询侧小写化（`app/dns/hosts.go:98`）。
+    /// - Go 自家 fixture：`app/dns/hosts_test.go:21`（Domain_Full "example.com"） 与
+    ///   `:39`+`:103`（Domain_Domain "example.cn" → "www.example.cn" 命中）。
     #[test]
-    fn lookup_matches_subdomains_via_domain_rule() {
+    fn lookup_full_exact_match_semantics() {
+        // ① 无前缀 key（兜底路径，Go = Domain_Full 精确）。
         let h = StaticHosts::new(vec![mapping_ip("example.com", &["1.2.3.4"])]).unwrap();
-        for q in ["example.com", "foo.example.com", "a.b.example.com"] {
-            let out = h.lookup(q, IpOption::all()).unwrap().unwrap();
-            assert_eq!(out.len(), 1, "query {q} should match");
-            match &out[0] {
-                Address::IPv4(v) => assert_eq!(*v, Ipv4Addr::new(1, 2, 3, 4)),
-                other => panic!("expected IPv4 for {q}, got {other:?}"),
-            }
+        for (q, want) in [
+            ("example.com", true),      // apex 精确命中（Go hosts_test.go:21+64）
+            ("EXAMPLE.COM", true),      // 查询侧小写化（Go hosts.go:98）
+            ("sub.example.com", false), // 子域不命中（Domain_Full 精确）
+            ("a.b.example.com", false),
+            ("notexample.com", false), // 不同顶级域不命中
+        ] {
+            let out = h.lookup(q, IpOption::all()).unwrap();
+            assert_eq!(out.is_some(), want, "query {q}: want hit={want}, got {out:?}");
         }
-        // 非子域（不同顶级域）仍应未命中。
-        let out = h.lookup("notexample.com", IpOption::all()).unwrap();
-        assert!(out.is_none(), "non-suffix must miss");
+        // ② 前缀分流键保持自身语义（零回归）：`domain:example.cn` → Domain 子域匹配。
+        let mut m = mapping_ip("example.cn", &["2.2.2.2"]);
+        m.matcher_rules =
+            vec![(xray_geodata::matcher::domain::DomainType::Domain, "example.cn".into())];
+        let h = StaticHosts::new(vec![m]).unwrap();
+        for q in ["example.cn", "www.example.cn"] {
+            // Go hosts_test.go:103
+            assert!(h.lookup(q, IpOption::all()).unwrap().is_some(), "domain: prefix {q} must hit");
+        }
+        assert!(h.lookup("example.org", IpOption::all()).unwrap().is_none());
     }
 
     /// kzmx：hosts 命中但按 IP 族过滤后为空 → 返回 `Some(vec![])`（"命中但
@@ -431,5 +563,40 @@ mod tests {
         let addrs =
             out.expect("kzmx: matched entry must yield Some, not None (server短路 EmptyResponse)");
         assert!(addrs.is_empty(), "kzmx: ipv6-only filter on ipv4-only entry must yield empty vec");
+    }
+
+    /// GH #256：命中规则但响应为空（ips/proxied_domain 都空）必须返回
+    /// `Some(vec![])`（"记录但空"），不能折叠成 None 让上层落 upstream。
+    #[test]
+    fn lookup_preserves_matched_empty_mapping() {
+        let h = StaticHosts::new(vec![HostMapping {
+            domain: "blocked.test".to_string(),
+            ips: Vec::new(),
+            proxied_domain: String::new(),
+            matcher_rules: Vec::new(),
+        }])
+        .unwrap();
+        let out = h.lookup("blocked.test", IpOption::all()).unwrap();
+        assert_eq!(out, Some(Vec::new()), "matched empty mapping must be Some(empty), not None");
+        // 未命中仍 None。
+        assert!(h.lookup("other.test", IpOption::all()).unwrap().is_none());
+    }
+
+    /// GH #256：多条命中规则中一条为空、一条有有效 IP → 保留有效 IP（Go 聚合）。
+    #[test]
+    fn lookup_aggregates_empty_and_nonempty_matched_rules() {
+        let h = StaticHosts::new(vec![
+            HostMapping {
+                domain: "multi.test".to_string(),
+                ips: Vec::new(),
+                proxied_domain: String::new(),
+                matcher_rules: Vec::new(),
+            },
+            mapping_ip("multi.test", &["5.6.7.8"]),
+        ])
+        .unwrap();
+        let out = h.lookup("multi.test", IpOption::all()).unwrap().unwrap();
+        assert_eq!(out.len(), 1, "valid IP from non-empty matched rule must survive aggregation");
+        assert!(out[0].is_ipv4());
     }
 }

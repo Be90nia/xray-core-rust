@@ -12,16 +12,16 @@
 //!
 //! 业务核心（独立可测）：
 //! - [`sniffer`] — `SniffResult` trait、`Sniffer` 编排框架、`CompositeSniffResult` 组合结果、
-//!   `ProtocolSniffer` trait（具体协议解析器留 TODO）
+//!   `ProtocolSniffer` trait（各协议解析器由 `xray-core` 装配时注入）
 //! - [`stats`] — `SizeStatWriter` / `SizeStatReader` 字节计数包装
 //! - [`error`] — `DispatcherError` 错误类型
 //!
-//! IO 边界（trait + NotImplemented 占位）：
+//! IO 边界（trait + 真实实现）：
 //! - [`default`] — `DefaultDispatcher`、`DispatchHandler`/`OutboundHandlerManager`/`RoutingRouter`
-//!   trait。完整 `Dispatch`/`DispatchLink` 流程依赖 transport 全链路，主体留 TODO
+//!   trait。`dispatch`/`dispatch_link` 流程已实装（嗅探 + 路由 + 计数 + 兜底选择面）
 //! - [`fakednssniffer`] — `FakeDnsEngine` trait、`FakeDnsSnifferFactory` 占位
 //!
-//! ## 关键决策（详见 docs/translation-conventions.md §10）
+//! ## 关键决策
 //!
 //! 1. 不实现 `xray_features::routing::Router`：API 简化（`(dest, session) -> tag`）， Go 的
 //!    `routing.Context` 含 source IP/user/protocol 等丰富字段。crate 内部定义 独立 `RoutingContext`
@@ -33,6 +33,7 @@
 // 断言扁平化属测试便利；生产代码禁令不受影响。
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod admission;
 pub mod config;
 pub mod default;
 pub mod endpoint_override;
@@ -42,6 +43,7 @@ pub mod sniffer;
 pub mod stats;
 pub mod udp_session;
 
+pub use admission::{DispatchLinkBudget, DispatchLinkPermit, link_reservation_bytes};
 pub use config::{Config, SessionConfig};
 pub use default::{
     AccessContext, AccessLogEntry, AccessLogSink, CachedReader, DefaultDispatcher, DialBridge,
@@ -53,8 +55,8 @@ pub use fakednssniffer::{
     DnsThenOthersSniffResult, FakeDnsEngine, FakeDnsSniffResult, FakeDnsSnifferFactory,
 };
 pub use sniffer::{
-    CompositeSniffResult, ProtocolSniffer, SniffError, SniffResult, Sniffer,
-    SnifferIsProtoSubsetOf, SnifferResultComposite,
+    CompositeSniffResult, ProtocolSniffer, SniffError, SniffMetadataSource, SniffOutcome,
+    SniffResult, Sniffer, SnifferIsProtoSubsetOf, SnifferResultComposite,
 };
 pub use stats::{SizeStatReader, SizeStatWriter, maybe_wrap_reader, maybe_wrap_writer};
 pub use udp_session::UdpDispatchSession;

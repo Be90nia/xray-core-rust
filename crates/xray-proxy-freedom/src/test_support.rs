@@ -13,6 +13,66 @@ use xray_features::dns::{DnsClient, DnsError, IpOption};
 /// 全局 fake DNS 串行锁：`set_dns_client` 是进程级槽位，并行测试互踩。
 pub(crate) static FAKE_DNS_LOCK: Mutex<()> = Mutex::new(());
 
+/// tracing 事件捕获（`WarnCapture` 模式取自 xray-core `inbound.rs`：无
+/// tracing-subscriber 依赖）。全级别捕获——freedom 的拨号审计行是 info，
+/// 生产默认 `loglevel: warning` 下不可见，测试必须能拿到。
+///
+/// 只捕获 message 字段（`LogFacade::emit` 的唯一字段）；配合
+/// `tracing::subscriber::with_default` + 单线程 runtime 使用（事件在拨号
+/// future 所在线程发射，thread-local subscriber 才看得到）。
+#[derive(Clone, Default)]
+pub(crate) struct EventCapture(Arc<Mutex<Vec<String>>>);
+
+impl EventCapture {
+    /// 捕获到的 message（按发射顺序）。
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.0.lock().clone()
+    }
+
+    /// 是否存在同时含全部 `needles` 子串的行。
+    pub(crate) fn has_line_with(&self, needles: &[&str]) -> bool {
+        self.0.lock().iter().any(|line| needles.iter().all(|n| line.contains(n)))
+    }
+}
+
+impl tracing::Subscriber for EventCapture {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Msg(String);
+        impl tracing::field::Visit for Msg {
+            fn record_str(&mut self, _field: &tracing::field::Field, value: &str) {
+                self.0.push_str(value);
+            }
+
+            fn record_debug(
+                &mut self,
+                _field: &tracing::field::Field,
+                value: &dyn std::fmt::Debug,
+            ) {
+                self.0.push_str(&format!("{value:?}"));
+            }
+        }
+        let mut msg = Msg(String::new());
+        event.record(&mut msg);
+        self.0.lock().push(msg.0);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct FakeDns {
     inner: Arc<Inner>,

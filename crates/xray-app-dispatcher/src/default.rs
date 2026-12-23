@@ -9,17 +9,24 @@
 //! - [`should_override`] 函数 — sniff 域名是否覆盖原 IP 的判定逻辑
 //! - [`SniffingRequest`] — 嗅探请求配置
 //!
-//! IO 边界（trait + NotImplemented 占位）：
+//! IO 边界（trait + 真实实现）：
 //! - [`RoutingRouter`] / [`OutboundHandlerManager`] / [`DispatchHandler`] trait
-//! - [`DefaultDispatcher::dispatch`] / [`DefaultDispatcher::dispatch_link`] — 依赖 pipe/transport
-//!   全链路
-//! - [`CachedReader`] — 依赖 `pipe.Reader`，主体留 TODO
+//! - [`DefaultDispatcher::dispatch`] / [`DefaultDispatcher::dispatch_link`] — 已实装 （嗅探 + 路由
+//!   + 计数 + 兜底选择面），依赖 pipe/transport 全链路
+//! - [`CachedReader`] — 依赖 `pipe.Reader`，已实装（首包缓存回灌）
 
-use std::{collections::HashMap, fmt::Debug, future::Future, net::IpAddr, pin::Pin, sync::Arc};
+use std::{
+    borrow::Cow, collections::HashMap, fmt::Debug, future::Future, net::IpAddr, pin::Pin, sync::Arc,
+};
 
+use skeleton_infra::memgov::{BoundedRegistry, Eviction};
 use xray_buf::multi::MultiBuffer;
+use xray_frame::scope::ComponentScope;
 
-use crate::{error::DispatcherError, sniffer::SniffResult};
+use crate::{
+    error::DispatcherError,
+    sniffer::{SniffMetadataSource, SniffOutcome, SniffResult},
+};
 
 // ========== UDP443 策略（bd g35） ==========
 
@@ -92,6 +99,28 @@ pub trait RoutingContext: Send + Sync + Debug {
     fn get_route_target(&self) -> Option<&xray_common::net::destination::Destination> {
         None
     }
+
+    // ---- GH #300：webhook 会话元数据（可选，默认 None = 未填）----
+
+    /// 用户策略层级（Go `Inbound.User.Level`；无认证用户 = None）。
+    fn get_user_level(&self) -> Option<u32> {
+        None
+    }
+
+    /// 入站名（Go `Inbound.Name`；未提供 = None）。
+    fn get_inbound_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// 原始目标（Go `Outbound.OriginalTarget.String()`；未提供 = None）。
+    fn get_original_target(&self) -> Option<&str> {
+        None
+    }
+
+    /// 路由目标的字符串形态（Go `Outbound.RouteTarget.String()`；未提供 = None）。
+    fn get_route_target_str(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 拥有所有字段的 [`RoutingContext`] 实现，用 builder 模式构造。
@@ -127,6 +156,15 @@ pub struct DispatcherContext {
     pub skip_dns_resolve: bool,
     /// 路由目标覆盖（Go `RouteTarget`；Some 时路由用此目标，拨号仍用原 dest）。
     pub route_target: Option<xray_common::net::destination::Destination>,
+    // ---- GH #300：webhook 会话元数据（Go `enrichFromSession` 载荷面）----
+    /// 用户策略层级（Go `Inbound.User.Level`；None = 无认证用户）。
+    pub user_level: Option<u32>,
+    /// 入站名（Go `Inbound.Name`；None = 未提供）。
+    pub inbound_name: Option<String>,
+    /// 原始目标（Go `Outbound.OriginalTarget.String()`：dispatch 入口、嗅探改写前）。
+    pub original_target: Option<String>,
+    /// 路由目标字符串形态（`route_target` 的 `Destination::String()`，webhook 消费）。
+    pub route_target_str: Option<String>,
 }
 
 impl Default for DispatcherContext {
@@ -154,6 +192,10 @@ impl DispatcherContext {
             protocol: String::new(),
             skip_dns_resolve: false,
             route_target: None,
+            user_level: None,
+            inbound_name: None,
+            original_target: None,
+            route_target_str: None,
         }
     }
 
@@ -259,6 +301,22 @@ impl RoutingContext for DispatcherContext {
     fn get_route_target(&self) -> Option<&xray_common::net::destination::Destination> {
         self.route_target.as_ref()
     }
+
+    fn get_user_level(&self) -> Option<u32> {
+        self.user_level
+    }
+
+    fn get_inbound_name(&self) -> Option<&str> {
+        self.inbound_name.as_deref()
+    }
+
+    fn get_original_target(&self) -> Option<&str> {
+        self.original_target.as_deref()
+    }
+
+    fn get_route_target_str(&self) -> Option<&str> {
+        self.route_target_str.as_deref()
+    }
 }
 
 // ========== Router / Outbound traits ==========
@@ -308,14 +366,19 @@ pub trait RoutingRouter: Send + Sync + Debug {
 
 /// 出站 handler trait（对应 Go `outbound.Handler.Dispatch(ctx, link)`）
 ///
-/// 与 `xray_features::outbound::OutboundHandler` 区别：本 trait 接受
-/// [`xray_transport::link::Link`]， 保持 Go `Dispatch(ctx, link)` 语义。
+/// 本 trait 是生产 Go 兼容 Link 分发的明确 owner：接收双向
+/// [`xray_transport::link::Link`] 并返回完成回执 future（future 完成 = 本次
+/// Link 分发结束）。与 `xray_features::outbound::OutboundDialer`（仅按目标拨号
+/// 的 Rust 窄契约）区分；Go 兼容的 typed settings facade 见
+/// `xray_app_proxyman::outbound::OutboundHandler`。
 pub trait DispatchHandler: Send + Sync + Debug {
     /// 返回 handler tag。
     fn tag(&self) -> &str;
 
     /// 将 link 分发到出站，拨号到 dest 后双向桥接。
     /// 对应 Go `Handler.Dispatch(ctx, link)`——dest 从 ctx/session 获取。
+    ///
+    /// 返回的 [`PinFuture`] 是完成回执：它完成表示本次 Link 双向转发已收尾。
     fn dispatch(
         &self,
         dest: &xray_common::net::destination::Destination,
@@ -336,6 +399,24 @@ pub trait DispatchHandler: Send + Sync + Debug {
         let _ = access;
         self.dispatch(dest, link)
     }
+
+    /// 本出站 handler 自持的 UDP/443（QUIC over XUDP）策略（GH #386）。
+    ///
+    /// 策略与 handler 同属一个对象 ⇒ 动态 Add/Remove/重加同 tag 时 dispatch 取到
+    /// 的 handler 自带其策略，不存在跨注册表短暂错配；默认 None = mux 未启用
+    /// （Go `NewHandler` 的 `MultiplexSettings.Enabled` 门控）。
+    fn udp443_policy(&self) -> Option<Udp443Policy> {
+        None
+    }
+
+    /// 所属 Instance 的 UDP 会话准入 owner（GH #597）。
+    ///
+    /// 生产 inbound handler 链（`InboundDispatchHandler` → `MuxCarrierHandler`）
+    /// 把它传给 [`crate::udp_session::UdpDispatchSession`]；None = 无实例预算
+    /// （独立装配/测试路径回落旧进程级行为）。
+    fn udp_session_owner(&self) -> Option<Arc<crate::udp_session::UdpSessionOwner>> {
+        None
+    }
 }
 
 /// 入站连接的 access 上下文（对应 Go ctx 中的 `log.AccessMessage` + `session.Inbound`，
@@ -352,6 +433,11 @@ pub struct AccessContext {
     pub email: String,
     /// 入站 tag（由 InboundDispatchHandler 填充）。
     pub inbound_tag: String,
+    /// 入站协议名（Go `session.Inbound.Name`：`"socks"`/`"dokodemo-door"`/
+    /// `"shadowsocks"`/`"tun"`/`"vless"`/…）。消费点：XUDP GlobalID 派生的
+    /// 入站白名单（Go `xudp.GetGlobalID`，`common/xudp/xudp.go:69-70`——仅
+    /// dokodemo-door/socks/shadowsocks/tun 四族派生）。空串 = 未提供（不派生）。
+    pub inbound_name: String,
     /// 认证用户策略层级（对应 Go `user.Level`，用于 per-user policy 查询）。
     pub level: u32,
     /// 允许的网络类型（Go `session.ContextWithAllowedNetwork`，context.go:152-154）：
@@ -386,6 +472,9 @@ pub struct AccessContext {
     /// splice 下行入站计数器（Go proxy.go:764-765 `writeCounter.Add(w)` 等价）：
     /// `inbound>>>tag>>>traffic>>>downlink`，由 InboundDispatchHandler 回填。
     pub splice_down_in: Option<Arc<dyn xray_features::stats::Counter>>,
+    /// 入站预置的 content attributes（Go `session.Content.Attributes`，如 PlainHTTP
+    /// 已设置请求头属性）。非空时按 Go `ShouldSniffAttr` 抑制 HTTP 嗅探的合成属性。
+    pub attributes: HashMap<String, String>,
 }
 
 impl std::fmt::Debug for AccessContext {
@@ -394,6 +483,7 @@ impl std::fmt::Debug for AccessContext {
             .field("from", &self.from)
             .field("email", &self.email)
             .field("inbound_tag", &self.inbound_tag)
+            .field("inbound_name", &self.inbound_name)
             .field("level", &self.level)
             .field("allowed_network", &self.allowed_network)
             .field("local", &self.local)
@@ -403,6 +493,7 @@ impl std::fmt::Debug for AccessContext {
             .field("can_splice_copy", &self.can_splice_copy)
             .field("splice_down_out", &self.splice_down_out.is_some())
             .field("splice_down_in", &self.splice_down_in.is_some())
+            .field("attributes_len", &self.attributes.len())
             .finish()
     }
 }
@@ -435,6 +526,26 @@ pub trait OutboundHandlerManager: Send + Sync + Debug {
 
     /// 默认 handler。
     fn get_default_handler(&self) -> Option<Arc<dyn DispatchHandler>>;
+
+    /// 出站选择面：按 tag 解析 handler。
+    ///
+    /// 等价 [`Self::get_handler`]（双写对照期曾是独立影子表，合表后同名同源）。
+    /// 未命中 = `None`，由调用点按 fail-visible 语义处置（禁落默认——
+    /// Go `default.go:469-470` DO NOT CHANGE）。实例级归属是硬约束：进程级全局表
+    /// 会让多 Instance/多测试同名 tag 互踩。
+    fn select_handler(&self, tag: &str) -> Option<Arc<dyn DispatchHandler>> {
+        self.get_handler(tag)
+    }
+
+    /// 本表所属实例的 DialerProxy 钩子（bd q1p5z）。
+    ///
+    /// dispatcher 每连接 dispatch future 用
+    /// [`xray_transport::system_dialer::DIALER_PROXY`] 作用域绑定它，`dial_system`
+    /// 据此把 `sockopt.dialerProxy` 重定向到本实例出站表。默认 `None`（该表未装
+    /// 钩子 ⇒ 该实例不做 dialerProxy 重定向，fail-visible）。
+    fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        None
+    }
 }
 
 /// Boxed future 别名（手写风格，不依赖 `async_trait`）
@@ -562,26 +673,32 @@ pub fn should_override(
 
 // ========== Sniffing 辅助函数 ==========
 
-/// 嗅探连接首包，返回可能被覆盖的 destination。
+/// 嗅探连接首包，返回 destination 决策与结构化嗅探结果。
 ///
 /// 对应 Go `(*DefaultDispatcher).sniffing` 方法。流程：
 /// 1. 先做 FakeDns 元数据反查；metadataOnly 时据此早退（不读 payload，Go default.go:384-388）
 /// 2. 从 CachedReader 读首包
 /// 3. 构造 Sniffer 集合并嗅探
 /// 4. 若 should_override → 用 sniffed domain 覆盖 dest 的 IP 为域名
+///
+/// 返回 `(拨号 dest, 路由覆盖 dest, 嗅探结果)`；`SniffOutcome` 的
+/// protocol/domain/attributes 与 destination override 独立（GH #326）。
+/// `inbound_attributes` 非空时按 Go `ShouldSniffAttr` 抑制内容嗅探的合成属性。
 async fn sniff_connection(
     cr: &mut CachedReader,
     dest: &xray_common::net::destination::Destination,
     req: &SniffingRequest,
     fdns: Option<&dyn crate::fakednssniffer::FakeDnsEngine>,
+    inbound_attributes: Option<&HashMap<String, String>>,
 ) -> Result<
     (
         xray_common::net::destination::Destination,
-        Option<String>,
         Option<xray_common::net::destination::Destination>,
+        SniffOutcome,
     ),
     DispatcherError,
 > {
+    let suppress_attributes = inbound_attributes.is_some_and(|a| !a.is_empty());
     // FakeDns metadata sniff：映射命中 → metadata_domain；仅 IP 在池（映射丢失，
     // fakedns 重启/换池）→ fakedns_ip_in_pool 兜底标志（bk8l）。
     let mut metadata_domain = String::new();
@@ -604,22 +721,31 @@ async fn sniff_connection(
     // 内容域名改写；fakedns 命中时仍按 Go DispatchLink 对 metaresult 走
     // shouldOverride 评估（fakedns 拨号必须跟域名 → route_only 传 false）。
     if req.metadata_only {
-        if !metadata_domain.is_empty() {
-            let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
-            let dest_ip = dest.address().ip();
-            if should_override(
-                &meta_result,
-                req,
-                dest_ip,
-                Some(&metadata_protocol),
-                fakedns_ip_in_pool,
-                None,
-            ) {
-                let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                return Ok((new_dest, Some(metadata_protocol), route_target));
-            }
+        if metadata_domain.is_empty() {
+            return Ok((dest.clone(), None, SniffOutcome::default()));
         }
-        return Ok((dest.clone(), None, None));
+        let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
+        let dest_ip = dest.address().ip();
+        // GH #326（Go default.go:350-352）：嗅探成功即回填 protocol，是否改写
+        // destination 是独立决策。
+        let outcome = SniffOutcome {
+            protocol: Some(metadata_protocol.clone()),
+            domain: metadata_domain.clone(),
+            attributes: HashMap::new(),
+            metadata_source: SniffMetadataSource::FakeDns,
+        };
+        if should_override(
+            &meta_result,
+            req,
+            dest_ip,
+            Some(&metadata_protocol),
+            fakedns_ip_in_pool,
+            None,
+        ) {
+            let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
+            return Ok((new_dest, route_target, outcome));
+        }
+        return Ok((dest.clone(), None, outcome));
     }
 
     let network = dest.network();
@@ -633,6 +759,14 @@ async fn sniff_connection(
         let mut total_attempt: u32 = 0;
         let mut first_read = true;
         loop {
+            // 713x6 语义判定：保留。嗅探预算实耗测量面——两次取时夹着真实 IO
+            // await（read_first/read_more），耗时必须随真实时间推进；MockClock
+            // 冻结语义会破坏预算递减（与 tokio timeout 预算同面）。Clock 注入
+            // 对本站点无行为收益，随 dispatcher 插件化收口再评估。
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "713x6：IO 实耗测量面（夹真实 await），冻结语义破坏预算递减；见上注释"
+            )]
             let caching_started = std::time::Instant::now();
             let read_fut = async {
                 if first_read { cr.read_first().await.map(|_| true) } else { cr.read_more().await }
@@ -670,6 +804,13 @@ async fn sniff_connection(
     let dest_ip = dest.address().ip();
     match content_result {
         Ok(content) => {
+            // GH #336：内容嗅探产出的路由属性（Go 嗅探器直写 content.Attributes）。
+            // Go ShouldSniffAttr：入站已预置属性（PlainHTTP）时不写入合成属性。
+            let attributes = if suppress_attributes {
+                HashMap::new()
+            } else {
+                content.attributes().cloned().unwrap_or_default()
+            };
             if !metadata_domain.is_empty() {
                 // 两者都有 → CompositeSniffResult 语义
                 // protocol_for_domain 用 metadata 侧的 protocol
@@ -678,6 +819,13 @@ async fn sniff_connection(
                         as Box<dyn SniffResult>,
                     content,
                 );
+                // GH #326（Go CompositeResult.Protocol）：协议取内容侧
+                let outcome = SniffOutcome {
+                    protocol: Some(composite.protocol().to_string()),
+                    domain: metadata_domain.clone(),
+                    attributes,
+                    metadata_source: SniffMetadataSource::FakeDnsAndContent,
+                };
                 if should_override(
                     &composite,
                     req,
@@ -689,9 +837,11 @@ async fn sniff_connection(
                     // fakedns 路径（Go default.go:311 判 protocol != "fakedns" 才走
                     // RouteOnly）：拨号必须跟域名（fake IP 不可直连）→ 按 false 传。
                     let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                    return Ok((new_dest, Some(metadata_protocol), route_target));
+                    return Ok((new_dest, route_target, outcome));
                 }
-            } else if fakedns_ip_in_pool {
+                return Ok((dest.clone(), None, outcome));
+            }
+            if fakedns_ip_in_pool {
                 // bk8l（Go newFakeDNSThenOthers）：IP 在 fake 池但映射丢失 → 内容
                 // 结果包成 fakedns+others（原始协议供 SnifferIsProtoSubsetOf 子集
                 // 匹配），避免向失效假 IP 拨号黑洞。
@@ -699,41 +849,60 @@ async fn sniff_connection(
                     content.domain(),
                     content.protocol(),
                 );
+                let outcome = SniffOutcome {
+                    protocol: Some(wrapped.protocol().to_string()),
+                    domain: wrapped.domain().to_string(),
+                    attributes,
+                    metadata_source: SniffMetadataSource::FakeDns,
+                };
                 if should_override(&wrapped, req, dest_ip, None, true, Some(content.protocol())) {
                     // Go DispatchLink：isFakeIP（池内）时即使 routeOnly 也拨号跟域名
                     let (new_dest, route_target) = override_dest(dest, wrapped.domain(), false)?;
-                    return Ok((new_dest, Some(wrapped.protocol().to_string()), route_target));
+                    return Ok((new_dest, route_target, outcome));
                 }
-            } else {
-                // 仅 content 结果
-                if should_override(content.as_ref(), req, dest_ip, None, false, None) {
-                    let proto = content.protocol().to_string();
-                    let domain = content.domain().to_string();
-                    let (new_dest, route_target) = override_dest(dest, &domain, req.route_only)?;
-                    return Ok((new_dest, Some(proto), route_target));
-                }
+                return Ok((dest.clone(), None, outcome));
             }
+            // 仅 content 结果
+            let outcome = SniffOutcome {
+                protocol: Some(content.protocol().to_string()),
+                domain: content.domain().to_string(),
+                attributes,
+                metadata_source: SniffMetadataSource::Content,
+            };
+            if should_override(content.as_ref(), req, dest_ip, None, false, None) {
+                let domain = content.domain().to_string();
+                let (new_dest, route_target) = override_dest(dest, &domain, req.route_only)?;
+                return Ok((new_dest, route_target, outcome));
+            }
+            Ok((dest.clone(), None, outcome))
         },
         Err(_) => {
             // content sniff 失败，仅用 metadata
-            if !metadata_domain.is_empty() {
-                let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
-                if should_override(
-                    &meta_result,
-                    req,
-                    dest_ip,
-                    Some(&metadata_protocol),
-                    fakedns_ip_in_pool,
-                    None,
-                ) {
-                    let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                    return Ok((new_dest, Some(metadata_protocol.clone()), route_target));
-                }
+            if metadata_domain.is_empty() {
+                return Ok((dest.clone(), None, SniffOutcome::default()));
             }
+            let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
+            // GH #326：元数据嗅探成功即回填 protocol，改写与否独立判定。
+            let outcome = SniffOutcome {
+                protocol: Some(metadata_protocol.clone()),
+                domain: metadata_domain.clone(),
+                attributes: HashMap::new(),
+                metadata_source: SniffMetadataSource::FakeDns,
+            };
+            if should_override(
+                &meta_result,
+                req,
+                dest_ip,
+                Some(&metadata_protocol),
+                fakedns_ip_in_pool,
+                None,
+            ) {
+                let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
+                return Ok((new_dest, route_target, outcome));
+            }
+            Ok((dest.clone(), None, outcome))
         },
     }
-
-    Ok((dest.clone(), None, None))
 }
 
 /// 根据 sniffing 结果产出拨号目标与路由目标。
@@ -769,12 +938,12 @@ fn override_dest(
     Ok((domain_dest, None))
 }
 
-/// 从 destination + sniffing 结果构造 RoutingContext。
+/// 从 destination + 结构化嗅探结果构造 RoutingContext。
 ///
 /// 对应 Go `routing_context` 构造。
 fn build_routing_context(
     dest: &xray_common::net::destination::Destination,
-    sniffed_protocol: Option<&str>,
+    outcome: &SniffOutcome,
 ) -> DispatcherContext {
     let mut ctx =
         DispatcherContext::new().with_target_port(dest.port()).with_network(dest.network());
@@ -785,9 +954,15 @@ fn build_routing_context(
         None => ctx = ctx.with_target_domain(dest.address().as_domain().unwrap_or("")),
     }
 
-    // protocol（从 sniffing 结果设置）
-    if let Some(proto) = sniffed_protocol {
+    // protocol（从 sniffing 结果设置；与 destination 改写独立，GH #326）
+    if let Some(proto) = outcome.protocol.as_deref() {
         ctx = ctx.with_protocol(proto);
+    }
+
+    // 路由属性（GH #336，Go `content.Attributes` 经 `ctx.GetAttributes()` 供给
+    // AttributeMatcher）
+    if !outcome.attributes.is_empty() {
+        ctx.attributes = outcome.attributes.clone();
     }
 
     ctx
@@ -814,7 +989,32 @@ fn get_or_register_counter_opt(
     stats: Option<&Arc<dyn xray_features::stats::Manager>>,
     name: &str,
 ) -> Option<Arc<dyn xray_features::stats::Counter>> {
-    stats.and_then(|m| xray_features::stats::get_or_register_counter(m.as_ref(), name).ok())
+    let m = stats?;
+    // 不用 `.ok()` 吞错（bd 441no）：注册失败 = 该连接无计数，必须留痕。
+    // 可见信号由 manager 侧 warn-once 给出（触顶/容量），此处只留 debug 轨迹——
+    // 本函数在每连接 dispatch 路径上，逐次 warn 会刷屏。
+    match xray_features::stats::get_or_register_counter(m.as_ref(), name) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::debug!("stats counter `{name}` unavailable: {e}");
+            None
+        },
+    }
+}
+
+/// 懒注册并取 online map（语义同上，`user>>>{email}>>>online` 计数面）。
+fn get_or_register_online_map_opt(
+    stats: Option<&Arc<dyn xray_features::stats::Manager>>,
+    name: &str,
+) -> Option<Arc<dyn xray_features::stats::OnlineMap>> {
+    let m = stats?;
+    match xray_features::stats::get_or_register_online_map(m.as_ref(), name) {
+        Ok(om) => Some(om),
+        Err(e) => {
+            tracing::debug!("stats online map `{name}` unavailable: {e}");
+            None
+        },
+    }
 }
 
 /// 从 access.from（`SocketAddr` 字符串形态）提取主机部分。
@@ -844,23 +1044,41 @@ impl Drop for OnlineIpGuard {
     }
 }
 
-/// 后台 task 共享收口：完成即收割（`try_join_next`），宿主 drop 时
-/// JoinSet drop abort 全部在途 task——结构化并发，杜绝孤儿（bd mvsc；
-/// 模式参照 xray-app-metrics metrics.rs `conn_tasks`）。
-type BackgroundTasks = Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>;
+// 后台 task 托管自 bd 4a1zy 起走 xray-frame `scope::ComponentScope`（组合包装
+// udf `FxScope`）：生命周期集、拒发闸、排空/超时全部归框架件，本 crate 不再自持
+// JoinSet 账本（双份账本 = 两套停机语义，已删）。
 
-/// 把后台 task 收进共享 JoinSet。spawn 动作本身瞬时入队后即结束，
-/// 业务 future 由 JoinSet 持有。收割时机：仅在下一次 spawn 时顺带
-/// `try_join_next` 清理已完成句柄——**持续流量下**簿记不随连接数增长；
-/// 长静默后一次性 spawn 大批 task 的场景，finished handles 会滞留至下一
-/// 次 spawn（wfx8-5 登记：周期 reaper 为后续项，暂不新增常驻定时器并发面）。
-fn spawn_tracked(set: &BackgroundTasks, task: impl Future<Output = ()> + Send + 'static) {
-    let set = Arc::clone(set);
-    tokio::spawn(async move {
-        let mut set = set.lock().await;
-        while set.try_join_next().is_some() {}
-        set.spawn(task);
-    });
+// ========== 出站选择原因（GH #323） ==========
+
+/// 出站选择原因——Go `routedDispatch` 的 `isPickRoute` 三态（`app/dispatcher/default.go:442-502`）。
+///
+/// Access log 的 detour 组合按它区分，**只在本类型里拼串**：新增选择路径必须给出
+/// 原因，不得自行拼 detour（否则 forced/rule/default 三态又会塌成一个布尔）。
+#[derive(Debug, Clone, Copy)]
+enum RoutePick {
+    /// 平台初始化定向（Go `isPickRoute=1`）：`in ==> out`。
+    ForcedTag,
+    /// 路由规则命中（Go `isPickRoute=2`）：`in -> out`。
+    RuleRoute,
+    /// 兜底默认出站（Go `isPickRoute=0`）：`in >> out`。
+    Default,
+}
+
+impl RoutePick {
+    /// 组合 access log detour（Go `default.go:488-502`）：无入站 tag 只记出站 tag。
+    fn detour(self, inbound_tag: &str, outbound_tag: &str) -> String {
+        if outbound_tag.is_empty() {
+            return String::new();
+        }
+        if inbound_tag.is_empty() {
+            return outbound_tag.to_string();
+        }
+        match self {
+            Self::ForcedTag => format!("{inbound_tag} ==> {outbound_tag}"),
+            Self::RuleRoute => format!("{inbound_tag} -> {outbound_tag}"),
+            Self::Default => format!("{inbound_tag} >> {outbound_tag}"),
+        }
+    }
 }
 
 // ========== DefaultDispatcher ==========
@@ -880,18 +1098,29 @@ pub struct DefaultDispatcher {
     pub stats: Option<Arc<dyn xray_features::stats::Manager>>,
     /// FakeDnsEngine 引用
     pub fdns: Option<Arc<dyn crate::fakednssniffer::FakeDnsEngine>>,
-    /// per-outbound-tag 的 UDP443（QUIC over XUDP）策略（bd g35）。
-    ///
-    /// 对应 Go `Handler.udp443`（`senderSettings.MultiplexSettings.XudpProxyUDP443`，
-    /// 仅 mux enabled 时构建）。tag 无条目 = mux 未启用，不做 UDP443 检查。
-    pub udp443_policies: std::sync::Arc<HashMap<String, Udp443Policy>>,
+    /// 所属 Instance 的 UDP 会话准入 owner（GH #597）：随 dispatch handler 链
+    /// 下传 UdpDispatchSession（每会话两级准入：实例 cap + 进程聚合 cap）。
+    udp_session_owner: Option<Arc<crate::udp_session::UdpSessionOwner>>,
     /// Access 日志 sink（对应 Go dispatcher `log.Record(accessMessage)`，bd 4uu）。
     ///
     /// None = 不记 access log（等价 Go ctx 无 AccessMessage → 不 Record）。
     pub access_sink: Option<Arc<dyn AccessLogSink>>,
-    /// 后台 dispatch task 收口（bd mvsc）：dispatch_link spawn 的处理 task
-    /// 全部入 set，宿主 drop 时 JoinSet abort 在途 task。
-    background_tasks: BackgroundTasks,
+    /// 活跃 dispatch link 准入预算（GH #254）：条数上界 + 每连接 pipe 字节聚合。
+    ///
+    /// 默认按档位内存计划派生（[`DispatchLinkBudget::from_memory_plan`]）；
+    /// 许可在 `dispatch_link` 入口取得、随 dispatch future 终止归还。
+    link_budget: Arc<crate::admission::DispatchLinkBudget>,
+    /// 后台 dispatch task 收口（bd 4a1zy）：dispatch_link spawn 的处理 task 全部
+    /// 归框架托管 scope（`in_flight` 计数 + 停机排空）。
+    ///
+    /// 档位 = **排空档**（arm/dispatcher/tun 族口径，ADR-0004 §2.2 Q1 档位表）：
+    /// 排空 = 关闸 + abort 在途 + 等净。**stop 面在外部**：本组件无 close 面，
+    /// 排空由宿主 watcher 调 `drain(timeout)` 完成（xray-core `functions.rs`）。
+    ///
+    /// Drop **不作**中止保证（ADR-0004 §2.2 Q3）：账本强引用归零时 udf
+    /// `FxScope` 的 JoinSet drop 会中止全组，那是实现事实（时点随其他持有者
+    /// 而定），不是契约保证——唯一可声称「在途归零」的口是 `drain`。
+    scope: ComponentScope,
 }
 
 impl Debug for DefaultDispatcher {
@@ -902,7 +1131,7 @@ impl Debug for DefaultDispatcher {
             .field("has_stats", &self.stats.is_some())
             .field("has_policy_manager", &self.policy_manager.is_some())
             .field("has_fdns", &self.fdns.is_some())
-            .field("udp443_policies", &self.udp443_policies)
+            .field("has_udp_session_owner", &self.udp_session_owner.is_some())
             .finish()
     }
 }
@@ -924,10 +1153,29 @@ impl DefaultDispatcher {
             stats: None,
             fdns: None,
             policy_manager: None,
-            udp443_policies: std::sync::Arc::new(HashMap::new()),
+            udp_session_owner: None,
             access_sink: None,
-            background_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
+            link_budget: crate::admission::DispatchLinkBudget::from_memory_plan(),
+            scope: ComponentScope::new("dispatcher"),
         }
+    }
+
+    /// 活跃 dispatch link 准入预算（观测面：`active_links` / `reserved_bytes` /
+    /// `rejected` / 峰值）。
+    #[must_use]
+    pub fn link_budget(&self) -> &Arc<crate::admission::DispatchLinkBudget> {
+        &self.link_budget
+    }
+
+    /// 替换准入预算（测试用确定值；生产走 [`Self::new`] 的档位派生）。
+    pub fn set_link_budget(&mut self, budget: Arc<crate::admission::DispatchLinkBudget>) {
+        self.link_budget = budget;
+    }
+
+    /// 后台任务托管 scope（宿主停机编排面：`drain` 排空在途 dispatch task，
+    /// 超时/失败由 `ComponentScope` 记 error，不静默）。
+    pub fn scope(&self) -> &ComponentScope {
+        &self.scope
     }
 
     /// 初始化。对应 Go `(*DefaultDispatcher).Init(config, om, router, pm, sm)`。
@@ -956,6 +1204,20 @@ impl DefaultDispatcher {
     /// 注入 FakeDNS 引擎（对应 Go `DefaultDispatcher.fdns`，嗅探阶段反查 fake IP 域名）。
     pub fn set_fdns(&mut self, fdns: Option<Arc<dyn crate::fakednssniffer::FakeDnsEngine>>) {
         self.fdns = fdns;
+    }
+
+    /// 绑定所属 Instance 的 UDP 会话准入 owner（GH #597；None = 无实例预算）。
+    pub fn set_udp_session_owner(
+        &mut self,
+        owner: Option<Arc<crate::udp_session::UdpSessionOwner>>,
+    ) {
+        self.udp_session_owner = owner;
+    }
+
+    /// 所属 Instance 的 UDP 会话准入 owner（dispatch handler 链转发用）。
+    #[must_use]
+    pub fn udp_session_owner(&self) -> Option<Arc<crate::udp_session::UdpSessionOwner>> {
+        self.udp_session_owner.clone()
     }
 
     /// Start 钩子（空操作）。对应 Go `(*DefaultDispatcher).Start()`。
@@ -1001,12 +1263,15 @@ impl DefaultDispatcher {
         outbound_tag: Option<&str>,
         access: Option<AccessContext>,
     ) -> Result<xray_transport::link::Link, DispatcherError> {
-        // ponytail: policy_manager 存在时用 policy_for_level(0) 动态查询策略，
-        // 否则回退到 default_policy。per-user level 需 dispatch 签名变更（deferred）。
+        // Go `d.policy.ForLevel(user.Level)`（app/dispatcher/default.go:162）：
+        // 层级来自 ctx 的 `session.Inbound.User.Level`，不是固定 0——此前
+        // per-user `levels.<n>.bufferSize/timeout` 在 IPC/DNS 这类走本入口的
+        // 调用上一律失效（bd s6h2j）。
+        let level = access.as_ref().map_or(0, |a| a.level);
         let policy = self
             .policy_manager
             .as_ref()
-            .map_or(self.default_policy.clone(), |pm| pm.policy_for_level(0));
+            .map_or(self.default_policy.clone(), |pm| pm.policy_for_level(level));
         // pipe 选项对应 Go transport/pipe.OptionsFromContext：
         // buffer.PerConnection → WithSizeLimit（512KiB 背压上限）。
         let pipe_opt = xray_buf::pipe::PipeOption {
@@ -1014,6 +1279,12 @@ impl DefaultDispatcher {
             idle_timeout: Some(policy.timeout.connection_idle),
             ..xray_buf::pipe::PipeOption::default()
         };
+        tracing::debug!(
+            level,
+            limit = pipe_opt.limit,
+            idle_ms = policy.timeout.connection_idle.as_millis(),
+            "dispatch: per-level policy applied to link pipes"
+        );
         let (up_r, up_w) = xray_buf::pipe::new_with_option(pipe_opt);
         let (dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe_opt);
 
@@ -1096,9 +1367,11 @@ impl DefaultDispatcher {
     /// 后走 `dispatcher.Dispatch` 完整链，消费点在 routedDispatch（default.go:443-454）：
     /// tag 无效即丢弃链路、不落默认出站。返回 Link 等价 Go `cnc.NewConnection` 包装。
     ///
-    /// `SkipDNSResolve` 无需传递：forced 分支不经过路由（其路由侧消费点天然跳过）；
-    /// handler 侧 TargetStrategy 的 per-request skip 在 Rust dial_fn 链无 ctx 可传
-    /// （gap 见 outbound.rs `wrap_dial_with_target_strategy` 注记）。
+    /// `SkipDNSResolve` 恒置位（Go taggedimpl/impl.go:18-22 先
+    /// `Content{SkipDNSResolve:true}` 再 Dispatch）：本入口是内部拨号（目标通常
+    /// 已是 IP，命中的往往是 IP 规则），经路由再解析会与拨号方互相递归。置位后
+    /// 路由面不再解析（Go `router.go:205` 同门）、出站解析面见
+    /// `default::current_skip_dns_resolve`。
     ///
     /// Go 消费方：geodata 下载（download.go:76）/ observatory（observer.go:146）/
     /// burst ping（ping.go:42）。
@@ -1126,7 +1399,16 @@ impl DefaultDispatcher {
         // outbound counter 由 dispatch_link 尾段按命中 handler tag 懒注册。
         let inbound = xray_transport::link::Link::new(Box::new(dn_r), Box::new(up_w));
         let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
-        self.dispatch_link(destination, outbound, &SniffingRequest::default(), None, Some(tag))?;
+        // 仅置 SkipDNSResolve（Go 同处无 AccessMessage ⇒ from/email 空）：
+        // access 日志会记一条无来源的 accepted，与「内部拨号」这一事实相符。
+        let access = AccessContext { skip_dns_resolve: true, ..AccessContext::default() };
+        self.dispatch_link(
+            destination,
+            outbound,
+            &SniffingRequest::default(),
+            Some(access),
+            Some(tag),
+        )?;
         Ok(inbound)
     }
 
@@ -1162,7 +1444,7 @@ impl DefaultDispatcher {
         // （Go default.go:449-454 tag 不存在直接丢弃链路，DO NOT CHANGE 注释；
         // Rust 侧提升为同步错误，语义等价且调用方可提前感知）
         if !forced_tag.as_deref().unwrap_or_default().is_empty()
-            && ohm.get_handler(forced_tag.as_deref().unwrap_or_default()).is_none()
+            && ohm.select_handler(forced_tag.as_deref().unwrap_or_default()).is_none()
         {
             return Err(DispatcherError::HandlerNotFound(forced_tag.unwrap_or_default()));
         }
@@ -1189,11 +1471,15 @@ impl DefaultDispatcher {
 
         // 克隆必要数据进入 spawn
         let dest = destination.clone();
-        let sniff_req = sniffing_request.clone();
+        // O2：嗅探关闭时（默认配置）不深拷 —— 其余字段只在 enabled 分支读，
+        // 此前无条件 clone 一份 `Vec<String>`。
+        let sniff_req = sniffing_request.enabled.then(|| sniffing_request.clone());
         let router = self.router.clone();
         let fdns = self.fdns.clone();
         let stats = self.stats.clone();
-        let udp443_policies = self.udp443_policies.clone(); // Arc 浅拷贝（bd xag3①）
+        // bd q1p5z：本实例的 DialerProxy 钩子随 dispatch task 绑定（不再走进程级
+        // 单槽——多 Instance 并存时那会解析到别的实例的出站表）。
+        let dialer_proxy_hook = ohm.dialer_proxy_hook();
         let ohm = Arc::clone(ohm);
         let access_sink = self.access_sink.clone();
         // per-user policy 层级（Go d.policy.ForLevel(user.Level)，default.go:162）：
@@ -1213,35 +1499,81 @@ impl DefaultDispatcher {
             .as_ref()
             .map_or_else(xray_features::policy::SystemStats::default, |pm| pm.for_system());
         let policy_stats = policy.stats.clone();
+        // s6h2j：level 策略（timeout + bufferSize）挂成 task-local 随 dispatch future
+        // 走——出站侧（DialBridge）拿不到 access，只能经此读（Go 走 ctx
+        // `policy.ForLevel`）。日志给出「配置生效」的直接观测点。
+        tracing::debug!(
+            level = user_level,
+            buffer = policy.buffer.connection,
+            idle_ms = policy.timeout.connection_idle.as_millis(),
+            "dispatch_link: per-level policy bound to connection"
+        );
+        let conn_policy = policy.clone();
+        // GH #254：活跃 dispatch link 准入——条数 + 每连接 pipe 字节（满载上界）聚合。
+        // 许可移入 dispatch future，任何终态（路由失败/出站失败/取消/停机）随 Drop 归还。
+        // pipe 本身惰性分配（建 `new_with_option` 不占缓冲），故此处拒绝时内存尚未分配。
+        let Some(link_permit) = self
+            .link_budget
+            .try_acquire(crate::admission::link_reservation_bytes(policy.buffer.connection))
+        else {
+            return Err(DispatcherError::Other(format!(
+                "dispatch link admission rejected: {}/{} active links, {}/{} pipe bytes reserved",
+                self.link_budget.active_links(),
+                self.link_budget.max_links(),
+                self.link_budget.reserved_bytes(),
+                self.link_budget.max_bytes()
+            )));
+        };
+        // DNS 上游查询自身不再解析目标（Go `Content.SkipDNSResolve`）：`DialFn` 无
+        // ctx 参数，与 `CONN_POLICY` 同款 task-local 是跨进 outbound 的唯一通道。
+        let skip_dns_resolve = access.as_ref().is_some_and(|a| a.skip_dns_resolve);
+        // 入站预置属性（Go content.Attributes）：空表不 clone，嗅探侧按 ShouldSniffAttr 抑制。
+        let inbound_attributes =
+            access.as_ref().map(|a| a.attributes.clone()).filter(|a| !a.is_empty());
+        // GH #625：入站客户端源端点随 dispatch 作用域下发（HTTP 出站 {{.Source}} 消费）。
+        let inbound_source = access.as_ref().map_or(String::new(), |a| a.from.clone());
         let outbound_reader = outbound.reader;
         let outbound_writer = outbound.writer;
-        let fut = async move {
+        let fut = CONN_POLICY.scope(conn_policy, async move {
+            // GH #254：许可持有到本 future 结束（含所有早退路径）。
+            let _link_permit = link_permit;
             // ---- Phase 1: Sniffing ----
             let mut cr = CachedReader::with_inner(outbound_reader);
-            let (final_dest, sniffed_protocol, route_target) = if sniff_req.enabled {
-                match sniff_connection(&mut cr, &dest, &sniff_req, fdns.as_deref()).await {
-                    Ok((d, proto, rt)) => (d, proto, rt),
-                    Err(e) => {
-                        tracing::debug!(dest = %dest, error = %e, "sniffing failed, using original dest");
-                        (dest.clone(), None, None)
-                    },
-                }
-            } else {
-                (dest.clone(), None, None)
-            };
+            let (final_dest, route_target, sniff_outcome) =
+                if let Some(sniff_req) = &sniff_req {
+                    match sniff_connection(
+                        &mut cr,
+                        &dest,
+                        sniff_req,
+                        fdns.as_deref(),
+                        inbound_attributes.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok((d, rt, outcome)) => (d, rt, outcome),
+                        Err(e) => {
+                            tracing::debug!(dest = %dest, error = %e, "sniffing failed, using original dest");
+                            (dest.clone(), None, SniffOutcome::default())
+                        },
+                    }
+                } else {
+                    (dest.clone(), None, SniffOutcome::default())
+                };
             // ---- Phase 2: Forced tag 旁路（Go default.go:443-454）----
-            let (handler, routed_pick) = if !forced_tag.as_deref().unwrap_or_default().is_empty() {
+            let (handler, pick) = if !forced_tag.as_deref().unwrap_or_default().is_empty() {
                 let tag = forced_tag.clone().unwrap_or_default();
-                match ohm.get_handler(&tag) {
+                match ohm.select_handler(&tag) {
                     Some(h) => {
                         tracing::debug!(tag = %tag, "taking platform initialized detour for [%final_dest]");
-                        (Some(h), false)
+                        (Some(h), RoutePick::ForcedTag)
                     },
                     None => {
                         // Go DO NOT CHANGE 注释：指定 tag 不存在时不得落到默认出站
                         tracing::error!(tag = %tag, "non existing tag for platform initialized detour");
-                        outbound_writer.shutdown();
-                        // outbound_reader 随 drop 关闭上行
+                        // k057p（GH #106 同形）：pipe 两端 drop 都不传播 close——
+                        // 只关下行会让入站写端静默缓冲（上行挂窗）。
+                        outbound_writer.shutdown(); // 关下行 → inbound reader EOF
+                        cr.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
                         return;
                     },
                 }
@@ -1250,7 +1582,7 @@ impl DefaultDispatcher {
             // pick_route_resolved 默认退化为同步 pick_route；RouterAdapter 生产实现
             // 委托 xray_app_router::Router::pick_route_resolved（携带完整 RoutingContext）。
             else if let Some(r) = &router {
-                let mut ctx = build_routing_context(&final_dest, sniffed_protocol.as_deref());
+                let mut ctx = build_routing_context(&final_dest, &sniff_outcome);
                 // Go routing.Context 携带 inbound tag / source / user（c10t）：
                 // InboundTagMatcher / SourceIpMatcher / UserMatcher 依赖这些字段；
                 // 此前只回填 inbound_tag，source/user 静默失效 → 对应规则永不命中。
@@ -1280,28 +1612,50 @@ impl DefaultDispatcher {
                     }
                     // DNS 查询防递归（Go `Content.SkipDNSResolve`）。
                     ctx.skip_dns_resolve = a.skip_dns_resolve;
+                    // 入站预置属性（Go content.Attributes）：入站已有属性时
+                    // 嗅探合成属性已被 ShouldSniffAttr 抑制，整表以入站为准。
+                    if !a.attributes.is_empty() {
+                        ctx.attributes = a.attributes.clone();
+                    }
+                    // GH #300：webhook 会话元数据——level 仅认证用户填（Go 只在
+                    // `Inbound.User != nil` 时取 Level）；inboundName 同理。
+                    if !a.email.is_empty() {
+                        ctx.user_level = Some(a.level);
+                    }
+                    if !a.inbound_name.is_empty() {
+                        ctx.inbound_name = Some(a.inbound_name.clone());
+                    }
                 }
+                // GH #300：originalTarget = dispatch 入口目的地（嗅探改写前；
+                // Go `Dispatch/DispatchLink` 均在入口 `ob.OriginalTarget = destination`）。
+                ctx.original_target = Some(dest.to_string());
                 // routeOnly（Go default.go:311-315）：路由用嗅探域名（route_target），
                 // 拨号保持 final_dest（原 dest）。
                 if let Some(rt) = &route_target {
                     ctx.route_target = Some(rt.clone());
+                    // GH #300：webhook routeTarget = Go `Outbound.RouteTarget.String()`。
+                    ctx.route_target_str = Some(rt.to_string());
                 }
                 match r.pick_route_resolved(&ctx).await {
-                    Ok(route) => match ohm.get_handler(&route.outbound_tag) {
-                        Some(h) => (Some(h), true),
-                        None => {
-                            // Go default.go:469-470 DO NOT CHANGE：路由指定的 outboundTag
-                            // 不存在时不得落默认出站（如 VLESS Reverse Proxy）。
-                            tracing::warn!(tag = %route.outbound_tag, "non existing outTag");
-                            outbound_writer.shutdown();
-                            // outbound_reader 随 drop 关闭上行
-                            return;
-                        },
+                    Ok(route) => {
+                        match ohm.select_handler(&route.outbound_tag) {
+                            Some(h) => (Some(h), RoutePick::RuleRoute),
+                            None => {
+                                // Go default.go:469-470 DO NOT CHANGE：路由指定的 outboundTag
+                                // 不存在时不得落默认出站（如 VLESS Reverse Proxy）。
+                                tracing::warn!(tag = %route.outbound_tag, "non existing outTag");
+                                // k057p（GH #106 同形）：pipe 两端 drop 都不传播 close——
+                                // 只关下行会让入站写端静默缓冲（上行挂窗）。
+                                outbound_writer.shutdown(); // 关下行 → inbound reader EOF
+                                cr.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
+                                return;
+                            },
+                        }
                     },
-                    Err(_) => (ohm.get_default_handler(), false),
+                    Err(_) => (ohm.get_default_handler(), RoutePick::Default),
                 }
             } else {
-                (ohm.get_default_handler(), false)
+                (ohm.get_default_handler(), RoutePick::Default)
             };
 
             let Some(handler) = handler else {
@@ -1319,23 +1673,18 @@ impl DefaultDispatcher {
                     }
                 }
                 tracing::error!("no outbound handler available");
+                // GH #106（Go default.go:484-488 Close+Interrupt）：pipe 两端的
+                // drop 都不传播 close——不显式关腿，入站读端永远挂 wait_close、
+                // 写端静默缓冲永不报错。
+                outbound_writer.shutdown(); // 关下行 → inbound reader EOF
+                cr.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
                 return;
             };
 
             // ---- Access log（对应 Go default.go:488-502 routedDispatch 记录点） ----
-            // Go: Record 发生在 handler.Dispatch 之前，detour 组合规则：
-            //   inTag 空 → tag；isPickRoute=2（路由命中）→ "in -> tag"；其余 → "in >> tag"。
+            // Go: Record 发生在 handler.Dispatch 之前；detour 三态由 `RoutePick` 统一映射。
             if let (Some(sink), Some(ctx)) = (&access_sink, &access) {
-                let out_tag_early = handler.tag();
-                let detour = if out_tag_early.is_empty() {
-                    String::new()
-                } else if ctx.inbound_tag.is_empty() {
-                    out_tag_early.to_string()
-                } else if routed_pick {
-                    format!("{} -> {}", ctx.inbound_tag, out_tag_early)
-                } else {
-                    format!("{} >> {}", ctx.inbound_tag, out_tag_early)
-                };
+                let detour = pick.detour(&ctx.inbound_tag, handler.tag());
                 sink.record_access(&AccessLogEntry {
                     from: ctx.from.clone(),
                     to: final_dest.to_string(),
@@ -1394,13 +1743,10 @@ impl DefaultDispatcher {
                 // Go trackOnlineIP（default.go:224-229）：GetOrRegisterOnlineMap +
                 // AddIP；RemoveIP 由 guard 在连接 fut 结束时执行（引用计数归零）。
                 if policy_stats.user_online && !user_host.is_empty() {
-                    let om = stats.as_ref().and_then(|m| {
-                        xray_features::stats::get_or_register_online_map(
-                            m.as_ref(),
-                            &format!("user>>>{user_email}>>>online"),
-                        )
-                        .ok()
-                    });
+                    let om = get_or_register_online_map_opt(
+                        stats.as_ref(),
+                        &format!("user>>>{user_email}>>>online"),
+                    );
                     if let Some(om) = &om {
                         om.add_ip(&user_host);
                     }
@@ -1412,15 +1758,19 @@ impl DefaultDispatcher {
                 None
             };
 
-            // ---- UDP443 policy（bd g35，Go handler.go:220-228） ----
-            // 仅 mux 启用的出站有条目（Go h.udp443 只在 MultiplexSettings.Enabled 时设置）。
+            // ---- UDP443 policy（bd g35，Go handler.go:220-228；GH #386 归属 handler） ----
+            // 策略与 handler 同对象：handler 取到哪一代，就按哪一代的策略裁决；
+            // 仅 mux 启用的出站有 Some（Go h.udp443 只在 MultiplexSettings.Enabled 时设置）。
             if final_dest.network() == Network::UDP && final_dest.port().value() == 443 {
-                if let Some(Udp443Policy::Reject) = udp443_policies.get(handler.tag()) {
+                if let Some(Udp443Policy::Reject) = handler.udp443_policy() {
                     // Go: test(errors.New("XUDP rejected UDP/443 traffic").AtInfo()) →
                     // Interrupt 双向
                     tracing::info!(tag = %out_tag, "XUDP rejected UDP/443 traffic");
-                    writer.shutdown(); // 关闭下行 → inbound reader EOF
-                    return; // reader 随 drop 关闭上行
+                    writer.shutdown(); // 关下行 → inbound reader EOF
+                    // k057p（GH #106 同形）：reader 腿同样不靠 drop 收口；走 trait
+                    // 中断以穿透统计包装（SizeStatReader::interrupt 转发）。
+                    reader.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
+                    return;
                 }
                 // skip（Go goto out 直发）/ allow（xudp dispatch，mbc/nww 接入前等价直发）
             }
@@ -1457,10 +1807,26 @@ impl DefaultDispatcher {
             let fut =
                 handler.dispatch_with_access(&final_dest, final_link, access.unwrap_or_default());
             let _ = fut.await;
-        };
+        });
+        let fut = SKIP_DNS_RESOLVE.scope(skip_dns_resolve, fut);
+        // GH #625：`{{.Source}}` 消费面（HTTP 出站）在 outbound 侧读，scope 与
+        // `SKIP_DNS_RESOLVE` 同层——整个 dispatch（含 handler.dispatch_with_access）
+        // 都能看到。
+        let fut = INBOUND_SOURCE.scope(inbound_source, fut);
+        // bd q1p5z：dispatch scope 内 `dial_system` 读本实例钩子（Go
+        // `outbound.ManagerFromContext(ctx)` 同构）——scope 外才退回进程级兼容槽。
+        let fut = xray_transport::system_dialer::DIALER_PROXY.scope(dialer_proxy_hook, fut);
 
-        spawn_tracked(&self.background_tasks, fut);
-        Ok(())
+        // 停机窗内 scope 已关 / 容量触顶：拒发必须回错（否则连接静默挂住等对端
+        // 超时）。分流留痕与计数归 ComponentScope::spawn（xray-frame R3 共享件），
+        // 此处把 typed 原因交给调用方（F-6：容量拒绝不得改写成「shutting down」
+        // ——那会让排障指向停机而非过载）。
+        self.scope.spawn(fut).map(|_| ()).map_err(|err| {
+            DispatcherError::Other(match err {
+                skeleton_infra::fx::AdmissionError::Closed => "dispatcher shutting down".into(),
+                other => format!("dispatcher spawn admission rejected: {other}"),
+            })
+        })
     }
 }
 
@@ -1514,6 +1880,9 @@ impl CachedReader {
     /// 中断：清空 cache 并中断内部 reader。
     pub fn interrupt(&mut self) {
         self.cache = None;
+        if let Some(inner) = self.inner.as_ref() {
+            inner.interrupt();
+        }
     }
 
     /// 读首包并缓存。返回首包字节的引用（通过 cache）。
@@ -1562,11 +1931,21 @@ impl CachedReader {
         Ok(true)
     }
 
-    /// 取缓存的首包字节切片（用于 sniffing）。
-    /// 诊断/嗅探快照访问器，非 relay 数据热路径（每连接一次）。
-    #[allow(clippy::disallowed_methods)]
-    pub fn cached_bytes(&self) -> Vec<u8> {
-        self.cache.as_ref().map_or(Vec::new(), |mb| mb.to_vec())
+    /// 取缓存的首包字节（用于 sniffing）。
+    ///
+    /// 单缓冲（读路径的常见形态）直接借用池化 Buffer，零拷贝；只有多缓冲才扁平化。
+    /// O3：此前每次嗅探尝试都整块拷成新 `Vec`（NoClue 重试最多 3 次/连接）。
+    /// 诊断/嗅探快照访问器，非 relay 数据热路径。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "嗅探快照访问器（非 relay 热路径）：多缓冲才整链扁平化，单缓冲借用；数据面传递仍走池化 MultiBuffer"
+    )]
+    pub fn cached_bytes(&self) -> Cow<'_, [u8]> {
+        match self.cache.as_ref() {
+            Some(mb) if mb.buffer_count() > 1 => Cow::Owned(mb.to_vec()),
+            Some(mb) => Cow::Borrowed(mb.iter().next().map_or(&[][..], |b| b.as_ref())),
+            None => Cow::Borrowed(&[]),
+        }
     }
 }
 
@@ -1587,6 +1966,19 @@ impl xray_buf::io::Reader for CachedReader {
             })?;
             inner.read_multi_buffer().await
         })
+    }
+
+    /// 中断转发（k057p：dispatch 拒绝分支的 reader 腿收口要求中断穿透
+    /// `Box<dyn Reader>` 链直达 pipe 读端；trait 默认空操作会吞掉中断）。
+    fn interrupt(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.interrupt();
+        }
+    }
+
+    /// 嗅探缓存不改变读端身份（GH #122：mux client 的 pipe 判定须穿透 sniff 层）。
+    fn is_pipe_reader(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.is_pipe_reader())
     }
 }
 
@@ -1637,9 +2029,20 @@ pub struct DialBridge {
     /// 最近一次 dispatch 的 splice 准入结果（[`Self::splice_admitted`] 读；
     /// Arc 便于 dispatch future（'static）捕获落盘）。
     splice_admitted: Arc<std::sync::atomic::AtomicBool>,
-    /// chained dispatch task 收口（bd mvsc）：bridge drop 时 JoinSet abort
-    /// 在途 chained task，杜绝 fire-and-forget 孤儿。
-    background_tasks: BackgroundTasks,
+    /// chained dispatch task 收口（bd 4a1zy）：bridge 自持托管 scope。
+    ///
+    /// 档位 = **排空档**（arm/dispatcher/tun 族口径，ADR-0004 §2.2 Q1 档位表）。
+    /// stop 面 = [`Self::close_and_wait`]（GH #143 契约形态：关准入 → 排空 →
+    /// 完成回执）或宿主 drop 兜底——Drop 时 `FxScope` 若为最后一份强引用，则
+    /// JoinSet drop ⇒ abort 全组（udf 语义，实现事实而非保证）；走 drop 兜底
+    /// 即无回执，禁声称「在途归零」。
+    scope: ComponentScope,
+    /// 代理链失败累计（chain handler 缺失 / 无 outbound manager / 关闸拒发 三种）。
+    ///
+    /// epyge：前两类原先只记 error 日志后**静默 return**——下行永不关闭，
+    /// 客户端侧表现为「挂起」（伪装成慢）。改为显式失败后，此计数 = 断链
+    /// 次数（可观测面，配合 error 日志定位「哪条链、哪个 tag」）。
+    proxy_chain_failures: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// 入站 splice 元数据的 dispatch 作用域通道（txno-splice）。
@@ -1679,6 +2082,57 @@ tokio::task_local! {
     pub static INBOUND_SPLICE: InboundSpliceMeta;
 }
 
+tokio::task_local! {
+    /// 本连接的 per-level 策略（Go ctx 里的 `policy.ForLevel(user.Level)`），
+    /// 随 dispatch future 走（`INBOUND_SPLICE` 同款机制）。
+    ///
+    /// 设置点 = [`DefaultDispatcher::dispatch_link`]（按 `access.level` 查
+    /// `policy_manager`，Go default.go:162）；消费点 = [`DialBridge`] 的桥接
+    /// 超时与代理链 pipe 上限——`DispatchHandler::dispatch(dest, link)` 无 ctx
+    /// 参数，task-local 是跨进 outbound 的唯一通道（Go 靠 ctx）。
+    static CONN_POLICY: xray_features::policy::Policy;
+}
+
+tokio::task_local! {
+    /// 本次 dispatch 是否为「DNS 上游查询自身」（Go `Content.SkipDNSResolve`，
+    /// proxyman/outbound/handler.go:182）。
+    ///
+    /// 设置点 = [`DefaultDispatcher::dispatch_link`]（取 `access.skip_dns_resolve`）；
+    /// 消费点 = 出站解析面（`xray-core` targetStrategy、freedom finalRules 预检）——
+    /// 那两处都拿不到 `AccessContext`（`DialFn` 签名只带 dest），`CONN_POLICY`
+    /// 同款 task-local 是唯一不新增中间层的通道。
+    static SKIP_DNS_RESOLVE: bool;
+}
+
+tokio::task_local! {
+    /// 当前连接的入站客户端源端点（Go `session.InboundFromContext(ctx).Source`，
+    /// `SocketAddr` Display 形态：`192.0.2.10:54321` / `[2001:db8::5]:54321`）。
+    ///
+    /// 设置点 = [`DefaultDispatcher::dispatch_link`]（取 `access.from`）；消费点 =
+    /// HTTP 出站 header 模板 `{{.Source}}`（GH #625：Go `fillRequestHeader` 用
+    /// inbound.Source 渲染，此前误用 sendThrough 源 IP `DIAL_SRC`——那是本端
+    /// socket bind 语义，不是对端元数据）。`DialFn` 签名只带 dest，task-local
+    /// 是跨进 outbound 的唯一通道（`CONN_POLICY` 同款）。未 scope（内部 tagged
+    /// dispatch / 直连调用）= 空串，消费方降级 Go fallback `tcp:0.0.0.0:0`。
+    pub static INBOUND_SOURCE: String;
+}
+
+/// 当前连接的 per-level 策略；不在 dispatch 内（直连调用/测试）时 `None`。
+#[must_use]
+fn current_conn_policy() -> Option<xray_features::policy::Policy> {
+    CONN_POLICY.try_with(Clone::clone).ok()
+}
+
+/// 本次 dispatch 是否要求跳过出站域名解析；不在 dispatch 内（直连调用/测试）时
+/// `false`（= 正常解析）。
+///
+/// 出站解析点据此跳过 targetStrategy / finalRules 预检解析，防「NS 地址是域名 →
+/// 解析 → 再 dispatch → 再解析」递归（Go proxyman/outbound/handler.go:182）。
+#[must_use]
+pub fn current_skip_dns_resolve() -> bool {
+    SKIP_DNS_RESOLVE.try_with(|v| *v).unwrap_or(false)
+}
+
 /// splice 准入激活累计（txno-splice 生产观测：零拷贝下行快路径接管连接数）。
 ///
 /// [`DialBridge::dispatch`] 桥接判定每准入一连接 +1；Windows/macOS（平台闸门）
@@ -1698,8 +2152,10 @@ struct ProxyChainConfig {
 impl DialBridge {
     #[must_use]
     pub fn new(tag: impl Into<String>, dial: DialFn) -> Self {
+        let tag: String = tag.into();
         Self {
-            tag: tag.into(),
+            scope: ComponentScope::new(format!("dial-bridge:{tag}")),
+            tag,
             dial,
             proxy_chain: parking_lot::RwLock::new(ProxyChainConfig {
                 chain_tag: None,
@@ -1708,7 +2164,7 @@ impl DialBridge {
             policy: parking_lot::RwLock::new(None),
             splice_outbound: std::sync::atomic::AtomicBool::new(false),
             splice_admitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            background_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
+            proxy_chain_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1717,6 +2173,41 @@ impl DialBridge {
     #[must_use]
     pub fn splice_admitted(&self) -> bool {
         self.splice_admitted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 代理链失败累计（chain handler 缺失 / 无 outbound manager / 关闸拒发）。
+    ///
+    /// epyge 的可观测面：这些失败原先静默 return（连接挂起），现改为显式
+    /// 失败并断下行 ⇒ 计数 = 断链次数。
+    #[must_use]
+    pub fn proxy_chain_failures(&self) -> u64 {
+        self.proxy_chain_failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 托管 scope 只读句柄（[`DefaultDispatcher::scope`] 同款约定）：宿主/测试
+    /// 据此读 `in_flight()` / `is_closed()` 等在途与停机态。
+    #[must_use]
+    pub fn scope(&self) -> &ComponentScope {
+        &self.scope
+    }
+
+    /// 排空收口（GH #143 / bd o0zmw：与 reverse portal `RuntimePortal::close_and_wait`
+    /// 同一契约形态——关准入 → 排空 → 完成回执）。
+    ///
+    /// 实现 = 本件托管 scope 的排空档（[`ComponentScope::drain`]：关闸 → abort
+    /// 在途 → 等净，带超时），复用框架既有 gate，不新造机制（§3.5.2）。关闸后
+    /// 新 chained dispatch 在私有 `dispatch_via_chain` 处拒发并显式断链计数
+    /// （fail-visible，见该处）。回执 = udf `ShutdownReport`：`timed_out > 0`
+    /// 即排空不完整，调用方禁声称「在途归零」。
+    ///
+    /// 生产接线残余（与 batch14 残余 #4 同类）：DialBridge 归出站表/装配层所有，
+    /// `Feature::close` 同步签名暂无法在实例停机序里 await 本口；宿主（测试 /
+    /// framework 装配路径）可显式调用本口做有界收口。
+    pub async fn close_and_wait(
+        &self,
+        timeout: std::time::Duration,
+    ) -> skeleton_infra::fx::ShutdownReport {
+        self.scope.drain(timeout).await
     }
 
     /// 标记本桥为 splice 出站（Go `ob.CanSpliceCopy = 1`，freedom.go:260）。
@@ -1734,8 +2225,27 @@ impl DialBridge {
     }
 
     /// 取当前 policy（无显式设置时用 default）。
+    ///
+    /// 只取装配期注入值（`xray-core` 按**出站自己的** `userLevel` 注入，Go
+    /// `freedom.go:208 h.policyManager.ForLevel(h.config.UserLevel)` /
+    /// `socks/client.go:100` / `vmess/outbound:136` 同语义）——**不**改成入站
+    /// 用户层级的 timeout：Go 的出站超时取自出站用户配置，入站层级只决定
+    /// relay pipe 的 buffer/空闲窗（见 [`Self::current_pipe_limit`]）。
     fn current_policy(&self) -> xray_features::policy::TimeoutPolicy {
         self.policy.read().clone().unwrap_or_default()
+    }
+
+    /// 本连接 pipe 的背压上限（字节，-1 = 无限）。
+    ///
+    /// Go 全部 relay pipe 出自 `getLink`（app/dispatcher/default.go:140-143 →
+    /// transport/pipe/pipe.go:47-61 `OptionsFromContext`：`limit = buffer.PerConnection`），
+    /// 即**按用户层级**取值。此前本处硬编码 `BufferPolicy::default()`（只认 env），
+    /// 配置的 `levels.<n>.bufferSize` 形同虚设（bd s6h2j）。
+    fn current_pipe_limit(&self) -> i64 {
+        current_conn_policy().map_or_else(
+            || xray_features::policy::BufferPolicy::default().connection as i64,
+            |p| p.buffer.connection as i64,
+        )
     }
 
     /// 设置代理链 tag 和出站管理器。
@@ -1852,7 +2362,9 @@ impl DispatchHandler for DialBridge {
                     }
                 },
                 Err(e) => {
-                    tracing::error!(tag = %tag, "dial failed: {e}");
+                    // dest 必须进日志：dial 失败的真实目标是定位"哪个端点被黑"的唯一线索
+                    // （无路由/IPv6 与 SYN 静默丢弃是两族错，缺 dest 就只能靠 accepted 行配对猜）。
+                    tracing::error!(tag = %tag, dest = %dest, "dial failed: {e}");
                     // 拨号失败也必须关下行：pipe Writer 的 drop 不传播 close，
                     // 对端 reader 会永远挂在 wait_close（批次 A 503 兜底实测挂死）。
                     link.writer.shutdown();
@@ -1860,6 +2372,35 @@ impl DispatchHandler for DialBridge {
             }
         })
     }
+}
+
+/// 把当前任务的实例拨号作用域（dialerProxy 钩子/链、system DNS 客户端）跨
+/// `spawn` 边界重种到子任务 future（GH #198/#555）。外层 `Some(None)` 保持
+/// 权威语义——子任务内不退回进程级兼容槽。
+fn propagate_dial_scope<F>(
+    fut: F,
+    hook: Option<Option<xray_transport::system_dialer::DialerProxyHook>>,
+    chain: Option<Vec<String>>,
+    dns: Option<Option<Arc<dyn xray_features::dns::DnsClient>>>,
+    iface: Option<Option<xray_transport::system_dialer::OutboundInterfacePolicy>>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(fut);
+    if let Some(chain) = chain {
+        fut = Box::pin(xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(chain, fut));
+    }
+    if let Some(hook) = hook {
+        fut = Box::pin(xray_transport::system_dialer::DIALER_PROXY.scope(hook, fut));
+    }
+    if let Some(dns) = dns {
+        fut = Box::pin(xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(dns, fut));
+    }
+    if let Some(iface) = iface {
+        fut = Box::pin(xray_transport::system_dialer::TUN_OUTBOUND_IFACE.scope(iface, fut));
+    }
+    fut
 }
 
 impl DialBridge {
@@ -1881,20 +2422,38 @@ impl DialBridge {
         let dest = dest.clone();
         // 提前克隆 policy：避免 async move 持 &self 越界
         let policy = self.current_policy();
-        // 提前抓 set 引用：chained task 收进 bridge 的 JoinSet（bd mvsc）
-        let background_tasks = Arc::clone(&self.background_tasks);
+        // 提前取值：pipe 上限同样来自 per-level 策略（读 task-local，须在本 task 现址）。
+        let pipe_limit = self.current_pipe_limit();
+        // 提前克隆 scope：chained task 收进 bridge 的托管 scope（bd 4a1zy）
+        let scope = self.scope.clone();
+        // 提前克隆失败计数句柄：async move 块不能借用 &self（epyge 可观测面）。
+        let chain_failures = Arc::clone(&self.proxy_chain_failures);
 
         Box::pin(async move {
+            // epyge：代理链入口的两个失败分支原先只记日志后**静默 return**——
+            // 下行永不关闭 ⇒ 客户端侧表现为「挂起」（伪装成慢），运维看不到
+            // 流量被丢弃。改为**显式失败**：断下行（客户端立刻见连接关闭）
+            // + 计数 + 带原因的 error 日志。
             let Some(ohm) = ohm else {
-                tracing::error!(tag = %tag, "proxy chain tag '{chain_tag}' set but no outbound manager");
-                return;
-            };
-            let Some(chained_handler) = ohm.get_handler(&chain_tag) else {
+                chain_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::error!(
                     tag = %tag,
                     chain_tag = %chain_tag,
-                    "proxy chain handler not found"
+                    reason = "no outbound manager for proxy chain",
+                    "proxy chain failed"
                 );
+                link.writer.shutdown();
+                return;
+            };
+            let Some(chained_handler) = ohm.get_handler(&chain_tag) else {
+                chain_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::error!(
+                    tag = %tag,
+                    chain_tag = %chain_tag,
+                    reason = "proxy chain handler not found",
+                    "proxy chain failed"
+                );
+                link.writer.shutdown();
                 return;
             };
 
@@ -1902,12 +2461,13 @@ impl DialBridge {
             // 选项对齐 Go transport/pipe.OptionsFromContext（pipe.go:47-61）：
             // buffer.PerConnection → WithSizeLimit 背压上限。Go 全部 relay pipe
             // 均出自 getLink（default.go:140-143）带界；此前此处用
-            // PipeOption::default()（limit=-1 无界）是 exci 票的蓄洪缺口。
-            // DialBridge 只注入 TimeoutPolicy（bd 4-6），buffer 档与 dispatcher
-            // 无 policy_manager 时的 default_policy 同源（Policy::default() →
-            // BufferPolicy::default()，env 桥接 512KiB）。
+            // PipeOption::default()（limit=-1 无界）是 exci 票的蓄洪缺口，
+            // 后改硬编码 BufferPolicy::default()（只认 env、忽略 levels.<n>.bufferSize
+            // ——bd s6h2j）；现按本连接层级取值。
+            let limit = pipe_limit;
+            tracing::debug!(tag = %tag, chain_tag = %chain_tag, limit, "proxy chain pipes bounded by per-level bufferSize");
             let pipe_opt = xray_buf::pipe::PipeOption {
-                limit: xray_features::policy::BufferPolicy::default().connection as i64,
+                limit,
                 idle_timeout: Some(policy.connection_idle),
                 ..xray_buf::pipe::PipeOption::default()
             };
@@ -1927,14 +2487,47 @@ impl DialBridge {
 
             // spawn chained handler dispatch
             let chained_tag = chained_handler.tag().to_string();
+            // task-local 不跨 spawn：把外层实例拨号作用域快照重新 seed 进被投递的
+            // chained handler 任务（GH #198/#555 嵌套 spawn 边界；Some(None) 权威）。
+            let hook_scope =
+                xray_transport::system_dialer::DIALER_PROXY.try_with(Clone::clone).ok();
+            let chain_scope =
+                xray_transport::system_dialer::DIALER_PROXY_CHAIN.try_with(Clone::clone).ok();
+            let dns_scope =
+                xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
+            let iface_scope =
+                xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone).ok();
             let chained_fut = chained_handler.dispatch(&dest, chained_link);
-            spawn_tracked(&background_tasks, async move {
+            let chained_task = async move {
                 let _ = chained_fut.await;
                 tracing::trace!(tag = %chained_tag, "chained handler dispatch done");
-            });
-            // 立即释放 set 引用：否则本 future 持 Arc 到桥接结束，
-            // bridge drop 时 JoinSet 计数不归零、chained task 无法被 abort。
-            drop(background_tasks);
+            };
+            // 关闸拒发必须 fail-visible（GH #143 契约形态，同 dispatch_link 停机窗
+            // 口径）：链任务不 spawn 就无人消费 chained_link——显式断链 + 计数，
+            // 禁静默吞 Err（修前 `let _ =` 把停机拒发吞成「泵挂到 pipe 超时」）。
+            if scope
+                .spawn(propagate_dial_scope(
+                    chained_task,
+                    hook_scope,
+                    chain_scope,
+                    dns_scope,
+                    iface_scope,
+                ))
+                .is_err()
+            {
+                chain_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    tag = %tag,
+                    chain_tag = %chain_tag,
+                    reason = "proxy chain rejected: bridge scope closed (draining)",
+                    "proxy chain failed"
+                );
+                link.writer.shutdown();
+                return;
+            }
+            // 立即释放 scope 引用：否则本 future 持 Arc 到桥接结束，
+            // bridge drop 时 chained task 不会被 abort。
+            drop(scope);
             // 桥接原始 link ↔ client_link
             // link.reader → client_link.writer（上行）
             // client_link.reader → link.writer（下行）
@@ -1947,12 +2540,64 @@ impl DialBridge {
 
 // ========== SimpleOhm：简单 OutboundHandlerManager ==========
 
-/// 简单的 [`OutboundHandlerManager`]：`RwLock<HashMap>` + default。
+/// tagged 表容量上界（udf `BoundedRegistry` 要求构造期给界）。
 ///
-/// 用于测试和简单场景。生产环境用 `proxyman::OutboundManager`。
+/// Go `outbound.Manager` 是无界 map；本件必须有界，故取远超真实配置规模的阈值当
+/// **故障护栏**：超限 = 配置病，`insert` 走 `Eviction::Reject` 并显式记错
+/// （fail-closed，禁静默丢 handler）。
+const MAX_TAGGED_HANDLERS: usize = 4096;
+
+/// tag → handler 注册表（udf `BoundedRegistry`：fail-closed insert + 升序确定序 iter）。
+type HandlerRegistry = BoundedRegistry<String, Arc<dyn DispatchHandler>>;
+
+/// 空注册表：`Reject` 策略 + [`MAX_TAGGED_HANDLERS`] 上界。
+fn new_handler_registry() -> HandlerRegistry {
+    BoundedRegistry::new(MAX_TAGGED_HANDLERS, Eviction::Reject)
+}
+
+/// 单表插入 = upsert（同 tag 覆盖，len 不变）；超限显式记错，不静默丢 handler。
+/// 返回是否已登记（`false` = 表满被拒，调用方不得把它设成 default）。
+fn insert_handler(reg: &mut HandlerRegistry, tag: &str, handler: Arc<dyn DispatchHandler>) -> bool {
+    if let Err(e) = reg.insert(tag.to_string(), handler) {
+        tracing::error!(tag, %e, "outbound handler registry full: handler not registered");
+        false
+    } else {
+        true
+    }
+}
+
+// 注册表拷贝直接用 udf `BoundedRegistry: Clone`（逐字段深拷贝：map/上限/策略全带，
+// 值 `Arc` 仅计数递增 ⇒ 语义 = 共享 handler + 复制 tag）。注册表归一化纪律：
+// 复制不得绕过上限，故禁手写重建（那会重新依赖「源 len ≤ max」这个隐含前提）。
+
+/// 简单的 [`OutboundHandlerManager`]：udf `BoundedRegistry` + default。
+///
+/// 用于测试和简单场景。**生产环境的出站表就是本类型**（`xray-app-proxyman`
+/// 无 `OutboundManager` 类型，grep 0 命中；其 `TcpWorker`/`UdpWorker` 生产零消费）。
 pub struct SimpleOhm {
     default: parking_lot::RwLock<Option<Arc<dyn DispatchHandler>>>,
-    tagged: parking_lot::RwLock<std::collections::HashMap<String, Arc<dyn DispatchHandler>>>,
+    /// tag → handler 唯一表：登记面（[`OutboundHandlerManager::get_handler`]）与
+    /// 出站选择面（[`OutboundHandlerManager::select_handler`]）同源读取。
+    tagged: parking_lot::RwLock<HandlerRegistry>,
+    /// 无 tag handler 列表（Go `Manager.untaggedHandlers`，outbound.go:21）：Go 的
+    /// 空 tag 条目追加进 slice 而不是 map（`AddHandler` 尾部分支），故**重复空 tag
+    /// 是合法配置**（GH #381）。
+    ///
+    /// 空 tag 不可寻址：Go `GetHandler("")`/`RemoveHandler("")` 都是「无此 handler」，
+    /// 本表同样不查/不摘；入表只登记「已装配」，供 `snapshot` 继承与后续列表面消费。
+    untagged: parking_lot::RwLock<Vec<Arc<dyn DispatchHandler>>>,
+    /// 注册表**变更**串行闸（bd 9c8k6 ③）：`add`/`remove`/`add_if_absent` 三者
+    /// 共用，保证「查重 + 插入」落在同一临界区——并发同 tag 只允许一个赢家，
+    /// 输家拿到明确失败（不再 check-then-act 静默覆盖）。
+    ///
+    /// 锁序纪律：变更闸恒为**第一把**锁（表锁在其内按固定序取）⇒ 无锁序反转。
+    mutation: parking_lot::Mutex<()>,
+    /// 本表所属实例的 DialerProxy 钩子（bd q1p5z）：dispatcher 在每连接 dispatch
+    /// future 上作用域绑定，`dial_system` 优先消费——多 Instance 并存不串表。
+    ///
+    /// 快照不复制本槽（见 [`Self::snapshot`]）：钩子权威归 master 表，且借用路径
+    /// 的钩子持有快照 keepalive，复制会在快照上形成 Arc 环。
+    dialer_proxy: parking_lot::RwLock<Option<xray_transport::system_dialer::DialerProxyHook>>,
 }
 
 impl SimpleOhm {
@@ -1960,7 +2605,10 @@ impl SimpleOhm {
     pub fn new() -> Self {
         Self {
             default: parking_lot::RwLock::new(None),
-            tagged: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            tagged: parking_lot::RwLock::new(new_handler_registry()),
+            untagged: parking_lot::RwLock::new(Vec::new()),
+            mutation: parking_lot::Mutex::new(()),
+            dialer_proxy: parking_lot::RwLock::new(None),
         }
     }
 
@@ -1979,24 +2627,114 @@ impl SimpleOhm {
     pub fn snapshot(&self) -> SimpleOhm {
         Self {
             default: parking_lot::RwLock::new(self.default.read().clone()),
-            tagged: parking_lot::RwLock::new(self.tagged.read().clone()),
+            tagged: parking_lot::RwLock::new((*self.tagged.read()).clone()),
+            untagged: parking_lot::RwLock::new(self.untagged.read().clone()),
+            // 快照是独立实例：变更闸各自独立（快照的变更不影响源表，反之亦然）。
+            mutation: parking_lot::Mutex::new(()),
+            // 钩子权威归 master 表（bd q1p5z）：快照不复制，避免借用路径
+            // keepalive 快照 + 钩子互持成环。
+            dialer_proxy: parking_lot::RwLock::new(None),
         }
     }
 
-    /// 对应 Go `outbound.Manager.AddHandler`。当前运行时装配走 `snapshot()`/构造器，
-    /// 显式调用方仅 xray-app-reverse bridge 的备用注册路径——保留 API 完整性。
-    #[allow(dead_code)] // reverse bridge 备用注册路径生产可达性待接线，API 对位 Go AddHandler
+    /// 安装本实例的 DialerProxy 钩子（`register_outbounds` 装配期调用；区别于
+    /// `xray_transport::system_dialer::set_dialer_proxy_hook` 的进程级兼容槽）。
+    pub fn install_dialer_proxy_hook(
+        &self,
+        hook: Option<xray_transport::system_dialer::DialerProxyHook>,
+    ) {
+        *self.dialer_proxy.write() = hook;
+    }
+
+    /// 本实例的 DialerProxy 钩子快照（dispatcher 每连接作用域绑定用）。
+    #[must_use]
+    pub fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        self.dialer_proxy.read().clone()
+    }
+
+    /// 对应 Go `outbound.Manager.AddHandler`。生产调用点：
+    /// `xray-core` `register_outbounds`（`functions.rs`）、动态 AddOutbound
+    /// （`outbound.rs`）、`xray-cli` framework 装配（`framework.rs`）。
     pub fn add(&self, tag: &str, handler: Arc<dyn DispatchHandler>) {
-        self.tagged.write().insert(tag.to_string(), handler);
+        // 变更闸：与 `remove`/`add_if_absent` 串行（查重+插入同临界区）。
+        let _gate = self.mutation.lock();
+        self.register(tag, handler);
+    }
+
+    /// Go `AddHandler` 的落表分支（调用方已持变更闸，outbound.go:103-128）：
+    /// 空 tag 追加 untagged 列表，非空 tag upsert 进 tagged 表。
+    ///
+    /// GH #379：manager 原先无 default（空表启动/Remove 掉 default 后）时，新
+    /// 登记的 handler 成为 default（Go config 装配语义，动态 Add 同款）。
+    fn register(&self, tag: &str, handler: Arc<dyn DispatchHandler>) {
+        if tag.is_empty() {
+            self.set_default_if_absent(&handler);
+            self.untagged.write().push(handler);
+        } else if insert_handler(&mut self.tagged.write(), tag, Arc::clone(&handler)) {
+            self.set_default_if_absent(&handler);
+        }
+    }
+
+    /// default 空位才填（不覆盖已设置的 default）。
+    fn set_default_if_absent(&self, handler: &Arc<dyn DispatchHandler>) {
+        let mut default = self.default.write();
+        if default.is_none() {
+            *default = Some(Arc::clone(handler));
+        }
+    }
+
+    /// 原子「不存在才插入」（bd 9c8k6 ③）：查重与插入落在**同一临界区**，
+    /// 并发同 tag 只允许一个赢家，其余拿到明确失败（`existing tag found: <tag>`）。
+    ///
+    /// 与 [`Self::add`]（upsert，覆盖语义）的区别：动态 AddOutbound 必须用本
+    /// 形态——旧实现 `get_handler` 查重 + `add` 插入分两步，并发同 tag 两个请求
+    /// 都会通过查重，后者**静默覆盖**前者的 handler。
+    ///
+    /// # Errors
+    ///
+    /// - tag 已存在 → `existing tag found: <tag>`（调用方转 409/AlreadyExists）
+    /// - 注册表满（udf `BoundedRegistry` Reject 策略）→ 显式 Err，不静默丢 handler
+    pub fn add_if_absent(
+        &self,
+        tag: &str,
+        handler: Arc<dyn DispatchHandler>,
+    ) -> Result<(), String> {
+        // 变更闸：第一把锁（表锁在其内）⇒ 与 add/remove 无锁序反转。
+        let _gate = self.mutation.lock();
+        // 空 tag 无唯一性可言：Go 侧追加 slice（outbound.go:121-122），重复即合法。
+        if tag.is_empty() {
+            self.register(tag, handler);
+            return Ok(());
+        }
+        let mut tagged = self.tagged.write();
+        if tagged.get(tag).is_some() {
+            return Err(format!("existing tag found: {tag}"));
+        }
+        tagged
+            .insert(tag.to_string(), Arc::clone(&handler))
+            .map_err(|e| format!("outbound handler registry full: {e}"))?;
+        self.set_default_if_absent(&handler);
+        Ok(())
     }
 
     /// 移除 tag 对应的 handler。对应 Go `outbound.Manager.RemoveHandler`：
     /// default handler 的 tag 与之相同时 default 一并清空。
     /// 返回 tag 是否存在（不存在 = no-op，由调用方决定是否报错）。
     pub fn remove(&self, tag: &str) -> bool {
-        let Some(_old) = self.tagged.write().remove(tag) else {
+        // Go `RemoveHandler` 对空 tag 直接 `ErrNoClue`（outbound.go:131-134）：
+        // 空 tag 无身份可摘，动表只会误删同 tag 者的登记（GH #381）。
+        if tag.is_empty() {
             return false;
-        };
+        }
+        // 变更闸：与 `add`/`add_if_absent` 串行（避免 remove 落在 add_if_absent 的
+        // 查重与插入之间）。
+        let _gate = self.mutation.lock();
+        // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配
+        // （改前每次摘除 1 次 `to_string()` 堆分配）。
+        let existed = self.tagged.write().remove(tag).is_some();
+        if !existed {
+            return false;
+        }
         let default_matches = self.default.read().as_ref().is_some_and(|h| h.tag() == tag);
         if default_matches {
             *self.default.write() = None;
@@ -2004,9 +2742,22 @@ impl SimpleOhm {
         true
     }
 
-    /// 列出全部 tagged handler 的 tag（动态 AddOutbound/ListOutbounds 用）。
+    /// 列出全部 **tag 可寻址** handler 的 tag（前缀选择面：Go `Select` 只遍历
+    /// `taggedHandler`，不含 untagged——空 tag 混入会让 balancer/observatory 的
+    /// 前缀选择命中不可拨号条目）。
     pub fn list_tags(&self) -> Vec<String> {
-        self.tagged.read().keys().cloned().collect()
+        // udf 注册表迭代恒升序（HashMap 时代为任意序）；调用方无顺序依赖。
+        self.tagged.read().iter().map(|(tag, _)| tag.clone()).collect()
+    }
+
+    /// 列出全部 handler 的 tag（Go `Manager.ListHandlers`，outbound.go:149-162）：
+    /// untagged 在前（登记序）、tagged 在后（升序）。gRPC `ListOutbounds` 用本表；
+    /// 前缀选择仍用 [`Self::list_tags`]（Go `Select` 只见 tagged，GH #381）。
+    pub fn list_handler_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> =
+            self.untagged.read().iter().map(|h| h.tag().to_string()).collect();
+        tags.extend(self.tagged.read().iter().map(|(tag, _)| tag.clone()));
+        tags
     }
 }
 
@@ -2024,20 +2775,54 @@ impl Default for SimpleOhm {
 
 impl OutboundHandlerManager for SimpleOhm {
     fn get_handler(&self, tag: &str) -> Option<Arc<dyn DispatchHandler>> {
+        // 空 tag 恒未命中（Go `GetHandler` 只查 tagged map，outbound.go:93-101）：
+        // untagged 不可寻址。
+        if tag.is_empty() {
+            return None;
+        }
+        // udf `get<Q: Borrow<Q>>`：String 键用 `&str` 借用查表，零分配。
         self.tagged.read().get(tag).cloned()
     }
 
     fn get_default_handler(&self) -> Option<Arc<dyn DispatchHandler>> {
         self.default.read().clone()
     }
+
+    fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        // 显式限定：裸 `self.dialer_proxy_hook()` 会命中本 trait 方法自身（无限递归）。
+        SimpleOhm::dialer_proxy_hook(self)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use xray_common::net::{destination::Destination, network::Network};
 
     use super::*;
-    use crate::sniffer::SniffResult;
+    use crate::{
+        admission::{DispatchLinkBudget, link_reservation_bytes},
+        sniffer::SniffResult,
+    };
+
+    /// 兼容既有 4 元组断言形态（底层已切 `SniffOutcome` 结构化结果）。
+    async fn sniff_compat(
+        cr: &mut CachedReader,
+        dest: &Destination,
+        req: &SniffingRequest,
+        fdns: Option<&dyn crate::fakednssniffer::FakeDnsEngine>,
+    ) -> Result<
+        (Destination, Option<String>, Option<Destination>, Option<HashMap<String, String>>),
+        DispatcherError,
+    > {
+        let (d, rt, outcome) = sniff_connection(cr, dest, req, fdns, None).await?;
+        let attrs = (!outcome.attributes.is_empty()).then_some(outcome.attributes);
+        Ok((d, outcome.protocol, rt, attrs))
+    }
 
     /// sm80① 测试 mock：`for_system` 四门全开（tag counter 门控路径）。
     #[derive(Debug)]
@@ -2324,6 +3109,83 @@ mod tests {
 
     // ---- DefaultDispatcher::dispatch ----
 
+    /// bd q1p5z：`dispatch_link` 把本表所属实例的 DialerProxy 钩子绑定进 spawn 的
+    /// dispatch task（Go `outbound.ManagerFromContext(ctx)` 同构）。多 Instance
+    /// 并存时各表各绑各的钩子；未装钩子的表在作用域内为 `None`（fail-visible，
+    /// 不回退进程级兼容槽）。
+    #[tokio::test]
+    async fn dispatch_binds_instance_dialer_proxy_hook_into_handler_task() {
+        use xray_common::net::{address::Address, destination::Destination};
+        use xray_transport::system_dialer::{DIALER_PROXY, DialerProxyChain, DialerProxyHook};
+
+        struct ProbeHandler {
+            tx: tokio::sync::mpsc::Sender<Option<DialerProxyHook>>,
+        }
+        impl std::fmt::Debug for ProbeHandler {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ProbeHandler")
+            }
+        }
+        impl DispatchHandler for ProbeHandler {
+            fn tag(&self) -> &str {
+                "probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &xray_common::net::destination::Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let tx = self.tx.clone();
+                Box::pin(async move {
+                    let seen = DIALER_PROXY.try_with(|h| h.clone()).ok().flatten();
+                    let _ = tx.send(seen).await;
+                })
+            }
+        }
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(80), Network::TCP);
+        let hooks: Vec<DialerProxyHook> = (0..2)
+            .map(|_| -> DialerProxyHook {
+                Arc::new(|_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+                    Box::pin(async { Err(std::io::Error::other("probe hook never dials")) })
+                })
+            })
+            .collect();
+
+        async fn dispatch_probe(
+            dest: &Destination,
+            hook: Option<DialerProxyHook>,
+        ) -> Option<DialerProxyHook> {
+            let ohm = SimpleOhm::new();
+            ohm.install_dialer_proxy_hook(hook);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            ohm.set_default(Arc::new(ProbeHandler { tx }));
+            let mut d = DefaultDispatcher::new();
+            d.ohm = Some(Arc::new(ohm));
+            let inbound = d
+                .dispatch(dest, &SniffingRequest::default(), None, None)
+                .expect("dispatch returns inbound Link");
+            drop(inbound);
+            rx.recv().await.expect("handler task must run")
+        }
+
+        // 两实例并发 dispatch：各读各的钩子；未装钩子的表读到 None（不回退
+        // 进程级兼容槽——那会借到别的实例的出站表）。
+        let (a, b, c) = tokio::join!(
+            dispatch_probe(&dest, Some(Arc::clone(&hooks[0]))),
+            dispatch_probe(&dest, Some(Arc::clone(&hooks[1]))),
+            dispatch_probe(&dest, None),
+        );
+        let a = a.expect("instance A hook must be bound");
+        let b = b.expect("instance B hook must be bound");
+        assert!(Arc::ptr_eq(&a, &hooks[0]), "instance A must see its own hook");
+        assert!(Arc::ptr_eq(&b, &hooks[1]), "instance B must see its own hook");
+        assert!(!Arc::ptr_eq(&a, &b), "instances must not share one hook slot");
+        assert!(c.is_none(), "no-hook table must stay authoritatively None");
+    }
+
     #[tokio::test]
     async fn dispatch_creates_pipe_pair_and_spawns_outbound_handler() {
         use std::{
@@ -2514,9 +3376,50 @@ mod tests {
         w.shutdown(); // 关闭触发 bridge 结束
     }
 
-    /// mvsc：bridge drop 后 chained dispatch task 必须随共享 JoinSet 结构化
-    /// 收尾（abort），不允许 fire-and-forget 孤儿存活。修复前 tokio::spawn
-    /// 孤儿在 bridge 释放后仍被唤醒跑到 done=true → 红。
+    /// bd 4a1zy 验收（dispatcher 侧）：后台任务托管面从自持 `JoinSet` 迁到
+    /// `xray-frame` `scope::ComponentScope` 后，实例 scope 的三个契约仍成立——
+    /// ①在途 dispatch task 可见（`in_flight`）；②`drain` 收口后归零
+    /// 且闸关拒发；③被托管 task panic 不传染 scope（后续 spawn 照常受理，panic
+    /// 由 udf `FxScope` 归一 + 进程 panic hook 承接，本 crate 不再自持收割账本）。
+    #[tokio::test]
+    async fn dispatcher_scope_drains_and_rejects_after_shutdown() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        let dispatcher = DefaultDispatcher::new();
+        assert_eq!(dispatcher.scope().in_flight(), 0, "新建实例零在途任务");
+
+        // ① 在途可见 + ② 收口后归零/拒发
+        let finished = Arc::new(AtomicBool::new(false));
+        let task_finished = Arc::clone(&finished);
+        dispatcher
+            .scope()
+            .spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                task_finished.store(true, Ordering::SeqCst);
+            })
+            .expect("新建 scope 必须受理");
+        assert_eq!(dispatcher.scope().in_flight(), 1, "spawn 后在途数必须可见");
+
+        let report = dispatcher.scope().drain(Duration::from_secs(5)).await;
+        assert_eq!(report.timed_out, 0, "可 abort 的在途任务应能等净");
+        assert!(!finished.load(Ordering::SeqCst), "停机走 abort：不得等 30s 任务跑完");
+        assert_eq!(dispatcher.scope().in_flight(), 0, "收口后 in_flight 归零（泄漏判据）");
+        assert!(dispatcher.scope().spawn(async {}).is_err(), "停机后拒发新任务");
+
+        // ③ panic 隔离：单个 task panic 不把 scope 打成不可用。
+        let after_panic = DefaultDispatcher::new();
+        after_panic.scope().spawn(async { panic!("managed task blew up") }).expect("受理");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(after_panic.scope().in_flight(), 0, "panic 任务必须收尾（不滞留）");
+        assert!(after_panic.scope().spawn(async {}).is_ok(), "panic 后 scope 仍受理新任务");
+    }
+
+    /// mvsc/4a1zy：bridge drop 后 chained dispatch task 必须随 bridge 的托管
+    /// scope 结构化收尾（abort），不允许 fire-and-forget 孤儿存活。修复前
+    /// tokio::spawn 孤儿在 bridge 释放后仍被唤醒跑到 done=true → 红。
     #[tokio::test]
     async fn chained_dispatch_task_dies_with_bridge() {
         use std::{
@@ -2595,7 +3498,353 @@ mod tests {
         );
     }
 
+    /// epyge：代理链 handler 缺失必须**显式失败**，不得静默 return。
+    ///
+    /// 修复前：`dispatch_via_chain` 只记 error 日志后 return，下行 pipe 永不
+    /// 关闭 ⇒ 客户端读端永久阻塞（用户侧表现为「挂起」，伪装成慢），且失败
+    /// 不可计数。修复后：失败计数 +1 且下行被关闭（客户端立刻见 EOF）。
+    #[tokio::test]
+    async fn chain_handler_missing_fails_visibly_and_closes_downlink() {
+        use std::time::Duration;
+
+        let ohm = SimpleOhm::new(); // 空表：chain tag 必然查不到
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: chain never dials".to_string()) })
+        });
+        let bridge = Arc::new(DialBridge::new("bridge-missing-chain", dial));
+        bridge.set_proxy_chain("no-such-chain", Arc::new(ohm));
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let (up_r, _up_w) = xray_buf::pipe::new();
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+        );
+
+        bridge.dispatch(&dest, link).await;
+
+        // ① 失败可见且可计数（不再是「静默成功」）。
+        assert_eq!(bridge.proxy_chain_failures(), 1, "chain handler 缺失必须计数");
+
+        // ② 下行已关闭：客户端读到 EOF（修复前此处永久阻塞 = 伪装成慢）。
+        let read = tokio::time::timeout(Duration::from_secs(2), dn_r.read_multi_buffer()).await;
+        assert!(read.is_ok(), "chain 失败必须断下行（客户端不得挂起）");
+        assert!(
+            matches!(read, Ok(Err(xray_buf::io::Error::Eof))),
+            "下行关闭后必须读到 EOF，实际：{read:?}"
+        );
+    }
+    /// GH #143 / bd o0zmw（dialerProxy 链载体）：准入/排空契约行为级证据——
+    /// ①`close_and_wait` 关准入 + 在途 chained task 收口（回执 `timed_out == 0`、
+    /// `in_flight` 归零；挂起任务是被取消，不是跑完）；②关闸后新 chain dispatch
+    /// 拒发 fail-visible（断链 + 计数，不静默挂起）。机制面另有
+    /// `chained_dispatch_task_dies_with_bridge`（drop 兜底）。
+    #[tokio::test]
+    async fn dial_bridge_close_and_wait_drains_chain_task_and_rejects_new_dispatch() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        #[derive(Debug)]
+        struct HangingChain {
+            release: Arc<tokio::sync::Notify>,
+            done: Arc<AtomicBool>,
+        }
+        impl DispatchHandler for HangingChain {
+            fn tag(&self) -> &str {
+                "hanging-chain"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let release = Arc::clone(&self.release);
+                let done = Arc::clone(&self.done);
+                Box::pin(async move {
+                    release.notified().await;
+                    done.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "hanging-chain",
+            Arc::new(HangingChain { release: Arc::clone(&release), done: Arc::clone(&done) }),
+        );
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: chain never dials".to_string()) })
+        });
+        let bridge = Arc::new(DialBridge::new("chain-close-under-test", dial));
+        bridge.set_proxy_chain("hanging-chain", Arc::new(ohm));
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let make_link = || {
+            let (up_r, _up_w) = xray_buf::pipe::new();
+            let (_dn_r, dn_w) = xray_buf::pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+
+        // ① 在途链任务在 bridge scope 可见。
+        tokio::spawn(bridge.dispatch(&dest, make_link()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(bridge.scope().in_flight(), 1, "chained task 必须在 bridge scope 在途可见");
+
+        // ② close_and_wait：关准入 + 排空 + 回执（挂起任务被取消收口，不等 release）。
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            bridge.close_and_wait(Duration::from_secs(2)),
+        )
+        .await
+        .expect("close_and_wait 不得超时包裹层");
+        assert_eq!(report.timed_out, 0, "可 abort 的在途链任务必须等净");
+        assert_eq!(bridge.scope().in_flight(), 0, "收口后在途归零（泄漏判据）");
+        release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!done.load(Ordering::SeqCst), "在途链任务是被取消收口，不是跑完");
+
+        // ③ 关闸后新 chain dispatch 拒发：及时失败 + 断链计数 + 客户端读端见 EOF。
+        let before = bridge.proxy_chain_failures();
+        let (up_r, _up_w) = xray_buf::pipe::new();
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        tokio::time::timeout(Duration::from_secs(2), bridge.dispatch(&dest, link))
+            .await
+            .expect("关闸后 chain dispatch 必须及时失败而非挂起");
+        assert_eq!(
+            bridge.proxy_chain_failures(),
+            before + 1,
+            "关闸拒发必须计入链失败（fail-visible）"
+        );
+        let read = tokio::time::timeout(Duration::from_secs(2), dn_r.read_multi_buffer()).await;
+        assert!(
+            matches!(read, Ok(Err(xray_buf::io::Error::Eof))),
+            "关闸后链路必须断下行（客户端读到 EOF），实际：{read:?}"
+        );
+    }
+
+    /// GH #143 / bd o0zmw（dispatcher 出站分发入口）：准入/排空契约行为级证据——
+    /// ①在途 dispatch task 随 scope drain 收口（挂起 handler 被 abort，不等它）；
+    /// ②排空后新 `dispatch_link` 拒发并回 typed Err（fail-visible，禁静默挂连接）。
+    /// 机制面（ComponentScope 契约）另有
+    /// `dispatcher_scope_drains_and_rejects_after_shutdown`。
+    #[tokio::test]
+    async fn dispatch_link_rejects_after_drain_and_aborts_inflight() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        #[derive(Debug)]
+        struct HangingHandler {
+            release: Arc<tokio::sync::Notify>,
+            done: Arc<AtomicBool>,
+        }
+        impl DispatchHandler for HangingHandler {
+            fn tag(&self) -> &str {
+                "hanging-out"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let release = Arc::clone(&self.release);
+                let done = Arc::clone(&self.done);
+                Box::pin(async move {
+                    release.notified().await;
+                    done.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "hanging-out",
+            Arc::new(HangingHandler { release: Arc::clone(&release), done: Arc::clone(&done) }),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let sniffing = SniffingRequest::default();
+        let make_link = || {
+            let (up_r, _up_w) = xray_buf::pipe::new();
+            let (_dn_r, dn_w) = xray_buf::pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+
+        // ① 在途 dispatch task 进 dispatcher scope 且可见。
+        d.dispatch_link(&dest, make_link(), &sniffing, None, None).expect("关闸前必须受理");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(d.scope().in_flight(), 1, "在途 dispatch 必须可见");
+
+        // 排空：挂起任务被 abort 收口（不等 release），回执零超时。
+        let report =
+            tokio::time::timeout(Duration::from_secs(5), d.scope().drain(Duration::from_secs(2)))
+                .await
+                .expect("drain 不得超时包裹层");
+        assert_eq!(report.timed_out, 0, "可 abort 的在途 dispatch 必须等净");
+        assert_eq!(d.scope().in_flight(), 0, "收口后在途归零（泄漏判据）");
+        release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!done.load(Ordering::SeqCst), "在途 dispatch 是被取消收口，不是跑完");
+
+        // ② 关闸后新 dispatch_link 拒发：typed Err（停机原因，禁静默受理）。
+        let err =
+            d.dispatch_link(&dest, make_link(), &sniffing, None, None).expect_err("关闸后必须拒发");
+        assert!(
+            err.to_string().contains("dispatcher shutting down"),
+            "typed 停机拒发原因，实际：{err}"
+        );
+    }
+
+    /// GH #198/#555：proxy chain 把 chained handler 投递到新任务（task-local 不跨
+    /// spawn）——外层实例的 DIALER_PROXY 作用域必须重种进去，否则 chained 出站
+    /// 的 dialerProxy 拨号会丢实例钩子（退回全局兼容槽/报无 manager）。
+    #[tokio::test]
+    async fn chained_dispatch_inherits_dialer_proxy_scope_across_spawn() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use xray_transport::{
+            connection::DuplexConnection,
+            link::Link,
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, DialerProxyChain},
+        };
+
+        #[derive(Debug)]
+        struct ScopeProbe {
+            outcome: Arc<parking_lot::Mutex<Option<String>>>,
+        }
+
+        impl DispatchHandler for ScopeProbe {
+            fn tag(&self) -> &str {
+                "scope-probe-chain"
+            }
+
+            fn dispatch(&self, dest: &Destination, _link: Link) -> PinFuture<()> {
+                let dest = dest.clone();
+                let outcome = Arc::clone(&self.outcome);
+                Box::pin(async move {
+                    let sockopt =
+                        SocketOptions { dialer_proxy: "hop".into(), ..SocketOptions::default() };
+                    let result =
+                        match xray_transport::system_dialer::dial_system(&dest, &sockopt).await {
+                            Ok(_) => "ok".to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                    *outcome.lock() = Some(result);
+                })
+            }
+        }
+
+        let outcome = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let ohm = SimpleOhm::new();
+        ohm.add("scope-probe-chain", Arc::new(ScopeProbe { outcome: Arc::clone(&outcome) }));
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: outer bridge chains".to_string()) })
+        });
+        let bridge = DialBridge::new("outer", dial);
+        bridge.set_proxy_chain("scope-probe-chain", Arc::new(ohm));
+
+        let hook_reached = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&hook_reached);
+        let hook: xray_transport::system_dialer::DialerProxyHook =
+            Arc::new(move |_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+                reached.store(true, Ordering::SeqCst);
+                Box::pin(async {
+                    let (client, _server) = tokio::io::duplex(64);
+                    Ok(Box::new(DuplexConnection::new(client))
+                        as Box<dyn xray_transport::connection::Connection>)
+                })
+            });
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let (reader, writer) = tokio::io::split(client);
+        let link = Link::new(xray_buf::io::new_reader(reader), xray_buf::io::new_writer(writer));
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            DIALER_PROXY.scope(Some(hook), bridge.dispatch(&dest, link)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while outcome.lock().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("chained handler must run");
+
+        assert_eq!(
+            outcome.lock().as_deref(),
+            Some("ok"),
+            "chained handler 的 dialerProxy 拨号必须命中外层实例钩子，不得丢作用域"
+        );
+        assert!(hook_reached.load(Ordering::SeqCst), "hook 必须被触达");
+    }
+
     use xray_features::stats::Manager as _;
+
+    /// s6h2j：pipe 上限取值源必须是**本连接层级**的 `bufferSize`（Go getLink →
+    /// `OptionsFromContext`：`limit = buffer.PerConnection`），不是 env 缺省。
+    #[tokio::test]
+    async fn chain_pipe_limit_follows_conn_policy_level() {
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: chain never dials".to_string()) })
+        });
+        let bridge = DialBridge::new("bridge-limit", dial);
+        // 无 conn policy（直连调用）→ env 缺省（Go defaultBufferPolicy）。
+        assert_eq!(
+            bridge.current_pipe_limit(),
+            xray_features::policy::BufferPolicy::default().connection as i64
+        );
+        let level3 = xray_features::policy::Policy {
+            buffer: xray_features::policy::BufferPolicy { connection: 4096, write: 1024 },
+            ..Default::default()
+        };
+        let limit = CONN_POLICY.scope(level3.clone(), async { bridge.current_pipe_limit() }).await;
+        assert_eq!(limit, 4096, "level 3 的 bufferSize 必须成为 pipe 上限");
+        // 出站超时仍取出站自己的 userLevel（Go freedom.go:208），不被入站层级改写。
+        assert_eq!(
+            CONN_POLICY.scope(level3, async { bridge.current_policy().connection_idle }).await,
+            xray_features::policy::TimeoutPolicy::default().connection_idle,
+            "入站层级不得改写出站桥接超时"
+        );
+        // scope 外不得残留（跨连接串味 = 别的连接用错 level）。
+        assert!(current_conn_policy().is_none(), "scope 外不得残留");
+    }
 
     /// exci：dispatch_via_chain 的两对 pipe 必须带 BufferPolicy 背压上限——
     /// Go 全部 relay pipe 出自 getLink（app/dispatcher/default.go:140-143，
@@ -3248,6 +4497,80 @@ mod tests {
         );
     }
 
+    /// GH #117（g5sc5）：定向拨号必须置 `SkipDNSResolve`（Go
+    /// taggedimpl/impl.go:18-22 先建 `Content{SkipDNSResolve:true}` 再 Dispatch）；
+    /// 普通分发不置位（Go ctx 无 Content）。
+    #[tokio::test]
+    async fn dispatch_tagged_sets_skip_dns_resolve() {
+        use xray_common::net::{address::Address, destination::Destination};
+
+        /// 记录 dispatch future 里读到的 SkipDNSResolve（task-local 只在 future 内可见）。
+        #[derive(Debug)]
+        struct SkipProbe {
+            tag: &'static str,
+            seen: Arc<parking_lot::Mutex<Option<bool>>>,
+        }
+        impl DispatchHandler for SkipProbe {
+            fn tag(&self) -> &str {
+                self.tag
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                *self.seen.lock() = Some(current_skip_dns_resolve());
+                drop(link);
+                Box::pin(async {})
+            }
+        }
+
+        async fn wait_seen(seen: &Arc<parking_lot::Mutex<Option<bool>>>) -> Option<bool> {
+            for _ in 0..200 {
+                if let Some(v) = *seen.lock() {
+                    return Some(v);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            None
+        }
+
+        let dest = Destination::new(
+            Address::new_domain("geodata.example.com".to_string()),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        // 场景 A：forced tag → skip_dns_resolve = true。
+        let tagged_seen = Arc::new(parking_lot::Mutex::new(None));
+        let ohm = SimpleOhm::new();
+        ohm.add("probe", Arc::new(SkipProbe { tag: "probe", seen: Arc::clone(&tagged_seen) }));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        let link = d.dispatch_tagged(&dest, "probe").expect("tagged dispatch ok");
+        drop(link);
+        assert_eq!(
+            wait_seen(&tagged_seen).await,
+            Some(true),
+            "tagged 分发必须置 SkipDNSResolve（Go taggedimpl）"
+        );
+
+        // 场景 B：普通分发（默认出站）→ false。
+        let plain_seen = Arc::new(parking_lot::Mutex::new(None));
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(SkipProbe { tag: "probe", seen: Arc::clone(&plain_seen) }));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        let (up_r, up_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+        d.dispatch_link(&dest, outbound, &SniffingRequest::default(), None, None)
+            .expect("dispatch_link ok");
+        assert_eq!(wait_seen(&plain_seen).await, Some(false), "普通分发不得置 SkipDNSResolve");
+        let _ = (dn_r, up_w);
+    }
+
     /// 可参数化 tag 的计数+回显 handler（kz1 定向拨号测试）。
     #[derive(Debug)]
     struct TaggedEchoHandler {
@@ -3303,10 +4626,15 @@ mod tests {
     #[derive(Debug)]
     struct CountingEchoHandler {
         called: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        policy: Option<Udp443Policy>,
     }
     impl DispatchHandler for CountingEchoHandler {
         fn tag(&self) -> &str {
             "udp-out"
+        }
+
+        fn udp443_policy(&self) -> Option<Udp443Policy> {
+            self.policy
         }
 
         fn dispatch(
@@ -3336,12 +4664,10 @@ mod tests {
         let ohm = SimpleOhm::new();
         ohm.set_default(std::sync::Arc::new(CountingEchoHandler {
             called: std::sync::Arc::clone(&called),
+            policy,
         }));
         let mut d = DefaultDispatcher::new();
         d.ohm = Some(std::sync::Arc::new(ohm));
-        if let Some(p) = policy {
-            std::sync::Arc::make_mut(&mut d.udp443_policies).insert("udp-out".to_string(), p);
-        }
         (d, called)
     }
 
@@ -3686,10 +5012,276 @@ mod tests {
         assert_eq!(e.detour, "socks-in >> direct");
     }
 
+    /// GH #323：forced tag（Go `isPickRoute=1` 平台初始化定向）→ `in ==> out`。
+    #[tokio::test]
+    async fn dispatch_link_forced_tag_records_go_forced_detour() {
+        use xray_buf::pipe;
+
+        let sink = CapturingSink(Default::default());
+        let called = Arc::new(AtomicUsize::new(0));
+
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "forced-out",
+            Arc::new(SignalingHandler { tag: "forced-out".into(), signal: called.clone() }),
+        );
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        d.access_sink = Some(Arc::new(sink.clone()));
+
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        let access = AccessContext { inbound_tag: "socks-in".into(), ..Default::default() };
+        d.dispatch_link(
+            &access_dest(),
+            link,
+            &SniffingRequest::default(),
+            Some(access),
+            Some("forced-out"),
+        )
+        .expect("dispatch_link ok");
+
+        for _ in 0..100 {
+            if called.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.0.lock()[0].detour, "socks-in ==> forced-out", "Go isPickRoute=1");
+    }
+
+    /// GH #323：路由规则命中（Go `isPickRoute=2`）→ `in -> out`。
+    #[tokio::test]
+    async fn dispatch_link_rule_route_records_go_rule_detour() {
+        use xray_buf::pipe;
+
+        #[derive(Debug)]
+        struct FixedRouter;
+
+        impl RoutingRouter for FixedRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                Ok(Route::new("rule-out"))
+            }
+        }
+
+        let sink = CapturingSink(Default::default());
+        let called = Arc::new(AtomicUsize::new(0));
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "rule-out",
+            Arc::new(SignalingHandler { tag: "rule-out".into(), signal: called.clone() }),
+        );
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            Some(Arc::new(FixedRouter)),
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        d.access_sink = Some(Arc::new(sink.clone()));
+
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        let access = AccessContext { inbound_tag: "socks-in".into(), ..Default::default() };
+        d.dispatch_link(&access_dest(), link, &SniffingRequest::default(), Some(access), None)
+            .expect("dispatch_link ok");
+
+        for _ in 0..100 {
+            if called.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.0.lock()[0].detour, "socks-in -> rule-out", "Go isPickRoute=2");
+    }
+
+    /// GH #323：入站 tag 为空只记出站 tag（Go `default.go:490-491`）。
+    #[tokio::test]
+    async fn dispatch_link_empty_inbound_tag_records_outbound_tag_only() {
+        use xray_buf::pipe;
+
+        let sink = CapturingSink(Default::default());
+        let called = Arc::new(AtomicUsize::new(0));
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(SignalingHandler {
+            tag: "direct".into(),
+            signal: called.clone(),
+        }));
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        d.access_sink = Some(Arc::new(sink.clone()));
+
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        d.dispatch_link(
+            &access_dest(),
+            link,
+            &SniffingRequest::default(),
+            Some(AccessContext::default()),
+            None,
+        )
+        .expect("dispatch_link ok");
+
+        for _ in 0..100 {
+            if called.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.0.lock()[0].detour, "direct");
+    }
+
+    /// GH #254：活跃 dispatch link 触顶时**在建 pipe 前**就 fail-fast 回错，
+    /// 且许可随 dispatch future 终止归还（active/reserved 回基线）。
+    ///
+    /// pipe 上限与准入预算都由本测试显式固定：缺省 buffer 按架构变（x86_64
+    /// 512KiB / aarch64 4KiB，Go GOARCH 表）且可被 env 覆写，断言不得依赖它。
+    #[tokio::test]
+    async fn dispatch_link_rejects_over_admission_cap_and_releases_permit() {
+        use xray_buf::pipe;
+        use xray_features::policy::BufferPolicy;
+
+        const PIPE_LIMIT: i32 = 64 * 1024;
+
+        let ohm = SimpleOhm::new();
+        let called = Arc::new(AtomicUsize::new(0));
+        ohm.set_default(Arc::new(SignalingHandler {
+            tag: "direct".into(),
+            signal: called.clone(),
+        }));
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy {
+                buffer: BufferPolicy { connection: PIPE_LIMIT, ..BufferPolicy::default() },
+                ..xray_features::policy::Policy::default()
+            },
+            None,
+        );
+        // 1 条上限，字节充足：第二条必须被拒。
+        let budget = DispatchLinkBudget::new(1, usize::MAX);
+        d.set_link_budget(Arc::clone(&budget));
+
+        let make_link = || {
+            let (_r, _w) = pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+        d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect("first link admitted");
+        assert_eq!(budget.active_links(), 1);
+        assert_eq!(budget.reserved_bytes(), link_reservation_bytes(PIPE_LIMIT));
+
+        let err = d
+            .dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect_err("second link must be rejected");
+        assert!(
+            err.to_string().contains("admission rejected"),
+            "rejection must be visible to the inbound protocol: {err}"
+        );
+        assert_eq!(budget.rejected(), 1);
+        assert_eq!(budget.active_links(), 1, "被拒的连接不占许可");
+
+        // 停机排空 → 在途 future 中止 → 许可恰好归还一次。
+        let _ = d.scope().drain(std::time::Duration::from_secs(5)).await;
+        assert_eq!(budget.active_links(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    /// GH #254：正常终态（出站 future 结束）同样归还许可，容量可复用。
+    #[tokio::test]
+    async fn dispatch_link_returns_permit_when_dispatch_finishes() {
+        use xray_buf::pipe;
+
+        /// 立即结束的出站（模拟拨号失败/连接关闭的终态）。
+        #[derive(Debug)]
+        struct DoneHandler;
+
+        impl DispatchHandler for DoneHandler {
+            fn tag(&self) -> &str {
+                "direct"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                Box::pin(async move {
+                    let _ = link;
+                })
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(DoneHandler));
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        let budget = DispatchLinkBudget::new(1, usize::MAX);
+        d.set_link_budget(Arc::clone(&budget));
+
+        let make_link = || {
+            let (_r, _w) = pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+        d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect("first link admitted");
+        for _ in 0..100 {
+            if budget.active_links() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.active_links(), 0, "终态必须恰好归还一次");
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.rejected(), 0, "正常终态不是拒绝");
+        d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect("admission reused after release");
+    }
+
     #[tokio::test]
     async fn dispatch_link_without_access_ctx_records_nothing() {
         use xray_buf::pipe;
-
         let sink = CapturingSink(Default::default());
         let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -3727,6 +5319,162 @@ mod tests {
         assert!(sink.0.lock().is_empty());
     }
 
+    /// GH #568：`dispatch_with_access` 必须先按认证用户 level 解析策略再建两对
+    /// relay pipe——buffer 上限与 idle 超时都取该 level（不得回落 level 0）；
+    /// 同一解析结果同时进 `dispatch_link`（handler 内 `CONN_POLICY` 可见）。
+    /// 无 access（level 0）行为保持不变。
+    #[tokio::test]
+    async fn dispatch_with_access_applies_authenticated_level_to_relay_pipes() {
+        use std::{
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use xray_buf::multi::MultiBuffer;
+        use xray_features::policy::{
+            BufferPolicy, Policy, PolicyManager, SystemStats, TimeoutPolicy,
+        };
+
+        #[derive(Debug)]
+        struct LevelPolicyManager {
+            level0: Policy,
+            level_n: Policy,
+            n: u32,
+        }
+        impl PolicyManager for LevelPolicyManager {
+            fn policy_for_level(&self, level: u32) -> Policy {
+                if level == self.n { self.level_n.clone() } else { self.level0.clone() }
+            }
+
+            fn for_system(&self) -> SystemStats {
+                SystemStats::default()
+            }
+        }
+
+        /// 记录 handler 视界里的 per-connection 策略；不读不写 link，保持 pipe 原地。
+        #[derive(Debug)]
+        struct Probe {
+            seen: Arc<Mutex<Option<Policy>>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl DispatchHandler for Probe {
+            fn tag(&self) -> &str {
+                "level-probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                *self.seen.lock().unwrap() = current_conn_policy();
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    // 持住对端（dn_w 不关）——背压与 idle 只由 pipe 选项决定。
+                    let _held = link;
+                    std::future::pending::<()>().await
+                })
+            }
+        }
+
+        let manager: Arc<dyn PolicyManager> = Arc::new(LevelPolicyManager {
+            level0: Policy {
+                buffer: BufferPolicy { connection: 0, write: 0 },
+                timeout: TimeoutPolicy {
+                    connection_idle: Duration::from_secs(60),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            level_n: Policy {
+                buffer: BufferPolicy { connection: 1024 * 1024, write: 0 },
+                timeout: TimeoutPolicy {
+                    connection_idle: Duration::from_millis(50),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            n: 4,
+        });
+
+        // (access.level, 期望命中的 level)；None = 无认证上下文 ⇒ level 0。
+        for (level, expected) in [(Some(0u32), 0u32), (Some(4), 4), (None, 0)] {
+            let seen = Arc::new(Mutex::new(None));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ohm = SimpleOhm::new();
+            ohm.set_default(Arc::new(Probe { seen: Arc::clone(&seen), calls: Arc::clone(&calls) }));
+            let mut d = DefaultDispatcher::new();
+            d.ohm = Some(Arc::new(ohm));
+            d.set_policy_manager(Arc::clone(&manager));
+
+            let access = level.map(|level| AccessContext { level, ..Default::default() });
+            let link = d
+                .dispatch_with_access(
+                    &access_dest(),
+                    &SniffingRequest::default(),
+                    None,
+                    None,
+                    access,
+                )
+                .expect("dispatch_with_access ok");
+            let (mut reader, mut writer) = (link.reader, link.writer);
+
+            // handler 在 CONN_POLICY scope 内跑：观测策略必须等于期望 level 的解析结果。
+            for _ in 0..100 {
+                if calls.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "level={level:?}: handler must run");
+            let expected_policy = manager.policy_for_level(expected);
+            let observed = seen.lock().unwrap().clone().expect("handler must see CONN_POLICY");
+            assert_eq!(
+                observed.buffer.connection, expected_policy.buffer.connection,
+                "level={level:?}: handler 策略缓冲上限"
+            );
+            assert_eq!(
+                observed.timeout.connection_idle, expected_policy.timeout.connection_idle,
+                "level={level:?}: handler 策略 idle 超时"
+            );
+
+            // pipe buffer：level 0 的 0 字节上限 ⇒ 第二次写阻塞；level 4 的 1MiB ⇒ 放行。
+            let mut first = MultiBuffer::new();
+            first.merge_bytes(&[0u8; 64]);
+            writer.write_multi_buffer(first).await.unwrap();
+            let mut second = MultiBuffer::new();
+            second.merge_bytes(&[0u8; 64]);
+            let wrote =
+                tokio::time::timeout(Duration::from_millis(200), writer.write_multi_buffer(second))
+                    .await;
+            if expected == 0 {
+                assert!(wrote.is_err(), "level 0 的 bufferSize=0 必须让第二次写入阻塞");
+            } else {
+                assert!(
+                    matches!(wrote, Ok(Ok(()))),
+                    "level {expected}: 1MiB 上限下第二次写入必须放行，got {wrote:?}"
+                );
+            }
+
+            // pipe idle：level 0 的 60s ⇒ 300ms 内不 EOF；level 4 的 50ms ⇒ 2s 内 EOF。
+            let idle_wait =
+                if expected == 0 { Duration::from_millis(300) } else { Duration::from_secs(2) };
+            let read = tokio::time::timeout(idle_wait, reader.read_multi_buffer()).await;
+            if expected == 0 {
+                assert!(read.is_err(), "level 0 的 60s idle 不得在 300ms 内 EOF");
+            } else {
+                let got = read.expect("level 4 的 50ms idle 必须生效");
+                assert!(
+                    matches!(got, Err(xray_buf::io::Error::Eof)),
+                    "idle 超时必须返回 EOF，got {got:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_link_records_rejected_when_no_handler() {
         let sink = CapturingSink(Default::default());
@@ -3762,6 +5510,213 @@ mod tests {
         assert_eq!(entries[0].status, "rejected");
         assert_eq!(entries[0].reason, "no outbound handler available");
         assert_eq!(entries[0].to, "tcp:127.0.0.1:8080");
+    }
+
+    /// GH #106：Router 在册但选路失败、且无 default handler 时，dispatch task
+    /// 必须确定性关闭 inbound 两腿（Go default.go:484-488 Close(Writer)+
+    /// Interrupt(Reader)）——下行 reader 短超时内 EOF、上行 writer 报错；
+    /// pipe 两端 drop 都不传播 close，静默 return 会让两腿各自挂死。
+    #[tokio::test]
+    async fn dispatch_link_no_handler_closes_both_legs_not_hang() {
+        use xray_buf::pipe;
+
+        #[derive(Debug)]
+        struct ErrRouter;
+        impl RoutingRouter for ErrRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                Err(DispatcherError::Other("route pick failed".into()))
+            }
+
+            fn pick_route_resolved<'a>(
+                &'a self,
+                _ctx: &'a dyn RoutingContext,
+            ) -> Pin<Box<dyn Future<Output = Result<Route, DispatcherError>> + Send + 'a>>
+            {
+                Box::pin(async move { Err(DispatcherError::Other("route pick failed".into())) })
+            }
+        }
+
+        // Router 在册（绕过「无 router 无 default」同步预检查）但出站表空。
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(std::sync::Arc::new(SimpleOhm::new()));
+        d.router = Some(std::sync::Arc::new(ErrRouter));
+
+        let (up_r, mut up_w) = xray_buf::pipe::new_with_option(pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&access_dest(), outbound, &SniffingRequest::default(), None, None)
+            .expect("dispatch_link ok");
+
+        // 下行（inbound reader）：短超时内必须收到 EOF/关闭，而非永久 Pending。
+        let mut r: Box<dyn xray_buf::io::Reader> = Box::new(dn_r);
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after no-handler rejection"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        // 上行（inbound writer）：Interrupt（pipe 转 errord）后写入必须报错。
+        // 若只靠 reader drop，pipe 保持 open，写入会静默缓冲成功（挂死前兆）。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"ping");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), up_w.write_multi_buffer(mb))
+                .await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after Interrupt, got {write:?}"
+        );
+    }
+
+    // ---- k057p：其余同构拒绝分支的 reader 腿收口（GH #106 同形） ----
+
+    /// k057p：forced tag 在同步预检查后、async 执行前被摘除（Go default.go:449-454
+    /// 的 async 分支）时，必须 deterministic 关闭入站两腿——下行 reader 2s 内 EOF、
+    /// 上行 writer 报错；只靠 reader drop 时 pipe 保持 open，写入静默缓冲成功。
+    #[tokio::test]
+    async fn dispatch_link_forced_tag_missing_closes_both_legs_not_hang() {
+        let ohm = std::sync::Arc::new(SimpleOhm::new());
+        ohm.add(
+            "victim",
+            std::sync::Arc::new(TaggedEchoHandler::new(
+                "victim",
+                std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            )),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(ohm.clone() as std::sync::Arc<dyn OutboundHandlerManager>);
+
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        // current_thread runtime：spawn 的 future 在首个 await 前不执行，
+        // 此刻摘除 tag 必中 async 分支（同步预检查已按在册通过）。
+        d.dispatch_link(
+            &access_dest(),
+            outbound,
+            &SniffingRequest::default(),
+            None,
+            Some("victim"),
+        )
+        .expect("tag 在册时 dispatch_link 应成功 spawn");
+        assert!(ohm.remove("victim"), "victim 必须可摘除");
+
+        let mut r: Box<dyn xray_buf::io::Reader> = Box::new(dn_r);
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after forced-tag rejection"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        // 上行（inbound writer）：Interrupt（pipe 转 errord）后写入必须报错。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"late");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), up_w.write_multi_buffer(mb))
+                .await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after forced-tag rejection, got {write:?}"
+        );
+    }
+
+    /// k057p：路由命中的 outboundTag 不存在（Go default.go:469-470 DO NOT CHANGE
+    /// 不落默认出站）时，必须 deterministic 关闭入站两腿（同 GH #106 形）。
+    #[tokio::test]
+    async fn dispatch_link_route_tag_missing_closes_both_legs_not_hang() {
+        #[derive(Debug)]
+        struct GhostTagRouter;
+        impl RoutingRouter for GhostTagRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                Ok(Route::new("ghost-tag"))
+            }
+        }
+
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(std::sync::Arc::new(SimpleOhm::new()));
+        d.router = Some(std::sync::Arc::new(GhostTagRouter));
+
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&access_dest(), outbound, &SniffingRequest::default(), None, None)
+            .expect("dispatch_link ok");
+
+        let mut r: Box<dyn xray_buf::io::Reader> = Box::new(dn_r);
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after route-tag rejection"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"late");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), up_w.write_multi_buffer(mb))
+                .await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after route-tag rejection, got {write:?}"
+        );
+    }
+
+    /// k057p：UDP/443 Reject 分支此前只关下行（writer.shutdown），上行写端静默
+    /// 缓冲（pipe 两端 drop 都不传播 close）。两腿都必须 2s 内确定性收口。
+    #[tokio::test]
+    async fn udp443_reject_closes_both_legs_not_hang() {
+        let (d, called) = udp443_dispatcher(Some(Udp443Policy::Reject));
+
+        let inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let mut r = inbound.reader;
+        let mut w = inbound.writer;
+
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after UDP/443 reject"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        // 上行主判据（k057p）：写入端未关闭时，Interrupt 后写入必须报错。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"late-quic");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), w.write_multi_buffer(mb)).await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after UDP/443 reject, got {write:?}"
+        );
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "reject must not reach handler"
+        );
     }
 
     // ---- routeOnly / tag 断链（批 3，Go default.go:311-315/469-470）----
@@ -3929,6 +5884,93 @@ mod tests {
         up_w.shutdown();
     }
 
+    /// GH #326 e2e：ProtocolMatcher 规则在 destOverride 未含该协议时照样命中，
+    /// 且 destination 不被改写（协议路由与改写解耦）。
+    #[tokio::test]
+    async fn dispatch_link_protocol_rule_matches_without_destination_rewrite() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        /// 记录路由上下文协议，按 protocol 选 tag。
+        #[derive(Debug)]
+        struct ProtocolRouter(Arc<parking_lot::Mutex<Option<String>>>);
+        impl RoutingRouter for ProtocolRouter {
+            fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                let protocol = ctx.get_protocol().to_string();
+                *self.0.lock() = Some(protocol.clone());
+                Ok(Route::new(if protocol == "tls" { "tls-tag" } else { "ip-tag" }))
+            }
+
+            fn pick_route_resolved<'a>(
+                &'a self,
+                ctx: &'a dyn RoutingContext,
+            ) -> Pin<Box<dyn Future<Output = Result<Route, DispatcherError>> + Send + 'a>>
+            {
+                Box::pin(async move { self.pick_route(ctx) })
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        let tls_dest = Arc::new(parking_lot::Mutex::new(None));
+        let ip_dest = Arc::new(parking_lot::Mutex::new(None));
+        ohm.add(
+            "tls-tag",
+            Arc::new(RecordingHandler { tag: "tls-tag", seen_dest: Arc::clone(&tls_dest) }),
+        );
+        ohm.add(
+            "ip-tag",
+            Arc::new(RecordingHandler { tag: "ip-tag", seen_dest: Arc::clone(&ip_dest) }),
+        );
+        let seen_protocol = Arc::new(parking_lot::Mutex::new(None));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        d.router = Some(Arc::new(ProtocolRouter(Arc::clone(&seen_protocol))));
+
+        let sniff = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(443),
+            Network::TCP,
+        );
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"sniffed.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&dest, outbound, &sniff, None, None).expect("dispatch_link ok");
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        up_w.write_multi_buffer(mb).await.unwrap();
+
+        for _ in 0..200 {
+            if tls_dest.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(seen_protocol.lock().as_deref(), Some("tls"), "routing context must carry tls");
+        let seen = tls_dest.lock().clone().expect("protocol rule must pick tls-tag");
+        assert_eq!(
+            seen.address().ip(),
+            Some(std::net::IpAddr::from([1, 2, 3, 4])),
+            "destination must stay original without destOverride"
+        );
+        assert!(ip_dest.lock().is_none(), "ip-tag must not be picked");
+        let _ = dn_r;
+        up_w.shutdown();
+    }
+
     /// bvot：AccessContext 的 source/local/vless_route/skip_dns_resolve 进入路由上下文
     /// （Go routing.Context GetSourceIPs/GetLocalIPs/GetVlessRoute/GetSkipDNSResolve）。
     #[tokio::test]
@@ -4014,6 +6056,202 @@ mod tests {
         let _ = (dn_r, up_w);
     }
 
+    /// GH #326/#336：入站已预置属性（PlainHTTP 等，Go ShouldSniffAttr）时，
+    /// HTTP 嗅探的合成属性不得覆盖入站属性；协议仍正常回填路由上下文。
+    #[tokio::test]
+    async fn inbound_attributes_suppress_http_sniff_attributes() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        type CapturedAttrs = Arc<parking_lot::Mutex<Option<(String, HashMap<String, String>)>>>;
+        #[derive(Debug)]
+        struct AttrRouter(CapturedAttrs);
+        impl RoutingRouter for AttrRouter {
+            fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                *self.0.lock() =
+                    Some((ctx.get_protocol().to_string(), ctx.get_attributes().clone()));
+                Ok(Route::new("out-tag"))
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        ohm.add(
+            "out-tag",
+            Arc::new(RecordingHandler { tag: "out-tag", seen_dest: Arc::clone(&seen) }),
+        );
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        d.router = Some(Arc::new(AttrRouter(Arc::clone(&captured))));
+        d.access_sink = None;
+
+        // override 列表为空：不改写 destination，仅验证属性抑制与协议回填。
+        let sniff = SniffingRequest { enabled: true, ..Default::default() };
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([1, 2, 3, 4]), Port::new(80), Network::TCP);
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        let mut preset = HashMap::new();
+        preset.insert(":method".to_string(), "CONNECT".to_string());
+        preset.insert("x-inbound".to_string(), "preset".to_string());
+        let access = AccessContext { attributes: preset.clone(), ..Default::default() };
+        d.dispatch_link(&dest, outbound, &sniff, Some(access), None).expect("dispatch_link ok");
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(
+            b"GET /api HTTP/1.1\r\nHost: sniffed.example.com\r\nX-Custom: marker\r\n\r\n",
+        );
+        up_w.write_multi_buffer(mb).await.unwrap();
+
+        for _ in 0..200 {
+            if captured.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (protocol, attrs) = captured.lock().clone().expect("router must run");
+        assert_eq!(protocol, "http1", "protocol still exposed while attributes suppressed");
+        assert_eq!(attrs, preset, "inbound attributes win (Go ShouldSniffAttr)");
+        let _ = dn_r;
+        up_w.shutdown();
+    }
+
+    /// GH #117：DispatchTagged 内部固定 SkipDNSResolve=true（不依赖可选 access
+    /// 日志上下文）；forced tag 旁路 router，域名目标绝不触发路由 DNS 解析。
+    #[tokio::test]
+    async fn dispatch_tagged_forces_skip_dns_resolve_without_access_sink() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct SkipProbe {
+            seen: Arc<parking_lot::Mutex<Option<(Destination, bool)>>>,
+        }
+        impl DispatchHandler for SkipProbe {
+            fn tag(&self) -> &str {
+                "forced-out"
+            }
+
+            fn dispatch(
+                &self,
+                dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let seen = Arc::clone(&self.seen);
+                let dest = dest.clone();
+                Box::pin(async move {
+                    *seen.lock() = Some((dest, current_skip_dns_resolve()));
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct SpyRouter(Arc<AtomicUsize>);
+        impl RoutingRouter for SpyRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Route::new("should-not-run"))
+            }
+        }
+
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let router_calls = Arc::new(AtomicUsize::new(0));
+        let ohm = SimpleOhm::new();
+        ohm.add("forced-out", Arc::new(SkipProbe { seen: Arc::clone(&seen) }));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        d.router = Some(Arc::new(SpyRouter(Arc::clone(&router_calls))));
+        d.access_sink = None;
+
+        let dest = Destination::new(
+            Address::new_domain("dial-tagged.invalid".to_string()),
+            Port::new(443),
+            Network::TCP,
+        );
+        let _inbound = d.dispatch_tagged(&dest, "forced-out").expect("dispatch_tagged ok");
+        for _ in 0..200 {
+            if seen.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (seen_dest, skip) = seen.lock().clone().expect("forced handler must run");
+        assert!(skip, "DispatchTagged must set SkipDNSResolve=true");
+        assert_eq!(seen_dest, dest, "forced tag keeps original domain destination");
+        assert_eq!(router_calls.load(Ordering::SeqCst), 0, "forced tag bypasses router/DNS");
+    }
+
+    /// GH #336：端到端——带自定义头的 HTTP 请求经 dispatch_link 嗅探后，真实路由
+    /// 上下文携带 `:method`/`:path`/头属性（Go `content.Attributes` → `GetAttributes`）。
+    #[tokio::test]
+    async fn dispatch_link_carries_http_sniff_attributes_to_router() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        #[derive(Debug)]
+        struct AttrRouter(
+            Arc<parking_lot::Mutex<Option<std::collections::HashMap<String, String>>>>,
+        );
+        impl RoutingRouter for AttrRouter {
+            fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                *self.0.lock() = Some(ctx.get_attributes().clone());
+                Ok(Route::new("out-tag"))
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        ohm.add(
+            "out-tag",
+            Arc::new(RecordingHandler { tag: "out-tag", seen_dest: Arc::clone(&seen) }),
+        );
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        d.router = Some(Arc::new(AttrRouter(Arc::clone(&captured))));
+
+        let sniff = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(80),
+            Network::TCP,
+        );
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&dest, outbound, &sniff, None, None).expect("dispatch_link ok");
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(
+            b"GET /api/v1 HTTP/1.1\r\nHost: attr.example.com\r\nX-Custom: marker\r\n\r\n",
+        );
+        up_w.write_multi_buffer(mb).await.unwrap();
+
+        for _ in 0..200 {
+            if captured.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let attrs = captured.lock().clone().expect("router must receive attributes");
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/api/v1"));
+        assert_eq!(attrs.get("host").map(String::as_str), Some("attr.example.com"));
+        assert_eq!(attrs.get("x-custom").map(String::as_str), Some("marker"));
+        let _ = dn_r;
+        up_w.shutdown();
+    }
+
     /// m9si（Go default.go:384-388）：metadataOnly=true 仅元数据嗅探——不读 payload，
     /// TLS ClientHello 不触发改写，target 保持原 IP 且 metadata 通道为空。
     #[tokio::test]
@@ -4045,8 +6283,8 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
-            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
             final_dest.address().ip(),
@@ -4088,8 +6326,8 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
-            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
             final_dest.address().as_domain(),
@@ -4131,8 +6369,8 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
-            sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
 
         assert_eq!(
             final_dest.address().as_domain(),
@@ -4145,6 +6383,281 @@ mod tests {
             cr.cached_bytes().is_empty(),
             "payload must not be read under metadataOnly even with fakedns hit"
         );
+    }
+
+    /// GH #326（Go default.go:296-299 / 351-354）：嗅探成功即回填 protocol，
+    /// destOverride 未列该协议时链路照样拿到协议，destination 不被改写。
+    #[tokio::test]
+    async fn sniff_protocol_kept_when_override_list_misses() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"sniffed.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, None).await.expect("sniff ok");
+
+        assert_eq!(proto.as_deref(), Some("tls"), "sniffed protocol must survive override miss");
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([1, 2, 3, 4])),
+            "destination must stay unchanged when override list misses"
+        );
+        assert!(route_target.is_none());
+    }
+
+    /// GH #326：exclude_for_domain 命中只否决改写，不否决协议回填。
+    #[tokio::test]
+    async fn sniff_protocol_kept_when_domain_excluded_from_override() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"GET / HTTP/1.1\r\nHost: sniffed.example.com\r\n\r\n");
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            exclude_for_domain: Some(Arc::new(|d: &str| d == "sniffed.example.com")),
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(80),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _, _) =
+            sniff_compat(&mut cr, &dest, &req, None).await.expect("sniff ok");
+
+        assert_eq!(proto.as_deref(), Some("http1"), "protocol must survive domain exclusion");
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([1, 2, 3, 4])),
+            "excluded domain must not rewrite destination"
+        );
+    }
+
+    /// GH #326：metadataOnly + fakedns 命中、destOverride 未含 fakedns →
+    /// 协议仍是 fakedns，target 保持原 IP。
+    #[tokio::test]
+    async fn sniff_metadata_protocol_kept_when_override_disabled() {
+        use xray_common::net::address::Address;
+
+        let (r, _w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            metadata_only: true,
+            override_destination_for_protocol: vec!["tls".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+
+        assert_eq!(
+            proto.as_deref(),
+            Some("fakedns"),
+            "metadata protocol must survive override miss"
+        );
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([198, 51, 100, 7])),
+            "destination must stay unchanged when override is disabled for fakedns"
+        );
+        assert!(route_target.is_none());
+    }
+
+    /// GH #326：内容嗅探失败但 fakedns 元数据命中 → 协议仍是 fakedns（Go
+    /// `contentErr != nil && metadataErr == nil` 返回 metaresult）。
+    #[tokio::test]
+    async fn sniff_metadata_protocol_kept_when_content_sniff_fails() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"zzz"); // 全部内容嗅探器均不识别
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["tls".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _, _) =
+            sniff_compat(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+
+        assert_eq!(
+            proto.as_deref(),
+            Some("fakedns"),
+            "metadata protocol must survive content miss"
+        );
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([198, 51, 100, 7])),
+            "content miss must keep original destination"
+        );
+    }
+
+    /// GH #326（Go CompositeResult.Protocol）：元数据 + 内容双命中时
+    /// content.Protocol 取内容侧协议，领域取 metadata 侧（改写到 fakedns 域名）。
+    #[tokio::test]
+    async fn sniff_composite_protocol_is_content_side() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"content.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["fakedns".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _, _) =
+            sniff_compat(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+
+        assert_eq!(proto.as_deref(), Some("tls"), "composite protocol must come from content side");
+        assert_eq!(
+            final_dest.address().as_domain(),
+            Some("sniffed.example.com"),
+            "composite domain must come from fakedns metadata side"
+        );
+    }
+
+    /// GH #326：SniffOutcome 结构化结果——内容 / FakeDNS 元数据 / 合成三种来源的
+    /// protocol/domain/attributes/metadata_source 与 destination 改写独立。
+    #[tokio::test]
+    async fn sniff_outcome_carries_protocol_domain_attributes_and_metadata_source() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"outcome.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        // 1) 内容嗅探 + override 未命中 → protocol/domain 仍进 outcome，dest 不变。
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([1, 2, 3, 4]), Port::new(443), Network::TCP);
+        let (final_dest, route_target, outcome) =
+            sniff_connection(&mut cr, &dest, &req, None, None).await.expect("sniff ok");
+        assert_eq!(outcome.protocol.as_deref(), Some("tls"));
+        assert_eq!(outcome.domain, "outcome.example.com");
+        assert!(outcome.attributes.is_empty());
+        assert_eq!(outcome.metadata_source, SniffMetadataSource::Content);
+        assert_eq!(final_dest.address().ip(), Some(IpAddr::from([1, 2, 3, 4])));
+        assert!(route_target.is_none());
+
+        // 2) metadataOnly + FakeDNS override 关闭 → source=FakeDns，协议/域名仍可见。
+        let (r, _w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            metadata_only: true,
+            override_destination_for_protocol: vec!["tls".to_string()],
+            ..Default::default()
+        };
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+        let (final_dest, _, outcome) =
+            sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns), None)
+                .await
+                .expect("sniff ok");
+        assert_eq!(outcome.protocol.as_deref(), Some("fakedns"));
+        assert_eq!(outcome.domain, "sniffed.example.com");
+        assert_eq!(outcome.metadata_source, SniffMetadataSource::FakeDns);
+        assert_eq!(final_dest.address().ip(), Some(IpAddr::from([198, 51, 100, 7])));
+
+        // 3) 元数据 + 内容双命中 → 合成来源，协议取内容侧、域名取元数据侧。
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["fakedns".to_string()],
+            ..Default::default()
+        };
+        let (final_dest, _, outcome) =
+            sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns), None)
+                .await
+                .expect("sniff ok");
+        assert_eq!(outcome.protocol.as_deref(), Some("tls"));
+        assert_eq!(outcome.domain, "sniffed.example.com");
+        assert_eq!(outcome.metadata_source, SniffMetadataSource::FakeDnsAndContent);
+        assert_eq!(final_dest.address().as_domain(), Some("sniffed.example.com"));
     }
 
     /// ny1g（Go default.go:390-424）：HTTP 请求行与 Host 分属两个 TCP 段 →
@@ -4176,8 +6689,8 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
-            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
             final_dest.address().as_domain(),
@@ -4213,8 +6726,8 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, _) =
-            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+        let (final_dest, proto, _, _) =
+            sniff_compat(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
             final_dest.address().ip(),
@@ -4223,6 +6736,50 @@ mod tests {
         );
         assert_eq!(final_dest.port().value(), 18080);
         assert_eq!(proto.as_deref(), Some("http1"));
+    }
+
+    /// GH #336（Go http/sniff.go:88-109）：HTTP 嗅探必须把请求头（头名小写）与
+    /// `:method`/`:path` 写入路由属性——否则 AttributeMatcher 规则永不命中，
+    /// 流量静默落到默认出站。
+    #[tokio::test]
+    async fn sniff_http_attributes_reach_routing_context() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(
+            b"GET /api/v1?q=1 HTTP/1.1\r\nHost: attr.example.com\r\nUser-Agent: Probe/1.0\r\nX-Custom: marker\r\n\r\n",
+        );
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(80),
+            Network::TCP,
+        );
+
+        let (final_dest, _, outcome) =
+            sniff_connection(&mut cr, &dest, &req, None, None).await.expect("sniff ok");
+        let ctx = build_routing_context(&final_dest, &outcome);
+        let attrs = ctx.get_attributes();
+
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/api/v1?q=1"));
+        assert_eq!(attrs.get("host").map(String::as_str), Some("attr.example.com"));
+        assert_eq!(attrs.get("user-agent").map(String::as_str), Some("Probe/1.0"));
+        assert_eq!(attrs.get("x-custom").map(String::as_str), Some("marker"));
+        // host 嗅探不回归：域名仍被嗅探出来并覆盖目标
+        assert_eq!(final_dest.address().as_domain(), Some("attr.example.com"));
+        assert_eq!(outcome.protocol.as_deref(), Some("http1"));
+        assert_eq!(outcome.metadata_source, SniffMetadataSource::Content);
     }
 
     /// va51④（Go default.go:391）：嗅探预算 200ms 固定——慢首字节在预算耗尽后
@@ -4259,12 +6816,12 @@ mod tests {
         );
 
         let started = std::time::Instant::now();
-        let result = sniff_connection(&mut cr, &dest, &req, None).await;
+        let result = sniff_compat(&mut cr, &dest, &req, None).await;
         let elapsed = started.elapsed();
 
         // 预算耗尽 → 放弃嗅探（既有契约：content 失败按原 dest 分发，Go
         // contentErr 同语义），target 不被改写
-        let (final_dest, proto, route_target) = result.expect("sniff returns gracefully");
+        let (final_dest, proto, route_target, _) = result.expect("sniff returns gracefully");
         assert!(proto.is_none() && route_target.is_none());
         assert_eq!(
             final_dest.address().ip(),
@@ -4310,8 +6867,8 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
-            sniff_connection(&mut cr, &dest, &req, Some(&PoolOnlyFakeDns)).await.expect("sniff ok");
+        let (final_dest, proto, route_target, _) =
+            sniff_compat(&mut cr, &dest, &req, Some(&PoolOnlyFakeDns)).await.expect("sniff ok");
 
         assert_eq!(
             final_dest.address().as_domain(),
@@ -4381,6 +6938,482 @@ mod tests {
         drop(up_w);
     }
 
+    /// 单表等价性（双表合并回归）：登记 / 覆盖 / 条件登记 / 摘除 / 快照继承五面
+    /// 都落在同一张 tag→handler 表上，登记面（`get_handler`）与选择面
+    /// （`select_handler`）恒定同解，且未命中不回落 default（fail-visible）。
+    #[test]
+    fn simple_ohm_single_table_insert_remove_lookup() {
+        let silent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mk = |tag: &'static str| {
+            Arc::new(SignalingHandler { tag: tag.into(), signal: Arc::clone(&silent) })
+                as Arc<dyn DispatchHandler>
+        };
+        // 两个查表面必须同时命中/同时未命中，且回到同一个 handler 实例。
+        let picks = |o: &SimpleOhm, tag: &str| match (o.get_handler(tag), o.select_handler(tag)) {
+            (None, None) => None,
+            (Some(a), Some(b)) => {
+                assert!(Arc::ptr_eq(&a, &b), "{tag} 两个查表面指向不同 handler 实例");
+                Some(a.tag().to_string())
+            },
+            _ => panic!("{tag} 两个查表面不同解"),
+        };
+
+        let ohm = SimpleOhm::new();
+        assert_eq!(picks(&ohm, "st-ghost"), None, "空表必须未命中");
+
+        ohm.add("st-a", mk("st-a"));
+        assert_eq!(picks(&ohm, "st-a").as_deref(), Some("st-a"), "add 后必须命中");
+        assert_eq!(ohm.list_tags(), vec!["st-a".to_string()], "list_tags 应只见单表登记项");
+
+        // 同 tag 重复 add = upsert（覆盖，不重复登记）。
+        ohm.add("st-a", mk("st-a2"));
+        assert_eq!(picks(&ohm, "st-a").as_deref(), Some("st-a2"), "覆盖后两查表面须同解");
+        assert_eq!(ohm.list_tags().len(), 1, "重复 add 不得重复登记");
+
+        // add_if_absent：空位插入 / 已存在冲突（存量 handler 不被覆盖）。
+        ohm.add_if_absent("st-b", mk("st-b")).expect("未存在应插入");
+        assert_eq!(picks(&ohm, "st-b").as_deref(), Some("st-b"));
+        assert!(ohm.add_if_absent("st-b", mk("st-b2")).is_err(), "重复 tag 必须失败");
+        assert_eq!(picks(&ohm, "st-b").as_deref(), Some("st-b"), "冲突失败不得覆盖 handler");
+
+        // remove：两侧同时摘除；重复 remove 为 no-op。
+        assert!(ohm.remove("st-a"), "remove 应命中");
+        assert_eq!(picks(&ohm, "st-a"), None, "remove 后必须未命中");
+        assert!(!ohm.remove("st-a"), "重复 remove 应 no-op");
+
+        // 快照共享 handler、独立变更；选择面不回落 default。
+        ohm.set_default(mk("st-default"));
+        assert_eq!(
+            picks(&ohm, "st-absent"),
+            None,
+            "选择面不得回落 default（fail-visible，Go default.go:469-470）"
+        );
+        let snap = ohm.snapshot();
+        assert_eq!(picks(&snap, "st-b").as_deref(), Some("st-b"), "快照未继承登记项");
+        snap.add("st-c", mk("st-c"));
+        assert_eq!(picks(&snap, "st-c").as_deref(), Some("st-c"));
+        assert_eq!(picks(&ohm, "st-c"), None, "快照变更泄漏回源表");
+    }
+
+    /// GH #381：空 tag 是 Go 的 untagged 列表（outbound.go:21），重复即合法。
+    ///
+    /// Go `AddHandler`（outbound.go:103-128）只在非空 tag 上查重；空 tag 一律
+    /// `append(untaggedHandlers)`。
+    /// 改前一律 `add_if_absent(tag)` ⇒ 第二个空 tag 拿到 `existing tag found`。
+    #[test]
+    fn simple_ohm_accepts_repeated_empty_tag() {
+        let mk = |tag: &str| {
+            Arc::new(SignalingHandler {
+                tag: tag.into(),
+                signal: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }) as Arc<dyn DispatchHandler>
+        };
+
+        let ohm = SimpleOhm::new();
+        let first = mk("untagged-1");
+        let second = mk("untagged-2");
+        ohm.add_if_absent("", Arc::clone(&first)).expect("首个空 tag 必须可登记");
+        ohm.add_if_absent("", Arc::clone(&second)).expect("第二个空 tag 不得撞 existing tag");
+
+        // Go `GetHandler("")` 恒 nil：untagged 不可按 tag 寻址。
+        assert!(ohm.get_handler("").is_none(), "空 tag 不得按 tag 查出 handler");
+        assert!(ohm.list_tags().is_empty(), "untagged 不进 tag 列表");
+        assert_eq!(ohm.untagged.read().len(), 2, "两条 untagged 都得留在册（Go slice）");
+
+        // 首个空 tag 成 default，后续空 tag 不夺 default，显式 set_default 不被覆盖。
+        let d = ohm.get_default_handler().expect("首个 untagged 应成为 default");
+        assert!(Arc::ptr_eq(&d, &first), "default 必须是第一个空 tag handler");
+        ohm.add("", mk("untagged-3"));
+        let d = ohm.get_default_handler().expect("default 不得被后续空 tag 冲掉");
+        assert!(Arc::ptr_eq(&d, &first), "default 仍首选首个 handler");
+        ohm.set_default(mk("tagged-default"));
+        ohm.add("", mk("untagged-4"));
+        assert_eq!(
+            ohm.get_default_handler().expect("default 已显式设置").tag(),
+            "tagged-default",
+            "空 tag 追加不得覆盖已设置的 default"
+        );
+
+        // Go `RemoveHandler("")` = ErrNoClue：不摘任何 untagged，也不清 default。
+        assert!(!ohm.remove(""), "空 tag remove 必须是 no-op");
+        assert_eq!(ohm.untagged.read().len(), 4, "remove 空 tag 不得误删 untagged");
+        assert!(ohm.get_default_handler().is_some(), "remove 空 tag 不得清 default");
+
+        // 非空 tag 的并发查重语义不变。
+        ohm.add_if_absent("tagged", mk("tagged")).expect("空位应插入");
+        assert!(ohm.add_if_absent("tagged", mk("tagged-dup")).is_err(), "非空 tag 重复仍须失败");
+        assert_eq!(ohm.get_handler("tagged").expect("已登记").tag(), "tagged");
+
+        // GH #381：ListOutbounds 口径（Go ListHandlers）列出 untagged（登记序在前）
+        // + tagged（升序在后）；前缀选择面 list_tags 仍只见 tagged。
+        assert_eq!(
+            ohm.list_handler_tags(),
+            vec![
+                "untagged-1".to_string(),
+                "untagged-2".to_string(),
+                "untagged-3".to_string(),
+                "untagged-4".to_string(),
+                "tagged".to_string(),
+            ],
+            "ListHandlers 必须包含 untagged 与 tagged 两集合"
+        );
+        assert_eq!(ohm.list_tags(), vec!["tagged".to_string()], "选择面只见 tagged");
+    }
+
+    /// GH #379/#385：空 default 槽时 Add（含非空 tag）填 default；Remove 掉
+    /// default 后 Add 替换者成为新 default；Remove 非 default 不清 default。
+    #[test]
+    fn simple_ohm_add_fills_only_empty_default_and_remove_clears_matching() {
+        let mk = |tag: &'static str| {
+            Arc::new(SignalingHandler {
+                tag: tag.into(),
+                signal: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }) as Arc<dyn DispatchHandler>
+        };
+
+        let ohm = SimpleOhm::new();
+        assert!(ohm.get_default_handler().is_none(), "空表无 default");
+        ohm.add("first", mk("first"));
+        assert_eq!(
+            ohm.get_default_handler().expect("空 default 槽 Add 后填").tag(),
+            "first",
+            "首个 Add 必须成为 default（GH #379）"
+        );
+
+        // 已有 default 时再 Add 不得夺走 default。
+        ohm.add("second", mk("second"));
+        assert_eq!(ohm.get_default_handler().expect("default 仍在").tag(), "first");
+        // GH #379：重复 tag 失败不得改写 default。
+        assert!(ohm.add_if_absent("first", mk("first-dup")).is_err());
+        assert_eq!(
+            ohm.get_default_handler().expect("default 仍在").tag(),
+            "first",
+            "重复/容量失败不得改写 default"
+        );
+
+        // Remove 非 default 不清 default；Remove default 后清空，下一次 Add 补位。
+        assert!(ohm.remove("second"));
+        assert_eq!(
+            ohm.get_default_handler().expect("非 default remove 不动 default").tag(),
+            "first"
+        );
+        assert!(ohm.remove("first"));
+        assert!(ohm.get_default_handler().is_none(), "Remove default 后必须清空");
+        ohm.add_if_absent("replacement", mk("replacement")).expect("空位可插入");
+        assert_eq!(
+            ohm.get_default_handler().expect("替换者成为 default").tag(),
+            "replacement",
+            "Remove default + Add replacement ⇒ 替换者成为 default"
+        );
+    }
+
+    /// GH #386：UDP/443 策略随 handler 走——同 tag 替换 handler（Remove/Re-Add
+    /// 或 upsert）后 dispatch 按新一代 handler 自带策略裁决，无 stale 策略。
+    #[tokio::test]
+    async fn udp443_policy_follows_handler_replacement() {
+        use xray_buf::{
+            io::{Reader as _, Writer as _},
+            multi::MultiBuffer,
+        };
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ohm = std::sync::Arc::new(SimpleOhm::new());
+        ohm.add(
+            "udp-out",
+            std::sync::Arc::new(CountingEchoHandler {
+                called: std::sync::Arc::clone(&called),
+                policy: Some(Udp443Policy::Reject),
+            }),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(std::sync::Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+
+        // 新 handler 自带 Reject → 立即拒绝，且不触达 handler。
+        let mut inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            inbound.reader.read_multi_buffer(),
+        )
+        .await
+        .expect("timeout waiting EOF after reject");
+        match eof {
+            Err(_) => {},
+            Ok(mb) => assert!(mb.is_empty(), "reject must not deliver downlink data"),
+        }
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 同 tag Remove 后以 Allow 重加：dispatch 立即按新策略放行，不残留旧 Reject。
+        assert!(ohm.remove("udp-out"), "remove old generation");
+        ohm.add(
+            "udp-out",
+            std::sync::Arc::new(CountingEchoHandler {
+                called: std::sync::Arc::clone(&called),
+                policy: Some(Udp443Policy::Allow),
+            }),
+        );
+        let inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let mut w = inbound.writer;
+        let mut r = inbound.reader;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-allow");
+        w.write_multi_buffer(mb).await.expect("write uplink");
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
+            .await
+            .expect("timeout waiting echo")
+            .expect("read ok");
+        assert_eq!(resp.to_vec(), b"quic-allow");
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Remove 后再以不同策略（无 mux = None）重新 Add：策略随新 handler，不含旧值。
+        assert!(ohm.remove("udp-out"));
+        ohm.add(
+            "udp-out",
+            std::sync::Arc::new(CountingEchoHandler {
+                called: std::sync::Arc::clone(&called),
+                policy: None,
+            }),
+        );
+        let inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let mut w = inbound.writer;
+        let mut r = inbound.reader;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-plain");
+        w.write_multi_buffer(mb).await.expect("write uplink");
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
+            .await
+            .expect("timeout waiting echo")
+            .expect("read ok");
+        assert_eq!(resp.to_vec(), b"quic-plain");
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// GH #386：并发 Add/Remove 与 dispatch 交错时，策略随 handler 对象一体发布，
+    /// 不存在「Reject handler 被放行调用」的混合代际（旧静态 policy map 形态的
+    /// stale 状态不可达）。不变量与调度时序无关：Reject handler 的 dispatch 计数恒 0。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_add_remove_dispatch_never_exposes_mixed_handler_policy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reject_called = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let allow_called = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.add(
+            "udp-out",
+            Arc::new(CountingEchoHandler {
+                called: Arc::clone(&reject_called),
+                policy: Some(Udp443Policy::Reject),
+            }),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let d = Arc::new(d);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (ohm, stop) = (Arc::clone(&ohm), Arc::clone(&stop));
+            let (reject_called, allow_called) =
+                (Arc::clone(&reject_called), Arc::clone(&allow_called));
+            tokio::spawn(async move {
+                let mut generation = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    ohm.remove("udp-out");
+                    let (called, policy) = if generation % 2 == 0 {
+                        (Arc::clone(&reject_called), Some(Udp443Policy::Reject))
+                    } else {
+                        (Arc::clone(&allow_called), Some(Udp443Policy::Allow))
+                    };
+                    ohm.add("udp-out", Arc::new(CountingEchoHandler { called, policy }));
+                    generation = generation.wrapping_add(1);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for _ in 0..500 {
+            if let Ok(inbound) =
+                d.dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            {
+                drop(inbound);
+            }
+            tokio::task::yield_now().await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.await.expect("writer join");
+
+        assert_eq!(
+            reject_called.load(Ordering::SeqCst),
+            0,
+            "Reject handler must never be dispatched under any add/remove interleaving"
+        );
+        // 收敛形态：最后一代仍在册且可被原子移除（无残留 default/handler）。
+        assert!(ohm.remove("udp-out"));
+        assert!(ohm.get_handler("udp-out").is_none());
+        assert!(ohm.get_default_handler().is_none());
+        let _ = allow_called;
+    }
+
+    /// `SimpleOhm::snapshot()` 靠 `BoundedRegistry::Clone` 复制注册表（不手写重建）：
+    /// 克隆体必须连 `max` 与 `Eviction::Reject` 一起带过来，否则快照表要么无界、
+    /// 要么满时静默淘汰旧 handler（旧手写版靠「源 len ≤ max」这个隐含前提才不撞）。
+    /// 生产表 max=`MAX_TAGGED_HANDLERS` 无法填满，故用同型小表验语义（同一个
+    /// derived `Clone` 实现）。
+    #[test]
+    fn cloned_registry_keeps_max_and_reject_policy() {
+        let called = || std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mk = |tag: &'static str| {
+            std::sync::Arc::new(TaggedEchoHandler::new(tag, called())) as Arc<dyn DispatchHandler>
+        };
+
+        let mut src: HandlerRegistry = BoundedRegistry::new(2, Eviction::Reject);
+        src.insert("a".to_string(), mk("a")).unwrap();
+        src.insert("b".to_string(), mk("b")).unwrap();
+
+        let mut cloned = src.clone();
+        assert_eq!(cloned.capacity(), 2, "Clone 丢了 max 上限");
+        assert_eq!(cloned.len(), 2, "Clone 丢了登记项");
+        // 满表再插：Reject 策略随 Clone 过来 ⇒ 显式 Err，不静默淘汰旧项。
+        let err = cloned.insert("c".to_string(), mk("c")).expect_err("克隆体未受 max 约束");
+        assert_eq!(err.capacity, 2, "错误里的容量应是克隆体的 max");
+        assert_eq!(cloned.len(), 2, "Reject 未随 Clone 过来（静默淘汰了旧项）");
+        // 深拷贝非共享句柄：克隆体写入不回灌原件。
+        assert!(src.get("a").is_some());
+        assert!(src.get("c").is_none(), "克隆体插入泄漏回原件");
+    }
+
+    /// #4 分配取证：udf `get<Q: Borrow<Q>>` 让 tag 查表走借用形。测的是**生产路径**
+    /// `SimpleOhm::get_handler`：改前（`get(&tag.to_string())`）每次查表 1 次堆分配，
+    /// 改后借用形 0 次。计数源复用 udp_session 的线程归属分配器（本 crate 只有一个
+    /// `#[global_allocator]`）。
+    // lib.rs 的 warn(print_stdout) 排在 test 级 allow 之后覆盖它，取证数字须打印。
+    #[allow(clippy::print_stdout)]
+    #[test]
+    fn tag_lookup_allocates_nothing_after_borrow_generic() {
+        use std::cell::Cell;
+
+        use crate::udp_session::tests::THREAD_ALLOCS;
+
+        const LOOKUPS: usize = 64;
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "alloc-probe",
+            Arc::new(TaggedEchoHandler::new(
+                "alloc-probe",
+                Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            )),
+        );
+
+        let before = THREAD_ALLOCS.with(Cell::get);
+        for _ in 0..LOOKUPS {
+            assert!(ohm.get_handler("alloc-probe").is_some());
+        }
+        let allocs = THREAD_ALLOCS.with(Cell::get) - before;
+
+        println!("tag lookup allocs/lookup: {}", allocs / LOOKUPS);
+        assert_eq!(allocs, 0, "借用查表必须零分配（改前每次 1 次 to_string 分配）");
+    }
+
+    /// #8 分配取证：udf `remove<Q: Borrow<Q>>` 让 tag 摘除走借用形。测的是**生产路径**
+    /// `SimpleOhm::remove`：改前（`let key = tag.to_string()`）每次摘除 1 次堆分配，
+    /// 改后借用形 0 次。计数源复用 udp_session 的线程归属分配器（本 crate 只有一个
+    /// `#[global_allocator]`）。
+    // lib.rs 的 warn(print_stdout) 排在 test 级 allow 之后覆盖它，取证数字须打印。
+    #[allow(clippy::print_stdout)]
+    #[test]
+    fn tag_remove_allocates_nothing_after_borrow_generic() {
+        use std::cell::Cell;
+
+        use crate::udp_session::tests::THREAD_ALLOCS;
+
+        const REMOVES: usize = 64;
+        let ohm = SimpleOhm::new();
+        let handler: Arc<dyn DispatchHandler> = Arc::new(TaggedEchoHandler::new(
+            "rm-alloc-probe",
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ));
+        // 登记与 tag 构造都在计数窗之外（登记本身含 to_string 分配，不属被测路径）。
+        let tags: Vec<String> = (0..REMOVES).map(|i| format!("rm-alloc-probe-{i}")).collect();
+        for tag in &tags {
+            ohm.add(tag, Arc::clone(&handler));
+        }
+
+        let before = THREAD_ALLOCS.with(Cell::get);
+        for tag in &tags {
+            assert!(ohm.remove(tag), "登记过的 tag 必须摘除命中");
+        }
+        let allocs = THREAD_ALLOCS.with(Cell::get) - before;
+
+        println!("tag remove allocs/remove: {}", allocs / REMOVES);
+        assert_eq!(allocs, 0, "借用摘除必须零分配（改前每次 1 次 to_string 分配）");
+    }
+
+    /// 实例级归属回归：两个 dispatcher 各自注册同名 tag 指向不同 handler，必须
+    /// 分别命中各自的 handler（进程级全局表时代会串台：integration_sniffing 成对
+    /// 互串 / `tag-out` 跨测试互踩即此根因）。
+    #[tokio::test]
+    async fn simple_ohm_instances_do_not_share_handler_table() {
+        use xray_buf::pipe;
+        use xray_common::net::address::Address;
+
+        let hit_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ohm_a = SimpleOhm::new();
+        ohm_a.add(
+            "shared-tag",
+            Arc::new(SignalingHandler { tag: "dw-a".into(), signal: Arc::clone(&hit_a) }),
+        );
+        let ohm_b = SimpleOhm::new();
+        ohm_b.add(
+            "shared-tag",
+            Arc::new(SignalingHandler { tag: "dw-b".into(), signal: Arc::clone(&hit_b) }),
+        );
+
+        let mut da = DefaultDispatcher::new();
+        da.ohm = Some(Arc::new(ohm_a));
+        let mut db = DefaultDispatcher::new();
+        db.ohm = Some(Arc::new(ohm_b));
+
+        let mk_link = || {
+            let (r, w) = pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([10, 9, 9, 41]),
+            Port::new(47131),
+            Network::TCP,
+        );
+
+        da.dispatch_link(&dest, mk_link(), &SniffingRequest::default(), None, Some("shared-tag"))
+            .expect("实例 A dispatch");
+        db.dispatch_link(&dest, mk_link(), &SniffingRequest::default(), None, Some("shared-tag"))
+            .expect("实例 B dispatch");
+        for _ in 0..100 {
+            if hit_a.load(std::sync::atomic::Ordering::SeqCst) >= 1
+                && hit_b.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            hit_a.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "实例 A 必须命中自己的 handler（dw-a）"
+        );
+        assert_eq!(
+            hit_b.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "实例 B 必须命中自己的 handler（dw-b）——全局表时代会两笔都落到同一 handler"
+        );
+    }
+
     /// set_fdns 注入（对应 Go dispatcher.fdns）。
     #[test]
     fn set_fdns_stores_engine() {
@@ -4393,6 +7426,7 @@ mod tests {
 
     /// oz1t：per-tag 计数器在 policy gate（stats.user_uplink/user_downlink）
     /// 关闭时不懒注册、不包装——默认 Policy 默认 false → 计数器不存在。
+    /// （tag 用本测试专名：出站表是实例级注册表，跨测试同名 tag 只在共享实例时互踩。）
     #[tokio::test]
     async fn dispatch_link_skips_per_tag_counters_when_policy_gate_off() {
         let (stats, d) = build_oz1t_dispatcher(false);

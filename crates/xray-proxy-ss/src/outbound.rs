@@ -119,14 +119,30 @@ mod tests {
         assert_eq!(cloned.client().server_host, "host");
     }
 
+    /// 取一个已确认无监听的端口：bind 后立即 drop，再用 connect 探针确认连接被拒；
+    /// 探针意外连通（端口被并行用例抢到监听）则换新探针重试，最多 5 轮。
+    async fn fresh_dead_port() -> u16 {
+        for _ in 0..5 {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind temp listener");
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let probe = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await;
+            if !matches!(probe, Ok(Ok(_))) {
+                return port;
+            }
+        }
+        panic!("fresh_dead_port: 5 轮探针端口均被意外连通");
+    }
+
     /// 拨号到刚释放的端口必定失败，验证错误传播路径（非 panic、返回 io::Error）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn outbound_process_to_dead_port_returns_io_error() {
-        // 绑定并立即 drop，确保端口已释放（多数 OS 会拒绝连接）
-        let listener =
-            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind temp listener");
-        let dead_port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let dead_port = fresh_dead_port().await;
 
         let ob = SsOutbound::new(make_account(), "127.0.0.1".to_string(), dead_port);
         let result = ob.process(&Address::IPv4(std::net::Ipv4Addr::new(127, 0, 0, 1)), 1).await;

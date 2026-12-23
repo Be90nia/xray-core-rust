@@ -18,7 +18,7 @@ use aes::{
     cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
 use hmac::{Hmac, Mac};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use sha2::Sha256;
 use xray_common::antireplay::{MapFilter, ReplayFilter};
 use xray_crypto::aead::{AeadCipher, Aes128Gcm};
@@ -168,7 +168,7 @@ pub fn kdf_paths(key: &[u8], paths: &[&[u8]]) -> Vec<u8> {
         // VMess 协议最多使用 3 个 KDF 路径段。超过时截断到前 3 段并记录警告，
         // 而非 panic 导致整个进程崩溃。
         n => {
-            tracing::warn!("VMess KDF: truncating {n} path segments to 3");
+            crate::VMESS_LOG.warn(format!("VMess KDF: truncating {n} path segments to 3"));
             l3(paths[0], paths[1], paths[2], key).to_vec()
         },
     }
@@ -292,29 +292,15 @@ pub fn seal_vmess_aead_header(
         u16::try_from(data.len()).map_err(|_| SealHeaderError::PayloadTooLarge(data.len()))?;
     let len_plain = header_payload_data_len.to_be_bytes();
 
-    // KDF path 用字节切片（Go 端用 string(byte_slice)，非 UTF-8 也合法）
-    let path_segments: [Vec<u8>; 3] = [
-        auth_id.to_vec(),
-        connection_nonce.to_vec(),
-        Vec::new(), // 占位，下面按需填充
-    ];
-
-    // 加密 length
+    // KDF path 用字节切片（Go 端用 string(byte_slice)，非 UTF-8 也合法）；
+    // auth_id/nonce 本就是栈上定长数组，直传切片免每握手堆分配。
     let len_key = kdf16_paths(
         cmd_key,
-        &[
-            consts::VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY.as_bytes(),
-            &path_segments[0],
-            &path_segments[1],
-        ],
+        &[consts::VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY.as_bytes(), &auth_id, &connection_nonce],
     );
     let len_iv_full = kdf_paths(
         cmd_key,
-        &[
-            consts::VMESS_HEADER_PAYLOAD_LENGTH_AEAD_IV.as_bytes(),
-            &path_segments[0],
-            &path_segments[1],
-        ],
+        &[consts::VMESS_HEADER_PAYLOAD_LENGTH_AEAD_IV.as_bytes(), &auth_id, &connection_nonce],
     );
     let len_nonce = &len_iv_full[..12];
     let len_cipher = Aes128Gcm::new(&len_key)?;
@@ -323,11 +309,11 @@ pub fn seal_vmess_aead_header(
     // 加密 payload
     let payload_key = kdf16_paths(
         cmd_key,
-        &[consts::VMESS_HEADER_PAYLOAD_AEAD_KEY.as_bytes(), &path_segments[0], &path_segments[1]],
+        &[consts::VMESS_HEADER_PAYLOAD_AEAD_KEY.as_bytes(), &auth_id, &connection_nonce],
     );
     let payload_iv_full = kdf_paths(
         cmd_key,
-        &[consts::VMESS_HEADER_PAYLOAD_AEAD_IV.as_bytes(), &path_segments[0], &path_segments[1]],
+        &[consts::VMESS_HEADER_PAYLOAD_AEAD_IV.as_bytes(), &auth_id, &connection_nonce],
     );
     let payload_nonce = &payload_iv_full[..12];
     let payload_cipher = Aes128Gcm::new(&payload_key)?;
@@ -470,17 +456,46 @@ pub fn open_vmess_aead_header<R: std::io::Read>(
 // AuthIDDecoderHolder（对应 Go `aead/authid.go::AuthIDDecoderHolder`）
 // ============================================================================
 
+// 测试专用：AuthID key schedule 构造计数（线程局部，避开并行测试串扰）。
+//
+// 钉住"AES key schedule 只在 `add_user` 建一次"，防止退化回每次匹配重算。
+#[cfg(test)]
+thread_local! {
+    static DECODER_INITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// AuthID 单块解密器 —— crate 内唯一的 AES key schedule 构造口。
+///
+/// 存在理由是"可数"：构造一次 = 建一次 key schedule。`AuthIDDecoderItem::new`
+/// 建的那一次由 `holder_builds_decoder_once_per_user_not_per_match` 钉住；
+/// 若有人把构造挪进 `decode`（每次匹配重建），计数立刻偏离。
+struct AuthIdCipher(Aes128);
+
+impl AuthIdCipher {
+    fn new(decoder_key: &[u8; 16]) -> Self {
+        let derived = kdf16(decoder_key, &[consts::AUTH_ID_ENCRYPTION_KEY]);
+        #[cfg(test)]
+        DECODER_INITS.with(|c| c.set(c.get() + 1));
+        Self(Aes128::new(GenericArray::from_slice(&derived)))
+    }
+
+    fn decrypt_block(&self, data: &mut [u8; 16]) {
+        let mut block = GenericArray::clone_from_slice(data);
+        self.0.decrypt_block(&mut block);
+        data.copy_from_slice(&block);
+    }
+}
+
 /// 单个用户的 AuthID 解码器项。
 pub struct AuthIDDecoderItem {
     decoder_key: [u8; 16],
-    aes: Aes128,
+    aes: AuthIdCipher,
 }
 
 impl AuthIDDecoderItem {
     /// 创建解码器项。`decoder_key` 是用户的 cmd_key。
     pub fn new(decoder_key: [u8; 16]) -> Self {
-        let derived = kdf16(&decoder_key, &[consts::AUTH_ID_ENCRYPTION_KEY]);
-        let aes = Aes128::new(GenericArray::from_slice(&derived));
+        let aes = AuthIdCipher::new(&decoder_key);
         Self { decoder_key, aes }
     }
 
@@ -488,14 +503,11 @@ impl AuthIDDecoderItem {
     ///
     /// 对应 Go `AuthIDDecoder.Decode`。调用方应检查前 12 字节的 CRC32 是否等于后 4 字节。
     pub fn decode(&self, auth_id: &[u8; 16]) -> (i64, u32, i32, [u8; 16]) {
-        let mut block = GenericArray::clone_from_slice(auth_id);
-        self.aes.decrypt_block(&mut block);
-        let data: [u8; 16] = block.into();
-        let t = i64::from_be_bytes([
-            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-        ]);
-        let rand_val = i32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-        let crc = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+        let mut data = *auth_id;
+        self.aes.decrypt_block(&mut data);
+        let t = i64::from_be_bytes(data[0..8].try_into().expect("slice len 8"));
+        let rand_val = i32::from_be_bytes(data[8..12].try_into().expect("slice len 4"));
+        let crc = u32::from_be_bytes(data[12..16].try_into().expect("slice len 4"));
         (t, crc, rand_val, data)
     }
 
@@ -510,7 +522,10 @@ impl AuthIDDecoderItem {
 /// 服务端 AuthID 反重放 filter：Go `antireplay.NewMapFilter(120)` 同构双池
 /// 时间窗（120 秒换代，池无容量上限——旧条目不会被新连接挤出）。
 pub struct AuthIDDecoderHolder {
-    items: Mutex<HashMap<[u8; 16], AuthIDDecoderItem>>,
+    /// 只读匹配走共享锁（GH #553：Go `AuthIDDecoderHolder.Match` 只读扫描，
+    /// 并发握手可并行解码；写侧仅 Add/Remove）。
+    items: RwLock<HashMap<[u8; 16], AuthIDDecoderItem>>,
+    /// 反重放 filter 独立互斥：重复 AuthID 的判定必须原子。
     replay_filter: Mutex<MapFilter<[u8; 16]>>,
 }
 
@@ -531,23 +546,23 @@ impl AuthIDDecoderHolder {
     /// 创建空 holder。
     #[must_use]
     pub fn new() -> Self {
-        Self { items: Mutex::new(HashMap::new()), replay_filter: Mutex::new(MapFilter::new(120)) }
+        Self { items: RwLock::new(HashMap::new()), replay_filter: Mutex::new(MapFilter::new(120)) }
     }
 
     /// 添加用户（key = cmdKey）。
     pub fn add_user(&self, key: [u8; 16]) {
-        self.items.lock().insert(key, AuthIDDecoderItem::new(key));
+        self.items.write().insert(key, AuthIDDecoderItem::new(key));
     }
 
     /// 移除用户。
     pub fn remove_user(&self, key: &[u8; 16]) {
-        self.items.lock().remove(key);
+        self.items.write().remove(key);
     }
 
     /// 用户数量。
     #[must_use]
     pub fn user_count(&self) -> usize {
-        self.items.lock().len()
+        self.items.read().len()
     }
 
     /// 尝试匹配 16B AuthID，返回匹配到的用户 cmdKey。
@@ -562,7 +577,7 @@ impl AuthIDDecoderHolder {
     /// - [`AuthIDMatchError::Replay`]：authID 已见过（反重放）。
     /// - [`AuthIDMatchError::NotFound`]：无用户匹配。
     pub fn match_auth_id(&self, auth_id: &[u8; 16]) -> Result<[u8; 16], AuthIDMatchError> {
-        let items = self.items.lock();
+        let items = self.items.read();
         for (key, item) in items.iter() {
             let (t, crc, _, decrypted) = item.decode(auth_id);
             if crc32fast::hash(&decrypted[..12]) != crc {
@@ -573,6 +588,13 @@ impl AuthIDDecoderHolder {
                 return Err(AuthIDMatchError::NegativeTime);
             }
 
+            // 713x6 台账：VMess AEAD authID ±120s 时间戳校验（Go 对齐）；
+            // `AuthIDDecoderHolder` 纯协议结构（items+replay_filter），构造链
+            // `TimedUserValidator::new()` 无 PluginContext 注入面。
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "VMess 协议时间戳窗校验 wire 语义；纯结构无 ctx 注入面（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
+            )]
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -775,6 +797,31 @@ mod tests {
         let auth_id = create_auth_id(&cmd_key, now_unix()).expect("create");
         let matched = holder.match_auth_id(&auth_id).expect("match");
         assert_eq!(matched, cmd_key);
+    }
+
+    fn decoder_inits() -> u64 {
+        DECODER_INITS.with(std::cell::Cell::get)
+    }
+
+    /// 钉住 Go `AuthIDDecoderHolder` 的预解码形态：`kdf16` + `Aes128::new`
+    /// 只在 `add_user` 建一次，匹配路径纯 `decrypt_block` 复用。
+    /// 若把 key schedule 挪进 `decode`（每连接×每用户重算），本测试红。
+    #[test]
+    fn holder_builds_decoder_once_per_user_not_per_match() {
+        let cmd_key = sample_cmd_key();
+        let holder = AuthIDDecoderHolder::new();
+
+        let before = decoder_inits();
+        holder.add_user(cmd_key);
+        assert_eq!(decoder_inits() - before, 1, "add_user 必须建一次 key schedule");
+
+        let after_add = decoder_inits();
+        // 时间戳递增 40s（在 ±120s 窗内）保证 40 个不同 authID 不触发重放。
+        for offset in 0..40i64 {
+            let auth_id = create_auth_id(&cmd_key, now_unix() + offset).expect("create");
+            holder.match_auth_id(&auth_id).expect("match");
+        }
+        assert_eq!(decoder_inits() - after_add, 0, "匹配路径不得重建 key schedule");
     }
 
     #[test]

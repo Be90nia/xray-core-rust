@@ -77,6 +77,10 @@ impl Tcpmask for Config {
     fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——xmc client bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
+        )]
         tokio::spawn(conn::tcp_bridge(raw, server, true, config));
         Ok(Box::new(client))
     }
@@ -84,6 +88,10 @@ impl Tcpmask for Config {
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——xmc server bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
+        )]
         tokio::spawn(conn::tcp_bridge(raw, server, false, config));
         Ok(Box::new(client))
     }

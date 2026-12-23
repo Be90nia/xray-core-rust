@@ -38,6 +38,7 @@ use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
+use xray_frame::deadline::Budget;
 /// 基础 socket 选项。对应 Go `SocketConfig` 的核心字段子集。
 ///
 /// 默认值与 Go DefaultSystemDialer 一致：
@@ -293,7 +294,7 @@ pub struct SocketOptions {
     /// `0`=不设置。
     pub tcp_max_seg: i32,
     /// SO_RCVBUF 接收缓冲（字节）。JSON `receiveBufferSize`。`0`=TCP 路径取
-    /// `TCP_RCVBUF_DEFAULT`（4MB，bd 88m0/bd 0kqj B3 默认）。
+    /// `TCP_RCVBUF_DEFAULT`（两平台均为 0 = **不设置**，交 OS autotune；bd r5j96）。
     /// **Go `SocketConfig` 无此字段**（v26.9.9 config.proto
     /// 全字段核对），本仓库 opt-in 运维扩展：显式设置即锁定该 socket 的内核接收
     /// 窗自动调节（Linux `SOCK_RCVBUF_LOCK`，通告窗上限=值×2 字节记账），用于高
@@ -344,7 +345,7 @@ impl Default for HappyEyeballsConfig {
 /// 自定义 socket 选项条目。对应 Go `internet.CustomSockopt`（config.proto:94-101）。
 /// 全字段 string（proto 原样）：level/opt 为十进制数字字符串，应用时才 Atoi
 /// （Go `strconv.Atoi` 失败静默取 0，此处同款）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct CustomSockopt {
     /// 限定 OS（`runtime.GOOS` 形式，如 "linux"/"windows"）；空 = 全平台。
     pub system: String,
@@ -392,21 +393,38 @@ impl Default for SocketOptions {
     }
 }
 
-/// TCP 出站/入站 SO_RCVBUF 缺省值（字节；内核记账翻倍 → 通告窗约 8MB）。
+/// TCP 出站/入站 SO_RCVBUF 缺省值（字节）。**两平台均为 0 = 不设置**。
 ///
-/// bd 88m0（862340ff/7p1m 接收侧同族，下载方向孪生）：内核 DRS
-/// （tcp_moderate_rcvbuf）对「快排空 relay」结构性自稳定——收端即时排空 →
-/// 接收队列恒空 → rcv_rtt=真实 RTT、space=窗字节数 → rcvbuf 目标恒等于当前值，
-/// 钉死 ~64KB、高 RTT 吞吐=窗/RTT（VPS netem 实测
-/// 413-433KB/s，出生掷签 ~25%；Go 对照同拓扑 10/10 全净靠运行时调度偶然逃逸）。
-/// 显式 4MB 锁定窗上限，为记账上限非预分配，空闲连接零内存代价。显式
-/// `receiveBufferSize` 配置优先于本默认。
+/// # 为什么两平台都不设（bd r5j96）
 ///
-/// **Linux 运营者注意**：`setsockopt(SO_RCVBUF)` 受 `net.core.rmem_max` 静默
-/// 钳制（stock 缺省 212992）——要吃满 4MB 需 `sysctl -w net.core.rmem_max=8388608`
-/// （记 8MB；4MB 请求内核记账翻倍 → 8MB），VPS net.core.rmem_max 34MB 已在
-/// 7p1m 战役调好（wmem 同理）。
-pub(crate) const TCP_RCVBUF_DEFAULT: i32 = 4 * 1024 * 1024;
+/// 显式 `setsockopt(SO_RCVBUF)` 在两平台都会**关闭接收窗自动调节**并把窗钉死在
+/// 请求值——它是「锁窗」而非「抬上限」，与「加内存缓冲」的直觉相反：
+///
+/// - **Windows**：显式设置关掉 Winsock autotune，吞吐 = 窗/RTT。实测 RTT=161ms 时 4MB → 约 24.8MB/s
+///   天花板，而同机同节点 sing-box（不设此项、靠 autotune）
+///   57MB/s；本地窗扫描逐点吻合公式（128KB→0.80MB/s、512KB→2.88MB/s）。
+/// - **Linux**：`setsockopt(SO_RCVBUF)` 受 `net.core.rmem_max` **静默钳制** （stock 缺省 212992 =
+///   208KB）——请求 4MB 实得 208KB，且设置即关闭内核 autotune（SOCK_RCVBUF_LOCK）→ 窗钉死 208KB。WSL
+///   netem 150ms/向（RTT 300ms） 实测：ours（4MB 缺省）0.80MB/s，Go 26.10.17 / sing-box
+///   1.14.3（均不设此项） 7.43MB/s——**9 倍差**，「不设」在 Linux 同样显著优于「设」。
+///
+/// Go net / Go 版 xray / sing-box **从不设** SO_RCVBUF，交 OS autotune；本缺省
+/// 与之对齐。
+///
+/// # 与 bd 88m0 的关系
+///
+/// 早先的 4MB 缺省是为治**内核 DRS**（`tcp_moderate_rcvbuf`）把接收窗钉死 ~64KB
+/// （bd 88m0/7p1m，高 RTT 吞吐 = 窗/RTT）——但它自身就是「锁窗」，在 rmem_max
+/// 未调大时把窗钉在 208KB，比不设更差。该症状的根因是**读循环排水模式**
+/// （收端即时排空 → 接收队列恒空 → rcvbuf 目标恒等于当前值），**另立 bd cna1g**
+/// 处理，不在本票解决。⚠️ 别把 4MB 当成有意保留的缺省——它是反效果。
+///
+/// # 显式配置
+///
+/// 显式 `receiveBufferSize > 0`（JSON `sockopt.receiveBufferSize`）在两平台照旧
+/// 生效（消费点只在 `> 0` 时下 setsockopt）：那是用户显式要求「锁窗 + 大缓冲」
+/// 的场景（如确知 BDP 上限），与缺省策略无关。
+pub(crate) const TCP_RCVBUF_DEFAULT: i32 = 0;
 
 /// 客户端裸拨号点（transport 自持 TCP，不经 [`crate::system_dialer::dial_system`]）
 /// 统一应用的 SO_RCVBUF 缺省（bd 88m0 客户端侧收口）。
@@ -417,8 +435,202 @@ pub(crate) const TCP_RCVBUF_DEFAULT: i32 = 4 * 1024 * 1024;
 /// 配置输入（sockopt 在 dial_system 路径消费、不透传 transport dial），故无
 /// 显式值可尊重，恒取 `TCP_RCVBUF_DEFAULT`。失败即拨号失败，对齐
 /// dial_system 的 sockopt 应用语义。
+///
+/// 两平台 `TCP_RCVBUF_DEFAULT` = 0 → 本函数是**空操作**（保留内核/Winsock 接收窗
+/// autotune，理由见常量文档）。
 pub fn apply_client_dial_rcvbuf(tcp: &tokio::net::TcpStream) -> std::io::Result<()> {
-    socket2::SockRef::from(tcp).set_recv_buffer_size(TCP_RCVBUF_DEFAULT as usize)
+    if TCP_RCVBUF_DEFAULT > 0 {
+        let sock = socket2::SockRef::from(tcp);
+        sock.set_recv_buffer_size(TCP_RCVBUF_DEFAULT as usize)?;
+        // bd unpg5：同显式口径，下发后回读（当前常量恒 0 = 本分支不活；若未来
+        // 翻常量，钳制可见性随行，见 r5j96 裁决）。
+        warn_if_rcvbuf_clamped(TCP_RCVBUF_DEFAULT, sock.recv_buffer_size());
+    }
+    Ok(())
+}
+
+/// 显式接收缓冲（SO_RCVBUF）**免确认档上限**（字节）：≤ 此值直接生效。
+///
+/// 依据 `docs/guide-highrtt-sockopt.md` §9/§11（bd adch 2026-09-17，随发行物
+/// 分发）：RTT>50ms 的长肥管**必须**显式 `sockopt.receiveBufferSize`（指南推荐
+/// 4MB），否则 Linux tcp_rmem 128KB ⇒ 吞吐锁死窗/RTT（322ms 实测塌 1.5-2.0Mbps）。
+/// 容量公式 `receiveBufferSize ≥ BDP = 带宽 × RTT / 8`（4MB@322ms 只支撑 ~99Mbps，
+/// 1Gbps×322ms 需 40MB）⇒ 4MB 是「指南推荐档」，无需任何额外动作。
+pub const SO_RCVBUF_FREE_TIER_MAX: usize = 4 * 1024 * 1024;
+
+/// 显式接收缓冲**硬上限**（字节）：> 此值恒拒（防手滑）。
+///
+/// 依据指南 §96-98：4MB 设定 ⇒ 内核 **2× 记账**（8MB/连接）；账面 =
+/// 并发 × 2 × 值。大并发要降档到 1-2MB ⇒ 64 MiB 是「单机单连接」的防手滑红线。
+pub const SO_RCVBUF_HARD_MAX: usize = 64 * 1024 * 1024;
+
+/// 大档显式接收缓冲的**确认开关名**（env，进程级语义；**单一真值源**——全仓只
+/// 此一处定义与读取，见 `large_rcvbuf_confirmed`）。
+///
+/// 语义：`XRAY_ALLOW_LARGE_RCVBUF=1` ⇒ 允许 (4 MiB, 64 MiB] 档。缺省 = 未确认。
+/// 依据指南 §96-98 的 2× 记账与并发账面公式 `并发 × 2 × 值`——大档是**显式运维
+/// 决策**，必须由运维自己确认，程序不替用户赌内存。
+pub const ALLOW_LARGE_RCVBUF_ENV: &str = "XRAY_ALLOW_LARGE_RCVBUF";
+
+/// 显式接收缓冲（SO_RCVBUF）**三档裁决**（PM 终裁 2026-11-05，替代单一 4 MiB 硬拒：
+/// 硬拒会把指南 §11 的 BDP 公式掐死 = 往回优化）。
+///
+/// 1. **≤ [`SO_RCVBUF_FREE_TIER_MAX`]（4 MiB）**：直接生效（指南推荐档）。
+/// 2. **4 MiB < value ≤ [`SO_RCVBUF_HARD_MAX`]（64 MiB）**：BDP 大带宽档，需**显式
+///    确认**（[`ALLOW_LARGE_RCVBUF_ENV`]=1）；未确认 ⇒ **fail-visible 拒**（文案点名 值、开关名、2×
+///    内核记账与 `并发 × 2 × 值` 的并发账面后果）。**禁静默钳制**。
+/// 3. **> 64 MiB**：恒拒（防手滑）。
+///
+/// 判定用**用户设定值**（不用回读值）：Linux 下 setsockopt 受 `net.core.rmem_max`
+/// 静默钳制（回读远小于设定值），但回读小不代表没风险——用户填 16 MiB 就是 16 MiB
+/// 的语义，且上限判定必须**早于** setsockopt（否则超限值先被内核钳住，回读看着
+/// 「没超」）。缺省 0 ⇒ 完全不碰 socket（r5j96，交 OS autotune）。
+///
+/// 旋钮性质（bd o93t）：Go `SocketConfig` **无此字段**，本仓刻意加的 **opt-in 运维
+/// 扩展**（o93t 终裁明文「opt-in 字段保留为高 BDP 运维工具」，验收项「默认 0 零行为
+/// 变化」）；bd 88m0 曾把**缺省**设成 4 MiB（治 Rust 特有的 64 KB 出生接收窗钉死），
+/// bd r5j96 已把**缺省**回归 0（交 OS autotune，WSL netem 实测追平 go/sing-box）。
+/// 本裁决只约束**显式值**的分档，不动缺省。
+pub const MAX_EXPLICIT_RECEIVE_BUFFER_SIZE: usize = SO_RCVBUF_FREE_TIER_MAX;
+
+/// 显式 `receiveBufferSize` 预算判定（纯判定，不需 socket；`confirmed` 可注入
+/// 供测试做「带确认 ⇒ 生效」观测，避免测试改进程 env）。
+///
+/// 三档（PM 终裁，详见 [`MAX_EXPLICIT_RECEIVE_BUFFER_SIZE`]）：
+/// - `≤ 4 MiB` ⇒ Ok（免确认档）；
+/// - `4 MiB < v ≤ 64 MiB` ⇒ 需确认（`confirmed`）⇒ 否则 Err（文案点名值、开关名、 2× 内核记账与
+///   `并发 × 2 × 值` 的并发账面后果）；
+/// - `> 64 MiB` ⇒ 恒拒。
+///
+/// **以用户设定的值判定，不用回读值**：Linux 下 setsockopt 受 `net.core.rmem_max`
+/// 静默钳制（回读远小于设定值），但回读小不代表没风险——用户填 16 MiB 就是 16 MiB
+/// 的语义，且上限判定必须**早于** setsockopt（否则超限值先被内核钳住，回读看着
+/// 「没超」）。错误文案点名上限值与配置来源（fail-visible）：**禁静默钳到上限**
+/// ——静默钳会骗运维「配了 16 MiB 实际 4 MiB」。
+fn check_explicit_receive_buffer_size_with(
+    opts: &SocketOptions,
+    confirmed: bool,
+) -> std::io::Result<()> {
+    let requested = opts.receive_buffer_size;
+    if requested <= 0 {
+        // 缺省 = 不设置（r5j96：交 OS autotune），无预算占用。
+        return Ok(());
+    }
+    let requested = requested as usize;
+    if requested <= SO_RCVBUF_FREE_TIER_MAX {
+        return Ok(());
+    }
+    if requested > SO_RCVBUF_HARD_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "socketSettings.receiveBufferSize={requested} exceeds hard cap \
+                 {SO_RCVBUF_HARD_MAX} bytes (64 MiB per-connection hard limit; \
+                 see docs/guide-highrtt-sockopt.md §96-98)"
+            ),
+        ));
+    }
+    if !confirmed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "socketSettings.receiveBufferSize={requested} exceeds free tier \
+                 {SO_RCVBUF_FREE_TIER_MAX} bytes and requires explicit confirmation: \
+                 set {ALLOW_LARGE_RCVBUF_ENV}=1 (kernel books 2x per socket => {} bytes; \
+                 total = concurrent_conns × 2 × {requested}; \
+                 see docs/guide-highrtt-sockopt.md §96-98)",
+                requested * 2
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 显式 `receiveBufferSize` 预算判定（公开口：读进程级确认开关）。
+pub fn check_explicit_receive_buffer_size(opts: &SocketOptions) -> std::io::Result<()> {
+    check_explicit_receive_buffer_size_with(opts, large_rcvbuf_confirmed())
+}
+
+/// 大档确认开关读数（**全仓唯一 env 读取点** = 单一真值源）。
+fn large_rcvbuf_confirmed() -> bool {
+    std::env::var(ALLOW_LARGE_RCVBUF_ENV).as_deref() == Ok("1")
+}
+
+/// 显式 SO_RCVBUF 钳制判据（bd unpg5）：回读 < 请求值 = 内核未足额受理。足额时
+/// 回读 ≥ 请求值——Linux 2× 记账（命中时 2×设定值）、Windows/macOS 原样或向上取整；
+/// 被 `net.core.rmem_max` 钳制时回读 = 2×rmem_max < 请求值。`requested <= 0`
+/// （缺省不设，r5j96）恒 false。模块私有，测试同模块直测判据。
+fn rcvbuf_clamped(requested: i32, actual: usize) -> bool {
+    requested > 0 && actual < requested as usize
+}
+
+/// 显式 SO_RCVBUF 下发后回读核对（bd unpg5）：此前不回读 ⇒ `net.core.rmem_max`
+/// （stock 208KB）静默钳制 + autotune 锁死完全不可见（请求 4MB 实得 208KB 照常
+/// 服役）。只做可见性（WARN 点名实际值），**不改行为**——预算闸判定仍用用户
+/// 设定值（见 [`check_explicit_receive_buffer_size`]），缺省 0 不设语义不变。
+fn warn_if_rcvbuf_clamped(requested: i32, actual: std::io::Result<usize>) {
+    if let Ok(actual) = actual {
+        if rcvbuf_clamped(requested, actual) {
+            crate::LOG.warn(format!(
+                "receiveBufferSize={requested} clamped by kernel: actual SO_RCVBUF={actual} \
+                 bytes (net.core.rmem_max caps silently on Linux and locks autotune; \
+                 see docs/guide-highrtt-sockopt.md §9-§11)"
+            ));
+        }
+    }
+}
+
+/// 显式 SO_SNDBUF 钳制判据（bd wpa3o）：回读 < 请求值 = 内核未足额受理。
+/// **各平台回读语义依据**（票面要求逐平台自查后定判据，非照抄 RCVBUF）：
+/// - **Linux**：`sock_setsockopt` 2× 记账（`sk_sndbuf = 2×min(v, wmem_max)`， 下限
+///   `SOCK_MIN_SNDBUF`；socket(7) 明文 "the kernel doubles this value ... and this doubled value is
+///   returned by getsockopt"）——足额时回读 = 2×设定 ≥ 请求值；受 `net.core.wmem_max`（stock
+///   212992）钳制时回读 = 2×wmem_max < 请求值（请求 > 2×wmem_max 才可判，粗钳必中）。
+/// - **Windows**：无倍率、无上限钳制、无下限抬升——2026-11-07 本机 Win32 实测 （独立探针：TCP/UDP ×
+///   set 64B/1MiB/8MiB/64MiB/256MiB）set N → get N **全等值**。
+/// - **macOS/BSD**：`sbreserve` 原样存放（doubling 是 Linux 特有，SO 21146955； quic-go
+///   `sys_conn_buffers*.go` 在全平台用同一判据 `newSize < desired`）， TCP 发送 autotune 只升不降 ⇒
+///   回读 ≥ 设定值。
+///
+/// 综上三平台「足额受理 ⇒ 回读 ≥ 请求值」恒成立，判据取 `actual < requested`；
+/// `requested <= 0`（缺省不设）恒 false。模块私有，测试同模块直测判据。
+fn sndbuf_clamped(requested: i32, actual: usize) -> bool {
+    requested > 0 && actual < requested as usize
+}
+
+/// 显式 SO_SNDBUF 下发后回读核对（bd wpa3o）：此前不回读 ⇒ `net.core.wmem_max`
+/// （stock 208KB 量级）静默钳制完全不可见。只做可见性（WARN 点名实际值），
+/// **不改行为**——预算闸判定仍用用户设定值（见
+/// [`check_explicit_udp_buffer_size_with`]）。
+fn warn_if_sndbuf_clamped(requested: i32, actual: std::io::Result<usize>) {
+    if let Ok(actual) = actual {
+        if sndbuf_clamped(requested, actual) {
+            crate::LOG.warn(format!(
+                "sendBufferSize={requested} clamped by kernel: actual SO_SNDBUF={actual} \
+                 bytes (net.core.wmem_max caps silently on Linux; \
+                 see docs/guide-highrtt-sockopt.md §9-§11)"
+            ));
+        }
+    }
+}
+
+/// 显式 `receiveBufferSize` 判定 + 下发（**三 transport 拨号点的统一口**）。
+///
+/// - 缺省（0）⇒ 完全不碰 socket（r5j96：交 OS autotune）；
+/// - 显式（>0 且 ≤ 上限）⇒ setsockopt 下发（失败即拨号失败，对齐 bd 88m0 口径）；
+/// - 超限 ⇒ Err（fail-visible，文案点名上限值与配置来源），**不静默钳制**。
+pub fn apply_explicit_receive_buffer_size(
+    tcp: &tokio::net::TcpStream,
+    opts: &SocketOptions,
+) -> std::io::Result<()> {
+    check_explicit_receive_buffer_size(opts)?;
+    if opts.receive_buffer_size > 0 {
+        let sock = socket2::SockRef::from(tcp);
+        sock.set_recv_buffer_size(opts.receive_buffer_size as usize)?;
+        // bd unpg5：下发后回读，内核钳制可见（WARN 带实际值；只观测不改行为）。
+        warn_if_rcvbuf_clamped(opts.receive_buffer_size, sock.recv_buffer_size());
+    }
+    Ok(())
 }
 
 /// Linux connect 前的 TFO（`TCP_FASTOPEN_CONNECT`，出站）——transport 裸拨号路径
@@ -431,7 +643,7 @@ pub(crate) fn apply_client_tfo_linux(socket: &Socket) {
         // TFO：LinuxSockOpt 出站分支（inbound=false）即 TCP_FASTOPEN_CONNECT。
         let tfo = linux::LinuxSockOpt { tcp_fast_open: 1, ..Default::default() };
         if let Err(e) = tfo.apply(socket.as_raw_fd()) {
-            tracing::debug!(error = %e, "TCP_FASTOPEN_CONNECT 不可用，按普通握手拨号");
+            crate::LOG.debug(format!("error={e} TCP_FASTOPEN_CONNECT 不可用，按普通握手拨号"));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -462,7 +674,9 @@ pub async fn dial_client_tcp<A>(host: A) -> std::io::Result<tokio::net::TcpStrea
 where
     A: tokio::net::ToSocketAddrs,
 {
-    tokio::time::timeout(crate::system_dialer::DEFAULT_DIAL_TIMEOUT, dial_client_tcp_inner(host))
+    Budget::tokio()
+        .deadline(crate::system_dialer::DEFAULT_DIAL_TIMEOUT)
+        .timeout(dial_client_tcp_inner(host))
         .await
         .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "dial timeout")))
 }
@@ -511,8 +725,8 @@ where
 /// - Darwin：TFO_CLIENT 位 / SO_REUSEPORT / IP_BOUND_IF / IPV6_BOUND_IF / TCP_KEEPALIVE-KEEPINTVL
 /// - Windows：Winsock TCP_FASTOPEN=15 / IP_UNICAST_IF / IPV6_UNICAST_IF
 ///
-/// SO_RCVBUF 缺省值见 `TCP_RCVBUF_DEFAULT`；显式 `receiveBufferSize` 优先
-/// （因此 `SocketOptions::default()` 会设置 4MB 接收缓冲——非零副作用，见常量文档）。
+/// SO_RCVBUF 缺省值见 `TCP_RCVBUF_DEFAULT`（两平台均为 0 = 不设置）；显式
+/// `receiveBufferSize` 优先（用户显式要求「锁窗 + 大缓冲」时照旧生效）。
 pub fn apply_outbound_socket_options(
     socket: &Socket,
     opts: &SocketOptions,
@@ -524,14 +738,22 @@ pub fn apply_outbound_socket_options(
     if opts.ipv6_only {
         socket.set_only_v6(true)?;
     }
-    // SO_RCVBUF：显式 `receiveBufferSize` 优先；缺省 TCP 默认 4MB（bd 88m0/0kqj，
-    // 862340ff/7p1m 接收侧同族——内核 DRS 对快排空 relay 结构性自稳定，接收窗
-    // 钉死 ~64KB、高 RTT 吞吐=窗/RTT，见 `TCP_RCVBUF_DEFAULT`）。显式设置
-    // 锁定内核接收窗自动调节（Linux SOCK_RCVBUF_LOCK），socket2 跨平台
-    // （unix/Winsock SO_RCVBUF）。
+    // SO_RCVBUF：显式 `receiveBufferSize` 优先；缺省两平台均**不设置**
+    // （bd r5j96）——显式 setsockopt 在两平台都是「关掉 autotune 并把窗钉在请求值」
+    // 而非「抬上限」：Windows 关 Winsock autotune（吞吐=窗/RTT，实测 4MB→24.8MB/s
+    // vs autotune 57MB/s）；Linux 受 net.core.rmem_max 静默钳制（stock 208KB）+
+    // 锁 autotune → 窗钉 208KB（WSL netem RTT 300ms 实测 0.80 vs 7.43MB/s，9 倍差）。
+    // 0 = 不下 setsockopt（socket2 跨平台，unix/Winsock SO_RCVBUF）。
+    // bd u91se 预算闸：显式值过统一上限判定（超限 ⇒ Err，文案点名上限值与字段名；
+    // 缺省 0 = 不碰 socket，r5j96 语义不变）。判定用用户设定值（不用回读值）。
+    check_explicit_receive_buffer_size(opts)?;
     let rcvbuf =
         if opts.receive_buffer_size > 0 { opts.receive_buffer_size } else { TCP_RCVBUF_DEFAULT };
-    socket.set_recv_buffer_size(rcvbuf as usize)?;
+    if rcvbuf > 0 {
+        socket.set_recv_buffer_size(rcvbuf as usize)?;
+        // bd unpg5：下发后回读，内核钳制可见（WARN 带实际值；只观测不改行为）。
+        warn_if_rcvbuf_clamped(rcvbuf, socket.recv_buffer_size());
+    }
     // SO_KEEPALIVE + TCP_KEEPIDLE/TCP_KEEPINTVL（Go KeepAliveConfig 语义，见
     // [`set_keepalive_config`]）。Darwin 平台 keepalive 走 darwin 模块自带逻辑。
     set_keepalive_config(socket, opts)?;
@@ -664,13 +886,18 @@ pub fn apply_inbound_socket_options(socket: &Socket, opts: &SocketOptions) -> st
         socket.set_only_v6(true)?;
     }
     set_keepalive_config(socket, opts)?;
-    // SO_RCVBUF：per-accept 设置——Linux accept 出的连接不继承 listener 的
-    // SO_RCVBUF 锁定语义，必须在连接 socket 上显式设。显式 `receiveBufferSize`
-    // 优先；缺省 TCP 默认 4MB（bd 88m0/0kqj，862340ff/7p1m 同族，见
-    // `TCP_RCVBUF_DEFAULT`）。
+    // SO_RCVBUF：显式 `receiveBufferSize` 优先；缺省两平台均**不设置**
+    // （bd r5j96，见 `TCP_RCVBUF_DEFAULT`）——交 OS autotune；0 = 不下 setsockopt。
+    // bd u91se 预算闸：入站 socket 同样占每连接预算（96MB 分账按连接计）⇒ 显式值
+    // 过同一上限判定（超限 ⇒ Err；缺省 0 = 不碰 socket）。
+    check_explicit_receive_buffer_size(opts)?;
     let rcvbuf =
         if opts.receive_buffer_size > 0 { opts.receive_buffer_size } else { TCP_RCVBUF_DEFAULT };
-    socket.set_recv_buffer_size(rcvbuf as usize)?;
+    if rcvbuf > 0 {
+        socket.set_recv_buffer_size(rcvbuf as usize)?;
+        // bd unpg5：下发后回读，内核钳制可见（WARN 带实际值；只观测不改行为）。
+        warn_if_rcvbuf_clamped(rcvbuf, socket.recv_buffer_size());
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -740,10 +967,12 @@ pub fn apply_inbound_socket_options(socket: &Socket, opts: &SocketOptions) -> st
 /// `internal/protocol/params.go:5-9`（Xray fork v0.61.1）：`DesiredReceiveBufferSize`
 /// 与 `DesiredSendBufferSize` 同为 8MB。Go 侧在每个 QUIC UDP socket 上自动应用
 /// （`sys_conn.go:51-53`），Rust quinn-udp 无对应行为——本常量是 [`bind_udp_endpoint`]
-/// 默认路径的 parity 下限。
-const QUIC_UDP_MIN_BUFFER: usize = 8 << 20;
+/// 默认路径的 parity 下限。**pub 是为了登记簿交叉断言**（`xray-core`
+/// `memory_budget.rs` 的 socket 项必须与本常量同步，bd u91se ④ / lidaf ①）。
+pub const QUIC_UDP_MIN_BUFFER: usize = 8 << 20;
 
-/// QUIC 系 UDP 端点 socket 创建：族匹配的 DGRAM socket + 缓冲调谐 + bind。
+/// QUIC 系 UDP 端点 socket 创建：族匹配的 DGRAM socket + 缓冲调谐 + 路由/策略
+/// sockopt（mark/接口绑定/tproxy/reusePort/UDP customSockopt，GH #253）+ bind。
 ///
 /// 对应 Go `transport/internet/quic` 拨号/监听前的 socket 工厂位（Go 侧缓冲由
 /// quic-go `wrapConn` 自动处理）。缓冲语义（对齐 PM 拍板方案 C）：
@@ -762,18 +991,170 @@ const QUIC_UDP_MIN_BUFFER: usize = 8 << 20;
 /// # Errors
 ///
 /// socket 创建 / bind 失败照常传播（硬错）；缓冲设置失败不传播（见上）。
+/// **显式缓冲走三档裁决**（bd u91se / PM 终裁 2026-11-05，与 TCP 显式接收缓冲同口径，
+/// 判定细节见 `check_explicit_udp_buffer_size`）：≤ 4 MiB 免确认直接生效；4 MiB < v ≤
+/// 64 MiB 需 `XRAY_ALLOW_LARGE_RCVBUF=1` 确认；未确认 / > 64 MiB 恒拒 ⇒ 传播
+/// `InvalidInput`（fail-visible，拒绑，不静默钳制）。
 pub fn bind_udp_endpoint(
     addr: std::net::SocketAddr,
     opts: &SocketOptions,
 ) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     let v6only = addr.is_ipv6() && opts.ipv6_only;
-    let _ = sock.set_only_v6(v6only);
-    tune_udp_buffer(&sock, opts.receive_buffer_size, UdpBufDir::Recv);
-    tune_udp_buffer(&sock, opts.send_buffer_size, UdpBufDir::Send);
+    // ipv6Only 设置失败不得硬失败（Windows 上 IPv6-only 的 set_only_v6 失败较
+    // 常见），但必须留痕：失败即回退 OS 默认 dual-stack，与配置意图相反（bd
+    // u0pe2 ②，同函数其它 setsockopt 失败均有 warn）。endpoint 创建频率远低于
+    // 逐包，逐次 warn + 累计计数即可。
+    if let Err(e) = sock.set_only_v6(v6only) {
+        static V6ONLY_SET_FAILS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = V6ONLY_SET_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        crate::hot_log!(
+            tracing::Level::WARN,
+            "fails={n} error={e} set_only_v6({v6only}) failed on UDP endpoint {addr}, ipv6Only may not take effect"
+        );
+    }
+    tune_udp_buffer(&sock, opts.receive_buffer_size, UdpBufDir::Recv)?;
+    tune_udp_buffer(&sock, opts.send_buffer_size, UdpBufDir::Send)?;
+    // GH #253：路由/策略选项在 bind 前落底——此前仅 ipv6Only + 缓冲被应用，
+    // mark/接口绑定/tproxy/reusePort/UDP customSockopt 被静默忽略（Go 侧
+    // DialSystem → applyOutboundSocketOptions 全量应用，quic dialer.go:137）。
+    apply_udp_endpoint_options(&sock, opts, addr.is_ipv6())?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
-    Ok(std::net::UdpSocket::from(sock))
+    let std_sock = std::net::UdpSocket::from(sock);
+    // Windows：QUIC endpoint 也是 UDP socket——Go netFD.init 对**全部** UDP 关
+    // ICMP-unreachable 上报（bd d597w）；fail-open 同 [`crate::udp::bind_udp_no_connreset`]。
+    crate::udp::disable_icmp_unreachable_report(&std_sock);
+    Ok(std_sock)
+}
+
+/// UDP 端点路由/策略选项（bind 前应用）。GH #253。
+///
+/// 对齐 Go UDP 面：Go 的 QUIC/Hysteria 把全量 `SocketConfig` 送进
+/// `internet.DialSystem`（删除前的 quic dialer.go:137 / hysteria dialer.go:130），
+/// 系统拨号器（system_dialer.go:51）对 TCP/UDP 一视同仁跑
+/// `applyOutboundSocketOptions`——即 mark（sockopt_linux.go:18）、接口绑定
+/// （:23-25 / darwin :136-147 / windows :35-59）、tproxy（:105）、reusePort、
+/// custom 循环对 UDP socket 同样生效。本仓此前 QUIC 系 UDP 端点只吃
+/// ipv6Only + 缓冲，策略面被静默忽略。
+///
+/// TCP-only 字段（TFO/congestion/window clamp/user timeout/maxseg/keepalive/
+/// nodelay）不进本路径——对 UDP socket 下 TCP 级 setsockopt 是硬错；各平台
+/// 结构体以缺省字段值构造后复用既有 `apply()`（TCP 分支在缺省值下全部跳过，
+/// 同 [`bind_socket_to_interface`] 用法）。
+///
+/// 平台支持面（与 Go 各平台 apply*SocketOptions 对齐）：
+/// - Linux：mark/tproxy/reusePort/bindIfIndex/customSockopt 全支持；
+/// - Windows：bindIfIndex（IP_UNICAST_IF/IPV6_UNICAST_IF）+ customSockopt(int) 支持；mark/tproxy
+///   不支持 → warn；reusePort 是 Go stub no-op （sockopt_windows.go:188-190）→ warn；
+/// - Darwin：reusePort/bindIfIndex（IP_BOUND_IF/IPV6_BOUND_IF）+ customSockopt 支持；mark/tproxy →
+///   warn；
+/// - FreeBSD：mark（SO_USER_COOKIE）/reusePort 支持；tproxy/bindIfIndex/ customSockopt
+///   不支持（sockopt_freebsd.go 无对应分支）→ warn。
+///
+/// 「不支持但已配置」= warn 不硬错：配置可移植性优先（同缓冲面口径「硬错反而
+/// 害配置可移植性」），且 warn 只发生在端点创建（低频，池按策略去重）。
+pub(crate) fn apply_udp_endpoint_options(
+    sock: &Socket,
+    opts: &SocketOptions,
+    #[allow(unused_variables)]
+    // is_ipv6 仅 darwin/windows 消费（同 apply_outbound 的 dest 参数写法）
+    is_ipv6: bool,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::LinuxSockOpt {
+            reuse_port: opts.reuse_port,
+            tproxy: opts.tproxy,
+            mark: opts.mark,
+            bind_if_index: opts.bind_if_index,
+            ..Default::default()
+        }
+        .apply(sock.as_raw_fd())?;
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        if opts.tproxy {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.tproxy is not supported on freebsd, ignored for UDP endpoint (Go sockopt_freebsd.go has no IP_TRANSPARENT branch)"
+            );
+        }
+        if opts.bind_if_index > 0 {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.interface is not supported on freebsd, ignored for UDP endpoint (Go sockopt_freebsd.go has no interface branch)"
+            );
+        }
+        if !opts.custom_sockopt.is_empty() {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "customSockopt is not applied on freebsd, ignored for UDP endpoint (Go sockopt_freebsd.go has no custom loop)"
+            );
+        }
+        freebsd::FreebsdSockOpt {
+            tcp_fast_open: -1,
+            reuse_port: opts.reuse_port,
+            mark: opts.mark,
+            inbound: false,
+        }
+        .apply(sock.as_raw_fd())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if opts.mark > 0 {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.mark is not supported on macOS, ignored for UDP endpoint (Go sockopt_darwin.go has no SO_MARK branch)"
+            );
+        }
+        if opts.tproxy {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.tproxy is not supported on macOS, ignored for UDP endpoint (Go sockopt_darwin.go has no IP_TRANSPARENT branch)"
+            );
+        }
+        darwin::DarwinSockOpt {
+            reuse_port: opts.reuse_port,
+            bind_if_index: opts.bind_if_index,
+            is_ipv6,
+            ..Default::default()
+        }
+        .apply(sock.as_raw_fd())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if opts.mark > 0 {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.mark is not supported on Windows, ignored for UDP endpoint (Go sockopt_windows.go has no SO_MARK branch)"
+            );
+        }
+        if opts.tproxy {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.tproxy is not supported on Windows, ignored for UDP endpoint (Go sockopt_windows.go has no IP_TRANSPARENT branch)"
+            );
+        }
+        if opts.reuse_port {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.reusePort is a no-op on Windows (Go setReusePort stub, sockopt_windows.go:188-190)"
+            );
+        }
+        windows::WindowsSockOpt {
+            tcp_fast_open: -1,
+            bind_if_index: opts.bind_if_index,
+            is_ipv4: !is_ipv6,
+        }
+        .apply(sock.as_raw_socket())?;
+    }
+    // CustomSockopt：网络前缀过滤已按 DGRAM 推导 "udp"（Go network 语义），
+    // TCP 定向条目自动跳过；FreeBSD 不应用（Go parity，同 TCP 路径 cfg 门）。
+    #[cfg(not(target_os = "freebsd"))]
+    apply_custom_sockopt(sock, opts)?;
+    Ok(())
 }
 
 /// 缓冲调谐方向（SO_RCVBUF / SO_SNDBUF 两分支逻辑对称，仅常量不同）。
@@ -823,35 +1204,121 @@ impl UdpBufDir {
 }
 
 /// 单方向缓冲调谐：显式值优先直接设置；缺省走 Go `wrapConn` 下限语义。
-fn tune_udp_buffer(sock: &Socket, explicit: i32, dir: UdpBufDir) {
+///
+/// **显式值走三档裁决**（bd u91se / PM 终裁 2026-11-05）：≤ 4 MiB 免确认直接生效；
+/// 4 MiB < v ≤ [`MAX_EXPLICIT_UDP_BUFFER_SIZE`]（64 MiB 硬顶）需
+/// `XRAY_ALLOW_LARGE_RCVBUF=1` 确认，未确认 ⇒ **Err（fail-visible，拒绑）**；
+/// 超 64 MiB 恒拒——**禁静默钳制**，档位不符一律显式报错（不让运维「配了 16 MB
+/// 实际生效值对不上账」）。判定用**用户设定值**（不用回读值）：Linux 受
+/// `net.core.rmem_max` / `wmem_max` 静默钳制时回读远小于设定值，但用户填 16 MB
+/// 就是 16 MB 的语义。
+///
+/// **缺省（0）不动**：走 Go quic-go `wrapConn` 的 8 MB parity 下限
+/// （[`QUIC_UDP_MIN_BUFFER`]，PM 裁决保留），不受本闸约束。
+fn tune_udp_buffer(sock: &Socket, explicit: i32, dir: UdpBufDir) -> std::io::Result<()> {
     if explicit > 0 {
+        check_explicit_udp_buffer_size(explicit, dir)?;
         if let Err(e) = dir.set(sock, explicit as usize) {
-            tracing::warn!(?dir, explicit, "UDP buffer setsockopt failed (kernel may clamp): {e}");
+            crate::LOG.warn(format!("dir={dir:?} explicit={explicit} UDP buffer setsockopt failed (kernel may clamp): {e}"));
+        } else {
+            // bd unpg5 / wpa3o：显式值下发后回读（钳制可见性，WARN 带实际值）。
+            // Recv 受 rmem_max、Send 受 wmem_max 静默钳制（Linux stock 208KB 量级，
+            // setsockopt 恒成功 ⇒ 只有回读能见）。
+            match dir {
+                UdpBufDir::Recv => warn_if_rcvbuf_clamped(explicit, dir.get(sock)),
+                UdpBufDir::Send => warn_if_sndbuf_clamped(explicit, dir.get(sock)),
+            }
         }
-        return;
+        return Ok(());
     }
     // 下限语义：当前值已达标则不动（只升不降）。
     if matches!(dir.get(sock), Ok(cur) if cur >= QUIC_UDP_MIN_BUFFER) {
-        return;
+        return Ok(());
     }
     if dir.set(sock, QUIC_UDP_MIN_BUFFER).is_ok() {
-        return;
+        // bd wpa3o：Linux setsockopt 恒成功但受 rmem_max/wmem_max 静默钳制
+        // ⇒ 8MB parity 下限可能未真正达成（quic-go wrapConn 语义），回读可见。
+        match dir {
+            UdpBufDir::Recv => warn_if_rcvbuf_clamped(QUIC_UDP_MIN_BUFFER as i32, dir.get(sock)),
+            UdpBufDir::Send => warn_if_sndbuf_clamped(QUIC_UDP_MIN_BUFFER as i32, dir.get(sock)),
+        }
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     if dir.force(sock, QUIC_UDP_MIN_BUFFER).is_ok() {
-        return;
+        return Ok(());
     }
-    tracing::warn!(
-        ?dir,
-        "failed to raise UDP socket buffer to {} bytes (need CAP_NET_ADMIN for FORCE on Linux); \
-         consider net.core.rmem_max/wmem_max",
-        QUIC_UDP_MIN_BUFFER
-    );
+    crate::LOG.warn(format!(
+        "dir={dir:?} failed to raise UDP socket buffer to {QUIC_UDP_MIN_BUFFER} bytes (need CAP_NET_ADMIN for FORCE on Linux); consider net.core.rmem_max/wmem_max"
+    ));
+    Ok(())
 }
 
+/// UDP/QUIC 端点**显式**缓冲上限（SO_RCVBUF / SO_SNDBUF 各向，字节）。
+///
+/// 与 TCP 显式接收缓冲**同口径**（[`SO_RCVBUF_FREE_TIER_MAX`] 免确认档 +
+/// [`SO_RCVBUF_HARD_MAX`] 硬上限 + [`ALLOW_LARGE_RCVBUF_ENV`] 确认开关）：同一笔
+/// 96 MB 整机预算里 pipe 与 socket 不重复计账。
+///
+/// **只约束显式值**（用户显式配置的 `receiveBufferSize`/`sendBufferSize`）；
+/// 缺省 8 MB 是 Go quic-go `wrapConn` parity 下限（`QUIC_UDP_MIN_BUFFER`），
+/// PM 裁决保留、不受本闸约束。
+pub const MAX_EXPLICIT_UDP_BUFFER_SIZE: usize = SO_RCVBUF_HARD_MAX;
+
+/// 显式 UDP 缓冲值预算判定（recv/send 各向；`confirmed` 可注入供测试）。
+///
+/// 三档口径与 TCP 显式接收缓冲**同**（PM 终裁）：`≤ 4 MiB` 免确认；`4 MiB < v ≤
+/// 64 MiB` 需确认开关（[`ALLOW_LARGE_RCVBUF_ENV`]）；`> 64 MiB` 恒拒。以**用户设定
+/// 值**判定（不用回读值）。**缺省（0）不判定**——缺省 8 MB 是 Go quic-go
+/// `wrapConn` parity 下限（PM 裁决保留）。
+fn check_explicit_udp_buffer_size_with(
+    explicit: i32,
+    dir: UdpBufDir,
+    confirmed: bool,
+) -> std::io::Result<()> {
+    if explicit <= 0 {
+        // 缺省 = 走 Go quic-go 8 MB parity 下限，不受本闸约束。
+        return Ok(());
+    }
+    let requested = explicit as usize;
+    let key = match dir {
+        UdpBufDir::Recv => "receiveBufferSize",
+        UdpBufDir::Send => "sendBufferSize",
+    };
+    if requested > SO_RCVBUF_HARD_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "socketSettings.{key}={requested} exceeds hard cap {SO_RCVBUF_HARD_MAX} bytes \
+                 (64 MiB per-connection hard limit; see docs/guide-highrtt-sockopt.md §96-98)"
+            ),
+        ));
+    }
+    if requested > SO_RCVBUF_FREE_TIER_MAX && !confirmed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "socketSettings.{key}={requested} exceeds free tier {SO_RCVBUF_FREE_TIER_MAX} \
+                 bytes and requires explicit confirmation: set {ALLOW_LARGE_RCVBUF_ENV}=1 \
+                 (kernel books 2x per socket => {} bytes; total = concurrent_conns × 2 × {requested}; \
+                 see docs/guide-highrtt-sockopt.md §96-98)",
+                requested * 2
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 显式 UDP 缓冲值预算判定（公开口：读进程级确认开关）。
+fn check_explicit_udp_buffer_size(explicit: i32, dir: UdpBufDir) -> std::io::Result<()> {
+    check_explicit_udp_buffer_size_with(explicit, dir, large_rcvbuf_confirmed())
+}
+
+#[cfg(not(target_os = "freebsd"))]
 /// 应用 [`SocketOptions::custom_sockopt`]。对应 Go 各平台 apply*SocketOptions 的
 /// custom 循环（sockopt_linux.go:66-102/172-208、sockopt_windows.go:84-118/145-179、
-/// sockopt_darwin.go:152-188/248-284；sockopt_freebsd.go 无此循环，调用点已 cfg 门控）。
+/// sockopt_darwin.go:152-188/248-284；sockopt_freebsd.go 无此循环 ⇒ 调用点、本定义、
+/// 以及 `set_custom_sockopt_*` 两助手一律 `#[cfg(not(target_os = "freebsd"))]` 同门控）。
 ///
 /// - `system` 过滤：非空且 ≠ 当前 OS 跳过（`std::env::consts::OS` ≡ `runtime.GOOS`）。
 /// - `network` 前缀过滤（Go `strings.HasPrefix`）：Go 调用层只产生 "tcp"/"udp" 两族 （net.Dial
@@ -915,6 +1382,7 @@ fn apply_custom_sockopt(socket: &Socket, opts: &SocketOptions) -> std::io::Resul
     Ok(())
 }
 
+#[cfg(not(target_os = "freebsd"))]
 /// CustomSockopt int 值 setsockopt（跨平台）。
 fn set_custom_sockopt_int(
     socket: &Socket,
@@ -954,7 +1422,7 @@ fn set_custom_sockopt_int(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 /// CustomSockopt str 值 setsockopt（unix；Go `syscall.SetsockoptString` 同形，
 /// 按字节写入不含 NUL 终止符）。
 fn set_custom_sockopt_str(
@@ -1055,7 +1523,8 @@ pub(crate) fn try_set_mptcp(socket: &Socket) -> std::io::Result<()> {
 /// 获取被 iptables REDIRECT 的 TCP 连接的原始目标地址。
 /// 对应 Go `transport/internet/sockopt_linux.go::GetOriginalDest`。
 ///
-/// 仅在 Linux 上有效。其他平台返回 `Unsupported` 错误。
+/// Linux：双栈（level 按连接族选 `IPPROTO_IP` / `IPPROTO_IPV6`，实现见 `sockopt/linux.rs`
+/// 的 `get_original_dst`）。其他平台返回 `Unsupported` 错误。
 /// 需要 root 或 CAP_NET_ADMIN。
 pub fn get_original_dst(_fd: i32) -> std::io::Result<std::net::SocketAddr> {
     #[cfg(target_os = "linux")]
@@ -1089,14 +1558,23 @@ pub fn set_ip_recvorigdstaddr(_fd: i32) -> std::io::Result<()> {
 ///
 /// Go 端在每个平台 `apply*SocketOptions` 内调 `InterfaceByName`；失败时
 /// `errors.New("failed to get interface ...")`.Base(err)` 启动期硬拒。
-/// Rust 端提前到 JSON 解析阶段（dialer.rs:246）以一次性解析、避免在
-/// accept/connect 高频路径上 syscall。
+/// Rust 端提前到 JSON 解析阶段（`dialer::StreamSettings::socket_options`）以一次性解析、
+/// 避免在 accept/connect 高频路径上 syscall。
 #[cfg(unix)]
 pub fn resolve_interface_index(name: &str) -> std::io::Result<u32> {
     // libc::if_nametoindex 跨 unix 平台（Linux/Darwin/FreeBSD），对齐 Go
     // `net.InterfaceByName` 的常见实现。0 表示查找失败。
-    // SAFETY: name 为 NUL 终止 C 串，libc 契约返回接口索引或 0
-    let idx = unsafe { libc::if_nametoindex(name.as_ptr() as *const libc::c_char) };
+    //
+    // `&str` 不保证 NUL 终止，直接 `as_ptr()` 传进去会读越界（CI 上
+    // `interface: "lo"` 曾误报 not found，本地因堆尾恰为 0 而侥幸通过）。
+    let cname = std::ffi::CString::new(name).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("interface '{name}' contains NUL"),
+        )
+    })?;
+    // SAFETY: cname 是 NUL 终止 C 串；libc 契约返回接口索引或 0
+    let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
     if idx == 0 {
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1107,15 +1585,35 @@ pub fn resolve_interface_index(name: &str) -> std::io::Result<u32> {
     }
 }
 
-/// Windows 平台 placeholder：当前通过 `customSockopt` 走 IP_UNICAST_IF 路径，
-/// 真实名字解析（GetAdaptersAddresses）后续 batch 接入。
-#[cfg(not(unix))]
+/// Windows：`net.InterfaceByName` 对位——`GetAdaptersAddresses` 按 FriendlyName
+/// 精确匹配取 IfIndex（Go `net/interface_windows.go` 同源：Name=FriendlyName、
+/// Index=IfIndex）。复用本仓 `xray_common::net::interface`（if-addrs 后端即同一 API）。
+///
+/// 双栈适配器的 v4/v6 索引可能不同，而 Go 用同一个 `IfIndex` 喂 `IP_UNICAST_IF`
+/// 与 `IPV6_UNICAST_IF`（sockopt_windows.go:46-60），故优先取带 v4 地址的条目。
+#[cfg(windows)]
+pub fn resolve_interface_index(name: &str) -> std::io::Result<u32> {
+    use xray_common::net::interface::{InterfaceAddr, interfaces};
+
+    let mut fallback = None;
+    for iface in interfaces()?.into_iter().filter(|i| i.name == name && i.index > 0) {
+        if iface.addresses.iter().any(|a| matches!(a, InterfaceAddr::V4(_))) {
+            return Ok(iface.index);
+        }
+        fallback.get_or_insert(iface.index);
+    }
+    fallback.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("interface '{name}' not found"))
+    })
+}
+
+/// 其余非 unix 平台（wasm 等）无对应系统调用。
+#[cfg(not(any(unix, windows)))]
 pub fn resolve_interface_index(name: &str) -> std::io::Result<u32> {
     let _ = name;
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "interface name → index resolution not yet implemented on Windows; \
-         use raw interface index in customSockopt or unicastInterface workaround",
+        "interface name → index resolution is not available on this platform",
     ))
 }
 
@@ -1128,6 +1626,243 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    // ==== GH #253：QUIC/Hysteria UDP 端点的路由/策略 sockopt 落底验证 ====
+
+    /// Windows：配置的接口绑定必须真实落到 UDP endpoint socket——
+    /// IP_UNICAST_IF（ws2ipdef.h = 31，IPPROTO_IP = 0）读回 ifIndex。
+    /// Windows loopback ifIndex 恒 1。修复前读回 0 = 配置被静默忽略（GH #253 红）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn udp_endpoint_applies_bind_interface_windows() {
+        let opts = SocketOptions { bind_if_index: 1, ..Default::default() };
+        let sock = bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts).unwrap();
+        let got = windows::getsockopt_int(
+            std::os::windows::io::AsRawSocket::as_raw_socket(&sock) as usize,
+            0,  // IPPROTO_IP
+            31, // IP_UNICAST_IF
+        )
+        .unwrap();
+        assert_eq!(
+            got, 1,
+            "bindIfIndex=1 必须落到 IP_UNICAST_IF（修复前读回 0 = 静默忽略，GH #253）"
+        );
+    }
+
+    /// unix：reusePort 必须在 bind 前生效——同地址第二个 UDP endpoint 绑定成功
+    /// （修复前无 SO_REUSEPORT，第二绑 AddrInUse；Windows 是 Go stub no-op 不适用）。
+    #[cfg(unix)]
+    #[test]
+    fn udp_endpoint_reuse_port_allows_same_addr_bind() {
+        let opts = SocketOptions { reuse_port: true, ..Default::default() };
+        let s1 = bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts).unwrap();
+        let fixed = s1.local_addr().unwrap();
+        let s2 = bind_udp_endpoint(fixed, &opts)
+            .expect("reusePort=true 后同地址第二 endpoint 必须可绑（修复前 AddrInUse，GH #253）");
+        assert_eq!(s2.local_addr().unwrap(), fixed);
+    }
+
+    /// Linux：配置的 fwmark 真实落到 UDP endpoint socket——SO_MARK 读回。
+    /// setsockopt(SO_MARK) 需 CAP_NET_ADMIN（内核 ≥5.17 免权）；无权环境 EPERM 跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_endpoint_applies_mark_linux() {
+        use std::os::fd::AsRawFd;
+        let opts = SocketOptions { mark: 0x2a, ..Default::default() };
+        let sock = match bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => return,
+            Err(e) => panic!("bind_udp_endpoint(mark) failed: {e}"),
+        };
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: 读回栈上 i32 选项，len 与类型一致。
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "SO_MARK readable");
+        assert_eq!(
+            val, 0x2a,
+            "配置的 mark 必须落到 UDP endpoint（修复前读回 0 = 静默忽略，GH #253）"
+        );
+    }
+
+    /// Linux：tproxy=true 必须落到 IP_TRANSPARENT（SOL_IP/IP_TRANSPARENT 读回 1）。
+    /// 需 root/CAP_NET_ADMIN；无权环境 EPERM 跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_endpoint_applies_tproxy_linux() {
+        use std::os::fd::AsRawFd;
+        let opts = SocketOptions { tproxy: true, ..Default::default() };
+        let sock = match bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => return,
+            Err(e) => panic!("bind_udp_endpoint(tproxy) failed: {e}"),
+        };
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: 读回栈上 i32 选项，len 与类型一致。
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_IP,
+                libc::IP_TRANSPARENT,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "IP_TRANSPARENT readable");
+        assert_eq!(val, 1, "tproxy=true 必须落 IP_TRANSPARENT（修复前读回 0，GH #253）");
+    }
+
+    /// Linux：udp 定向 customSockopt 必须应用到 UDP endpoint（网络前缀按 DGRAM
+    /// 推导 "udp" 过滤），tcp 定向条目跳过不误伤。IP_TOS（IPPROTO_IP=0, opt=3）
+    /// 免权可读写。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_endpoint_applies_udp_directed_custom_sockopt_linux() {
+        use std::os::fd::AsRawFd;
+        let udp_entry = CustomSockopt {
+            network: "udp".into(),
+            level: "0".into(),
+            opt: "3".into(),
+            value: "8".into(),
+            r#type: "int".into(),
+            ..Default::default()
+        };
+        let tcp_entry = CustomSockopt {
+            network: "tcp".into(),
+            level: "6".into(),
+            opt: "1".into(),
+            value: "1".into(),
+            r#type: "int".into(),
+            ..Default::default()
+        };
+        let opts =
+            SocketOptions { custom_sockopt: vec![udp_entry, tcp_entry], ..Default::default() };
+        let sock = match bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts) {
+            Ok(s) => s,
+            // WSL2 等内核不给 UDP IP_TOS（ENOPROTOOPT）：探针选项缺位 = 环境限制，
+            // 与 CI Linux（标准内核支持）不同，按 EPERM 同款门控跳过。
+            Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => return,
+            Err(e) => panic!("bind_udp_endpoint(custom sockopt) failed: {e}"),
+        };
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: 读回栈上 i32 选项，len 与类型一致。
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "IP_TOS readable");
+        assert_eq!(val, 8, "udp 定向 customSockopt 必须落底（修复前读回 0 = 静默忽略，GH #253）");
+    }
+
+    /// 最小 tracing 捕获订阅者（测试内本地件；`xray_frame::contract_assert::
+    /// CaptureSubscriber` 无公开读数口，形状照抄其 `CaptureVisitor`）——断言
+    /// `crate::LOG` 发出的 WARN 文案（bd unpg5 回读可见性验收）。
+    #[derive(Clone, Default)]
+    struct WarnCapture {
+        messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct WarnVisitor {
+        message: String,
+    }
+
+    impl tracing::field::Visit for WarnVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.message = value.to_owned();
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for WarnCapture {
+        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = WarnVisitor { message: String::new() };
+            event.record(&mut visitor);
+            self.messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(visitor.message);
+        }
+    }
+
+    impl WarnCapture {
+        fn snapshot(&self) -> Vec<String> {
+            self.messages.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
+    }
+
+    /// 平台对照值（bd r5j96 判据核心）：新建一个 socket，按 `bytes` 显式
+    /// `setsockopt(SO_RCVBUF, bytes)`（`bytes == 0` = **不下发** = 纯内核缺省），
+    /// 回读其 SO_RCVBUF。
+    ///
+    /// 为什么必须用「对照差值」而不是绝对阈值：SO_RCVBUF 的内核记账口径两平台
+    /// 不同——**Windows 原样回显**（请求 4MB → 回读 4194304）；**Linux 静默钳到
+    /// `net.core.rmem_max` 并按内核记账翻倍**（请求 4MB → 回读 425984 =
+    /// 2 × 212992）。故「回读 < 4MB」这类绝对断言在 Linux 上**恒真**（钳制后的
+    /// 425984 仍 < 4194304），根本区分不出「我们没设」与「我们设了 4MB 但被钳了」。
+    /// 只有与「同平台、同数值、显式 setsockopt」的对照值比差值才钉得住行为。
+    ///
+    /// 未连接 socket：SO_RCVBUF 是 socket 层选项，与连接状态无关（两平台实测
+    /// 连接前后回读相同：Windows 65536 / Linux 131072）。
+    fn rcvbuf_control_unconnected(bytes: usize) -> usize {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        if bytes > 0 {
+            sock.set_recv_buffer_size(bytes).unwrap();
+        }
+        sock.recv_buffer_size().unwrap()
+    }
+
+    /// 同 [`rcvbuf_control_unconnected`]，但 socket **已连接** `addr`——用于与
+    /// 「已连接的被测 socket」同形态对照（避免拿未连接值去比已连接值）。
+    fn rcvbuf_control_connected(addr: std::net::SocketAddr, bytes: usize) -> usize {
+        let sock = socket2::Socket::from(std::net::TcpStream::connect(addr).unwrap());
+        if bytes > 0 {
+            sock.set_recv_buffer_size(bytes).unwrap();
+        }
+        sock.recv_buffer_size().unwrap()
+    }
 
     /// AI7：dial_client_tcp（transport 裸拨号统一入口，ws/splithttp/grpc 等
     /// transport 自持 TCP 路径）必须过 DialerController——Go 全局语义是
@@ -1165,22 +1900,38 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "got: {err}");
     }
 
+    /// bd r5j96：缺省**不设置** SO_RCVBUF（两平台）——helper 是空操作，接收窗交
+    /// OS autotune（Windows 关掉 autotune 会把窗钉死；Linux 会被 rmem_max 钳到
+    /// 208KB 并锁 autotune，WSL netem 实测 0.80 vs 7.43MB/s）。
+    ///
+    /// 判据（对照差值，见 [`rcvbuf_control_connected`]）：
+    /// 1. **同一 socket 应用前后回读相等** ⇒ 根本没下发 setsockopt；
+    /// 2. 回读 == 「同平台未下发 setsockopt」的对照值 ⇒ 落在内核缺省量级；
+    /// 3. 回读 != 「同平台显式设 4MB」的对照值 ⇒ 排除「设了 4MB 但被内核钳到
+    ///    小值仍看着像缺省」这种**在 Linux 上会蒙混过关**的假象 （Linux 显式 4MB → 425984，远小于
+    ///    4MB，单看「< 4MB」无法区分）。
     #[tokio::test]
-    async fn client_dial_rcvbuf_raises_rcvbuf_over_kernel_default() {
+    async fn client_dial_rcvbuf_does_not_touch_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // 对照连接：内核缺省 rcvbuf 回读基线。
-        let plain = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let d_recv = socket2::SockRef::from(&plain).recv_buffer_size().unwrap();
-        // 设置连接：helper 应用后回读不得小于基线（rmem_max 钳制允许缩水，但
-        // 4MB 请求 ≥ 任何标准缺省）。
-        let tuned = tokio::net::TcpStream::connect(addr).await.unwrap();
-        apply_client_dial_rcvbuf(&tuned).unwrap();
-        let got = socket2::SockRef::from(&tuned).recv_buffer_size().unwrap();
+        let conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let before = socket2::SockRef::from(&conn).recv_buffer_size().unwrap();
+        apply_client_dial_rcvbuf(&conn).unwrap();
+        let after = socket2::SockRef::from(&conn).recv_buffer_size().unwrap();
         let _ = listener.accept().await;
-        assert!(
-            got >= d_recv,
-            "rcvbuf must not shrink below kernel default: got={got} default={d_recv}"
+        let kernel_default = rcvbuf_control_connected(addr, 0);
+        let explicit_4mb = rcvbuf_control_connected(addr, 4 * 1024 * 1024);
+        assert_eq!(
+            before, after,
+            "缺省不得下发 setsockopt(SO_RCVBUF)（bd r5j96）: before={before} after={after}"
+        );
+        assert_eq!(
+            after, kernel_default,
+            "缺省回读须等于内核缺省量级（未下发 setsockopt）: after={after} kernel_default={kernel_default}"
+        );
+        assert_ne!(
+            after, explicit_4mb,
+            "缺省回读不得等于「显式设 4MB」的对照值（否则说明 4MB 仍被下发）: after={after} explicit_4mb={explicit_4mb}"
         );
     }
 
@@ -1218,39 +1969,72 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // spawn acceptor
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
         // 客户端拨号
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let socket = socket2::Socket::from(stream.into_std().unwrap());
+        // 应用前回读（内核缺省）——用于证明「缺省不下发 setsockopt」。
+        let before = socket.recv_buffer_size().unwrap();
         let opts = SocketOptions::default();
         let result = apply_outbound_socket_options(&socket, &opts, None);
         assert!(result.is_ok(), "apply_outbound_socket_options failed: {result:?}");
         // TCP_NODELAY 已设置
         assert_eq!(socket.nodelay().unwrap(), opts.tcp_nodelay);
-        // bd 88m0/0kqj：缺省 SO_RCVBUF 4MB（内核对值记账翻倍/钳制，回读应 ≥ 设置值）。
-        assert!(
-            socket.recv_buffer_size().unwrap() >= TCP_RCVBUF_DEFAULT as usize,
-            "缺省出站应设 4MB 接收缓冲: got={}",
-            socket.recv_buffer_size().unwrap()
+        // bd r5j96：缺省**不设置** SO_RCVBUF（两平台）——回读须与应用前一致
+        // （内核缺省量级）。若下发 setsockopt：Linux 回读变 2×rmem_max
+        // （stock 425984）、Windows 变设置值本身，必然与 before 不同。
+        let after = socket.recv_buffer_size().unwrap();
+        assert_eq!(
+            before, after,
+            "缺省出站不得下发 setsockopt(SO_RCVBUF)（bd r5j96）: before={before} after={after}"
+        );
+        // 对照差值：显式 4MB 的回读（Windows 4194304 / Linux 425984）与缺省回读
+        // 必须不同——单看「< 4MB」在 Linux 上恒真（425984 < 4MB），无法证明
+        // 「没下发 4MB」，必须与对照值比。
+        let kernel_default = rcvbuf_control_connected(addr, 0);
+        let explicit_4mb = rcvbuf_control_connected(addr, 4 * 1024 * 1024);
+        assert_eq!(
+            after, kernel_default,
+            "缺省出站回读须等于内核缺省量级: after={after} kernel_default={kernel_default}"
+        );
+        assert_ne!(
+            after, explicit_4mb,
+            "缺省出站回读不得等于「显式设 4MB」的对照值: after={after} explicit_4mb={explicit_4mb}"
         );
         drop(socket);
         accept_task.await.unwrap();
     }
+    /// 显式 `sockopt.receiveBufferSize` 仍照旧生效（bd r5j96 显式路径不回归）。
+    ///
+    /// 判据：**回读 == 同平台「显式设 1MB」的对照值**（Windows 原样回显
+    /// 1048576；Linux 被 rmem_max 钳到 425984），且 **!= 内核缺省对照值**
+    /// ——后者证明该值确实被下发（不是被常量 0 吞掉）。
     #[test]
     fn outbound_explicit_receive_buffer_size_wins_over_default() {
-        // 显式 receiveBufferSize 优先于缺省 4MB（bd 88m0/0kqj 回归锁）。
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stream = std::net::TcpStream::connect(addr).unwrap();
         let socket = socket2::Socket::from(stream);
+        let before = socket.recv_buffer_size().unwrap();
         let opts = SocketOptions { receive_buffer_size: 1024 * 1024, ..SocketOptions::default() };
         apply_outbound_socket_options(&socket, &opts, None).unwrap();
-        assert!(
-            socket.recv_buffer_size().unwrap() < TCP_RCVBUF_DEFAULT as usize,
-            "显式 1MB 不应被缺省 4MB 覆盖: got={}",
-            socket.recv_buffer_size().unwrap()
+        let got = socket.recv_buffer_size().unwrap();
+        let kernel_default = rcvbuf_control_connected(addr, 0);
+        let explicit_1mb = rcvbuf_control_connected(addr, 1024 * 1024);
+        assert_eq!(
+            before, kernel_default,
+            "前置：连接 socket 的缺省回读应等于内核缺省对照值: before={before} kernel_default={kernel_default}"
+        );
+        assert_eq!(
+            got, explicit_1mb,
+            "显式 1MB 必须按平台记账口径生效（Windows 回显 1MB；Linux 回读 rmem_max 钳制值）: got={got} explicit_1mb={explicit_1mb}"
+        );
+        assert_ne!(
+            got, kernel_default,
+            "显式 1MB 不得被常量 0 吞掉（回读须区别于内核缺省）: got={got} kernel_default={kernel_default}"
         );
     }
     #[test]
@@ -1273,6 +2057,7 @@ mod tests {
     async fn apply_socket_options_with_tfo_congestion_tproxy() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1341,6 +2126,7 @@ mod tests {
     async fn apply_tfo_outbound_does_not_panic_on_default_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1383,6 +2169,7 @@ mod tests {
     async fn apply_tproxy_outbound_returns_err_for_unprivileged() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1410,6 +2197,7 @@ mod tests {
     async fn keepalive_config_either_field_enables() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1442,8 +2230,13 @@ mod tests {
     /// SO_RCVBUF 生效路径（bd o93t）：显式 `receive_buffer_size` 真实 setsockopt
     /// 并回读放大；默认 0 不触碰 socket（回读=内核默认）。未连接 TCP socket 即可
     /// 验证（SO_RCVBUF 是 socket 层选项，与连接状态无关）。
+    ///
+    /// bd r5j96：缺省两平台均为「不设置」——断言从「回读 ≥ 4MB」改为**对照差值**
+    /// （见 [`rcvbuf_control_unconnected`]）：缺省回读须等于「未下发 setsockopt」
+    /// 的对照值，且 != 「显式设 4MB」的对照值（Linux 上后者 425984 < 4MB，
+    /// 单看绝对阈值无法区分）。
     #[test]
-    fn receive_buffer_size_applies_and_defaults_4mb() {
+    fn receive_buffer_size_applies_and_default_does_not_set() {
         let make = || {
             socket2::Socket::new(
                 socket2::Domain::IPV4,
@@ -1457,40 +2250,56 @@ mod tests {
         let default_rcv = rcvbuf(&plain);
 
         // 1MiB：即使被 Linux `net.core.rmem_max`（默认 208KB）钳制，回读仍须
-        // 大于默认窗；Windows 回读=原值。
+        // 等于「显式设 1MB」的对照值（Windows 原样 1MB；Linux 425984）。
         let opts = SocketOptions { receive_buffer_size: 1 << 20, ..Default::default() };
+        let explicit_1mb = rcvbuf_control_unconnected(1 << 20);
         let tuned = make();
         apply_inbound_socket_options(&tuned, &opts).unwrap();
-        assert!(
-            rcvbuf(&tuned) > default_rcv,
-            "inbound 显式 receiveBufferSize 必须放大 SO_RCVBUF: got={} default={default_rcv}",
+        assert_eq!(
+            rcvbuf(&tuned),
+            explicit_1mb,
+            "inbound 显式 receiveBufferSize 必须按平台记账口径生效: got={} explicit_1mb={explicit_1mb}",
             rcvbuf(&tuned)
         );
 
         let out = make();
         apply_outbound_socket_options(&out, &opts, None).unwrap();
-        assert!(
-            rcvbuf(&out) > default_rcv,
-            "outbound 同字段必须生效: got={} default={default_rcv}",
+        assert_eq!(
+            rcvbuf(&out),
+            explicit_1mb,
+            "outbound 同字段必须生效: got={} explicit_1mb={explicit_1mb}",
             rcvbuf(&out)
         );
 
-        // 默认 0：TCP 路径取 4MB 缺省（bd 88m0/0kqj——DRS 对快排空 relay 自稳定钉死
-        // 接收窗 ~64KB，窗/RTT 吞吐；显式设置锁窗为记账上限，内核翻倍记账）。
+        // 默认 0：两平台均**不设置**（bd r5j96）——回读须保持内核缺省量级。
+        let explicit_4mb = rcvbuf_control_unconnected(4 << 20);
         let off = make();
+        let off_before = rcvbuf(&off);
         apply_inbound_socket_options(&off, &SocketOptions::default()).unwrap();
-        assert!(
-            rcvbuf(&off) >= TCP_RCVBUF_DEFAULT as usize,
-            "默认 0 应设 4MB 接收缓冲: got={} want>={}",
+        assert_eq!(
+            off_before,
             rcvbuf(&off),
-            TCP_RCVBUF_DEFAULT
+            "默认 0 inbound 不得下发 setsockopt(SO_RCVBUF)（bd r5j96）"
         );
         let off_out = make();
+        let off_out_before = rcvbuf(&off_out);
         apply_outbound_socket_options(&off_out, &SocketOptions::default(), None).unwrap();
-        assert!(
-            rcvbuf(&off_out) >= TCP_RCVBUF_DEFAULT as usize,
-            "默认 0 出站同上: got={}",
-            rcvbuf(&off_out)
+        assert_eq!(
+            off_out_before,
+            rcvbuf(&off_out),
+            "默认 0 outbound 不得下发 setsockopt(SO_RCVBUF)（bd r5j96）"
+        );
+        assert_eq!(
+            rcvbuf(&off),
+            default_rcv,
+            "默认回读须为内核缺省量级: got={} kernel_default={default_rcv}",
+            rcvbuf(&off)
+        );
+        assert_ne!(
+            rcvbuf(&off),
+            explicit_4mb,
+            "默认回读不得等于「显式设 4MB」的对照值（否则说明 4MB 仍被下发）: got={} explicit_4mb={explicit_4mb}",
+            rcvbuf(&off)
         );
     }
 
@@ -1634,6 +2443,7 @@ mod tests {
     async fn custom_sockopt_int_applies_on_real_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1665,6 +2475,7 @@ mod tests {
     async fn custom_sockopt_filter_and_error_paths() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
@@ -1708,5 +2519,263 @@ mod tests {
 
         drop(socket);
         accept_task.await.unwrap();
+    }
+
+    /// bd u91se：`dial_system` 出站路径（`apply_outbound_socket_options`）与入站路径
+    /// （`apply_inbound_socket_options`）的**显式超限 ⇒ Err**（fail-visible，文案点名
+    /// 上限值与字段名）；**缺省路径仍不碰 socket**（r5j96，回读 == 内核缺省对照）。
+    #[test]
+    fn inbound_and_outbound_socket_options_enforce_explicit_buffer_budget() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        let before = socket.recv_buffer_size().unwrap();
+
+        // 缺省：两向都不得下发 setsockopt（回读不变 = 内核缺省对照）。
+        let default_opts = SocketOptions::default();
+        apply_outbound_socket_options(&socket, &default_opts, None).unwrap();
+        assert_eq!(
+            socket.recv_buffer_size().unwrap(),
+            before,
+            "出站缺省不得下发 setsockopt(SO_RCVBUF)（bd r5j96）"
+        );
+        apply_inbound_socket_options(&socket, &default_opts).unwrap();
+        assert_eq!(
+            socket.recv_buffer_size().unwrap(),
+            before,
+            "入站缺省不得下发 setsockopt(SO_RCVBUF)（bd r5j96）"
+        );
+
+        // 显式大档（16 MiB，未确认）：出站/入站各 ⇒ Err（InvalidInput，文案点名
+        // 确认开关与 2× 记账后果）。
+        let over = SocketOptions { receive_buffer_size: 16 * 1024 * 1024, ..Default::default() };
+        let err = apply_outbound_socket_options(&socket, &over, None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(ALLOW_LARGE_RCVBUF_ENV),
+            "出站错误须点名确认开关 {ALLOW_LARGE_RCVBUF_ENV}：{msg}"
+        );
+        assert!(msg.contains("receiveBufferSize"), "出站错误须点名字段名：{msg}");
+        let err = apply_inbound_socket_options(&socket, &over).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(msg.contains(ALLOW_LARGE_RCVBUF_ENV), "入站错误须点名确认开关：{msg}");
+        assert!(msg.contains("receiveBufferSize"), "入站错误须点名字段名：{msg}");
+        // 未确认的大档不得 setsockopt（禁静默钳到上限）。
+        assert_eq!(
+            socket.recv_buffer_size().unwrap(),
+            before,
+            "超限不得下发 setsockopt（禁静默钳到上限）"
+        );
+    }
+
+    /// bd u91se 预算闸契约（**三 transport 共用的唯一判定口**；PM 终裁三档）：
+    /// - 缺省（0）⇒ 不碰 socket（r5j96：交 OS autotune）；
+    /// - 显式 ≤ 4 MiB（免确认档）⇒ setsockopt 生效（回读高于缺省对照）；
+    /// - 显式 4 MiB < v ≤ 64 MiB ⇒ **未确认即拒**（文案含开关名 + 2× 记账 + `并发 × 2 × 值`
+    ///   后果）；**带确认 ⇒ 生效**；
+    /// - 显式 > 64 MiB ⇒ 恒拒（防手滑）。
+    ///
+    /// 上限判定用**用户设定值**（不用回读值）：Linux 下 setsockopt 受
+    /// `net.core.rmem_max` 静默钳制，回读远小于设定值——但用户填 16 MiB 就是
+    /// 16 MiB 的语义，回读小不代表没超预算。
+    #[tokio::test]
+    async fn explicit_receive_buffer_budget_gate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 缺省：不碰 socket（回读前后一致）。
+        let base_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let base = socket2::SockRef::from(&base_sock).recv_buffer_size().unwrap();
+        check_explicit_receive_buffer_size(&SocketOptions::default()).unwrap();
+        apply_explicit_receive_buffer_size(&base_sock, &SocketOptions::default()).unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&base_sock).recv_buffer_size().unwrap(),
+            base,
+            "缺省不得改变 SO_RCVBUF（r5j96：缺省不设）"
+        );
+
+        // 档 1：显式 4 MiB（免确认上限）⇒ 生效，回读高于缺省对照。
+        let ok_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ok_opts = SocketOptions {
+            receive_buffer_size: SO_RCVBUF_FREE_TIER_MAX as i32,
+            ..Default::default()
+        };
+        check_explicit_receive_buffer_size(&ok_opts).unwrap();
+        apply_explicit_receive_buffer_size(&ok_sock, &ok_opts).unwrap();
+        let ok_read = socket2::SockRef::from(&ok_sock).recv_buffer_size().unwrap();
+        assert!(ok_read > base, "显式 4 MiB 必须抬高 SO_RCVBUF 回读：{ok_read} 须高于缺省 {base}");
+
+        // 档 2：4 MiB < v ≤ 64 MiB —— 未确认 ⇒ 拒（文案点名值/开关名/2× 记账/
+        // 并发账面公式）；带确认 ⇒ 生效。
+        let big_opts =
+            SocketOptions { receive_buffer_size: 16 * 1024 * 1024, ..Default::default() };
+        let err = check_explicit_receive_buffer_size_with(&big_opts, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(msg.contains("16777216"), "错误须点名设定值：{msg}");
+        assert!(
+            msg.contains(ALLOW_LARGE_RCVBUF_ENV),
+            "错误须点名确认开关 {ALLOW_LARGE_RCVBUF_ENV}：{msg}"
+        );
+        assert!(msg.contains("2 ×"), "错误须点名 2× 内核记账与并发账面公式：{msg}");
+        assert!(msg.contains("receiveBufferSize"), "错误须点名配置来源：{msg}");
+        // 带确认 ⇒ 判定通过（注入点观测；公开口读 env）。
+        check_explicit_receive_buffer_size_with(&big_opts, true).unwrap();
+        // 未确认时公开口也拒（进程级 env 未设）。
+        let err = check_explicit_receive_buffer_size(&big_opts).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let big_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err2 = apply_explicit_receive_buffer_size(&big_sock, &big_opts).unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            socket2::SockRef::from(&big_sock).recv_buffer_size().unwrap(),
+            base,
+            "未确认的大档不得 setsockopt（禁静默钳到上限）"
+        );
+
+        // 档 3：> 64 MiB ⇒ 恒拒（防手滑），文案点名硬上限。
+        let huge_opts =
+            SocketOptions { receive_buffer_size: 128 * 1024 * 1024, ..Default::default() };
+        let err = check_explicit_receive_buffer_size_with(&huge_opts, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&SO_RCVBUF_HARD_MAX.to_string()),
+            "错误须点名硬上限值 {}：{msg}",
+            SO_RCVBUF_HARD_MAX
+        );
+    }
+
+    /// bd unpg5：显式 SO_RCVBUF 下发后**回读可见性**——回读 < 请求值（内核
+    /// `net.core.rmem_max` 静默钳制 + autotune 锁死）必须产出点名实际值的 WARN。
+    /// 附防回档锚点：`TCP_RCVBUF_DEFAULT` 恒 0（bd r5j96，缺省交 OS autotune），
+    /// 本票只加可见性，禁把缺省改回设值。
+    #[test]
+    fn explicit_rcvbuf_clamp_is_visible_via_readback_warn() {
+        // 防回档：缺省必须保持 0 = 不设置（bd r5j96）；unpg5 只做回读可见性。
+        assert_eq!(TCP_RCVBUF_DEFAULT, 0, "缺省必须保持 0（bd r5j96），不得改回设值");
+
+        // 判据直测（跨平台确定，不依赖内核 rmem_max 现值）。
+        assert!(!rcvbuf_clamped(0, 208 * 1024), "缺省不设：无钳制可言");
+        assert!(!rcvbuf_clamped(1 << 20, 2 << 20), "足额受理（Linux 2× 记账）不算钳制");
+        assert!(!rcvbuf_clamped(1 << 20, 1 << 20), "足额（原样回读）不算钳制");
+        assert!(rcvbuf_clamped(1 << 20, 425_984), "回读 2×rmem_max(208KB) < 请求 = 被钳制");
+        assert!(!rcvbuf_clamped(-1, 0), "负值/缺省不判钳制");
+
+        // WARN 记录实测回读值（mock 回读值注入，跨平台确定）。
+        let sink = WarnCapture::default();
+        {
+            let _guard = tracing::subscriber::set_default(sink.clone());
+            warn_if_rcvbuf_clamped(1 << 20, Ok(425_984));
+        }
+        let msgs = sink.snapshot();
+        let warn = msgs
+            .iter()
+            .find(|m| m.contains("clamped by kernel"))
+            .expect("钳制必须产出 WARN（回读值被记录 = unpg5 验收核心）");
+        assert!(warn.contains("receiveBufferSize=1048576"), "WARN 须点名请求值：{warn}");
+        assert!(warn.contains("actual SO_RCVBUF=425984"), "WARN 须点名实际回读值：{warn}");
+
+        // 足额场景不得产出钳制 WARN（对照组）。
+        let sink = WarnCapture::default();
+        {
+            let _guard = tracing::subscriber::set_default(sink.clone());
+            warn_if_rcvbuf_clamped(1 << 20, Ok(2 << 20));
+            warn_if_rcvbuf_clamped(0, Ok(208 * 1024));
+        }
+        assert!(
+            sink.snapshot().iter().all(|m| !m.contains("clamped by kernel")),
+            "足额/缺省不得告警"
+        );
+    }
+
+    /// bd wpa3o：显式 SO_SNDBUF 下发后**回读可见性**——回读 < 请求值（Linux
+    /// `net.core.wmem_max` 静默钳制，stock 208KB 量级）必须产出点名实际值的 WARN。
+    /// 判据各平台依据见 [`sndbuf_clamped`] doc（逐平台自查后定，非照抄 RCVBUF）：
+    /// Linux 2× 记账足额回读翻倍；Windows 原样等值（2026-11-07 本机探针实测）；
+    /// macOS/BSD 原样或 autotune 只升不降 ⇒ 三平台足额均 ≥ 请求值。
+    #[test]
+    fn sndbuf_clamp_is_visible_via_readback_warn() {
+        // 判据直测（跨平台确定，不依赖内核 wmem_max 现值）。
+        assert!(!sndbuf_clamped(0, 208 * 1024), "缺省不设：无钳制可言");
+        assert!(!sndbuf_clamped(1 << 20, 2 << 20), "足额受理（Linux 2× 记账）不算钳制");
+        assert!(!sndbuf_clamped(1 << 20, 1 << 20), "足额（Windows/macOS 原样回读）不算钳制");
+        assert!(sndbuf_clamped(1 << 20, 425_984), "回读 2×wmem_max(208KB) < 请求 = 被钳制");
+        assert!(!sndbuf_clamped(-1, 0), "负值/缺省不判钳制");
+
+        // WARN 记录实测回读值（mock 回读值注入，跨平台确定）。
+        let sink = WarnCapture::default();
+        {
+            let _guard = tracing::subscriber::set_default(sink.clone());
+            warn_if_sndbuf_clamped(1 << 20, Ok(425_984));
+        }
+        let msgs = sink.snapshot();
+        let warn = msgs
+            .iter()
+            .find(|m| m.contains("clamped by kernel"))
+            .expect("钳制必须产出 WARN（回读值被记录 = wpa3o 验收核心）");
+        assert!(warn.contains("sendBufferSize=1048576"), "WARN 须点名请求值：{warn}");
+        assert!(warn.contains("actual SO_SNDBUF=425984"), "WARN 须点名实际回读值：{warn}");
+
+        // 足额场景不得产出钳制 WARN（对照组）。
+        let sink = WarnCapture::default();
+        {
+            let _guard = tracing::subscriber::set_default(sink.clone());
+            warn_if_sndbuf_clamped(1 << 20, Ok(2 << 20));
+            warn_if_sndbuf_clamped(0, Ok(208 * 1024));
+        }
+        assert!(
+            sink.snapshot().iter().all(|m| !m.contains("clamped by kernel")),
+            "足额/缺省不得告警"
+        );
+    }
+
+    /// bd u91se：UDP/QUIC 端点**显式**缓冲值同三档（recv/send 各向）。
+    /// 缺省 8 MB 是 Go quic-go `wrapConn` parity 下限（PM 裁决保留）⇒ **不受闸约束**。
+    #[test]
+    fn explicit_udp_buffer_budget_gate() {
+        // 档 1：显式 4 MiB（免确认上限）：两端向均通过。
+        let ok = SocketOptions {
+            receive_buffer_size: SO_RCVBUF_FREE_TIER_MAX as i32,
+            send_buffer_size: SO_RCVBUF_FREE_TIER_MAX as i32,
+            ..Default::default()
+        };
+        check_explicit_udp_buffer_size(ok.receive_buffer_size, UdpBufDir::Recv).unwrap();
+        check_explicit_udp_buffer_size(ok.send_buffer_size, UdpBufDir::Send).unwrap();
+
+        // 缺省（0）：不判定（走 8 MB parity 下限）。
+        check_explicit_udp_buffer_size(0, UdpBufDir::Recv).unwrap();
+        check_explicit_udp_buffer_size(0, UdpBufDir::Send).unwrap();
+
+        // 档 2：4 MiB < v ≤ 64 MiB —— 未确认 ⇒ 拒（文案含开关名）；带确认 ⇒ 通过。
+        let big = 16 * 1024 * 1024;
+        let err = check_explicit_udp_buffer_size_with(big, UdpBufDir::Recv, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(msg.contains(ALLOW_LARGE_RCVBUF_ENV), "错误须点名确认开关：{msg}");
+        assert!(msg.contains("receiveBufferSize"), "错误须点名配置项名：{msg}");
+        check_explicit_udp_buffer_size_with(big, UdpBufDir::Recv, true).unwrap();
+        let err = check_explicit_udp_buffer_size_with(big, UdpBufDir::Send, false).unwrap_err();
+        assert!(err.to_string().contains("sendBufferSize"), "错误须点名配置项名：{err}");
+
+        // 档 3：> 64 MiB ⇒ 恒拒。
+        let err = check_explicit_udp_buffer_size_with(128 * 1024 * 1024, UdpBufDir::Recv, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains(&SO_RCVBUF_HARD_MAX.to_string()),
+            "错误须点名硬上限值：{err}"
+        );
+
+        // 端到端：bind_udp_endpoint 对**未确认**的大档显式值 **拒绑**（fail-visible）。
+        let over = SocketOptions { receive_buffer_size: big, ..Default::default() };
+        let err = bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &over).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(ALLOW_LARGE_RCVBUF_ENV), "bind 失败须点名确认开关：{err}");
     }
 }

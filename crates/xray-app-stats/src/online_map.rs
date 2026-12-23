@@ -50,6 +50,14 @@ impl OnlineMap {
     }
 
     /// 当前 Unix 秒时间戳（与 Go `time.Now().Unix()` 等价）。
+    ///
+    /// 713x6 语义判定：保留关联函数形态 + 裸挂钟。签名被 cfg(test) 调用方锁定
+    /// （`OnlineMap::now_unix()` 关联调用，契约禁改测试），且 OnlineMap 构造面
+    /// 无 ctx 持有点——时钟注入随 stats 插件化收口，本票按台账制保留。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "713x6：签名锁定于测试调用方 + 无 ctx 持有点；注入随 stats 插件化收口（见上注释）"
+    )]
     fn now_unix() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -281,6 +289,10 @@ mod tests {
         let mut handles = Vec::new();
         for i in 0..8 {
             let m2 = Arc::clone(&m);
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "并发安全测试用多 OS 线程压同步 map（无异步面）；无 PluginContext 可穿，按 clippy.toml 指引逐处登记"
+            )]
             handles.push(thread::spawn(move || {
                 for j in 0..100 {
                     let ip = format!("10.{i}.{j}.1");

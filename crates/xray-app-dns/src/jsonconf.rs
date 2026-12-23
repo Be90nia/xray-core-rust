@@ -40,6 +40,8 @@ pub struct DnsAppConfig {
     #[serde(deserialize_with = "deserialize_servers")]
     pub servers: Vec<NameServerJson>,
     /// 静态 hosts：key 可带类型前缀（`domain:` / `full:`），value 为 IP 字符串或数组。
+    /// GH #265：显式 `null` 等价缺省空表（Go `*HostsWrapper` 指针 null → nil）。
+    #[serde(deserialize_with = "deserialize_hosts")]
     pub hosts: serde_json::Map<String, serde_json::Value>,
     /// 全局 EDNS0 client IP（字符串形式，如 `"1.2.3.4"`）。Go tag `clientIp`
     /// （infra/conf/dns.go:163）；此前缺 rename，camelCase 配置被静默忽略（8kha 修复）。
@@ -49,9 +51,13 @@ pub struct DnsAppConfig {
     pub tag: Option<String>,
     #[serde(rename = "queryStrategy")]
     pub query_strategy: Option<String>,
-    /// 禁用 fallback（所有 nameserver 都失败时不再兜底）。
+    /// 禁用 fallback（所有 nameserver 都失败时不再兜底）。Go tag
+    /// `disableFallback`（infra/conf/dns.go），此前缺 rename → camelCase 配
+    /// 置被静默忽略（照旧兜底）；snake 形态保留为别名。
+    #[serde(rename = "disableFallback", alias = "disable_fallback")]
     pub disable_fallback: Option<bool>,
-    /// 命中匹配后禁用 fallback。
+    /// 命中匹配后禁用 fallback。Go tag `disableFallbackIfMatch`。
+    #[serde(rename = "disableFallbackIfMatch", alias = "disable_fallback_if_match")]
     pub disable_fallback_if_match: Option<bool>,
     /// 禁用 DNS 缓存。对应 Go `disableCache`。
     #[serde(rename = "disableCache")]
@@ -68,9 +74,9 @@ pub struct DnsAppConfig {
     /// 使用系统 hosts 文件。对应 Go `useSystemHosts`。
     #[serde(rename = "useSystemHosts")]
     pub use_system_hosts: Option<bool>,
-    /// Lua 调度脚本。对应 Go `script`（infra/conf/dns.go:158）。
-    /// Rust 无 Lua 运行时——**解析但拒绝**（fail-loud），静默忽略会让查询
-    /// 走普通 nameserver 与用户意图完全不同（本票 alwc 要消灭的行为类）。
+    /// Lua 调度脚本文件路径。对应 Go `script`（infra/conf/dns.go:158）。
+    /// 构建期做 Go 兼容的互斥检查与 prepare（读取+语法编译）；运行期由
+    /// `DnsService` 的实例级脚本运行时执行 `HandleDNSQuery`。
     pub script: Option<String>,
     /// 未识别的顶层键（alwc：未知键不得静默丢弃，`build` 时 warn 列出）。
     #[serde(flatten)]
@@ -93,23 +99,25 @@ pub struct NameServerJson {
     #[serde(rename = "skipFallback")]
     pub skip_fallback: bool,
     /// 自定义超时（毫秒）；0 表示默认 4000ms。对应 Go `timeoutMs`
-    /// （infra/conf/dns.go:29；此前缺 rename，Go 键被静默丢弃恒 4000ms，
+    /// （infra/conf/dns.go:30/57 为 uint64；全 u64 范围精确保留，GH #716；
     /// `timeout` 仅作 Rust 旧配置别名保留）。
     #[serde(rename = "timeoutMs", alias = "timeout")]
-    pub timeout: Option<u32>,
+    pub timeout: Option<u64>,
     /// 本 server 的查询策略覆写。
     #[serde(rename = "queryStrategy")]
     pub query_strategy: Option<String>,
-    /// 仅解析这些域名时使用本 server。对应 Go `domains`。
+    /// 仅解析这些域名时使用本 server。对应 Go `domains`（Go 类型 `StringList`：
+    /// 字符串形态按逗号切分）。
+    #[serde(deserialize_with = "deserialize_string_list")]
     pub domains: Option<Vec<String>>,
     /// 期望返回的 IP 列表（CIDR）。对应 Go `expectedIPs`。
-    #[serde(rename = "expectedIPs")]
+    #[serde(rename = "expectedIPs", deserialize_with = "deserialize_string_list")]
     pub expected_ips: Option<Vec<String>>,
     /// 期望 IP 列表旧名（`expectedIPs` 为空时回填）。对应 Go `expectIPs`
     /// （infra/conf/dns.go:26、dns.go:94-96）。
-    #[serde(rename = "expectIPs")]
+    #[serde(rename = "expectIPs", deserialize_with = "deserialize_string_list")]
     pub expect_ips: Option<Vec<String>>,
-    #[serde(rename = "unexpectedIPs")]
+    #[serde(rename = "unexpectedIPs", deserialize_with = "deserialize_string_list")]
     pub unexpected_ips: Option<Vec<String>>,
     /// 本 server 的 tag（路由引用用）。对应 Go `tag`。
     pub tag: Option<String>,
@@ -137,8 +145,8 @@ pub struct NameServerJson {
     /// 负缓存 TTL（秒）；None/0 = 禁用。Rust 内部 cache 字段，Go 端无对应 JSON 字段。
     #[serde(rename = "negativeTtlSecs")]
     pub negative_ttl_secs: Option<u32>,
-    /// 服务 id。对应 Go `id`（infra/conf/dns.go:19；Go 侧仅注入 Lua script 桥
-    /// app/dns/lua.go:48,61——Rust 无 script 运行时，解析保留仅作配置兼容）。
+    /// 服务 id。对应 Go `id`（infra/conf/dns.go:19；注入 Lua script 桥
+    /// `xray.dns.Servers[i].ID`，见 app/dns/lua.go:48,61 与 script.rs）。
     pub id: Option<String>,
     /// 未识别的键（alwc：未知键不得静默丢弃，`build` 时 warn 列出）。
     #[serde(flatten)]
@@ -164,11 +172,53 @@ fn deserialize_servers<'de, D>(deserializer: D) -> Result<Vec<NameServerJson>, D
 where
     D: serde::Deserializer<'de>,
 {
-    Vec::<serde_json::Value>::deserialize(deserializer)?
-        .into_iter()
+    // GH #265：Go `[]*NameServerConfig` 切片 `null` → nil（等价缺省空表），
+    // 非 null 非数组形状仍报错。
+    let vals = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    vals.into_iter()
         .map(name_server_from_json)
         .collect::<Result<Vec<_>, _>>()
         .map_err(serde::de::Error::custom)
+}
+
+/// [`DnsAppConfig::hosts`] 的 `null` 兼容（GH #265：Go `*HostsWrapper` null → nil
+/// 等价空表；非 null 非对象形状仍报错）。
+fn deserialize_hosts<'de, D>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)? {
+        Some(map) => Ok(map),
+        None => Ok(serde_json::Map::new()),
+    }
+}
+
+/// Go `infra/conf.StringList.UnmarshalJSON`（infra/conf/common.go:28-46）语义的
+/// `Option<Vec<String>>` 形态：**字符串**按 `,` 切分（不 trim、不丢空串），
+/// **数组**元素原样（元素内不再切），数组内非字符串条目硬错（静默丢会让规则变宽）。
+fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        // Go `strings.Split(rawstr, ",")`：不 trim。
+        Some(serde_json::Value::String(s)) => Ok(Some(s.split(',').map(str::to_string).collect())),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|x| {
+                x.as_str().map(str::to_string).ok_or_else(|| {
+                    D::Error::custom(format!("string list entry is not a string: {x}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(other) => Err(D::Error::custom(format!("unknown format of a string list: {other}"))),
+    }
 }
 
 impl DnsAppConfig {
@@ -177,6 +227,15 @@ impl DnsAppConfig {
     /// 不可构造的 nameserver（如域名地址）被跳过并告警，而非让整个 dns feature
     /// 注册失败——保持 Go 的「尽力而为」语义。
     pub fn build(self) -> Result<DnsServiceConfig, DnsError> {
+        self.build_with_system_hosts_path(&crate::hosts::system_hosts_path())
+    }
+
+    /// 同 [`build`](Self::build)，但系统 hosts 文件路径可注入（测试/嵌入缝，不依赖
+    /// 宿主真实 hosts 文件）。`useSystemHosts=false` 时不访问该路径。
+    pub fn build_with_system_hosts_path(
+        self,
+        system_hosts_path: &std::path::Path,
+    ) -> Result<DnsServiceConfig, DnsError> {
         // alwc：未知键不得静默丢弃——顶层 + 逐 server 聚合成一条 warn。
         // 已知键（含 serde alias `timeout`、Rust 扩展 actPrior/actUnprior/policyID/
         // negativeTtlSecs）已被字段消费，不会进入 unknown_keys。
@@ -195,16 +254,42 @@ impl DnsAppConfig {
             );
         }
 
-        // Go `script`（infra/conf/dns.go:158）走 Lua 调度引擎；Rust 无该运行时，
-        // 显式拒绝而非静默忽略（静默 = 查询走向与配置意图完全不同）。
-        if self.script.as_deref().is_some_and(|s| !s.is_empty()) {
-            return Err(DnsError::Features(xray_features::dns::DnsError::Other(
-                "dns script (Lua) is not supported by this build; remove the \"script\" key or use per-server \"domains\" routing instead".into(),
-            )));
+        // Go `infra/conf/dns.go:275-283`：script 与
+        // disableFallback/disableFallbackIfMatch/enableParallelQuery 及任何 server 的
+        // domains/skipFallback/finalQuery 互斥 → 配置构建期硬错（顺序先于脚本 prepare）。
+        if let Some(script) = self.script.as_deref().filter(|s| !s.is_empty()) {
+            if self.disable_fallback.unwrap_or(false)
+                || self.disable_fallback_if_match.unwrap_or(false)
+                || self.enable_parallel_query.unwrap_or(false)
+            {
+                return Err(DnsError::Features(xray_features::dns::DnsError::Other(
+                    "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery".into(),
+                )));
+            }
+            for (i, server) in self.servers.iter().enumerate() {
+                if server.domains.as_ref().is_some_and(|d| !d.is_empty())
+                    || server.skip_fallback
+                    || server.final_query.unwrap_or(false)
+                {
+                    return Err(DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                        "DNS script cannot be used with domains, skipFallback or finalQuery in server {i}"
+                    ))));
+                }
+            }
+            // Go `newScriptEngine`（app/dns/script.go:22 / dns.go:174-178）：解析脚本
+            // 文件并语法编译；失败即构建期报错，带脚本路径与行列上下文。
+            crate::script::validate_script(script)?;
         }
 
         let query_strategy = parse_query_strategy(self.query_strategy.as_deref());
         let base_ip_option = ip_option_from_strategy(query_strategy);
+        // Go dns.go:89-92：`defaultTag := config.Tag`，空则随机——**在构建 clients
+        // 之前**算定，各 nameserver 缺 tag 时用它（dns.go:142-145 `tag := defaultTag`）。
+        // 缺这层，client tag 恒随机 → 配置了顶层 `tag` 也命不中 ownLink。
+        let service_tag = match self.tag.as_deref() {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => generate_random_tag(),
+        };
 
         let client_ip = parse_client_ip(self.client_ip.as_deref())?;
         validate_client_ip_len(client_ip.len())?;
@@ -222,7 +307,7 @@ impl DnsAppConfig {
         // `make_groups` 仅按 id 相等分组。
         let mut policy_map: HashMap<String, u32> = HashMap::new();
         let mut next_policy_id: u32 = 1;
-        for ns in &self.servers {
+        for (i, ns) in self.servers.iter().enumerate() {
             // JSON `policyID` 非零为手动覆盖（4ah3 钦定扩展，Go 无此字段）；
             // 否则用派生值。
             let policy_id = match ns.policy_id.filter(|&v| v != 0) {
@@ -244,6 +329,7 @@ impl DnsAppConfig {
                 self.disable_cache.unwrap_or(false),
                 self.serve_stale.unwrap_or(false),
                 self.serve_expired_ttl.unwrap_or(0),
+                &service_tag,
             )?;
             let client_idx = clients.len() as u16;
             clients.push(Arc::new(c));
@@ -270,6 +356,16 @@ impl DnsAppConfig {
                     )))
                 })?;
                 for (dt, v) in entries {
+                    // 正则规则在此先编译一次：末尾全局 matcher 构建失败只剩裸原因，
+                    // 无位置信息（bd P1-5 要求错误可定位到配置项）。
+                    if dt == xray_geodata::matcher::domain::DomainType::Regex {
+                        xray_geodata::matcher::RegexMatcher::new(&v).map_err(|e| {
+                            DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                                "dns servers[{i}] (address={:?}) domains {s:?}: {e}",
+                                ns.address
+                            )))
+                        })?;
+                    }
                     matcher_infos.push(DomainMatcherInfo { client_idx, domain_rule: s.clone() });
                     all_rules.push(MatcherDomainRule::new(dt, v, all_rules.len() as u32));
                 }
@@ -296,23 +392,27 @@ impl DnsAppConfig {
         let domain_matcher = if all_rules.is_empty() {
             None
         } else {
-            match MphDomainMatcher::build(&all_rules) {
-                Ok(m) => Some(Box::new(m) as Box<dyn xray_geodata::matcher::domain::DomainMatcher>),
-                Err(e) => {
-                    tracing::warn!(error = %e, "dns: domain matcher build failed, fallback only");
-                    None
-                },
-            }
+            // Go dns.go:162-165：`BuildDomainMatcher` 失败 → `New` 返回错误 → 实例启动
+            // 失败。此前 warn + None ⇒ 整个 DNS 域限定失效（后续所有域名都允许解析），
+            // 用户配了 white/black 白名单却写错一个就静默变「全域放行」（bd P1-5）。
+            let matcher = MphDomainMatcher::build(&all_rules).map_err(|e| {
+                DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                    "dns: domain matcher build failed ({} rule(s) from per-nameserver \"domains\"): {e}",
+                    all_rules.len()
+                )))
+            })?;
+            Some(Box::new(matcher) as Box<dyn xray_geodata::matcher::domain::DomainMatcher>)
         };
 
         let mut mappings = parse_hosts(&self.hosts, &datadir, &loader)?;
-        // 98g：useSystemHosts → 系统 hosts 合并（对应 Go readSystemHosts）
+        // 98g：useSystemHosts → 系统 hosts 合并（对应 Go readSystemHosts）。
+        // GH #260：读失败必须传播（不再静默当空表）。
         if self.use_system_hosts.unwrap_or(false) {
-            mappings.extend(crate::hosts::read_system_hosts());
+            mappings.extend(crate::hosts::read_system_hosts_from_path(system_hosts_path)?);
         }
         let hosts = StaticHosts::new(mappings)?;
 
-        let tag = self.tag.unwrap_or_else(generate_random_tag);
+        let tag = service_tag;
 
         Ok(DnsServiceConfig {
             client_ip,
@@ -329,6 +429,7 @@ impl DnsAppConfig {
             use_system_hosts: self.use_system_hosts.unwrap_or(false),
             domain_matcher,
             matcher_infos,
+            script: self.script.filter(|s| !s.is_empty()),
         })
     }
 }
@@ -396,7 +497,14 @@ fn build_server_url(address: &str, port: Option<u16>) -> String {
     };
     if let Some((scheme, rest)) = address.split_once("://") {
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if host.contains(':') {
+        // GH #269：IPv6 字面量的冒号 ≠ 端口分隔符。bracketed host 仅当 `]:数字`
+        // 才算已带端口；裸 host 维持"含冒号即视为已带端口"（裸 v6 本就歧义，不动）。
+        let has_explicit_port = if host.starts_with('[') {
+            host.rsplit_once("]:").is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        } else {
+            host.contains(':')
+        };
+        if has_explicit_port {
             return address.to_string();
         }
         if path.is_empty() {
@@ -425,6 +533,9 @@ fn build_client(
     global_disable_cache: bool,
     global_serve_stale: bool,
     global_serve_expired_ttl: u32,
+    // 顶层 `dns.tag`（空则已由 `build` 生成随机值）：per-server 无 tag 时的
+    // 缺省（Go dns.go:142-145 `tag := defaultTag`）。
+    global_tag: &str,
 ) -> Result<Client, DnsError> {
     let client_ip = parse_client_ip(ns.client_ip.as_deref())?;
     let client_ip = if client_ip.is_empty() {
@@ -453,7 +564,12 @@ fn build_client(
         skip_fallback: ns.skip_fallback,
         timeout_ms: ns.timeout.unwrap_or(0),
         query_strategy: ns.query_strategy.as_deref().map(|s| parse_query_strategy(Some(s))),
-        tag: ns.tag.clone().unwrap_or_default(),
+        // Go dns.go:142-145：`tag := defaultTag; if len(ns.Tag) > 0 { tag = ns.Tag }`
+        // ——缺省不是随机量，而是顶层 `dns.tag`（校验点 = is_own_link 的 client 集合）。
+        tag: match ns.tag.as_deref() {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => global_tag.to_string(),
+        },
         final_query: ns.final_query.unwrap_or(false),
         // Go app/dns/dns.go:127-130：disableCache := config.DisableCache;
         // if ns.DisableCache != nil { disableCache = *ns.DisableCache }。
@@ -474,7 +590,10 @@ fn build_client(
     // 4ah3：ns_cfg 全量经 new_server_with_config 流入具体 nameserver 构造
     // （Go nameserver.go NewServer 收全量 proto——cache/timeout/clientIp 不丢字段）。
     let (server, ns_cfg) = new_server_with_config(&url, ns_cfg)?;
-    Client::new(ns_cfg, base_ip_option, server)
+    let mut client = Client::new(ns_cfg, base_ip_option, server)?;
+    // Go nameserver.go:101 `client := &Client{id: ns.Id}`：仅 Lua 脚本桥使用。
+    client.id = ns.id.clone().unwrap_or_default();
+    Ok(client)
 }
 
 /// Go dns.go:94-96：`expectedIPs` 为空时回填 `expectIPs`（`Build` 内改写，
@@ -589,13 +708,18 @@ fn parse_domain_rule_entries(
     let Some(value) = pb_rule.value else {
         return Ok(Vec::new());
     };
-    let to_matcher_type = |t: i32| {
-        DomainType::from_i32(t).ok_or_else(|| {
+    // pb `Domain.Type` 与 matcher `DomainType` 编号不同（见 protos/common/geodata/geodat.proto）：
+    // pb = Substr0/Regex1/Domain2/Full3，matcher = Full0/Domain1/Substr2/Regex3。
+    // 直接透传 `from_i32` 会把每类规则错位一格（Substr→Full、Regex→Domain…）：
+    // `domains:["google.com"]` 只精确匹配、`regexp:` 永不编译。
+    // 单一来源见 `xray_geodata::matcher::domain::from_proto_type`。
+    fn to_matcher_type(t: i32) -> Result<DomainType, DnsError> {
+        xray_geodata::matcher::domain::from_proto_type(t).ok_or_else(|| {
             DnsError::Features(xray_features::dns::DnsError::Other(format!(
                 "unknown domain type: {t}"
             )))
         })
-    };
+    }
     match value {
         DV::Custom(d) => Ok(vec![(to_matcher_type(d.r#type)?, d.value)]),
         DV::Geosite(g) => {
@@ -630,38 +754,28 @@ fn parse_hosts_key(
     parse_domain_rule_entries(s, xray_geodata::geosite::DomainType::Full, datadir, loader)
 }
 
-/// 解析 nameserver IP 规则字符串列表（CIDR / `!` 反向 / geoip 展开）。
+/// 解析 nameserver IP 规则字符串列表（CIDR / `!` 反向 / geoip tag）。
+///
+/// 只做「字符串 → proto `IpRule`」，`geoip:`/`ext:`/`ext-ip:` 保持 tag 形态交给
+/// `IP_REG.build_ip_matcher` 在**构造期**解析（Go `nameserver.go:115`
+/// `IPReg.BuildIPMatcher` 同路径）。此前在此把 geoip 展开成 CIDR 是绕开注册表的
+/// 旧路（`build_optimized_ip_matcher` 的 geoip 分支曾是空集 stub），展开还会丢
+/// tag 身份、热更无法就地重建。
 fn parse_ns_ip_rules(
     rules: &[String],
     datadir: &std::path::Path,
 ) -> Result<Vec<xray_geodata::pb::IpRule>, DnsError> {
-    use xray_geodata::pb::ip_rule::Value as IV;
-
     let mut out = Vec::with_capacity(rules.len());
     for s in rules {
-        let r = xray_geodata::rule_parser::parse_ip_rules(std::slice::from_ref(s), datadir)
-            .map_err(|e| DnsError::Features(xray_features::dns::DnsError::Other(e.to_string())))?;
-        for rule in r {
-            // geoip 条目展开为 Custom CIDR 列表（build_optimized_ip_matcher 的 geoip 分支为空
-            // stub）。
-            if let Some(IV::Geoip(g)) = rule.value.as_ref() {
-                let file = if g.file.is_empty() { "geoip.dat" } else { &g.file };
-                let loader = xray_geodata::loader::GeoDataLoader::new(datadir.to_path_buf());
-                let geo = loader.load_ip(file, &g.code).map_err(|e| {
-                    DnsError::Features(xray_features::dns::DnsError::Other(e.to_string()))
-                })?;
-                for cidr in geo.cidr {
-                    out.push(xray_geodata::pb::IpRule {
-                        value: Some(IV::Custom(xray_geodata::pb::CidrRule {
-                            cidr: Some(cidr),
-                            reverse_match: g.reverse_match,
-                        })),
-                    });
-                }
-            } else {
-                out.push(rule);
-            }
-        }
+        // 逐条包上下文：`LoaderError` 只带 IO 错不带路径，规则串里才有文件名
+        // （`ext-ip:geoip.dat:CN` 缺文件时必须能看出是哪个文件）。
+        let parsed = xray_geodata::rule_parser::parse_ip_rules(std::slice::from_ref(s), datadir)
+            .map_err(|e| {
+                DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                    "parse nameserver ip rule {s}: {e}"
+                )))
+            })?;
+        out.extend(parsed);
     }
     Ok(out)
 }
@@ -687,11 +801,13 @@ fn parse_hosts(
                 "parse dns hosts key {key}: {e}"
             )))
         })?;
-        let (ips, proxied) = parse_host_value(value);
-        if ips.is_empty() && proxied.is_empty() {
-            tracing::warn!(key = %key, "dns hosts: skip entry with no IPs and no redirect");
-            continue;
-        }
+        // GH #262：host value 解析可失败（Go `HostAddress.UnmarshalJSON` 的
+        // `invalid address`）——带 key 上下文上抛，禁静默丢条目。
+        let (ips, proxied) = parse_host_value(value).map_err(|e| {
+            DnsError::Features(xray_features::dns::DnsError::Other(format!("dns hosts {key}: {e}")))
+        })?;
+        // GH #256：保持空映射条目（Go Build 对空 HostMapping 仍 append + 注册
+        // matcher 规则）——命中后返回空响应并短路 EmptyResponse，不得落 upstream。
         mappings.push(HostMapping {
             domain: key.to_ascii_lowercase(),
             ips,
@@ -703,23 +819,29 @@ fn parse_hosts(
 }
 
 /// 解析单个 host value：返回 (IP 列表, 域名重定向)。两者互斥（非 IP 串视为重定向）。
-fn parse_host_value(v: &serde_json::Value) -> (Vec<IpAddr>, String) {
+///
+/// GH #262：对齐 Go `HostAddress.UnmarshalJSON`——只接受 IP/域名字符串或其数组；
+/// 数组内非字符串元素、顶层其它 JSON 形状一律报错（Go `invalid address`），
+/// 禁静默丢弃。数组内首个域名串 → 域名重定向（Go `newHostMapping` 同语义，
+/// 其后元素不再消费）。空数组合法（Go：空 Ip 列表 mapping）。
+fn parse_host_value(v: &serde_json::Value) -> Result<(Vec<IpAddr>, String), String> {
     match v {
-        serde_json::Value::String(s) => parse_one_host_value(s),
+        serde_json::Value::String(s) => Ok(parse_one_host_value(s)),
         serde_json::Value::Array(arr) => {
             let mut ips = Vec::new();
             for item in arr {
-                if let serde_json::Value::String(s) = item {
-                    if let Ok(ip) = s.parse::<IpAddr>() {
-                        ips.push(ip);
-                    } else {
-                        return (Vec::new(), s.clone());
-                    }
+                let Some(s) = item.as_str() else {
+                    return Err(format!("invalid host address element: {item}"));
+                };
+                if let Ok(ip) = s.parse::<IpAddr>() {
+                    ips.push(ip);
+                } else {
+                    return Ok((Vec::new(), s.to_string()));
                 }
             }
-            (ips, String::new())
+            Ok((ips, String::new()))
         },
-        _ => (Vec::new(), String::new()),
+        other => Err(format!("invalid host address value: {other}")),
     }
 }
 
@@ -751,6 +873,46 @@ mod tests {
         assert!(built.tag.starts_with("xray.system."));
     }
 
+    /// GH #260：useSystemHosts 启用时不可读/缺失 hosts 文件 → build Err（保留路径与原因）。
+    /// 关闭时不访问该路径（注入不存在路径仍成功）。
+    #[test]
+    fn build_system_hosts_error_propagation_and_opt_out() {
+        let dir = std::env::temp_dir().join(format!("xray-dns-conf-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("no-such-hosts");
+
+        let cfg: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"useSystemHosts":true}"#)
+                .unwrap();
+        let err = cfg
+            .build_with_system_hosts_path(&missing)
+            .map(|_| ())
+            .expect_err("missing hosts must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("failed to read system hosts"), "unexpected error: {msg}");
+        assert!(msg.contains(&missing.display().to_string()), "error must name path: {msg}");
+
+        let off: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"useSystemHosts":false}"#)
+                .unwrap();
+        assert!(off.build_with_system_hosts_path(&missing).is_ok(), "disabled must not touch fs");
+
+        let hosts_file = dir.join("hosts");
+        std::fs::write(&hosts_file, "10.9.8.7 sys.example.test\n").unwrap();
+        let on: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"useSystemHosts":true}"#)
+                .unwrap();
+        let built = on.build_with_system_hosts_path(&hosts_file).expect("readable file builds");
+        let looked_up = built
+            .hosts
+            .lookup("sys.example.test", crate::config::IpOption::all())
+            .unwrap()
+            .expect("system host mapping present");
+        assert_eq!(looked_up.len(), 1, "system hosts loaded into StaticHosts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn build_with_udp_server_and_hosts() {
         let json = r#"{
@@ -765,6 +927,21 @@ mod tests {
         assert_eq!(built.query_strategy, QueryStrategy::UseIp4);
         assert_eq!(built.tag, "my_dns");
         // hosts lookup 走 StaticHosts::lookup，这里只验证不 panic。
+    }
+
+    /// GH #256：配置层空 hosts 映射不得被丢弃——保留为「命中但空」映射，
+    /// 供 DnsService 短路 EmptyResponse 而不是落 upstream。
+    #[test]
+    fn build_preserves_empty_hosts_mapping() {
+        let json = r#"{
+            "servers": [{"address": "8.8.8.8", "port": 53}],
+            "hosts": {"blocked.test": []}
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let built = cfg.build().unwrap();
+        let out = built.hosts.lookup("blocked.test", IpOption::all()).unwrap();
+        assert_eq!(out, Some(Vec::new()), "matched empty mapping must be preserved");
+        assert!(built.hosts.lookup("other.test", IpOption::all()).unwrap().is_none());
     }
 
     /// bd mcpo：域名 NS 运行期解析——域名地址 server 正常构造（不再跳过），
@@ -788,6 +965,138 @@ mod tests {
         let json = r#"{"servers": [{"address": "foo://8.8.8.8"}]}"#;
         let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
         assert!(cfg.build().is_err(), "unknown scheme must fail the build");
+    }
+
+    /// GH #715：`script` 指向 Lua 脚本文件（Go `infra/conf/dns.go:158` +
+    /// `newScriptEngine` 语义）。合法 .lua 文件构建成功并保留配置；非 .lua /
+    /// 缺失 / 语法错误在构建期带诊断硬错，不得静默忽略。
+    #[test]
+    fn build_validates_lua_script_file() {
+        let dir = std::env::temp_dir();
+        let valid = dir.join(format!("dns-conf-valid-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(&valid, "function HandleDNSQuery(domain, v4, v6, fake) return nil, 0 end")
+            .unwrap();
+        let json = format!(
+            r#"{{"servers":[{{"address":"8.8.8.8"}}],"script":{:?}}}"#,
+            valid.display().to_string()
+        );
+        let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+        let built = cfg.build().expect("valid lua script must build");
+        assert_eq!(built.script.as_deref(), Some(valid.display().to_string().as_str()));
+
+        // 非 .lua 路径（含内联源码）→ Go ResolveLuaFile 同语义硬错。
+        let json = r#"{
+            "servers": [{"address": "8.8.8.8"}],
+            "script": "function dispatch(ctx) return ctx.server end"
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let err = cfg.build().map(|_| ()).expect_err("non-.lua script must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("failed to prepare DNS script"), "unexpected error: {msg}");
+        assert!(msg.contains(".lua"), "error must explain script file rule: {msg}");
+
+        // 语法错误 → 带路径的 prepare 诊断。
+        let bad = dir.join(format!("dns-conf-syntax-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(&bad, "function HandleDNSQuery(").unwrap();
+        let json = format!(
+            r#"{{"servers":[{{"address":"8.8.8.8"}}],"script":{:?}}}"#,
+            bad.display().to_string()
+        );
+        let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+        let msg = cfg.build().map(|_| ()).expect_err("syntax error must fail").to_string();
+        assert!(msg.contains("failed to prepare DNS script"), "{msg}");
+        assert!(msg.contains(&bad.display().to_string()), "missing script path: {msg}");
+
+        // 空串 = 未设置（Go `if script != ""` 同语义），放行。
+        let empty: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"script":""}"#).unwrap();
+        assert!(empty.build().is_ok(), "empty script must be accepted");
+    }
+
+    /// 强制 Go 不兼容配置检查（infra/conf/dns.go:275-283）：script 不得与
+    /// disableFallback / disableFallbackIfMatch / enableParallelQuery 或任一
+    /// server 的 domains / skipFallback / finalQuery 组合。
+    #[test]
+    fn build_enforces_script_incompatibility_matrix() {
+        let dir = std::env::temp_dir();
+        let valid = dir.join(format!("dns-conf-incompat-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(&valid, "function HandleDNSQuery(d, v4, v6, fake) return nil, 0 end")
+            .unwrap();
+        let script = serde_json::json!(valid.display().to_string());
+
+        let top_bad = [
+            (
+                "disableFallback",
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+            ),
+            (
+                "disableFallbackIfMatch",
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+            ),
+            (
+                "enableParallelQuery",
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+            ),
+        ];
+        for (key, want) in top_bad {
+            let mut v = serde_json::json!({"servers": [{"address": "8.8.8.8"}], "script": script});
+            v[key] = serde_json::json!(true);
+            let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+            let msg = cfg.build().map(|_| ()).expect_err("incompat must fail").to_string();
+            assert!(msg.contains(want), "{key}: {msg}");
+        }
+        let server_bad = [
+            (
+                "domains",
+                serde_json::json!(["example.com"]),
+                "DNS script cannot be used with domains, skipFallback or finalQuery in server 0",
+            ),
+            (
+                "skipFallback",
+                serde_json::json!(true),
+                "DNS script cannot be used with domains, skipFallback or finalQuery in server 0",
+            ),
+            (
+                "finalQuery",
+                serde_json::json!(true),
+                "DNS script cannot be used with domains, skipFallback or finalQuery in server 0",
+            ),
+        ];
+        for (key, value, want) in server_bad {
+            let mut ns = serde_json::json!({"address": "8.8.8.8"});
+            ns[key] = value;
+            let v = serde_json::json!({"servers": [ns], "script": script});
+            let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+            let msg = cfg.build().map(|_| ()).expect_err("incompat must fail").to_string();
+            assert!(msg.contains(want), "{key}: {msg}");
+        }
+        // 发送顺序之外：server index 1 报 1。
+        let v = serde_json::json!({
+            "servers": [{"address": "8.8.8.8"}, {"address": "1.1.1.1", "skipFallback": true}],
+            "script": script
+        });
+        let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+        let msg = cfg.build().map(|_| ()).expect_err("incompat must fail").to_string();
+        assert!(msg.contains("server 1"), "{msg}");
+
+        // 无互斥项：合法脚本配置正常构建。
+        let v = serde_json::json!({"servers": [{"address": "8.8.8.8"}], "script": script});
+        let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+        cfg.build().expect("plain script config builds");
+    }
+
+    /// `servers[].id` 对齐 Go：流入 `Client.id` 并由 Lua 脚本桥暴露为
+    /// `xray.dns.Servers[i].ID`（app/dns/lua.go:48,61）。
+    #[test]
+    fn servers_id_reaches_client_and_script_bridge() {
+        let json = r#"{
+            "servers": [{"address": "8.8.8.8", "id": "primary", "tag": "dns-primary"}]
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("id must not block the build");
+        assert_eq!(built.clients.len(), 1);
+        assert_eq!(built.clients[0].id, "primary");
+        assert!(!built.clients[0].tag.is_empty(), "运行期寻址键 = tag（id 不参与）");
     }
 
     /// bd wmdn③ 回归：nameserver domains 规则解析失败 → 启动硬错（Go
@@ -814,6 +1123,72 @@ mod tests {
         assert!(cfg.build().is_err(), "bad hosts key must fail the build");
     }
 
+    /// P1-5：matcher 构建失败 ⇒ 启动硬错（Go dns.go:162-165）。此前 warn + None
+    /// 会让整个域名限定失效——用户写坏一个 `domains` 就静默变「全域放行」。
+    ///
+    /// 反向自检锚点：把 `MphDomainMatcher::build` 的 `?` 换回 warn + None ⇒
+    /// `expect_err` 必红。
+    #[test]
+    fn build_hard_fails_on_bad_regexp_domain_rule() {
+        let json = r#"{
+            "servers": [
+                {"address": "8.8.8.8", "domains": ["regexp:([unclosed"]},
+                {"address": "1.1.1.1"}
+            ]
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let err = cfg.build().map(|_| ()).expect_err("bad regexp rule must fail the build");
+        let msg = err.to_string();
+        assert!(msg.contains("servers[0]"), "error must locate the offending server: {msg}");
+        assert!(
+            msg.contains("regexp:([unclosed"),
+            "error must quote the offending domains entry: {msg}"
+        );
+        assert!(msg.contains("正则表达式编译失败"), "error must carry the reason: {msg}");
+    }
+
+    /// 对照：合法 `regexp:` 规则照常构建（fail-visible 不得误伤正常配置）。
+    #[test]
+    fn build_accepts_valid_regexp_domain_rule() {
+        let json = r#"{
+            "servers": [{"address": "8.8.8.8", "domains": ["regexp:^ads\\..*$"]}]
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("valid regexp rule must build");
+        assert!(built.domain_matcher.is_some(), "matcher must be present");
+        assert_eq!(built.matcher_infos.len(), 1);
+    }
+
+    /// pb `Domain.Type`（Substr0/Regex1/Domain2/Full3）→ matcher `DomainType`
+    /// （Full0/Domain1/Substr2/Regex3）必须换表，不能透传 `from_i32`。
+    ///
+    /// 未加前缀的 `domains` 条目走 Go `ParseDomainRule(s, Domain_Substr)` ⇒ **子串**匹配；
+    /// `full:` 才是精确匹配；`regexp:` 才真的编译正则。
+    #[test]
+    fn ns_domain_rule_types_map_from_pb_numbering() {
+        let json = r#"{
+            "servers": [{
+                "address": "8.8.8.8",
+                "domains": [
+                    "substr-marker.test",
+                    "full:full-marker.test",
+                    "regexp:^ads\\..*\\.regexp$"
+                ]
+            }]
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("build");
+        let matcher = built.domain_matcher.expect("matcher");
+        // 未加前缀 ⇒ Substr：任意包含即命中
+        assert!(!matcher.match_domain("a.substr-marker.test").is_empty(), "substr rule must match");
+        // full: ⇒ Full：子域不命中
+        assert!(!matcher.match_domain("full-marker.test").is_empty(), "full rule must match");
+        assert!(matcher.match_domain("x.full-marker.test").is_empty(), "full rule must be exact");
+        // regexp: ⇒ 真的编译并按正则匹配
+        assert!(!matcher.match_domain("ads.x.regexp").is_empty(), "regexp rule must match");
+        assert!(matcher.match_domain("x.ads.x.regexp").is_empty(), "regexp rule is anchored");
+    }
+
     #[test]
     fn parse_query_strategy_variants() {
         assert_eq!(parse_query_strategy(None), QueryStrategy::UseIp);
@@ -834,6 +1209,84 @@ mod tests {
         );
         assert_eq!(build_server_url("tls://1.1.1.1", None), "tls://1.1.1.1");
         assert_eq!(build_server_url("8.8.8.8", Some(0)), "8.8.8.8");
+    }
+
+    /// GH #269：bracketed IPv6 无显式端口时仍注入 `port` 覆盖；已带端口保持。
+    #[test]
+    fn build_server_url_handles_bracketed_ipv6_port() {
+        assert_eq!(
+            build_server_url("https://[2001:db8::1]", Some(8443)),
+            "https://[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            build_server_url("https://[2001:db8::1]:9443", Some(8443)),
+            "https://[2001:db8::1]:9443"
+        );
+        assert_eq!(build_server_url("tls://[2001:db8::1]", Some(8853)), "tls://[2001:db8::1]:8853");
+        assert_eq!(
+            build_server_url("https://[2001:db8::1]/resolve", Some(8443)),
+            "https://[2001:db8::1]:8443/resolve"
+        );
+    }
+
+    /// GH #265：顶层 `servers: null` / `hosts: null` 等价缺省空表（Go 切片/指针
+    /// null → nil）；错误形状仍拒绝（servers:{} / hosts:[]）。
+    #[test]
+    fn null_servers_and_hosts_are_empty_optionals() {
+        for json in ["{}", r#"{"servers":null,"hosts":null}"#] {
+            let cfg: DnsAppConfig =
+                serde_json::from_str(json).unwrap_or_else(|e| panic!("{json} must parse: {e}"));
+            assert!(cfg.servers.is_empty());
+            assert!(cfg.hosts.is_empty());
+            cfg.build().unwrap_or_else(|e| panic!("{json} must build: {e}"));
+        }
+        assert!(serde_json::from_str::<DnsAppConfig>(r#"{"servers":{}}"#).is_err());
+        assert!(serde_json::from_str::<DnsAppConfig>(r#"{"hosts":[]}"#).is_err());
+    }
+
+    /// GH #262：畸形 hosts value 必须让 build 失败（带 key 上下文），禁静默丢条目；
+    /// 合法形状（标量 IP / IP 数组 / 域名重定向）不变。
+    #[test]
+    fn malformed_hosts_values_rejected_not_dropped() {
+        // 数组内非字符串元素 → build Err。
+        let bad = r#"{"servers":["8.8.8.8"],"hosts":{"a.test":["1.2.3.4",123]}}"#;
+        let Err(err) =
+            serde_json::from_str::<DnsAppConfig>(bad).expect("json itself must parse").build()
+        else {
+            panic!("non-string array member must fail build");
+        };
+        assert!(err.to_string().contains("a.test"), "error must name key: {err}");
+        // 顶层形状错误 → build Err。
+        for v in [r#"{"a.test":123}"#, r#"{"a.test":{"x":1}}"#, r#"{"a.test":true}"#] {
+            let json = format!(r#"{{"servers":["8.8.8.8"],"hosts":{v}}}"#);
+            let Err(err) = serde_json::from_str::<DnsAppConfig>(&json)
+                .expect("json itself must parse")
+                .build()
+            else {
+                panic!("non-string/array host value must fail build: {v}");
+            };
+            assert!(err.to_string().contains("a.test"), "{v}: {err}");
+        }
+        // 合法形状照旧：IP 标量、IP 数组、域名重定向（首域名）。
+        let ok = r#"{"servers":["8.8.8.8"],"hosts":{
+            "ip.test":"1.2.3.4",
+            "ips.test":["1.2.3.4","5.6.7.8"],
+            "redir.test":"canonical.example"
+        }}"#;
+        let cfg: DnsAppConfig = serde_json::from_str(ok).unwrap();
+        let built = cfg.build().unwrap();
+        let ip = built
+            .hosts
+            .lookup("ip.test", crate::config::IpOption::all())
+            .expect("lookup ok")
+            .expect("scalar IP mapping present");
+        assert!(!ip.is_empty());
+        let redir = built
+            .hosts
+            .lookup("redir.test", crate::config::IpOption::all())
+            .expect("lookup ok")
+            .expect("redirect mapping present");
+        assert!(!redir.is_empty());
     }
 
     /// kvl：per-nameserver domains 路由——命中域名的 server 优先。
@@ -928,9 +1381,18 @@ mod tests {
         }"#;
         let ns: NameServerJson = serde_json::from_str(json).unwrap();
         let datadir = std::path::Path::new("");
-        let client: Client =
-            build_client(&ns, &[], crate::config::IpOption::all(), datadir, 0, false, false, 0)
-                .unwrap();
+        let client: Client = build_client(
+            &ns,
+            &[],
+            crate::config::IpOption::all(),
+            datadir,
+            0,
+            false,
+            false,
+            0,
+            "xray.system.test",
+        )
+        .unwrap();
 
         // Client 公开字段。
         assert_eq!(client.policy_id, 7);
@@ -962,6 +1424,7 @@ mod tests {
                 false, // 全局 disableCache = false
                 true,  // 全局 serveStale = true
                 30,    // 全局 serveExpiredTTL = 30
+                "xray.system.test",
             )
             .unwrap()
         };
@@ -994,6 +1457,7 @@ mod tests {
                 true, // 全局 disableCache = true
                 false,
                 0,
+                "xray.system.test",
             )
             .unwrap()
         };
@@ -1005,6 +1469,69 @@ mod tests {
         // per-NS 显式 false 覆盖全局 true。
         let overridden = mk(r#"{ "address": "1.1.1.1", "disableCache": false }"#);
         assert!(!overridden.server.is_disable_cache(), "per-NS disableCache=false 应覆盖全局 true");
+    }
+
+    /// S4（bd snr4r）：nameserver IP 规则不再在这里展开 geoip——`geoip:` / `ext:
+    /// / ext-ip:` 保持 tag 形态，资产解析交给 `IP_REG.build_ip_matcher`（Go
+    /// `nameserver.go:115` `IPReg.BuildIPMatcher`）。展开会丢 tag 身份，热更后
+    /// 无法按规则重建。
+    ///
+    /// 反向断言：把展开逻辑放回来 ⇒ `rules.len()` 变成 3（逐 CIDR）这里立刻红。
+    #[test]
+    fn ns_ip_rules_keep_geoip_tag_and_name_missing_asset() {
+        use prost::Message;
+        use xray_geodata::pb::{Cidr, GeoIp, GeoIpList};
+
+        let dir = std::env::temp_dir().join(format!("xray-dns-nsip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = GeoIpList {
+            entry: vec![GeoIp {
+                code: "CN".into(),
+                cidr: vec![
+                    Cidr { ip: vec![103, 0, 0, 0], prefix: 8 },
+                    Cidr { ip: vec![1, 0, 1, 0], prefix: 24 },
+                ],
+                reverse_match: false,
+            }],
+        };
+        std::fs::write(dir.join("geoip.dat"), list.encode_to_vec()).unwrap();
+
+        let rules = parse_ns_ip_rules(&["geoip:CN".into(), "10.0.0.0/8".into()], &dir).unwrap();
+        assert_eq!(rules.len(), 2, "geoip 只留一条 tag 规则（不再展开成逐条 CIDR）");
+        assert!(
+            matches!(rules[0].value, Some(xray_geodata::pb::ip_rule::Value::Geoip(_))),
+            "geoip 必须保持 tag 形态: {:?}",
+            rules[0]
+        );
+
+        // 缺文件：parse 期硬错，且消息点名文件（`LoaderError` 只带 IO 错）。
+        let err = parse_ns_ip_rules(&["ext-ip:s4-missing-geoip.dat:CN".into()], &dir).unwrap_err();
+        assert!(err.to_string().contains("s4-missing-geoip.dat"), "错误必须点名文件: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 7qxjj②：Go dns.go:89-92/142-145——per-server 无 `tag` 时 client tag 取
+    /// **顶层 `dns.tag`**（缺省才随机）。ownLink 判定比对的就是这组 client tag，
+    /// 缺这层时配了顶层 tag 也命不中（每条 client 各自随机）。
+    #[test]
+    fn client_tag_defaults_to_service_tag() {
+        let cfg: DnsAppConfig = serde_json::from_str(
+            r#"{
+            "tag": "dns-service",
+            "servers": [
+                {"address": "1.1.1.1"},
+                {"address": "8.8.8.8", "tag": "explicit"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let built = cfg.build().unwrap();
+        let tags: Vec<&str> = built.clients.iter().map(|c| c.tag.as_str()).collect();
+        assert_eq!(tags, vec!["dns-service", "explicit"]);
+        // 服务级 tag 同时是 DnsServiceConfig.tag（ownLink 的另一半）。
+        assert_eq!(built.tag, "dns-service");
     }
 
     /// 8kha：构建 DNS 配置并返回各 client 的 policy_id（按 servers 顺序）。
@@ -1165,6 +1692,49 @@ mod tests {
         assert_eq!(built.clients.len(), 3, "string entry must build like object");
     }
 
+    /// 回归钉：Go 的 nameserver 四列表字段是 `StringList`（infra/conf/common.go:28-46），
+    /// 字符串形态按逗号切分——只收 `Vec<String>` 时 `"domains": "geosite:cn"` 直接
+    /// 反序列化失败（整份 dns 配置拒启，Go 却能起）。
+    #[test]
+    fn string_list_fields_accept_comma_separated_string() {
+        let cfg: DnsAppConfig = serde_json::from_str(
+            r#"{"servers": [{
+                "address": "8.8.8.8",
+                "domains": "geosite:cn,domain:example.com",
+                "expectedIPs": "1.1.1.0/24",
+                "expectIPs": "geoip:cn,geoip:us",
+                "unexpectedIPs": "10.0.0.0/8"
+            }]}"#,
+        )
+        .expect("Go StringList string form must parse");
+        let ns = &cfg.servers[0];
+        assert_eq!(
+            ns.domains,
+            Some(vec!["geosite:cn".to_string(), "domain:example.com".to_string()]),
+            "字符串形态按逗号切分"
+        );
+        assert_eq!(ns.expected_ips, Some(vec!["1.1.1.0/24".to_string()]));
+        assert_eq!(ns.expect_ips, Some(vec!["geoip:cn".to_string(), "geoip:us".to_string()]));
+        assert_eq!(ns.unexpected_ips, Some(vec!["10.0.0.0/8".to_string()]));
+
+        // 数组形态不变（元素内不再切分——Go 只对字符串形态 split）。
+        let cfg: DnsAppConfig = serde_json::from_str(
+            r#"{"servers": [{"address": "8.8.8.8", "domains": ["geosite:cn,geoip:us"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.servers[0].domains,
+            Some(vec!["geosite:cn,geoip:us".to_string()]),
+            "数组元素原样保留，不做二次切分"
+        );
+
+        // 缺省 / null → None（不因 deserialize_with 变成 Some(空)）。
+        let cfg: DnsAppConfig =
+            serde_json::from_str(r#"{"servers": [{"address": "8.8.8.8", "domains": null}]}"#)
+                .unwrap();
+        assert_eq!(cfg.servers[0].domains, None);
+    }
+
     // ===== alwc：Go 方言键补齐 + 未知键不静默 =====
 
     /// 极简 warn 捕获 subscriber（模式取自 xray-tls WarnCapture）：断言未知键
@@ -1210,24 +1780,111 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
-    /// Go `DNSConfig.script`（infra/conf/dns.go:158）：解析到字段，build 显式
-    /// 拒绝（Rust 无 Lua 运行时，静默忽略 = 查询走向与配置意图不同）。
+    /// Go `DNSConfig.script`（infra/conf/dns.go:158）：字段解析保留，构建期
+    /// 走脚本 prepare（非 .lua 路径按 Go `ResolveLuaFile` 语义硬错）。
     #[test]
-    fn go_script_key_parsed_and_build_rejected() {
-        let cfg: DnsAppConfig = serde_json::from_str(
-            r#"{"servers": ["8.8.8.8"], "script": "function lookup(domain) end"}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.script.as_deref(), Some("function lookup(domain) end"));
+    fn go_script_key_parsed_and_prepare_failure_rejected() {
+        let cfg: DnsAppConfig =
+            serde_json::from_str(r#"{"servers": ["8.8.8.8"], "script": "not-a-lua-file.txt"}"#)
+                .unwrap();
+        assert_eq!(cfg.script.as_deref(), Some("not-a-lua-file.txt"));
         let err = match cfg.build() {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("non-empty script must fail the build"),
+            Ok(_) => panic!("invalid script path must fail the build"),
         };
-        assert!(err.contains("script"), "error must mention script: {err}");
+        assert!(err.contains("failed to prepare DNS script"), "error must mention prepare: {err}");
 
-        // 空串 = 未设置（Go `if c.Script != ""`），不拒绝。
+        // 空串 = 未设置（Go `if c.Script != ""`），放行。
         let cfg: DnsAppConfig = serde_json::from_str(r#"{"script": ""}"#).unwrap();
         cfg.build().unwrap();
+    }
+
+    /// GH #714：Go 的 serveExpiredTTL 类型为 uint32（infra/conf/dns.go:33,60），
+    /// 全 u32 范围必须一致表征——不得在缓存控制器构造时截断/调试 panic。
+    #[test]
+    fn serve_expired_ttl_over_i32_range_builds_without_overflow() {
+        for value in [i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+            let json = format!(
+                r#"{{"servers":[{{"address":"8.8.8.8","serveExpiredTTL":{value}}}],"serveStale":true}}"#
+            );
+            let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(cfg.servers[0].serve_expired_ttl, Some(value));
+            let built = cfg.build().expect("serveExpiredTTL <= u32::MAX must build");
+            assert_eq!(built.serve_expired_ttl, 0, "global default remains 0");
+        }
+        for value in [0u32, 1, i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+            let json = format!(
+                r#"{{"servers":[{{"address":"8.8.8.8"}}],"serveStale":true,"serveExpiredTTL":{value}}}"#
+            );
+            let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(cfg.serve_expired_ttl, Some(value));
+            let built = cfg.build().unwrap_or_else(|e| panic!("value {value}: {e}"));
+            assert_eq!(built.serve_expired_ttl, value);
+        }
+    }
+
+    /// GH #714：超出 Go uint32 的 serveExpiredTTL（负数 / > u32::MAX）解码期即拒
+    /// （encoding/json 对 uint32 字段同样拒绝）。
+    #[test]
+    fn serve_expired_ttl_outside_u32_range_is_rejected_like_go() {
+        for bad in ["-1", "4294967296"] {
+            let top = format!(r#"{{"servers":[{{"address":"8.8.8.8"}}],"serveExpiredTTL":{bad}}}"#);
+            assert!(
+                serde_json::from_str::<DnsAppConfig>(&top).is_err(),
+                "top-level serveExpiredTTL {bad} must be rejected"
+            );
+            let per_ns =
+                format!(r#"{{"servers":[{{"address":"8.8.8.8","serveExpiredTTL":{bad}}}]}}"#);
+            assert!(
+                serde_json::from_str::<DnsAppConfig>(&per_ns).is_err(),
+                "per-nameserver serveExpiredTTL {bad} must be rejected"
+            );
+        }
+    }
+
+    /// GH #716：Go 的 timeoutMs 是 uint64（infra/conf/dns.go:30,57）；全 u64 范围
+    /// 必须被接受且值精确保留，0 仍表示缺省 4000ms。
+    #[test]
+    fn nameserver_timeout_ms_preserves_go_u64_range() {
+        use std::time::Duration;
+        for value in [0u64, 1, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
+            let json = format!(r#"{{"servers":[{{"address":"8.8.8.8","timeoutMs":{value}}}]}}"#);
+            let cfg: DnsAppConfig = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("timeoutMs {value} must parse as Go uint64: {e}"));
+            let built = cfg.build().unwrap_or_else(|e| panic!("timeoutMs {value}: {e}"));
+            let expected =
+                if value == 0 { Duration::from_millis(4000) } else { Duration::from_millis(value) };
+            assert_eq!(built.clients[0].timeout, expected, "timeoutMs {value}");
+        }
+        for bad in ["-1", "18446744073709551616"] {
+            let json = format!(r#"{{"servers":[{{"address":"8.8.8.8","timeoutMs":{bad}}}]}}"#);
+            assert!(
+                serde_json::from_str::<DnsAppConfig>(&json).is_err(),
+                "timeoutMs {bad} must be rejected like Go"
+            );
+        }
+    }
+
+    /// e2e 取证：JSON 配置探测——边界内值安全构建、超界值解码期 Err。
+    #[test]
+    #[allow(clippy::print_stdout)] // e2e 取证输出（--nocapture 人眼核对）
+    fn dns_config_range_e2e_probe() {
+        let ok: DnsAppConfig = serde_json::from_str(
+            r#"{"servers":[{"address":"8.8.8.8","timeoutMs":18446744073709551615}],"serveStale":true,"serveExpiredTTL":4294967295}"#,
+        )
+        .unwrap();
+        let built = ok.build().unwrap();
+        println!(
+            "[e2e] safe: timeout={:?} serveExpiredTTL={}",
+            built.clients[0].timeout, built.serve_expired_ttl
+        );
+        for bad in [
+            r#"{"servers":[{"address":"8.8.8.8","timeoutMs":18446744073709551616}]}"#,
+            r#"{"serveExpiredTTL":4294967296}"#,
+        ] {
+            let err = serde_json::from_str::<DnsAppConfig>(bad).unwrap_err();
+            println!("[e2e] rejected: {bad} -> {err}");
+        }
     }
 
     /// Go `NameServerConfig.id`（infra/conf/dns.go:19）：Go 侧仅注入 Lua 桥
