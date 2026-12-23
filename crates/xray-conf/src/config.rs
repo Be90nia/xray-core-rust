@@ -260,6 +260,70 @@ pub struct MuxConfig {
     pub xudp_proxy_udp_443: String,
 }
 
+/// VLESS/VMess 出站 `settings.multiplex`，对应 Go 26.11.9
+/// `infra/conf.MultiplexConfig`（7a229698 改名后形态：`maxInnerConns` /
+/// `xudpMaxInnerConns` / `xudpProxyUDP443` / `maxReuseTimes` / `xudpMaxReuseTimes`）。
+///
+/// 仅 VLESS / VMess 出站消费；顶层 legacy `mux` 仍是 [`MuxConfig`]（继续兼容）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiplexConfig {
+    /// 最大内层连接数（Go `MaxInnerConns`，旧键 `concurrency` 已改名）。
+    #[serde(rename = "maxInnerConns")]
+    pub max_inner_conns: i16,
+
+    /// XUDP 最大内层连接数（Go `XudpMaxInnerConns`，旧键 `xudpConcurrency` 已改名）。
+    #[serde(rename = "xudpMaxInnerConns")]
+    pub xudp_max_inner_conns: i16,
+
+    /// XUDP 代理 UDP/443 策略：`"reject"`（缺省）/ `"allow"` / `"skip"`。
+    #[serde(rename = "xudpProxyUDP443")]
+    pub xudp_proxy_udp_443: String,
+
+    /// 单个 mux worker 最大复用次数（缺省 1024）。
+    #[serde(rename = "maxReuseTimes")]
+    pub max_reuse_times: i32,
+
+    /// XUDP 单个 worker 最大复用次数（缺省 1024）。
+    #[serde(rename = "xudpMaxReuseTimes")]
+    pub xudp_max_reuse_times: i32,
+}
+
+impl MultiplexConfig {
+    /// 对应 Go `(*vless.Multiplex).NormalizeConfig`（proxy/vless/account.go）：
+    /// 四值非负硬错、`xudpProxyUDP443` 枚举校验、两池皆 0 → `None`、
+    /// 复用次数 0 补缺省 1024、空策略补 `"reject"`。
+    pub fn normalize(mut self) -> std::result::Result<Option<Self>, String> {
+        if self.max_inner_conns < 0
+            || self.xudp_max_inner_conns < 0
+            || self.max_reuse_times < 0
+            || self.xudp_max_reuse_times < 0
+        {
+            return Err(
+                r#"multiplex "maxInnerConns", "xudpMaxInnerConns", "maxReuseTimes" and "xudpMaxReuseTimes" must be non-negative"#
+                    .to_string(),
+            );
+        }
+        match self.xudp_proxy_udp_443.as_str() {
+            "" | "reject" | "allow" | "skip" => {},
+            other => return Err(format!(r#"unknown "xudpProxyUDP443": {other}"#)),
+        }
+        if self.max_inner_conns == 0 && self.xudp_max_inner_conns == 0 {
+            return Ok(None);
+        }
+        if self.max_reuse_times == 0 {
+            self.max_reuse_times = 1024;
+        }
+        if self.xudp_max_reuse_times == 0 {
+            self.xudp_max_reuse_times = 1024;
+        }
+        if self.xudp_proxy_udp_443.is_empty() {
+            self.xudp_proxy_udp_443 = "reject".to_string();
+        }
+        Ok(Some(self))
+    }
+}
+
 // =========================================================================
 // 测试
 // =========================================================================

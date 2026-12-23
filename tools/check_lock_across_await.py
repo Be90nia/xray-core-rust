@@ -125,6 +125,11 @@ GUARD_ACROSS_AWAIT_REGISTRY: dict[str, str] = {
     "crates/xray-transport-websocket/src/ws_bridge.rs#guard": (
         "accepted：per-conn 写锁（心跳 ping 一次 send），锁粒度=一次写"
     ),
+    "crates/xray-transport/src/finalmask/turn/allocation.rs#_build_guard": (
+        "accepted：配置级 allocation 单飞建连闸（Go entry.building wait）——持锁跨 "
+        "Allocate 握手/多服务器 failover 是单飞本体，并发 conn 等首建完成后复用同一 allocation；"
+        "去掉会并发重复建拨"
+    ),
     "crates/xray-transport/src/finalmask/realm/conn.rs#guard": (
         "accepted：Mutex<Receiver> 独占读（realm 数据面单读者）"
     ),

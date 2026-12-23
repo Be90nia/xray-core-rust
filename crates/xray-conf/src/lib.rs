@@ -51,7 +51,9 @@ pub use built::{BuiltConfig, BuiltEntry, BuiltInbound, BuiltOutbound};
 pub use common::{
     Address, Int32Range, Network, NetworkList, PortList, PortRange, StringList, User,
 };
-pub use config::{Config, InboundDetourConfig, MuxConfig, OutboundDetourConfig, SniffingConfig};
+pub use config::{
+    Config, InboundDetourConfig, MultiplexConfig, MuxConfig, OutboundDetourConfig, SniffingConfig,
+};
 pub use confloader::{
     load_file, load_file_with_format, load_reader, load_str, load_str_auto_detect,
 };
