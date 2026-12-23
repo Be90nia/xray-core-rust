@@ -14,6 +14,7 @@
 //! - [`cfb8`]：AES-128-CFB8 流加密（1 字节 feedback）
 //! - [`derivation`]：从 password 确定性派生 RSA-1024 私钥
 //! - [`conn`]：客户端/服务端握手流程 + TCP bridge
+//! - [`compression`]：Set Compression 协商后的 compression framing（对应 Go `compression.go`）
 //! - [`padding`]：握手后的方向性 padding 调度（对应 Go `padding.go`）
 //! - [`padding_preset`]：MC 26.1.2 startup + play_join padding 模板
 //! - [`protocol_table`]：Minecraft 协议版本表（767 1.21.1 … 777 26.3）
@@ -24,6 +25,7 @@
 
 pub mod cfb8;
 pub mod channels;
+pub(crate) mod compression;
 pub mod conn;
 pub mod derivation;
 pub(crate) mod handshake_secret;

@@ -62,14 +62,20 @@ fn remote_custom_payload_id(ids: ConfigurationPacketIds, is_client: bool) -> i32
 }
 
 /// 加密并写出一个完整明文批次（一整 tick 或一个控制帧）。
+///
+/// `compression=true`（Set Compression 协商后）时先给批内每个完整包套
+/// Data Length=0 的 compression framing，再整体加密（写侧永不压缩）。
 async fn write_encrypted_batch<W: AsyncWrite + Unpin>(
     writer: &mut W,
     enc: &mut Cfb8Enc,
-    mut batch: Vec<u8>,
+    batch: Vec<u8>,
+    compression: bool,
 ) -> io::Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
+    let mut batch =
+        if compression { super::compression::compress_plain_frames(&batch)? } else { batch };
     enc.encrypt(&mut batch);
     writer.write_all(&batch).await?;
     writer.flush().await
@@ -107,6 +113,7 @@ fn encode_data_batch(pending: &[u8], local_id: i32, data_channel: &str) -> io::R
 pub(super) async fn run_tick_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut enc: Cfb8Enc,
+    compression: bool,
     mut data_rx: mpsc::Receiver<Vec<u8>>,
     mut ctrl_rx: mpsc::Receiver<Vec<u8>>,
     mut stop: watch::Receiver<bool>,
@@ -142,7 +149,10 @@ pub(super) async fn run_tick_writer<W: AsyncWrite + Unpin>(
                 let data = std::mem::take(&mut pending);
                 match encode_tick_batch(&data, local_id, &data_channel, &padding_channel) {
                     Ok(batch) => {
-                        if write_encrypted_batch(&mut writer, &mut enc, batch).await.is_err() {
+                        if write_encrypted_batch(&mut writer, &mut enc, batch, compression)
+                            .await
+                            .is_err()
+                        {
                             write_failed = true;
                             break;
                         }
@@ -162,7 +172,10 @@ pub(super) async fn run_tick_writer<W: AsyncWrite + Unpin>(
             r = ctrl_rx.recv(), if ctrl_open => {
                 match r {
                     Some(pkt) => {
-                        if write_encrypted_batch(&mut writer, &mut enc, pkt).await.is_err() {
+                        if write_encrypted_batch(&mut writer, &mut enc, pkt, compression)
+                            .await
+                            .is_err()
+                        {
                             write_failed = true;
                             break;
                         }
@@ -183,7 +196,7 @@ pub(super) async fn run_tick_writer<W: AsyncWrite + Unpin>(
             if let Ok(batch) = encode_data_batch(&pending, local_id, &data_channel) {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
-                    write_encrypted_batch(&mut writer, &mut enc, batch),
+                    write_encrypted_batch(&mut writer, &mut enc, batch, compression),
                 )
                 .await;
             }
@@ -408,6 +421,7 @@ mod tests {
         let task = tokio::spawn(run_tick_writer(
             writer,
             Cfb8Enc::new(&KEY, &KEY),
+            false,
             data_rx,
             ctrl_rx,
             stop_rx,
@@ -453,6 +467,7 @@ mod tests {
         let task = tokio::spawn(run_tick_writer(
             writer,
             Cfb8Enc::new(&KEY, &KEY),
+            false,
             data_rx,
             ctrl_rx,
             stop_rx,
@@ -515,6 +530,7 @@ mod tests {
         let task = tokio::spawn(run_tick_writer(
             writer,
             Cfb8Enc::new(&KEY, &KEY),
+            false,
             data_rx,
             ctrl_rx,
             stop_rx,
@@ -648,6 +664,7 @@ mod tests {
         let task = tokio::spawn(run_tick_writer(
             writer,
             Cfb8Enc::new(&KEY, &KEY),
+            false,
             data_rx,
             ctrl_rx,
             stop_rx,
@@ -678,6 +695,128 @@ mod tests {
         assert_eq!(packets[0].1, 7i64.to_be_bytes());
     }
 
+    /// Set Compression 协商后写侧永不压缩：批内每个包都带 Data Length=0 的
+    /// compression framing，加密后仍可还原出与明文相同的 tick 包。
+    #[tokio::test(start_paused = true)]
+    async fn compressed_tick_batches_use_zero_data_length_framing() {
+        let writer = RecordingWriter::default();
+        let recorded = writer.clone();
+        let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CHUNKS);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CHUNKS);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (_input_tx, input_rx) = watch::channel(false);
+        let ids = CONFIGURATION_PACKET_IDS_121;
+        let task = tokio::spawn(run_tick_writer(
+            writer,
+            Cfb8Enc::new(&KEY, &KEY),
+            true,
+            data_rx,
+            ctrl_rx,
+            stop_rx,
+            input_rx,
+            true,
+            ids,
+            DEFAULT_DATA_CHANNEL.into(),
+            DEFAULT_PADDING_CHANNEL.into(),
+        ));
+        tokio::task::yield_now().await;
+
+        data_tx.send(b"compressed".to_vec()).await.expect("queue");
+        tokio::time::advance(TICK_INTERVAL).await;
+        tokio::task::yield_now().await;
+        drop(data_tx);
+        drop(ctrl_tx);
+        let _ = stop_tx.send(true);
+        task.await.expect("writer task");
+
+        let mut dec = Cfb8Dec::new(&KEY, &KEY);
+        let mut got = Vec::new();
+        let mut saw_padding = false;
+        for batch in recorded.snapshot() {
+            for (id, data) in decrypt_compressed_packets(&batch, &mut dec) {
+                assert_eq!(id, ids.serverbound_custom_payload);
+                let (channel, body) = parse_channel(&data);
+                if channel == DEFAULT_DATA_CHANNEL {
+                    got.extend_from_slice(&body);
+                } else {
+                    assert_eq!(channel, DEFAULT_PADDING_CHANNEL);
+                    saw_padding = true;
+                }
+            }
+        }
+        assert_eq!(got, b"compressed");
+        assert!(saw_padding, "every tick still carries the padding frame");
+    }
+
+    /// 读侧经 CompressionReader 解析协商后的入站帧：未压缩（Data Length=0）与
+    /// zlib 压缩（Data Length>0）两种数据包都必须送进 pipe。
+    #[tokio::test]
+    async fn compressed_reader_loop_decodes_both_framed_variants() {
+        let ids = CONFIGURATION_PACKET_IDS_121;
+        let plain_zlib =
+            encode_custom_payload(ids.clientbound_custom_payload, DEFAULT_DATA_CHANNEL, b"hello")
+                .expect("encode");
+        let mut wire = compress_zlib_frame(&plain_zlib);
+        let plain_raw =
+            encode_custom_payload(ids.clientbound_custom_payload, DEFAULT_DATA_CHANNEL, b"-world")
+                .expect("encode");
+        wire.extend_from_slice(
+            &super::super::compression::compress_plain_frames(&plain_raw).expect("frame"),
+        );
+
+        let (mut pipe_w, mut pipe_r) = tokio::io::duplex(1024);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(CTRL_QUEUE_CHUNKS);
+        let mut reader = super::super::compression::CompressionReader::new(wire.as_slice());
+        run_read_loop(&mut reader, &mut pipe_w, ctrl_tx, true, ids, DEFAULT_DATA_CHANNEL.into())
+            .await;
+        drop(pipe_w);
+        let mut got = Vec::new();
+        pipe_r.read_to_end(&mut got).await.expect("pipe read");
+        assert_eq!(got, b"hello-world");
+    }
+
+    /// 测试侧把单个普通帧编码成 zlib 压缩后的协商帧（Data Length>0）。
+    fn compress_zlib_frame(plain_frame: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = io::Cursor::new(plain_frame);
+        let body_len = protocol::read_varint(&mut cursor).expect("body length") as usize;
+        let body = &plain_frame[cursor.position() as usize..cursor.position() as usize + body_len];
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(body).expect("zlib write");
+        let zipped = encoder.finish().expect("zlib finish");
+        let mut data_length = Vec::new();
+        protocol::write_varint(&mut data_length, body.len() as i32).expect("data length");
+        let mut out = Vec::new();
+        protocol::write_varint(&mut out, (data_length.len() + zipped.len()) as i32)
+            .expect("packet length");
+        out.extend_from_slice(&data_length);
+        out.extend_from_slice(&zipped);
+        out
+    }
+
+    /// 解密并解析写侧发出的协商帧，断言每帧 Data Length=0 且还原出明文包。
+    fn decrypt_compressed_packets(batch: &[u8], dec: &mut Cfb8Dec) -> Vec<(i32, Vec<u8>)> {
+        let mut plain = batch.to_vec();
+        dec.decrypt(&mut plain);
+        let mut cursor = io::Cursor::new(plain.as_slice());
+        let mut packets = Vec::new();
+        while (cursor.position() as usize) < plain.len() {
+            let packet_length = protocol::read_varint(&mut cursor).expect("packet length");
+            let data_length = protocol::read_varint(&mut cursor).expect("data length");
+            assert_eq!(data_length, 0, "writer must never compress");
+            let data_len_size = protocol::varint_size(data_length) as i32;
+            let body_length = packet_length - data_len_size;
+            let mut body = vec![0u8; body_length as usize];
+            std::io::Read::read_exact(&mut cursor, &mut body).expect("frame body");
+            let mut body_cursor = io::Cursor::new(body.as_slice());
+            let packet_id = protocol::read_varint(&mut body_cursor).expect("packet id");
+            let data = body[body_cursor.position() as usize..].to_vec();
+            packets.push((packet_id, data));
+        }
+        packets
+    }
+
     #[tokio::test(start_paused = true)]
     async fn input_close_flushes_data_without_stopping_read_side() {
         let writer = RecordingWriter::default();
@@ -690,6 +829,7 @@ mod tests {
         let task = tokio::spawn(run_tick_writer(
             writer,
             Cfb8Enc::new(&KEY, &KEY),
+            false,
             data_rx,
             ctrl_rx,
             stop_rx,

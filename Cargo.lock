@@ -6967,6 +6967,7 @@ dependencies = [
  "base64",
  "blake2",
  "bytes",
+ "flate2",
  "futures-util",
  "h2",
  "h3",

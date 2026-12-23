@@ -44,6 +44,7 @@ use super::{
     super::AsyncIo,
     Config, Profile, YggdrasilAllow,
     cfb8::{Cfb8Dec, Cfb8Enc},
+    compression::{self, CompressionReader, CompressionWriter},
     handshake_secret::{self, SHARED_SECRET_SIZE},
     kick, probe, protocol,
     protocol_table::{
@@ -402,11 +403,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for DecryptReader<R> {
     }
 }
 
-/// 登录期读端：Encryption Request 前读明文，Encryption Response 写完后切 CFB8 解密。
+/// 登录期读端：Encryption Request 前读明文，Encryption Response 写完后切 CFB8 解密，
+/// Set Compression (threshold >= 0) 后在外层套 compression framing 解码。
 /// 用枚举持有底层读半，避免不可重赋类型的借用冲突。
 enum LoginReader<R> {
     Plain(R),
     Encrypted(Box<DecryptReader<R>>),
+    Compressed(Box<CompressionReader<Box<DecryptReader<R>>>>),
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for LoginReader<R> {
@@ -418,6 +421,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for LoginReader<R> {
         match self.get_mut() {
             Self::Plain(inner) => Pin::new(inner).poll_read(cx, buf),
             Self::Encrypted(inner) => Pin::new(&mut **inner).poll_read(cx, buf),
+            Self::Compressed(inner) => Pin::new(&mut **inner).poll_read(cx, buf),
         }
     }
 }
@@ -503,21 +507,30 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for EncryptSink<'_, W> {
     }
 }
 
-/// 在加密流上写完整 packet，返回完整 wire 长度（明文态编码后整体加密）。
+/// 在加密流上写完整 packet，返回普通帧 wire 长度（明文态编码后整体加密）。
+///
+/// `compression=true` 时在加密前套 compression framing（Data Length=0）；返回值
+/// 保持 Go `writePacketWithLength` 口径——压缩协商前的普通帧长度（padding 首轮
+/// 前缀长度用），不是压缩帧长度。
 async fn write_encrypted_packet_len<W: AsyncWrite + Unpin>(
     w: &mut W,
     enc: &mut Cfb8Enc,
     packet_id: i32,
     payload: &[u8],
+    compression: bool,
 ) -> io::Result<i32> {
     let mut buf = tick_stream::encode_packet(packet_id, payload)?;
     let wire_len = buf.len() as i32;
+    if compression {
+        buf = compression::compress_plain_frames(&buf)?;
+    }
     enc.encrypt(&mut buf);
     w.write_all(&buf).await?;
     Ok(wire_len)
 }
 
-/// 在加密流上写 Disconnect（单 String 字段，id 随协议版本）。
+/// 在加密流上写 Disconnect（单 String 字段，id 随协议版本；登录拒绝均在
+/// Set Compression 前，永不压缩）。
 async fn write_encrypted_disconnect<W: AsyncWrite + Unpin>(
     w: &mut W,
     enc: &mut Cfb8Enc,
@@ -526,16 +539,18 @@ async fn write_encrypted_disconnect<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let mut payload = Vec::with_capacity(reason.len() + 5);
     protocol::write_string(&mut payload, reason)?;
-    write_encrypted_packet_len(w, enc, packet_id, &payload).await?;
+    write_encrypted_packet_len(w, enc, packet_id, &payload, false).await?;
     Ok(())
 }
 
-/// 握手产物：Login Acknowledged wire 长度 + 延续到数据面的 CFB8 状态 + 协商版本。
+/// 握手产物：Login Acknowledged wire 长度 + 延续到数据面的 CFB8 状态 + 协商版本
+/// + 是否协商了 compression framing。
 struct HandshakeDone {
     login_ack_wire_len: i32,
     dec: Cfb8Dec,
     enc: Cfb8Enc,
     protocol: ProtocolVersion,
+    compression: bool,
 }
 
 /// 登录档案属性（对应 Go `loginProperty`）。
@@ -636,8 +651,14 @@ async fn write_login_finished<W: AsyncWrite + Unpin>(
         let session_id = server_session_id();
         protocol::write_uuid(&mut p, &session_id)?;
     }
-    write_encrypted_packet_len(w, enc, protocol_version.login.clientbound_login_finished, &p)
-        .await?;
+    write_encrypted_packet_len(
+        w,
+        enc,
+        protocol_version.login.clientbound_login_finished,
+        &p,
+        false,
+    )
+    .await?;
     Ok(())
 }
 
@@ -875,15 +896,23 @@ async fn write_login_packet<W: AsyncWrite + Unpin>(
     enc: Option<&mut Cfb8Enc>,
     packet_id: i32,
     payload: &[u8],
+    compression: bool,
 ) -> io::Result<()> {
     match enc {
         Some(enc) => {
-            write_encrypted_packet_len(w, enc, packet_id, payload).await?;
+            write_encrypted_packet_len(w, enc, packet_id, payload, compression).await?;
             Ok(())
         },
         None => {
-            write_packet_with_length_async(w, packet_id, payload).await?;
-            Ok(())
+            if compression {
+                let mut buf = tick_stream::encode_packet(packet_id, payload)?;
+                buf = compression::compress_plain_frames(&buf)?;
+                w.write_all(&buf).await?;
+                Ok(())
+            } else {
+                write_packet_with_length_async(w, packet_id, payload).await?;
+                Ok(())
+            }
         },
     }
 }
@@ -961,6 +990,7 @@ where
     let mut enc: Option<Cfb8Enc> = None;
     let mut handled_encryption = false;
     let mut joined_session = false;
+    let mut compression_enabled = false;
 
     loop {
         let (packet_id, data) = read_packet_async(&mut reader)
@@ -993,12 +1023,36 @@ where
                 LoginReader::Plain(rd) => {
                     LoginReader::Encrypted(Box::new(DecryptReader::new(rd, dec_state)))
                 },
-                LoginReader::Encrypted(_) => return Err(io_err("duplicate encryption request")),
+                LoginReader::Encrypted(_) | LoginReader::Compressed(_) => {
+                    return Err(io_err("duplicate encryption request"));
+                },
             };
         } else if packet_id == protocol_version.login.clientbound_login_compression {
-            // 压缩协商（Set Compression）尚未在本仓实现（已知缺口，见报告）；明文
-            // 错误而非静默按错误帧解析。
-            return Err(io_err("login compression is not supported by xmc"));
+            // Set Compression 自身未压缩；threshold >= 0 时从此包之后的帧都切换为
+            // compression framing（Data Length + 可选 zlib），< 0 不启用（vanilla
+            // network-compression-threshold=-1）。读侧解压任意压缩帧，写侧永不压缩。
+            if !handled_encryption {
+                return Err(io_err("login compression before encryption request"));
+            }
+            let threshold = compression::read_varint_canonical(&data)
+                .map_err(|e| io_err(format!("read login compression threshold: {e}")))?;
+            if threshold >= 0 {
+                if compression_enabled {
+                    return Err(io_err("duplicate login compression"));
+                }
+                compression_enabled = true;
+                reader = match reader {
+                    LoginReader::Encrypted(dec) => {
+                        LoginReader::Compressed(Box::new(CompressionReader::new(dec)))
+                    },
+                    LoginReader::Compressed(_) => {
+                        return Err(io_err("duplicate login compression"));
+                    },
+                    LoginReader::Plain(_) => {
+                        return Err(io_err("login compression before encryption request"));
+                    },
+                };
+            }
         } else if packet_id == protocol_version.login.clientbound_custom_query {
             let payload = custom_query_answer_payload(&data)?;
             write_login_packet(
@@ -1006,6 +1060,7 @@ where
                 enc.as_mut(),
                 protocol_version.login.serverbound_custom_query_answer,
                 &payload,
+                compression_enabled,
             )
             .await
             .map_err(|e| io_err(format!("write login query answer: {e}")))?;
@@ -1016,6 +1071,7 @@ where
                 enc.as_mut(),
                 protocol_version.login.serverbound_cookie_response,
                 &payload,
+                compression_enabled,
             )
             .await
             .map_err(|e| io_err(format!("write login cookie response: {e}")))?;
@@ -1056,12 +1112,14 @@ where
                 enc_state,
                 protocol_version.login.serverbound_login_acknowledged,
                 &[],
+                compression_enabled,
             )
             .await
             .map_err(|e| io_err(format!("write login acknowledged: {e}")))?;
             let enc_state = enc.take().ok_or_else(|| io_err("encryption is not enabled"))?;
             let dec_state = match reader {
                 LoginReader::Encrypted(reader) => (*reader).into_parts().1,
+                LoginReader::Compressed(reader) => (*reader.into_inner()).into_parts().1,
                 LoginReader::Plain(_) => return Err(io_err("encryption is not enabled")),
             };
             return Ok(HandshakeDone {
@@ -1069,6 +1127,7 @@ where
                 dec: dec_state,
                 enc: enc_state,
                 protocol: protocol_version,
+                compression: compression_enabled,
             });
         } else {
             return Err(io_err(format!("unexpected login packet: 0x{packet_id:02x}")));
@@ -1479,6 +1538,8 @@ where
         dec: dec_state,
         enc,
         protocol: protocol_version,
+        // Go 服务端不发 Set Compression（同 network-compression-threshold=-1）。
+        compression: false,
     })
 }
 
@@ -1663,13 +1724,33 @@ where
     }
 }
 
+/// 握手后读端：按是否协商 Set Compression 在解密读流外再套 compression framing。
+pub(crate) enum PostLoginReader<R> {
+    Plain(DecryptReader<R>),
+    Compressed(CompressionReader<DecryptReader<R>>),
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PostLoginReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(inner) => Pin::new(inner).poll_read(cx, buf),
+            Self::Compressed(inner) => Pin::new(inner).poll_read(cx, buf),
+        }
+    }
+}
+
 /// 握手 + padding 产物（数据面所需）。
 pub(crate) struct HandshakeOutput {
-    pub(crate) dec_reader: DecryptReader<ReadHalf<DynIo>>,
+    pub(crate) dec_reader: PostLoginReader<ReadHalf<DynIo>>,
     pub(crate) writer: WriteHalf<DynIo>,
     pub(crate) enc: Cfb8Enc,
     pub(crate) padding_prefix: Vec<u8>,
     pub(crate) configuration: ConfigurationPacketIds,
+    pub(crate) compression: bool,
 }
 
 /// 握手 + padding 阶段。客户端整体受 2 分钟 deadline；服务端登录窗口 30s（超时
@@ -1756,27 +1837,49 @@ async fn finish_handshake_phase(
     padding_channel: &str,
 ) -> io::Result<HandshakeOutput> {
     let (rr, mut ww) = tokio::io::split(raw);
-    let mut dec_reader = DecryptReader::new(rr, done.dec);
+    let dec_reader = DecryptReader::new(rr, done.dec);
+    let mut reader = if done.compression {
+        PostLoginReader::Compressed(CompressionReader::new(dec_reader))
+    } else {
+        PostLoginReader::Plain(dec_reader)
+    };
     let mut enc = done.enc;
 
     // padding 跑在加密流上；首轮前缀 = Login Acknowledged 完整 wire 长度。
-    let padding_prefix = super::padding::run_padding_schedule(
-        &mut dec_reader,
-        &mut EncryptSink::new(&mut ww, &mut enc),
-        is_client,
-        done.login_ack_wire_len,
-        padding_schedule,
-        padding_channel,
-        done.protocol.configuration,
-    )
-    .await?;
+    // compression 协商后 padding 帧同样走 Data Length=0 framing。
+    let mut enc_sink = EncryptSink::new(&mut ww, &mut enc);
+    let padding_prefix = if done.compression {
+        let mut writer = CompressionWriter::new(&mut enc_sink);
+        super::padding::run_padding_schedule(
+            &mut reader,
+            &mut writer,
+            is_client,
+            done.login_ack_wire_len,
+            padding_schedule,
+            padding_channel,
+            done.protocol.configuration,
+        )
+        .await?
+    } else {
+        super::padding::run_padding_schedule(
+            &mut reader,
+            &mut enc_sink,
+            is_client,
+            done.login_ack_wire_len,
+            padding_schedule,
+            padding_channel,
+            done.protocol.configuration,
+        )
+        .await?
+    };
 
     Ok(HandshakeOutput {
-        dec_reader,
+        dec_reader: reader,
         writer: ww,
         enc,
         padding_prefix,
         configuration: done.protocol.configuration,
+        compression: done.compression,
     })
 }
 
@@ -1850,7 +1953,8 @@ pub(super) async fn tcp_bridge(
                 return;
             },
         };
-    let HandshakeOutput { dec_reader, writer, enc, padding_prefix, configuration } = output;
+    let HandshakeOutput { dec_reader, writer, enc, padding_prefix, configuration, compression } =
+        output;
 
     let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(DATA_QUEUE_CHUNKS);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_QUEUE_CHUNKS);
@@ -1871,6 +1975,7 @@ pub(super) async fn tcp_bridge(
         let stop_others = run_tick_writer(
             writer,
             enc,
+            compression,
             data_rx,
             ctrl_rx,
             stop_rx,
@@ -1977,7 +2082,7 @@ mod tests {
     use crate::finalmask::{
         Tcpmask,
         xmc::{
-            channels::DEFAULT_PADDING_CHANNEL,
+            channels::{DEFAULT_DATA_CHANNEL, DEFAULT_PADDING_CHANNEL},
             derivation,
             protocol_table::{CONFIGURATION_PACKET_IDS_121, LOGIN_PACKET_IDS_121},
         },
@@ -3333,6 +3438,395 @@ mod tests {
         assert_eq!(reason, kick::DISCONNECT_SLOW_LOGIN);
         let err = handle.await.unwrap().err().expect("ack timeout");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // ---- Set Compression (0x03) 客户端协商测试（对应 Go compression.go 接线）----
+
+    fn varint_bytes(value: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        protocol::write_varint(&mut out, value).expect("varint");
+        out
+    }
+
+    fn spawn_client_login(
+        config: &Config,
+        version: ProtocolVersion,
+    ) -> (tokio::task::JoinHandle<io::Result<HandshakeDone>>, tokio::io::DuplexStream) {
+        let (mut client_raw, server_raw) = tokio::io::duplex(64 * 1024);
+        let profiles = config.profiles.clone();
+        let public_key = config.rsa_public_key.clone();
+        let password = config.password.clone();
+        let task = tokio::spawn(async move {
+            client_handshake(
+                &mut client_raw,
+                version,
+                None,
+                "localhost",
+                &profiles,
+                &public_key,
+                &password,
+                None,
+            )
+            .await
+        });
+        (task, server_raw)
+    }
+
+    /// 模拟服务端完成 Encryption Request / Response 交换，返回 CFB8 两头状态。
+    async fn accept_client_encryption(
+        server: &mut tokio::io::DuplexStream,
+        config: &Config,
+        version: ProtocolVersion,
+    ) -> (Cfb8Enc, Cfb8Dec) {
+        let (handshake_id, _) = read_packet_async(server).await.expect("handshake");
+        assert_eq!(handshake_id, HANDSHAKE_SERVERBOUND_INTENTION);
+        let (start_id, _) = read_packet_async(server).await.expect("login start");
+        assert_eq!(start_id, version.login.serverbound_login_start);
+
+        let mut request = Vec::new();
+        protocol::write_string(&mut request, "").unwrap();
+        protocol::write_bytes(&mut request, &config.rsa_public_key).unwrap();
+        protocol::write_bytes(&mut request, &[1, 2, 3, 4]).unwrap();
+        protocol::write_bool(&mut request, true).unwrap();
+        server
+            .write_all(&encode_packet_for_test(version.login.clientbound_hello, &request))
+            .await
+            .unwrap();
+
+        let (response_id, response) = read_packet_async(server).await.expect("encryption response");
+        assert_eq!(response_id, version.login.serverbound_key);
+        let mut cursor = io::Cursor::new(response.as_slice());
+        let encrypted_shared = protocol::read_bytes(&mut cursor).unwrap();
+        let encrypted_token = protocol::read_bytes(&mut cursor).unwrap();
+        let key = derivation::derive_rsa_key(&config.password).expect("derive rsa key");
+        let shared = handshake_secret::decrypt_shared_secret(&key, &encrypted_shared);
+        let token_plain = handshake_secret::decrypt_verify_token(&key, &encrypted_token)
+            .expect("verify token decrypt");
+        assert_eq!(&token_plain[..4], &[1, 2, 3, 4]);
+        assert_eq!(&token_plain[4..], config.password.as_bytes());
+        (Cfb8Enc::new(&shared, &shared), Cfb8Dec::new(&shared, &shared))
+    }
+
+    fn mock_login_finished_payload(version: ProtocolVersion) -> Vec<u8> {
+        let mut p = Vec::new();
+        protocol::write_uuid(&mut p, &[0x42; 16]).unwrap();
+        protocol::write_string(&mut p, "test_user").unwrap();
+        protocol::write_varint(&mut p, 1).unwrap();
+        protocol::write_string(&mut p, "textures").unwrap();
+        protocol::write_string(&mut p, "tv").unwrap();
+        protocol::write_bool(&mut p, true).unwrap();
+        protocol::write_string(&mut p, "ts").unwrap();
+        if version.login_finished_session_id {
+            protocol::write_uuid(&mut p, &[9; 16]).unwrap();
+        }
+        p
+    }
+
+    async fn write_encrypted_plain_mock(
+        server: &mut tokio::io::DuplexStream,
+        enc: &mut Cfb8Enc,
+        packet_id: i32,
+        payload: &[u8],
+    ) {
+        let mut buf = encode_packet_for_test(packet_id, payload);
+        enc.encrypt(&mut buf);
+        server.write_all(&buf).await.unwrap();
+    }
+
+    fn zlib_compress_bytes(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn compress_plain_frame_with_zlib(plain_frame: &[u8]) -> Vec<u8> {
+        let mut cursor = io::Cursor::new(plain_frame);
+        let body_len = protocol::read_varint(&mut cursor).unwrap() as usize;
+        let body = &plain_frame[cursor.position() as usize..cursor.position() as usize + body_len];
+        let zipped = zlib_compress_bytes(body);
+        let data_length = varint_bytes(body.len() as i32);
+        let mut frame = varint_bytes((data_length.len() + zipped.len()) as i32);
+        frame.extend_from_slice(&data_length);
+        frame.extend_from_slice(&zipped);
+        frame
+    }
+
+    async fn write_encrypted_compressed_mock(
+        server: &mut tokio::io::DuplexStream,
+        enc: &mut Cfb8Enc,
+        packet_id: i32,
+        payload: &[u8],
+    ) {
+        let plain = encode_packet_for_test(packet_id, payload);
+        let mut framed = compress_plain_frame_with_zlib(&plain);
+        enc.encrypt(&mut framed);
+        server.write_all(&framed).await.unwrap();
+    }
+
+    async fn read_encrypted_varint_mock(
+        stream: &mut tokio::io::DuplexStream,
+        dec: &mut Cfb8Dec,
+    ) -> io::Result<i32> {
+        let mut value = 0i32;
+        let mut position = 0i32;
+        loop {
+            let byte = read_encrypted_byte(stream, dec).await?;
+            value |= i32::from(byte & 0x7f) << position;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            position += 7;
+            if position >= 35 {
+                return Err(io_err("test varint too large"));
+            }
+        }
+    }
+
+    /// 读客户端发来的协商帧：返回 (packet_length, data_length, 明文 frame body)。
+    async fn read_encrypted_compression_frame_mock(
+        stream: &mut tokio::io::DuplexStream,
+        dec: &mut Cfb8Dec,
+    ) -> io::Result<(i32, i32, Vec<u8>)> {
+        use std::io::Read;
+        let packet_length = read_encrypted_varint_mock(stream, dec).await?;
+        let data_length = read_encrypted_varint_mock(stream, dec).await?;
+        let data_len_size = protocol::varint_size(data_length);
+        let payload_length = packet_length - data_len_size as i32;
+        if payload_length < 0 {
+            return Err(io_err("test negative payload length"));
+        }
+        let mut payload = vec![0u8; payload_length as usize];
+        for byte in payload.iter_mut() {
+            *byte = read_encrypted_byte(stream, dec).await?;
+        }
+        let body = if data_length > 0 {
+            let mut decoder = flate2::read::ZlibDecoder::new(payload.as_slice());
+            let mut body = vec![0u8; data_length as usize];
+            decoder.read_exact(&mut body).map_err(|e| io_err(format!("test inflate: {e}")))?;
+            body
+        } else {
+            payload
+        };
+        Ok((packet_length, data_length, body))
+    }
+
+    fn parse_frame_body_packet(body: &[u8]) -> (i32, Vec<u8>) {
+        let mut cursor = io::Cursor::new(body);
+        let packet_id = protocol::read_varint(&mut cursor).expect("frame body packet id");
+        (packet_id, body[cursor.position() as usize..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn client_handshake_accepts_set_compression_and_acks_uncompressed_framing() {
+        let config = test_config();
+        let version = latest();
+        let (task, mut server_raw) = spawn_client_login(&config, version);
+        let (mut enc, mut dec) = accept_client_encryption(&mut server_raw, &config, version).await;
+
+        // threshold=0：Server 端此后所有帧走 compression framing（Login Finished 压缩体）。
+        write_encrypted_plain_mock(
+            &mut server_raw,
+            &mut enc,
+            version.login.clientbound_login_compression,
+            &varint_bytes(0),
+        )
+        .await;
+        write_encrypted_compressed_mock(
+            &mut server_raw,
+            &mut enc,
+            version.login.clientbound_login_finished,
+            &mock_login_finished_payload(version),
+        )
+        .await;
+
+        let (packet_length, data_length, body) =
+            read_encrypted_compression_frame_mock(&mut server_raw, &mut dec)
+                .await
+                .expect("client login acknowledged");
+        assert_eq!(packet_length, 2, "ack body is one packet id byte (+1 Data Length)");
+        assert_eq!(data_length, 0, "client writer never compresses even at threshold 0");
+        let (ack_id, ack_data) = parse_frame_body_packet(&body);
+        assert_eq!(ack_id, version.login.serverbound_login_acknowledged);
+        assert!(ack_data.is_empty());
+
+        let done = task.await.unwrap().expect("client login completes");
+        assert!(done.compression, "compression negotiated");
+        assert_eq!(done.protocol.number, version.number);
+        assert_eq!(done.login_ack_wire_len, 2, "Go writePacketWithLength returns plain frame len");
+    }
+
+    #[tokio::test]
+    async fn client_handshake_negative_threshold_leaves_framing_plain() {
+        let config = test_config();
+        let version = latest();
+        let (task, mut server_raw) = spawn_client_login(&config, version);
+        let (mut enc, mut dec) = accept_client_encryption(&mut server_raw, &config, version).await;
+
+        // threshold = -1（5 字节规范 VarInt）：不启用 compression framing。
+        write_encrypted_plain_mock(
+            &mut server_raw,
+            &mut enc,
+            version.login.clientbound_login_compression,
+            &[0xff, 0xff, 0xff, 0xff, 0x0f],
+        )
+        .await;
+        write_encrypted_plain_mock(
+            &mut server_raw,
+            &mut enc,
+            version.login.clientbound_login_finished,
+            &mock_login_finished_payload(version),
+        )
+        .await;
+
+        let (ack_id, ack_data) = read_encrypted_packet(&mut server_raw, &mut dec)
+            .await
+            .expect("plain-framed login acknowledged");
+        assert_eq!(ack_id, version.login.serverbound_login_acknowledged);
+        assert!(ack_data.is_empty());
+
+        let done = task.await.unwrap().expect("client login completes");
+        assert!(!done.compression, "negative threshold disables framing");
+    }
+
+    #[tokio::test]
+    async fn client_handshake_rejects_malformed_set_compression_threshold() {
+        let config = test_config();
+        let version = latest();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty payload", Vec::new()),
+            ("non-canonical varint", vec![0x80, 0x00]),
+            ("varint too large", vec![0x80, 0x80, 0x80, 0x80, 0x80]),
+        ];
+        for (name, payload) in cases {
+            let (task, mut server_raw) = spawn_client_login(&config, version);
+            let (mut enc, _dec) = accept_client_encryption(&mut server_raw, &config, version).await;
+            write_encrypted_plain_mock(
+                &mut server_raw,
+                &mut enc,
+                version.login.clientbound_login_compression,
+                &payload,
+            )
+            .await;
+            let err = task.await.unwrap().err().expect(name).to_string();
+            assert!(err.contains("read login compression threshold"), "{name}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_handshake_rejects_set_compression_before_encryption() {
+        let config = test_config();
+        let version = latest();
+        let (task, mut server_raw) = spawn_client_login(&config, version);
+        let (handshake_id, _) = read_packet_async(&mut server_raw).await.unwrap();
+        assert_eq!(handshake_id, HANDSHAKE_SERVERBOUND_INTENTION);
+        let (start_id, _) = read_packet_async(&mut server_raw).await.unwrap();
+        assert_eq!(start_id, version.login.serverbound_login_start);
+        server_raw
+            .write_all(&encode_packet_for_test(
+                version.login.clientbound_login_compression,
+                &varint_bytes(0),
+            ))
+            .await
+            .unwrap();
+        let err = task.await.unwrap().err().expect("must reject pre-encryption compression");
+        assert!(err.to_string().contains("login compression before encryption request"), "{err}");
+    }
+
+    /// 握手 + padding + 数据面读端：协商压缩后 padding 帧与配置帧都走协商帧格式。
+    #[tokio::test]
+    async fn client_handshake_phase_frames_padding_and_data_after_compression() {
+        let mut config = test_config();
+        config.paddings = vec![super::super::Padding {
+            length_min: 128,
+            length_max: 128,
+            direction: 1,
+            delay_min: 0,
+            delay_max: 0,
+        }];
+        let schedule = config.padding_schedule(true).expect("padding schedule");
+        let version = latest();
+        let (client_raw, mut server_raw) = tokio::io::duplex(256 * 1024);
+        let raw: DynIo = Box::new(client_raw);
+        let config_for_task = config.clone();
+        let schedule_for_task = schedule.clone();
+        let client_task = tokio::spawn(async move {
+            handshake_phase(
+                raw,
+                true,
+                &config_for_task,
+                &schedule_for_task,
+                DEFAULT_PADDING_CHANNEL,
+                None,
+            )
+            .await
+        });
+
+        let (mut enc, mut dec) = accept_client_encryption(&mut server_raw, &config, version).await;
+        write_encrypted_plain_mock(
+            &mut server_raw,
+            &mut enc,
+            version.login.clientbound_login_compression,
+            &varint_bytes(0),
+        )
+        .await;
+        write_encrypted_compressed_mock(
+            &mut server_raw,
+            &mut enc,
+            version.login.clientbound_login_finished,
+            &mock_login_finished_payload(version),
+        )
+        .await;
+
+        let (_len, data_length, body) =
+            read_encrypted_compression_frame_mock(&mut server_raw, &mut dec)
+                .await
+                .expect("login acknowledged");
+        assert_eq!(data_length, 0);
+        let (ack_id, _) = parse_frame_body_packet(&body);
+        assert_eq!(ack_id, version.login.serverbound_login_acknowledged);
+
+        let (_len, pad_data_length, pad_body) =
+            read_encrypted_compression_frame_mock(&mut server_raw, &mut dec)
+                .await
+                .expect("client padding frame");
+        assert_eq!(pad_data_length, 0, "padding frames use Data Length=0 framing");
+        let (pad_id, pad_payload) = parse_frame_body_packet(&pad_body);
+        assert_eq!(pad_id, version.configuration.serverbound_custom_payload);
+        let mut pad_cursor = io::Cursor::new(pad_payload.as_slice());
+        assert_eq!(
+            protocol::read_string(&mut pad_cursor).unwrap(),
+            DEFAULT_PADDING_CHANNEL,
+            "padding frame channel"
+        );
+
+        // 服务端随后发一个 zlib 压缩的 configuration custom payload，读端须解压。
+        let mut custom = Vec::new();
+        protocol::write_string(&mut custom, DEFAULT_DATA_CHANNEL).unwrap();
+        custom.extend_from_slice(b"post-login");
+        write_encrypted_compressed_mock(
+            &mut server_raw,
+            &mut enc,
+            version.configuration.clientbound_custom_payload,
+            &custom,
+        )
+        .await;
+
+        let mut output = tokio::time::timeout(Duration::from_secs(10), client_task)
+            .await
+            .expect("handshake_phase timeout")
+            .unwrap()
+            .expect("handshake_phase succeeds");
+        assert!(output.compression);
+        assert!(output.padding_prefix.is_empty(), "no peer padding frames expected");
+        let (data_id, data) = read_packet_async(&mut output.dec_reader)
+            .await
+            .expect("read compressed configuration frame");
+        assert_eq!(data_id, version.configuration.clientbound_custom_payload);
+        let mut cursor = io::Cursor::new(data.as_slice());
+        assert_eq!(protocol::read_string(&mut cursor).unwrap(), DEFAULT_DATA_CHANNEL);
+        assert_eq!(&data[cursor.position() as usize..], b"post-login");
     }
 
     #[test]
