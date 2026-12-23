@@ -28,8 +28,8 @@ use crate::encryption::{
     common_conn::CommonConn,
     vision::{
         COMMAND_PADDING_CONTINUE, COMMAND_PADDING_DIRECT, COMMAND_PADDING_END,
-        DEFAULT_PADDING_SEED, DirectionState, TrafficState, is_complete_record_slices,
-        xtls_filter_tls, xtls_padding, xtls_unpadding,
+        DEFAULT_PADDING_SEED, DirectionState, TrafficState, tls_record_end, xtls_filter_tls,
+        xtls_padding, xtls_unpadding,
     },
 };
 
@@ -144,6 +144,14 @@ pub struct VisionConn<C> {
     /// 已识别，但不是完整 record 组）⇒ DIRECT 静默不触发的批数。「vision 开着
     /// 但吞吐像 padding 态」的唯一现场证据（判定逻辑本身不改）。
     splice_fragmented_batches: u64,
+    /// 写侧跨写 TLS record 追踪（对齐 Go `VisionWriter.recordRemaining/recordType`）：
+    /// 上一次写末尾未覆盖完的内层 TLS record 尚缺字节数（-1 = 未知）与类型。
+    record_remaining: i32,
+    record_type: u8,
+    /// 完整 record 边界截出的批尾余量：提交 DIRECT/END 翻转后 unpadded 直写
+    /// （对齐 Go `rest` 递归），跨 Pending 保留。
+    rest: Vec<u8>,
+    rest_sent: usize,
     /// DIRECT 之后的明文透传指令（ENC 组合专用，bd tgf3v）：vision 在既有 DIRECT
     /// 点翻转对应位，ENC 层（`CommonConn`）见位即停止帧化 ⇒ payload 走 ENC 之上
     /// 的连接（对齐 Go `UnwrapRawConn`）。非 ENC 组合为 `None`（零影响）。
@@ -221,6 +229,10 @@ where
             raw_write_gate: None,
             splice_complete_batches: 0,
             splice_fragmented_batches: 0,
+            record_remaining: 0,
+            record_type: 0,
+            rest: Vec::new(),
+            rest_sent: 0,
             splice_directives: None,
         }
     }
@@ -301,6 +313,10 @@ where
             raw_write_gate: None,
             splice_complete_batches: 0,
             splice_fragmented_batches: 0,
+            record_remaining: 0,
+            record_type: 0,
+            rest: Vec::new(),
+            rest_sent: 0,
             splice_directives: None,
         }
     }
@@ -553,9 +569,9 @@ where
         //    才报数，返回量 = 整个批次的提交字节数。绝不「报部分量 + 留着未上报后缀」—— caller
         //    有权改用未报字节重试（AsyncWrite partial-write 契约，GH #33），
         //    留着旧后缀会把陈旧字节当新数据发上线。
-        if !this.uplink_pending.is_empty() {
+        if !this.uplink_pending.is_empty() || this.rest_sent < this.rest.len() {
             let total = this.uplink_batch_total;
-            return match this.poll_drain_pending(cx) {
+            return match this.poll_finish_batch(cx) {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 Poll::Pending => Poll::Pending,
@@ -578,10 +594,11 @@ where
             return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         }
 
-        // 3. padding 模式 → 批级 TLS 检测 + 整批分帧入队（GO MultiBuffer 批语义：整批 = 完整 0x17
-        //    record 组才升格；末帧携 End/Direct， 其余帧 Continue。整批 = 整个 vectored 批（对齐 Go
-        //    对整个 MultiBuffer 做 IsCompleteRecord），8KB 单缓冲粒度判定是 Direct
-        //    触发不足的写侧半边（bd VISIONMAC）。
+        // 3. padding 模式 → 跨写 TLS record 边界判定 + 整批分帧入队（GO MultiBuffer
+        //    批语义的跨写形态 #7452：padding 在本次写最后一个完整 app-data record
+        //    边界收口，边界后的余量 rest 在切换后 unpadded 直写；末帧携 End/Direct， 其余帧
+        //    Continue。record 可跨多次写 ⇒ 必须带 recordRemaining/recordType 状态，8KB
+        //    单缓冲粒度判定是 Direct 触发不足的写侧半边）。
         let total: usize = bufs.iter().map(|s| s.len()).sum();
         if total == 0 {
             return Poll::Ready(Ok(0));
@@ -593,16 +610,27 @@ where
         if this.uplink_traffic.number_of_packet_to_filter > 0 {
             xtls_filter_tls(&[&probe[..probe_end]], &mut this.uplink_traffic);
         }
+        // 跨写 record 边界（对齐 Go tlsRecordEnd）：上一写留下的未完成 record 从
+        // 本批头部扣 skip；最后一个完整 app-data record 末尾 = padding 收口点。
+        let (record_end, remaining, last_type) =
+            tls_record_end(bufs, this.record_remaining.max(0), this.record_type);
+        this.record_remaining = remaining;
+        this.record_type = last_type;
         let write_side = if this.is_server { &this.uplink_traffic } else { &this.downlink_traffic };
         let is_app_data = total >= 3 && probe[0] == 0x17 && probe[1] == 0x03 && probe[2] == 0x03;
-        let whole_complete = is_app_data && write_side.is_tls && is_complete_record_slices(bufs);
+        let whole_complete = write_side.is_tls && record_end > 0;
+        let head_total = if whole_complete && (record_end as usize) < total {
+            record_end as usize
+        } else {
+            total
+        };
         // 观测（bd fwnr7 / LF-12）：批被切碎时 DIRECT 静默不触发，现象是「vision
         // 开着但吞吐像 padding 态」而全链路无任何告警。只计数 + 首现/每 1024 批
-        // 记一次 debug（逐批记会在高吞吐连接上刷屏）。判定逻辑本身不动。
-        if is_app_data && write_side.is_tls {
+        // 记一次 debug（逐批记会在高吞吐连接上刷屏）。
+        if write_side.is_tls {
             if whole_complete {
                 this.splice_complete_batches += 1;
-            } else {
+            } else if is_app_data {
                 this.splice_fragmented_batches += 1;
                 let fragmented = this.splice_fragmented_batches;
                 if fragmented == 1 || fragmented % 1024 == 0 {
@@ -632,15 +660,24 @@ where
         } else {
             this.uplink_traffic.is_tls || this.downlink_traffic.is_tls
         };
-        // 整批分帧：≤MAX_PADDING_CONTENT 逐片 Continue；末片携 End/Direct。
+        // record 边界后的余量截入 rest：提交翻转（DIRECT/END）后由
+        // poll_drain_rest unpadded 直写（对齐 Go rest 递归）。
+        if head_total < total {
+            let rest_len = total - head_total;
+            this.rest.clear();
+            this.rest.resize(rest_len, 0);
+            copy_io_slice_span(bufs, head_total, total, &mut this.rest);
+            this.rest_sent = 0;
+        }
+        // 批头分帧：≤MAX_PADDING_CONTENT 逐片 Continue；末片携 End/Direct。
         // early_end 时末片即 End 帧，commit 后 caller 余量经 branch 2 inner
         // 直写（= GO break 后剩余缓冲 unpadded 的等价时序）。跨片片段
         // 拷入栈缓冲（xtls_padding 随后仍要拷入 padded 帧，双拷贝仅跨片
         // 发生）。
         let mut off = 0usize;
-        while off < total {
-            let end = (off + MAX_PADDING_CONTENT).min(total);
-            let is_last = end == total;
+        while off < head_total {
+            let end = (off + MAX_PADDING_CONTENT).min(head_total);
+            let is_last = end == head_total;
             let (piece_cmd, piece_gate) = if is_last {
                 match batch_command {
                     COMMAND_PADDING_DIRECT => (COMMAND_PADDING_DIRECT, UpGate::DirectArm),
@@ -685,9 +722,10 @@ where
         // 整批字节数留在结构上：中途 Pending 后重入必须仍按全批报数（帧出队会
         // 丢掉前缀帧的 orig_len）。
         this.uplink_batch_total = total;
-        // 4. 推进队列到写不动为止：全批上线才报数（= total）；底层背压 ⇒ Pending，
-        //    批次留在队里（frame.sent 续写，不重复投递），caller 按契约重递同一批。
-        match this.poll_drain_pending(cx) {
+        // 4. 推进队列到写不动为止：批头帧 + 切换后 rest 全量上线才报数（= total）； 底层背压 ⇒
+        //    Pending，批次留在队里（frame.sent / rest_sent 续写，不重复 投递），caller
+        //    按契约重递同一批。
+        match this.poll_finish_batch(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -696,9 +734,10 @@ where
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // 先排空已入队帧（GH #29）：flush 必须覆盖适配器自己缓冲的数据，不能只
-        // flush 底层把在途帧尾（含 Vision 命令/content/padding 尾）留在队里。
-        match this.poll_drain_pending(cx) {
+        // 先排空已入队帧与切换后 rest（GH #29）：flush 必须覆盖适配器自己缓冲的
+        // 数据，不能只 flush 底层把在途帧尾（含 Vision 命令/content/padding 尾）
+        // 或边界后余量留在队里。
+        match this.poll_finish_batch(cx) {
             Poll::Ready(Ok(())) => {},
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
@@ -711,10 +750,10 @@ where
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // 先排空已入队帧（GH #29）：半关闭前必须把已接受/成帧中的字节全部交付，
-        // 否则 END/DIRECT 尾帧或普通 CONTINUE 内容会被静默截断（对端停在半条
-        // 帧头/命令上）。
-        match this.poll_drain_pending(cx) {
+        // 先排空已入队帧与切换后 rest（GH #29）：半关闭前必须把已接受/成帧中的
+        // 字节全部交付，否则 END/DIRECT 尾帧、普通 CONTINUE 内容或边界后余量会
+        // 被静默截断（对端停在半条帧头/命令上）。
+        match this.poll_finish_batch(cx) {
             Poll::Ready(Ok(())) => {},
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
@@ -771,8 +810,7 @@ where
     fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             let Some(frame) = self.uplink_pending.front_mut() else {
-                // 整批写完：批次总量复位（下一次 write 重新记账）。
-                self.uplink_batch_total = 0;
+                // 整批写完（rest 是否待写由 poll_finish_batch 决定并复位批次总量）。
                 return Poll::Ready(Ok(()));
             };
             if frame.sent < frame.padded.len() {
@@ -811,6 +849,55 @@ where
                     Poll::Pending => return Poll::Pending,
                 },
             }
+        }
+    }
+
+    /// 写出切换判定后的批尾余量 rest（对齐 Go `rest` 递归：switch 后 unpadded）。
+    /// 走与 branch 2 相同的出口（DIRECT 后 raw_fallback + 起步闸，END 后 inner）。
+    fn poll_drain_rest(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.rest_sent < self.rest.len() {
+            let res = if let Some(raw) = self.raw_fallback.as_mut() {
+                if let Some(sleep) = self.raw_write_gate.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.raw_write_gate = None;
+                }
+                Pin::new(raw).poll_write(cx, &self.rest[self.rest_sent..])
+            } else {
+                Pin::new(&mut self.inner).poll_write(cx, &self.rest[self.rest_sent..])
+            };
+            match res {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "conn accepted 0 rest bytes",
+                    )));
+                },
+                Poll::Ready(Ok(n)) => self.rest_sent += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// 批次收尾：排空 pending 帧 → 过提交闸 → 直写 rest → 复位批次总量。
+    fn poll_finish_batch(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        match self.poll_drain_rest(cx) {
+            Poll::Ready(Ok(())) => {
+                self.rest.clear();
+                self.rest_sent = 0;
+                self.uplink_batch_total = 0;
+                Poll::Ready(Ok(()))
+            },
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -1083,7 +1170,7 @@ mod tests {
         let sh = build_tls13_server_hello_record();
         a.write_all(&sh).await.unwrap();
         a.flush().await.unwrap();
-        // 2. TLS ApplicationData → enable_xtls + is_complete_record → Direct + splice
+        // 2. TLS ApplicationData → enable_xtls + 完整 record 边界 → Direct + splice
         let app = build_tls_app_data(b"GET / HTTP/1.1\r\n\r\n");
         a.write_all(&app).await.unwrap();
         a.flush().await.unwrap();
@@ -2782,12 +2869,15 @@ mod tests {
             format_args!("warmup: register this callsite on the test thread"),
         );
 
-        // 切碎批：record 头声明的长度大于批内实际字节 ⇒ is_complete_record_slices false
+        // 切碎批：record 头声明的长度大于批内实际字节 ⇒ 本写无完整 record 边界，
+        // 跨写状态记下尚缺 1 字节。
         client.write_all(&app[..app.len() - 1]).await.unwrap();
         assert_eq!(client.splice_fragmented_batches, 1, "切碎批必须计数");
         assert_eq!(client.splice_complete_batches, 0, "切碎批不算完整批");
         assert!(!client.splice_armed, "切碎批不得判 DIRECT");
         assert!(client.raw_fallback.is_none(), "切碎批不得激活 raw");
+        assert_eq!(client.record_remaining, 1, "跨写 record 尚缺字节数必须记录");
+        assert_eq!(client.record_type, 0x17);
         let captured = events.lock().unwrap().clone();
         println!("[fwnr7] captured events after fragmented batch: {captured:?}");
         assert!(
@@ -2795,20 +2885,222 @@ mod tests {
             "切碎必须发 debug 事件（此前静默），实际捕获: {captured:?}"
         );
 
-        // 完整 record 组：照旧触发 DIRECT（判定逻辑未被本票改动）。
+        // 补齐 record 尾字节（跨写）：该写补齐了 app-data record ⇒ 触发 DIRECT。
         // DeferredFlushMock 的 poll_flush 首 poll 返回 Pending 且不注册 waker（模拟
         // WouldBlock），因此这里不能 `await write_all`——按既有用例形态逐次 poll。
+        let tail = &app[app.len() - 1..];
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let poll = Pin::new(&mut client).poll_write(&mut cx, &app);
+        let poll = Pin::new(&mut client).poll_write(&mut cx, tail);
         assert!(matches!(poll, Poll::Pending), "inner flush 未就绪时不得报写完成, got {poll:?}");
-        let poll = Pin::new(&mut client).poll_write(&mut cx, &app);
+        let poll = Pin::new(&mut client).poll_write(&mut cx, tail);
         assert!(
-            matches!(poll, Poll::Ready(Ok(n)) if n == app.len()),
+            matches!(poll, Poll::Ready(Ok(n)) if n == tail.len()),
             "闸门过后写必须完成, got {poll:?}"
         );
         assert_eq!(client.splice_complete_batches, 1, "完整批必须计入 complete");
         assert_eq!(client.splice_fragmented_batches, 1, "完整批不得误计为切碎");
+        assert_eq!(client.record_remaining, 0, "记录补齐后剩余归零");
         assert!(client.raw_fallback.is_some(), "完整批必须照旧翻转 DIRECT");
+    }
+
+    /// 对齐 Go `TestVisionWriterSwitchesOnBackToBackRecords`（3f47266d #7452 / #7164）：
+    /// record 跨写边界追踪 —— padding 在本次写最后一个完整 app-data record 边界收尾
+    /// （Command=Direct），边界后的余量在切换后 unpadded 直写；record 跨 8KiB/短批
+    /// 切分时跨写状态不丢边界。
+    #[tokio::test]
+    async fn vision_writer_switches_on_back_to_back_records() {
+        use std::{
+            cell::RefCell,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        fn tls_record(typ: u8, n: usize) -> Vec<u8> {
+            let mut r = vec![0u8; 5 + n];
+            r[0] = typ;
+            r[1] = 3;
+            r[2] = 3;
+            r[3] = (n >> 8) as u8;
+            r[4] = n as u8;
+            for (i, b) in r[5..].iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            r
+        }
+
+        /// 内层写替身：padded 帧逐条收集；DIRECT 后裸流走 inner_raw_tcp_clone
+        /// 返回的 TcpStream 对端。
+        struct SplitRecordMock {
+            frames: Arc<Mutex<Vec<Vec<u8>>>>,
+            raw_clone: RefCell<Option<TcpStream>>,
+        }
+        impl AsyncRead for SplitRecordMock {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for SplitRecordMock {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.get_mut().frames.lock().unwrap().push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl InnerRawClone for SplitRecordMock {
+            fn inner_raw_tcp_clone(&self) -> Option<TcpStream> {
+                self.raw_clone.borrow_mut().take()
+            }
+        }
+
+        let uuid = vec![0xABu8; 16];
+        // 对端握手消息之后紧跟全尺寸 app-data record（无间隔，Go 用例同源）。
+        let mut up = tls_record(0x14, 1); // client: ChangeCipherSpec
+        up.extend_from_slice(&tls_record(0x17, 53)); // Finished
+        let mut down = tls_record(0x16, 1679); // server: ServerHello 等握手 flight
+        for _ in 0..8 {
+            up.extend_from_slice(&tls_record(0x17, 16401));
+            down.extend_from_slice(&tls_record(0x17, 16401));
+        }
+
+        struct Case<'a> {
+            name: &'a str,
+            stream: Vec<u8>,
+            batches: &'a [usize],
+            want: usize,
+            server_role: bool,
+        }
+        let cases = vec![
+            Case {
+                name: "upload, first batch ends on the boundary",
+                stream: up.clone(),
+                batches: &[64],
+                want: 64,
+                server_role: false,
+            },
+            Case {
+                name: "upload, 8 KiB first batch",
+                stream: up.clone(),
+                batches: &[8192],
+                want: 64,
+                server_role: false,
+            },
+            Case {
+                name: "upload, boundary inside a short batch",
+                stream: up.clone(),
+                batches: &[100],
+                want: 64,
+                server_role: false,
+            },
+            Case {
+                name: "download, records cut by every batch",
+                stream: down.clone(),
+                batches: &[1684, 8192, 16384],
+                want: 1684 + 16406,
+                server_role: true,
+            },
+            Case {
+                name: "download, 64 KiB batches",
+                stream: down.clone(),
+                batches: &[1684],
+                want: 1684 + 3 * 16406,
+                server_role: true,
+            },
+        ];
+        for Case { name, stream, batches, want, server_role } in cases {
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            let (raw_peer, raw_own) = make_std_tcp_pair();
+            let raw_len = stream.len() - want;
+            let reader = (raw_len > 0).then(|| {
+                xray_common::testing::spawn("vision-raw-reader", async move {
+                    let mut peer = raw_peer;
+                    let mut buf = vec![0u8; raw_len];
+                    peer.read_exact(&mut buf).await.expect("raw stream read");
+                    buf
+                })
+            });
+            let mut writer = if server_role {
+                VisionConn::new_server(
+                    SplitRecordMock { frames: Arc::clone(&frames), raw_clone: RefCell::new(None) },
+                    uuid.clone(),
+                    raw_own,
+                )
+            } else {
+                VisionConn::new(
+                    SplitRecordMock {
+                        frames: Arc::clone(&frames),
+                        raw_clone: RefCell::new(Some(raw_own)),
+                    },
+                    uuid.clone(),
+                )
+            };
+            let side =
+                if server_role { &mut writer.uplink_traffic } else { &mut writer.downlink_traffic };
+            side.number_of_packet_to_filter = 0;
+            side.is_tls = true;
+            side.is_tls12_or_above = true;
+            side.enable_xtls = true;
+            if server_role {
+                writer.downlink_traffic.number_of_packet_to_filter = 0;
+            } else {
+                writer.uplink_traffic.number_of_packet_to_filter = 0;
+            }
+
+            let mut i = 0usize;
+            let mut j = 0usize;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while i < stream.len() {
+                    let mut n = 65536usize;
+                    if j < batches.len() {
+                        n = batches[j];
+                    }
+                    n = n.min(stream.len() - i);
+                    writer.write_all(&stream[i..i + n]).await.expect("vision write");
+                    i += n;
+                    j += 1;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: write timed out at {i}"));
+
+            let raw = match reader {
+                Some(handle) => tokio::time::timeout(Duration::from_secs(10), handle)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: raw reader timed out"))
+                    .expect("raw reader task"),
+                None => Vec::new(),
+            };
+            let frames = frames.lock().unwrap().clone();
+            let mut st = DirectionState::default();
+            let mut content = Vec::new();
+            for frame in frames {
+                let mut out = Vec::new();
+                xtls_unpadding(&frame, &mut st, &uuid, &mut out);
+                content.extend_from_slice(&out);
+            }
+            assert_eq!(
+                st.current_command, COMMAND_PADDING_DIRECT as i32,
+                "{name}: padding must end with CommandPaddingDirect"
+            );
+            assert_eq!(content.len(), want, "{name}: padding ended at {}", content.len());
+            let mut joined = content;
+            joined.extend_from_slice(&raw);
+            assert_eq!(joined, stream, "{name}: padded + raw bytes must match stream");
+        }
     }
 
     /// bd fwnr7 / LF-11：raw 起步闸可取消 —— 连接在半关闭时不再白等闸剩余时长

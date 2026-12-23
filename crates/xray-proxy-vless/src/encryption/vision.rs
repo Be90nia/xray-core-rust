@@ -328,44 +328,19 @@ pub fn xtls_filter_tls(buffers: &[&[u8]], state: &mut TrafficState) {
     }
 }
 
-/// 检查 buffer 是否由完整的 TLS application_data record 组成（对齐 Go `IsCompleteRecord`）。
+/// 跨写 TLS record 边界判定（对齐 Go `tlsRecordEnd`，#7452）。
 ///
-/// 每个 record：`[0x17][0x03][0x03][len_hi][len_lo][payload(len)]`。
-#[must_use]
-pub fn is_complete_record(buf: &[u8]) -> bool {
-    let mut i = 0;
-    let total = buf.len();
-    while i < total {
-        // record header（5 字节）
-        if i + 5 > total {
-            return false;
-        }
-        if buf[i] != 0x17 || buf[i + 1] != 0x03 || buf[i + 2] != 0x03 {
-            return false;
-        }
-        let record_len = ((buf[i + 3] as usize) << 8) | buf[i + 4] as usize;
-        i += 5;
-        let remaining = total - i;
-        if remaining < record_len {
-            return false;
-        }
-        i += record_len;
-    }
-    i == total
-}
-
-/// [`is_complete_record`] 的切片批版本（逐字节语义与拼接后完全一致）。
+/// 把 IoSlice 批当作 TLS record 序列遍历：开头 `skip` 字节是上一次写未覆盖完的
+/// 记录（类型 `typ`）。返回 `(end, remaining, last_type)`：
+/// - `end`：本批最后一个完整 application_data record 的末尾偏移（0 = 没有， 或本批含 handshake
+///   record）
+/// - `remaining`：末尾 record 尚缺的字节数（-1 = 非 TLS record 或截断 record 头内）
+/// - `last_type`：末尾 record 的类型
 ///
-/// vision 写侧整批判定（bd VISIONMAC，对齐 Go `VisionWriter.WriteMultiBuffer`
-/// 的整 mb `IsCompleteRecord`）：bridge readv 聚合读的批次以 IoSlice 批形态
-/// 到达 `poll_write_vectored`，End/Direct 判定必须在**整批**上做——8KB 单缓冲
-/// 粒度判定是 Direct 触发不足的写侧半边。记录体跳过走算术，只有记录头 5B
-/// 触碰真实字节，零拷贝。
+/// 只读 record 头 5B，记录体走算术跳过（零拷贝）；语义与 Go 的整 mb 拷贝一致。
 #[must_use]
-pub fn is_complete_record_slices(slices: &[std::io::IoSlice<'_>]) -> bool {
-    let total: usize = slices.iter().map(|s| s.len()).sum();
-    // 按全局位置跨片取字节（只有记录头 5B/记录触碰；记录体走算术跳过，
-    // 不维护片内游标——体跳过若同步推进游标极易漂移，全局位置寻址无此坑）。
+pub fn tls_record_end(slices: &[std::io::IoSlice<'_>], skip: i32, typ: u8) -> (i32, i32, u8) {
+    // 按全局位置跨片取字节（只有记录头 5B 触碰真实字节，记录体走算术跳过）。
     fn byte_at(slices: &[std::io::IoSlice<'_>], mut global: usize) -> u8 {
         for s in slices {
             if global < s.len() {
@@ -375,49 +350,34 @@ pub fn is_complete_record_slices(slices: &[std::io::IoSlice<'_>]) -> bool {
         }
         unreachable!("caller guarantees pos < total");
     }
-    let mut pos = 0usize;
-    let mut header_left = 5usize;
-    let mut record_len = 0usize;
-    while pos < total {
-        if header_left == 0 {
-            // 记录体：算术跳过（不触碰、不消费任何字节）；批尾截断即刻判假
-            // （与标量版 `remaining < record_len → false` 同型）。
-            let skip = record_len.min(total - pos);
-            pos += skip;
-            record_len -= skip;
-            if record_len != 0 {
-                return false;
-            }
-            header_left = 5;
-            continue;
-        }
-        let byte = byte_at(slices, pos);
-        pos += 1;
-        match header_left {
-            5 => {
-                if byte != 0x17 {
-                    return false;
-                }
-            },
-            4 | 3 => {
-                if byte != 0x03 {
-                    return false;
-                }
-            },
-            2 => record_len = (byte as usize) << 8,
-            1 => {
-                record_len |= byte as usize;
-                if record_len == 0 {
-                    // 零长记录：立即回头阶段。
-                    header_left = 5;
-                    continue;
-                }
-            },
-            _ => unreachable!("header_left ∈ 1..=5"),
-        }
-        header_left -= 1;
+    let total: usize = slices.iter().map(|s| s.len()).sum();
+    let mut i = skip.max(0) as usize;
+    let mut typ = typ;
+    let mut handshake = skip > 0 && typ == 0x16;
+    let mut end: i32 = 0;
+    if skip > 0 && typ == 0x17 && i <= total {
+        end = skip;
     }
-    header_left == 5
+    while i + 5 <= total {
+        typ = byte_at(slices, i);
+        if !(0x14..=0x17).contains(&typ) || byte_at(slices, i + 1) != 0x03 {
+            return (0, -1, 0);
+        }
+        handshake = handshake || typ == 0x16;
+        let next =
+            i + 5 + ((byte_at(slices, i + 3) as usize) << 8 | byte_at(slices, i + 4) as usize);
+        if typ == 0x17 && next <= total {
+            end = next as i32;
+        }
+        i = next;
+    }
+    if handshake {
+        end = 0;
+    }
+    if i < total {
+        return (end, -1, 0);
+    }
+    (end, (i - total) as i32, typ)
 }
 
 // === udp443 判定 ===
@@ -671,65 +631,83 @@ mod tests {
         assert!(!state.is_tls);
     }
 
-    #[test]
-    fn is_complete_record_valid_single() {
-        // [0x17 0x03 0x03][len=5][payload 5B]
-        let buf = [0x17u8, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
-        assert!(is_complete_record(&buf));
+    fn tls_record(typ: u8, n: usize) -> Vec<u8> {
+        let mut r = vec![0u8; 5 + n];
+        r[0] = typ;
+        r[1] = 3;
+        r[2] = 3;
+        r[3] = (n >> 8) as u8;
+        r[4] = n as u8;
+        for (i, b) in r[5..].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        r
     }
 
-    #[test]
-    fn is_complete_record_valid_multi() {
-        let mut buf = vec![0x17, 0x03, 0x03, 0x00, 0x02, 0xAA, 0xBB];
-        buf.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x01, 0xCC]);
-        assert!(is_complete_record(&buf));
+    fn record_end(data: &[u8], skip: i32, typ: u8) -> (i32, i32, u8) {
+        tls_record_end(&[std::io::IoSlice::new(data)], skip, typ)
     }
 
+    /// 对齐 Go `TestTlsRecordEnd`（#7452）。
     #[test]
-    fn is_complete_record_truncated() {
-        let buf = [0x17u8, 0x03, 0x03, 0x00, 0x05, 1, 2]; // payload 不足
-        assert!(!is_complete_record(&buf));
+    fn tls_record_end_matches_go_cases() {
+        let hs = tls_record(0x16, 100);
+        let ad = tls_record(0x17, 100);
+        let join = |parts: &[&[u8]]| {
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend_from_slice(p);
+            }
+            out
+        };
+        let aligned = join(&[&ad, &ad]);
+        let cut = join(&[&ad, &ad[..50]]);
+        let carried = join(&[&ad[60..], &ad]);
+        let carried_cut = join(&[&ad[60..], &ad[..50]]);
+        let carried_hs = join(&[&hs[60..], &ad]);
+        let hs_ad = join(&[&hs, &ad]);
+        let cut_header = join(&[&ad, &ad[..3]]);
+        let not_tls = b"GET / HTTP/1.1\r\n\r\n";
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, &[u8], i32, u8, (i32, i32, u8))] = &[
+            ("aligned", &aligned, 0, 0, (210, 0, 0x17)),
+            ("cut", &cut, 0, 0, (105, 55, 0x17)),
+            ("carried data", &carried, 45, 0x17, (150, 0, 0x17)),
+            ("carried data, cut", &carried_cut, 45, 0x17, (45, 55, 0x17)),
+            ("carried handshake", &carried_hs, 45, 0x16, (0, 0, 0x17)),
+            ("inside a record", &ad[..50], 80, 0x17, (0, 30, 0x17)),
+            ("handshake", &hs_ad, 0, 0, (0, 0, 0x17)),
+            ("cut header", &cut_header, 0, 0, (105, -1, 0)),
+            ("not tls", not_tls, 0, 0, (0, -1, 0)),
+        ];
+        for &(name, data, skip, typ, want) in cases {
+            assert_eq!(record_end(data, skip, typ), want, "{name}");
+        }
     }
 
+    /// 切片批版本与单切片逐字节等价（含跨片切开的 record 头）。
     #[test]
-    fn is_complete_record_wrong_type() {
-        let buf = [0x16u8, 0x03, 0x03, 0x00, 0x01, 0x00]; // handshake 非 application_data
-        assert!(!is_complete_record(&buf));
-    }
-
-    #[test]
-    fn is_complete_record_empty() {
-        assert!(is_complete_record(&[]));
-    }
-
-    /// 切片批版本与拼接版逐字节等价（含跨片切开的记录头/记录体）。
-    #[test]
-    fn is_complete_record_slices_matches_concat() {
+    fn tls_record_end_slices_split_equivalence() {
         use std::io::IoSlice;
-        let mut whole = vec![0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
-        whole.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x02, 0xAA, 0xBB]);
-        // 逐种切片边界拆分，含 1 字节微片（记录头被切开的形态）。
-        for split in [1usize, 3, 5, 6, 9, 12, 15] {
+        let mut whole = tls_record(0x17, 100);
+        whole.extend_from_slice(&tls_record(0x17, 100)[..50]);
+        let want = record_end(&whole, 0, 0);
+        for split in 0..=whole.len().min(120) {
             let (a, b) = whole.split_at(split);
-            let slices = [IoSlice::new(a), IoSlice::new(b)];
+            let slices = [IoSlice::new(a), IoSlice::new(&[]), IoSlice::new(b)];
             assert_eq!(
-                is_complete_record_slices(&slices),
-                is_complete_record(&whole),
+                tls_record_end(&slices, 0, 0),
+                want,
                 "split at {split} must match concat semantics"
             );
         }
-        // 三片跨切 + 空片。
-        let (a, rest) = whole.split_at(4);
-        let (b, c) = rest.split_at(7);
-        let slices = [IoSlice::new(a), IoSlice::new(&[]), IoSlice::new(b), IoSlice::new(c)];
-        assert!(is_complete_record_slices(&slices));
-        // 截断尾：批量不含完整记录体。
-        let slices = [IoSlice::new(&whole[..whole.len() - 1])];
-        assert!(!is_complete_record_slices(&slices));
-        // 非 0x17 开头。
-        let bad = [0x16u8, 0x03, 0x03, 0x00, 0x01, 0x00];
-        let slices = [IoSlice::new(&bad)];
-        assert!(!is_complete_record_slices(&slices));
+        // skip 跨片：carried data。
+        let carried = [tls_record(0x17, 100)[60..].to_vec(), tls_record(0x17, 100)].concat();
+        for split in [0usize, 1, 3, 5, 45, 46, 49, 50, 100, carried.len()] {
+            let (a, b) = carried.split_at(split);
+            let slices = [IoSlice::new(a), IoSlice::new(b)];
+            assert_eq!(tls_record_end(&slices, 45, 0x17), (150, 0, 0x17), "split {split}");
+        }
     }
 
     // === XRV -udp443 配置门 ===
