@@ -40,6 +40,19 @@ pub struct Profile {
     pub textures_signature: String,
 }
 
+/// 配置化的启动 padding 回合（对应 Go `xmc.Padding`）。
+///
+/// `direction`: 1=client-to-server，2=server-to-client；`delay_min`/`delay_max`
+/// 是进入该回合前的毫秒停顿区间（发送侧采样，对端等 `delay_min`；Go a32023be）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Padding {
+    pub length_min: i64,
+    pub length_max: i64,
+    pub direction: i32,
+    pub delay_min: i64,
+    pub delay_max: i64,
+}
+
 /// XMC 配置（对应 Go `xmc/Config` protobuf）。
 #[derive(Clone, Default)]
 pub struct Config {
@@ -53,9 +66,50 @@ pub struct Config {
     pub rsa_public_key: Vec<u8>,
     /// 伪装连接的主机名（写入 Handshake packet 的 serverAddress 字段）。
     pub hostname: String,
-    /// 跳过握手后的方向性 padding 调度（仅测试用——e2e 单向数据流测试没有下游
-    /// consumer，padding 双向写入会卡 buffer）。
-    pub padding_disabled: bool,
+    /// 配置化启动 padding 回合（对应 Go `Config.Paddings`）。非空时完全替换内置
+    /// preset（含 play_join 尾）。
+    pub paddings: Vec<Padding>,
+    /// 禁用启动 padding（对应 Go `Config.NoPadding`）。
+    pub no_padding: bool,
+}
+
+fn io_err(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+impl Config {
+    /// 校验配置化 padding（对应 Go `ValidatePadding`）。
+    pub fn validate_padding(&self) -> io::Result<()> {
+        if self.no_padding {
+            if !self.paddings.is_empty() {
+                return Err(io_err("padding is disabled and configured at the same time"));
+            }
+            return Ok(());
+        }
+        padding::padding_schedule_from_config(&self.paddings).map(|_| ())
+    }
+
+    /// 为单连接选择 padding schedule（对应 Go `Config.paddingSchedule`）：
+    /// `no_padding` 禁用；非空配置整体替换 preset；空配置使用内置 preset。
+    pub(crate) fn padding_schedule(
+        &self,
+        is_client: bool,
+    ) -> io::Result<Vec<padding::PaddingTurn>> {
+        if self.no_padding {
+            if !self.paddings.is_empty() {
+                return Err(io_err("padding is disabled and configured at the same time"));
+            }
+            return Ok(Vec::new());
+        }
+        if !self.paddings.is_empty() {
+            return padding::padding_schedule_from_config(&self.paddings);
+        }
+        if is_client {
+            padding_preset::new_client_padding_schedule_2612()
+        } else {
+            padding_preset::new_server_padding_schedule_2612()
+        }
+    }
 }
 
 // Debug 脱敏（bd 99kd）：password 是共享认证凭据、rsa_private_key 是服务端私钥，
@@ -68,31 +122,34 @@ impl std::fmt::Debug for Config {
             .field("rsa_private_key", &"[REDACTED]")
             .field("rsa_public_key", &self.rsa_public_key)
             .field("hostname", &self.hostname)
-            .field("padding_disabled", &self.padding_disabled)
+            .field("paddings", &self.paddings)
+            .field("no_padding", &self.no_padding)
             .finish()
     }
 }
 
 impl Tcpmask for Config {
     fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
+        let padding_schedule = self.padding_schedule(true)?;
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——xmc client bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
         )]
-        tokio::spawn(conn::tcp_bridge(raw, server, true, config));
+        tokio::spawn(conn::tcp_bridge(raw, server, true, config, padding_schedule));
         Ok(Box::new(client))
     }
 
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
+        let padding_schedule = self.padding_schedule(false)?;
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——xmc server bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
         )]
-        tokio::spawn(conn::tcp_bridge(raw, server, false, config));
+        tokio::spawn(conn::tcp_bridge(raw, server, false, config, padding_schedule));
         Ok(Box::new(client))
     }
 }
@@ -116,7 +173,8 @@ mod tests {
             rsa_private_key: private_der,
             rsa_public_key: public_der,
             hostname: "localhost".into(),
-            padding_disabled: true,
+            paddings: Vec::new(),
+            no_padding: false,
         }
     }
 
@@ -239,5 +297,80 @@ mod tests {
         assert!(s.contains("[REDACTED]"), "secrets must be redacted: {s}");
         assert!(s.contains("localhost"), "non-secret fields must stay readable: {s}");
         assert!(s.contains("test_user"), "profiles must stay readable: {s}");
+    }
+
+    #[test]
+    fn padding_schedule_selection_matches_config() {
+        let base = test_config("secret", vec![], vec![]);
+        // 空配置：客户端/服务端都选内置 2612 preset（6 startup + 32 play_join + 1）。
+        assert_eq!(base.padding_schedule(true).unwrap().len(), 39);
+        assert_eq!(base.padding_schedule(false).unwrap().len(), 39);
+        assert!(base.validate_padding().is_ok());
+
+        let disabled = Config { no_padding: true, ..base.clone() };
+        assert!(disabled.validate_padding().is_ok());
+        assert!(disabled.padding_schedule(true).unwrap().is_empty());
+        assert!(disabled.padding_schedule(false).unwrap().is_empty());
+
+        let custom = Config {
+            paddings: vec![
+                Padding {
+                    length_min: 44,
+                    length_max: 44,
+                    direction: 1,
+                    delay_min: 0,
+                    delay_max: 0,
+                },
+                Padding {
+                    length_min: 20,
+                    length_max: 64,
+                    direction: 2,
+                    delay_min: 1,
+                    delay_max: 5,
+                },
+            ],
+            ..base.clone()
+        };
+        assert!(custom.validate_padding().is_ok());
+        let schedule = custom.padding_schedule(true).unwrap();
+        assert_eq!(schedule.len(), 2);
+        assert_eq!(schedule[0].direction, padding::PaddingDirection::ClientToServer);
+        assert_eq!(schedule[0].min_length, 44);
+        assert_eq!(schedule[1].direction, padding::PaddingDirection::ServerToClient);
+        assert_eq!(schedule[1].max_length, 64);
+        assert_eq!(schedule[1].delay.min, std::time::Duration::from_millis(1));
+        assert_eq!(schedule[1].delay.max, std::time::Duration::from_millis(5));
+
+        let conflict = Config {
+            no_padding: true,
+            paddings: vec![Padding {
+                length_min: 3,
+                length_max: 3,
+                direction: 1,
+                delay_min: 0,
+                delay_max: 0,
+            }],
+            ..base
+        };
+        assert!(conflict.validate_padding().is_err());
+        assert!(conflict.padding_schedule(true).is_err());
+    }
+
+    #[tokio::test]
+    async fn wrap_conn_rejects_invalid_padding_config() {
+        let bad = Config {
+            paddings: vec![Padding {
+                length_min: 3,
+                length_max: 3,
+                direction: 9,
+                delay_min: 0,
+                delay_max: 0,
+            }],
+            ..Config::default()
+        };
+        let (_keep, raw) = tokio::io::duplex(64);
+        assert!(bad.wrap_conn_client(Box::new(raw)).is_err());
+        let (_keep, raw) = tokio::io::duplex(64);
+        assert!(bad.wrap_conn_server(Box::new(raw)).is_err());
     }
 }

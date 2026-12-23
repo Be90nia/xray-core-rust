@@ -2039,6 +2039,11 @@ fn percent_decode(s: &str) -> io::Result<String> {
 }
 
 /// Go `XMC.Build` → `xmc::Config`（RSA-1024 密钥从 password 确定性派生）。
+///
+/// `paddings` / `noPadding` 仅在 JSON 配置面实现：`protos/` 为红线，本地
+/// `xmc/config.proto` 尚未同步 Go a32023be 的 field 12/14 与 `Padding` 消息，
+/// TypedMessage 解码路径缺口见报告（恢复点：同步 proto + 重新生成 xray-proto
+/// 后在 `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传两字段）。
 fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
     let profiles = settings
         .get("profiles")
@@ -2074,27 +2079,89 @@ fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
             textures_signature: textures_signature.to_string(),
         });
     }
+    // 与 Go encoding/json 同语义：缺席与 null 都按未配置处理（nil slice）。
+    let paddings_value = match settings.get("paddings") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value),
+    };
+    let mut paddings_out = Vec::new();
+    if let Some(value) = paddings_value {
+        let turns =
+            value.as_array().ok_or_else(|| mask_err("xmc: minecraft paddings must be an array"))?;
+        for (i, turn) in turns.iter().enumerate() {
+            let obj = turn.as_object().ok_or_else(|| {
+                mask_err(format!("xmc: minecraft padding turn {i} must be an object"))
+            })?;
+            let length = obj.get("length").and_then(|x| x.as_str()).ok_or_else(|| {
+                mask_err(format!("xmc: minecraft padding turn {i} length must be a string"))
+            })?;
+            let (length_min, length_max) = parse_range_string(length)
+                .map_err(|e| mask_err(format!("xmc: minecraft padding turn {i} length: {e}")))?;
+            let delay = match obj.get("delay") {
+                None | Some(serde_json::Value::Null) => "",
+                Some(serde_json::Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Err(mask_err(format!(
+                        "xmc: minecraft padding turn {i} delay must be a string"
+                    )));
+                },
+            };
+            let (delay_min, delay_max) = parse_range_string(delay)
+                .map_err(|e| mask_err(format!("xmc: minecraft padding turn {i} delay: {e}")))?;
+            let direction_str = obj.get("direction").and_then(|x| x.as_str()).ok_or_else(|| {
+                mask_err(format!("xmc: minecraft padding turn {i} direction must be a string"))
+            })?;
+            let direction = match direction_str {
+                "c2s" | "client-to-server" => 1,
+                "s2c" | "server-to-client" => 2,
+                _ => {
+                    return Err(mask_err(format!(
+                        "xmc: minecraft padding turn {i}: invalid direction {direction_str:?} \
+                         (must be \"c2s\" or \"s2c\")"
+                    )));
+                },
+            };
+            paddings_out.push(xmc::Padding {
+                length_min,
+                length_max,
+                direction,
+                delay_min,
+                delay_max,
+            });
+        }
+    }
+    let no_padding = match settings.get("noPadding") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return Err(mask_err("xmc: minecraft noPadding must be a boolean")),
+    } || matches!(paddings_value, Some(serde_json::Value::Array(a)) if a.is_empty());
+    if no_padding && !paddings_out.is_empty() {
+        return Err(mask_err("xmc: minecraft padding: noPadding and paddings are exclusive"));
+    }
+    let mut config = xmc::Config {
+        profiles: profiles_out,
+        password: password.to_string(),
+        rsa_private_key: Vec::new(),
+        rsa_public_key: Vec::new(),
+        hostname: json_str(settings, "hostname").to_string(),
+        paddings: paddings_out,
+        no_padding,
+    };
+    config.validate_padding().map_err(|e| mask_err(format!("xmc: minecraft padding: {e}")))?;
     let private_key = xmc::derivation::derive_rsa_key(password)
         .map_err(|e| mask_err(format!("derive minecraft rsa key: {e}")))?;
     use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::EncodePublicKey};
-    let rsa_private_key = private_key
+    config.rsa_private_key = private_key
         .to_pkcs1_der()
         .map_err(|e| mask_err(format!("marshal minecraft rsa private key: {e}")))?
         .as_bytes()
         .to_vec();
-    let rsa_public_key = rsa::RsaPublicKey::from(&private_key)
+    config.rsa_public_key = rsa::RsaPublicKey::from(&private_key)
         .to_public_key_der()
         .map_err(|e| mask_err(format!("marshal minecraft rsa public key: {e}")))?
         .as_bytes()
         .to_vec();
-    Ok(xmc::Config {
-        profiles: profiles_out,
-        password: password.to_string(),
-        rsa_private_key,
-        rsa_public_key,
-        hostname: json_str(settings, "hostname").to_string(),
-        padding_disabled: false,
-    })
+    Ok(config)
 }
 
 fn build_fragment_config(settings: &serde_json::Value) -> io::Result<fragment::FragmentConfig> {
@@ -3030,6 +3097,84 @@ mod tests {
             r#"{"password":"p","profiles":[{"username":"abc","uuid":"not-a-uuid","texturesValue":"v","texturesSignature":"s"}]}"#
         ))
         .is_err());
+    }
+
+    #[test]
+    fn parse_json_xmc_paddings() {
+        let with = |extra: &str| -> serde_json::Value {
+            let mut base: serde_json::Value = serde_json::from_str(
+                r#"{"password":"mc-pass","hostname":"mc.example.com","profiles":[{"username":"steve_1","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","texturesValue":"v","texturesSignature":"s"}]}"#,
+            )
+            .unwrap();
+            let extra: serde_json::Value = serde_json::from_str(extra).unwrap();
+            let base_obj = base.as_object_mut().unwrap();
+            for (k, v) in extra.as_object().unwrap() {
+                base_obj.insert(k.clone(), v.clone());
+            }
+            base
+        };
+
+        let cfg = build_xmc_config(&with(
+            r#"{"paddings":[{"length":"44","direction":"c2s"},{"length":"20-64","direction":"s2c","delay":"1-5"}]}"#,
+        ))
+        .unwrap();
+        assert!(!cfg.no_padding);
+        assert_eq!(cfg.paddings.len(), 2);
+        assert_eq!(
+            cfg.paddings[0],
+            xmc::Padding {
+                length_min: 44,
+                length_max: 44,
+                direction: 1,
+                delay_min: 0,
+                delay_max: 0,
+            }
+        );
+        assert_eq!(
+            cfg.paddings[1],
+            xmc::Padding {
+                length_min: 20,
+                length_max: 64,
+                direction: 2,
+                delay_min: 1,
+                delay_max: 5,
+            }
+        );
+
+        // 显式空 paddings 数组 == noPadding；缺省保留 preset。
+        let empty = build_xmc_config(&with(r#"{"paddings":[]}"#)).unwrap();
+        assert!(empty.no_padding && empty.paddings.is_empty());
+        let disabled = build_xmc_config(&with(r#"{"noPadding":true}"#)).unwrap();
+        assert!(disabled.no_padding);
+        let preset = build_xmc_config(&with(r#"{}"#)).unwrap();
+        assert!(!preset.no_padding && preset.paddings.is_empty());
+
+        // 互斥 / 非法字段 / 非法方向 / 超界均在配置解析拒启（Go XMC.Build）。
+        for bad in [
+            r#"{"noPadding":true,"paddings":[{"length":"44","direction":"c2s"}]}"#,
+            r#"{"paddings":"not-an-array"}"#,
+            r#"{"paddings":[{"length":44,"direction":"c2s"}]}"#,
+            r#"{"paddings":[{"length":"44","direction":"up"}]}"#,
+            r#"{"paddings":[{"length":"44","direction":"c2s","delay":"bad"}]}"#,
+            r#"{"paddings":[{"length":"0","direction":"c2s"}]}"#,
+            r#"{"paddings":[{"length":"1-9000000","direction":"c2s"}]}"#,
+            r#"{"noPadding":"yes"}"#,
+        ] {
+            assert!(build_xmc_config(&with(bad)).is_err(), "should reject {bad}");
+        }
+        // 总停顿超 maxPaddingScheduleDelay 拒启；恰好上限放行。
+        assert!(
+            build_xmc_config(&with(
+                r#"{"paddings":[{"length":"3","direction":"c2s","delay":"0-110001"}]}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            build_xmc_config(&with(
+                r#"{"paddings":[{"length":"3","direction":"c2s","delay":"0-110000"}]}"#
+            ))
+            .is_ok()
+        );
     }
 
     #[test]

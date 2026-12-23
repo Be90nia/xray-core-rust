@@ -207,11 +207,47 @@ impl<R: AsyncRead + Unpin> AsyncRead for DecryptReader<R> {
     }
 }
 
-/// CFB8 加密写包装（借用写 half 与加密流状态）：padding 阶段把字节直通加密写
-/// raw（对应 Go `cryptoStream` 写侧）。
+/// CFB8 加密写包装（借用写 half 与加密流状态）：padding 阶段把字节加密后写 raw
+/// （对应 Go `cryptoStream` 写侧）。
+///
+/// 底层 `poll_write` 可能只接受部分字节或返回 `Pending`；加密流状态不能回退，
+/// 因此加密结果先存放在 `pending`，再按底层实际接受的字节数推进 offset。只有
+/// `pending` 清空后才接受下一段明文，避免丢掉未写出的密文尾或重复推进密钥流。
 struct EncryptSink<'a, W> {
     inner: &'a mut W,
     enc: &'a mut Cfb8Enc,
+    pending: Vec<u8>,
+    pending_offset: usize,
+}
+
+impl<'a, W> EncryptSink<'a, W> {
+    fn new(inner: &'a mut W, enc: &'a mut Cfb8Enc) -> Self {
+        Self { inner, enc, pending: Vec::new(), pending_offset: 0 }
+    }
+}
+
+/// 将 `pending` 中尚未写出的密文字节尽量刷给底层；全部写完时清空。
+fn flush_encrypt_pending<W: AsyncWrite + Unpin>(
+    sink: &mut EncryptSink<'_, W>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    while sink.pending_offset < sink.pending.len() {
+        let buf = &sink.pending[sink.pending_offset..];
+        match Pin::new(&mut *sink.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "xmc encrypted write returned zero",
+                )));
+            },
+            Poll::Ready(Ok(n)) => sink.pending_offset += n,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
+    sink.pending.clear();
+    sink.pending_offset = 0;
+    Poll::Ready(Ok(()))
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for EncryptSink<'_, W> {
@@ -221,21 +257,41 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for EncryptSink<'_, W> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut owned = buf.to_vec();
-        this.enc.encrypt(&mut owned);
-        match Pin::new(&mut *this.inner).poll_write(cx, &owned) {
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(buf.len())),
+        if !this.pending.is_empty() {
+            match flush_encrypt_pending(this, cx) {
+                Poll::Ready(Ok(())) => {},
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        this.pending.clear();
+        this.pending.extend_from_slice(buf);
+        this.enc.encrypt(&mut this.pending);
+        this.pending_offset = 0;
+        match flush_encrypt_pending(this, cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            // 密文已接收进 pending；下一次写/flush 会先排空它再接受新明文。
+            Poll::Pending => Poll::Ready(Ok(buf.len())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match flush_encrypt_pending(this, cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut *this.inner).poll_flush(cx),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
-    }
-
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        match flush_encrypt_pending(this, cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut *this.inner).poll_shutdown(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -576,6 +632,7 @@ async fn handshake_phase(
     mut raw: DynIo,
     is_client: bool,
     config: &Config,
+    padding_schedule: &[super::padding::PaddingTurn],
 ) -> io::Result<(DecryptReader<ReadHalf<DynIo>>, WriteHalf<DynIo>, Cfb8Enc)> {
     let phase = async {
         let done = if is_client {
@@ -603,22 +660,16 @@ async fn handshake_phase(
         let mut enc = done.enc;
 
         // padding 跑在加密流上（对应 Go cryptoWriter 启用后的 runPaddingSchedule），
-        // 首轮前缀 = Login Acknowledged 完整 wire 长度。
-        if !config.padding_disabled {
-            let schedule = if is_client {
-                super::padding_preset::new_client_padding_schedule_2612()?
-            } else {
-                super::padding_preset::new_server_padding_schedule_2612()?
-            };
-            super::padding::run_padding_schedule(
-                &mut dec_reader,
-                &mut EncryptSink { inner: &mut ww, enc: &mut enc },
-                is_client,
-                done.login_ack_wire_len,
-                &schedule,
-            )
-            .await?;
-        }
+        // 首轮前缀 = Login Acknowledged 完整 wire 长度。空 schedule 为 no-op
+        // （no_padding / 显式空配置），否则本地写与对端 padding 读取并发执行。
+        super::padding::run_padding_schedule(
+            &mut dec_reader,
+            &mut EncryptSink::new(&mut ww, &mut enc),
+            is_client,
+            done.login_ack_wire_len,
+            padding_schedule,
+        )
+        .await?;
 
         Ok::<_, io::Error>((dec_reader, ww, enc))
     };
@@ -670,17 +721,19 @@ pub(super) async fn tcp_bridge(
     pipe: tokio::io::DuplexStream,
     is_client: bool,
     config: Config,
+    padding_schedule: Vec<super::padding::PaddingTurn>,
 ) {
-    let (mut dec_reader, ww, mut enc) = match handshake_phase(raw, is_client, &config).await {
-        Ok(v) => v,
-        Err(e) => {
-            // Go 侧握手错误从 Read/Write 冒泡给代理调用方记录；Rust bridge 代为
-            // 记录后断开 pipe（对端读到 EOF）。拒绝类事件（密码错/非白名单/探测）
-            // 由此可观测，不再静默。
-            crate::LOG.warn(format!("error={e} is_client={is_client} xmc handshake failed"));
-            return;
-        },
-    };
+    let (mut dec_reader, ww, mut enc) =
+        match handshake_phase(raw, is_client, &config, &padding_schedule).await {
+            Ok(v) => v,
+            Err(e) => {
+                // Go 侧握手错误从 Read/Write 冒泡给代理调用方记录；Rust bridge 代为
+                // 记录后断开 pipe（对端读到 EOF）。拒绝类事件（密码错/非白名单/探测）
+                // 由此可观测，不再静默。
+                crate::LOG.warn(format!("error={e} is_client={is_client} xmc handshake failed"));
+                return;
+            },
+        };
 
     let (tx, mut rx) = packet_channel();
 
@@ -874,7 +927,8 @@ mod tests {
             rsa_private_key: private_der,
             rsa_public_key: public_der,
             hostname: "localhost".into(),
-            padding_disabled: true,
+            paddings: Vec::new(),
+            no_padding: false,
         }
     }
 
@@ -886,7 +940,7 @@ mod tests {
         let (_keep, raw) = tokio::io::duplex(4096);
         let raw: DynIo = Box::new(raw);
         let started = tokio::time::Instant::now();
-        let err = match handshake_phase(raw, false, &config).await {
+        let err = match handshake_phase(raw, false, &config, &[]).await {
             Ok(_) => panic!("handshake should time out"),
             Err(e) => e,
         };
