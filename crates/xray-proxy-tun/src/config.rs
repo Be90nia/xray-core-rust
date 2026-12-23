@@ -112,6 +112,12 @@ pub struct StackOptions {
     /// 设备描述。JSON `"desc"`，空/缺省 → `"Wintun"`（Go infra/conf/tun.go:16/49-51；
     /// 此前 JSON 键被静默忽略，hfwq）。
     pub desc: String,
+    /// Windows Wintun 适配器 GUID。JSON `"guid"`，空/缺省 → 由 tun-rs 交系统选取；
+    /// 非空必须是规范 `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`，全平台校验后存小写
+    /// （Go `infra/conf/tun.go` d9131d38：`ParseGUID` + `strings.ToLower`）。运行时仅
+    /// Windows 新建适配器时透传（已有同名适配器复用并保留其 GUID，Go 同）。
+    /// 仅 JSON 配置面（`protos/` 镜像只读，未同步 Go config.proto field 11）。
+    pub guid: String,
     /// MTU。JSON `"mtu"`，0/缺省 → 1500（Go infra/conf/tun.go:37-39）。
     pub mtu: u32,
     /// 接口地址 CIDR 列表（如 `"10.0.0.1/24"`）。JSON `"gateway"`——Go 侧即接口地址
@@ -151,6 +157,7 @@ impl Default for StackOptions {
             // `parse_json`/`from_proto`）。
             name: String::new(),
             desc: "Wintun".to_string(),
+            guid: String::new(),
             mtu: 1500,
             gateway: Vec::new(),
             dns: Vec::new(),
@@ -201,6 +208,9 @@ impl StackOptions {
         }
         if let Some(s) = field(&v, "desc", "string", |x| x.as_str())? {
             opts.desc = s.to_string();
+        }
+        if let Some(s) = field(&v, "guid", "string", |x| x.as_str())? {
+            opts.guid = normalize_guid(s)?;
         }
         if let Some(n) = field(&v, "mtu", "integer", |x| x.as_u64())? {
             if n > u64::from(u16::MAX) {
@@ -510,6 +520,63 @@ pub fn get_available_tun_name() -> Result<String> {
     available_tun_name(interfaces.iter().map(|i| i.name.as_str()))
 }
 
+/// 解析规范文本 GUID（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）为 16 字节。
+///
+/// 对齐 Go `proxy/tun/guid.go::ParseGUID`（d9131d38）：只接受 36 字符规范形式
+/// （大写十六进制可），拒绝无连字符 / 花括号 / `urn:uuid:` 等扩展形式。
+pub fn parse_guid(s: &str) -> Result<[u8; 16]> {
+    const WANT: &str = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+    let invalid = || TunError::InvalidConfig(format!("invalid guid: {s}, want {WANT}"));
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return Err(invalid());
+    }
+    let mut raw = [0u8; 16];
+    let mut nibbles = 0usize;
+    let mut hi = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err(invalid()),
+        };
+        if nibbles % 2 == 0 {
+            hi = v;
+        } else {
+            raw[nibbles / 2] = (hi << 4) | v;
+        }
+        nibbles += 1;
+    }
+    Ok(raw)
+}
+
+/// 配置 GUID → Windows `GUID` 的 128 位值（空串 → `None` = 未配置）。
+///
+/// 规范文本按大端字节序排列恰好等于 `windows_sys::core::GUID::from_u128`
+/// 期望的整数（其字段序与 Go `adapterGUID` / `windows.GUID` 一致）。
+pub fn guid_to_u128(s: &str) -> Result<Option<u128>> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(u128::from_be_bytes(parse_guid(s)?)))
+}
+
+/// 校验并规范化为小写（Go `TunConfig.Build`：`ParseGUID` + `strings.ToLower`）。
+fn normalize_guid(s: &str) -> Result<String> {
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    parse_guid(s)?;
+    Ok(s.to_ascii_lowercase())
+}
+
 /// JSON 字符串数组 → Vec<String>。
 fn str_list(arr: &[serde_json::Value], field: &str) -> Result<Vec<String>> {
     arr.iter()
@@ -715,6 +782,79 @@ mod tests {
     }
 
     #[test]
+    fn parse_json_guid_canonical_lowercased_and_empty_default() {
+        let lower = StackOptions::parse_json(
+            br#"{"name":"xray0","guid":"6ba7b810-9dad-11d1-80b4-00c04fd430c8"}"#,
+        )
+        .unwrap();
+        assert_eq!(lower.guid, "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+        let upper = StackOptions::parse_json(
+            br#"{"name":"xray0","guid":"6BA7B810-9DAD-11D1-80B4-00C04FD430C8"}"#,
+        )
+        .unwrap();
+        assert_eq!(upper.guid, "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+        for json in [
+            br#"{"name":"xray0"}"#.as_slice(),
+            br#"{"name":"xray0","guid":""}"#.as_slice(),
+            br#"{"name":"xray0","guid":null}"#.as_slice(),
+        ] {
+            let opts = StackOptions::parse_json(json).unwrap();
+            assert_eq!(opts.guid, "", "缺省/空/null 均表示未配置 GUID");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // StackOptions 无 Debug，禁 expect_err
+    fn parse_json_rejects_invalid_guid() {
+        for guid in [
+            "xray0",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c",
+            "6ba7b8109dad11d180b400c04fd430c8",
+            "{6ba7b810-9dad-11d1-80b4-00c04fd430c8}",
+            "urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430cg",
+            "6ba7b8109-dad-11d1-80b4-00c04fd430c8",
+            "6ba7b810-9dad-11d1-80b4_00c04fd430c8",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c8 ",
+        ] {
+            let json = format!(r#"{{"name":"xray0","guid":"{guid}"}}"#);
+            let err =
+                StackOptions::parse_json(json.as_bytes()).err().expect("invalid guid must reject");
+            assert!(
+                err.to_string().contains("invalid guid"),
+                "{guid}: expected invalid guid error, got {err}"
+            );
+        }
+        let err = StackOptions::parse_json(br#"{"name":"xray0","guid":42}"#)
+            .err()
+            .expect("non-string guid must reject");
+        assert!(err.to_string().contains("guid"), "{err}");
+    }
+
+    #[test]
+    fn parse_guid_matches_go_bytes_and_u128() {
+        assert_eq!(
+            parse_guid("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+        assert_eq!(
+            parse_guid("6BA7B810-9DAD-11D1-80B4-00C04FD430C8").unwrap(),
+            [
+                0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4,
+                0x30, 0xc8
+            ]
+        );
+        assert_eq!(guid_to_u128("").unwrap(), None);
+        assert_eq!(
+            guid_to_u128("01020304-0506-0708-090a-0b0c0d0e0f10").unwrap(),
+            Some(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10)
+        );
+        assert_eq!(guid_to_u128("ffffffff-ffff-ffff-ffff-ffffffffffff").unwrap(), Some(u128::MAX));
+        assert!(parse_guid("xray0").is_err());
+        assert!(guid_to_u128("urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8").is_err());
+    }
+
+    #[test]
     fn parse_json_empty_name_and_zero_mtu_normalized() {
         // Go Build()：name==""→可用名、MTU==0→1500（tun.go:34-39）
         let opts = StackOptions::parse_json(br#"{"name":"","mtu":0}"#).unwrap();
@@ -906,6 +1046,7 @@ mod tests {
             (r#"{"autoSystemDnsToGateway":"true"}"#, "autoSystemDnsToGateway"),
             (r#"{"name":1}"#, "name"),
             (r#"{"desc":[]}"#, "desc"),
+            (r#"{"guid":1}"#, "guid"),
         ] {
             let err = StackOptions::parse_json(json.as_bytes())
                 .err()

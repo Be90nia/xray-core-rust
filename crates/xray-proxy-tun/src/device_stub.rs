@@ -57,6 +57,7 @@ impl TunDevice {
         _mtu: u16,
         _ipv6_addrs: &[(std::net::Ipv6Addr, u8)],
         _desc: &str,
+        _guid: &str,
     ) -> Result<Self> {
         let Some(inherited) = crate::tun_fd::inherit_from_env("")? else {
             return Err(TunError::DeviceCreateFailed(format!(
@@ -248,6 +249,7 @@ mod tests {
             1500,
             &[],
             "Wintun",
+            "",
         )
         .err()
         .expect("无注入 fd 必须报错");
@@ -268,6 +270,7 @@ mod tests {
             1500,
             &[],
             "Wintun",
+            "",
         )
         .err()
         .expect("非法 env 必须报错");

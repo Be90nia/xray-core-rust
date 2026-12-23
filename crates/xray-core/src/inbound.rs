@@ -8185,8 +8185,9 @@ impl Tun for TunPlaceholder {
 /// 从 inbound entry.data（JSON）解析 TUN inbound 配置 → StackOptions。
 ///
 /// JSON 字段与默认值对齐 Go `infra/conf/tun.go::TunConfig.Build`
-/// （name/mtu/gateway/dns/userLevel/autoSystemRoutingTable/autoOutboundsInterface
-/// + Rust 扩展 idleTimeout）；解析实现在 `xray_proxy_tun::config`（全平台可测）。
+/// （name/desc/guid/mtu/gateway/dns/userLevel/autoSystemRoutingTable/
+/// autoOutboundsInterface + Rust 扩展 idleTimeout）；解析实现在
+/// `xray_proxy_tun::config`（全平台可测）。
 ///
 /// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
 #[cfg(any(

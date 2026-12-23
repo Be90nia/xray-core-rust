@@ -96,6 +96,9 @@ impl TunDevice {
     ///   其它平台地址归宿主/外部配置（Go Linux 同）。
     /// - `desc`：设备描述（GH #183；Windows Wintun 创建时通过 `DeviceBuilder::description`
     ///   下发，已有适配器复用时保留其原描述，对齐 Go open-existing-first）。
+    /// - `guid`：Windows Wintun 适配器 GUID（空串 = 交 tun-rs 由系统选取；非空为规范 GUID 文本，经
+    ///   `DeviceBuilder::device_guid` 透传到 `WintunCreateAdapter`； 已有同名适配器复用时保留原
+    ///   GUID，对齐 Go `adapterGUID`）。
     ///
     /// env 给了已打开 TUN fd（`xray.tun.fd`）时接管该 fd，地址/MTU 参数不生效；
     /// 非 Linux 平台直接报错。
@@ -105,6 +108,7 @@ impl TunDevice {
         mtu: u16,
         ipv6_addrs: &[(std::net::Ipv6Addr, u8)],
         desc: &str,
+        guid: &str,
     ) -> Result<Self> {
         let name_str = name.into();
         // Go NewTun 首行（tun_linux.go:202 → openFromEnv）：env 给了既开 TUN fd 即
@@ -119,6 +123,9 @@ impl TunDevice {
         let (first_v4, first_prefix) = ipv4_addrs.first().copied().ok_or_else(|| {
             TunError::InvalidConfig("tun device requires at least one IPv4 address".into())
         })?;
+        // Go `adapterGUID`：配置了 guid 必须能解析（空串走 tun-rs 默认 = 系统选取）。
+        #[cfg(target_os = "windows")]
+        let wintun_guid = crate::config::guid_to_u128(guid)?;
         let builder = DeviceBuilder::new()
             .name(&name_str)
             .layer(Layer::L3)
@@ -135,6 +142,10 @@ impl TunDevice {
                 #[cfg(target_os = "windows")]
                 if !desc.is_empty() {
                     b.description(desc);
+                }
+                #[cfg(target_os = "windows")]
+                if let Some(guid) = wintun_guid {
+                    b.device_guid(guid);
                 }
                 // GH #189：接口 metric 不再在此无条件双族设置——按
                 // `autoSystemRoutingTable` 的地址族在 `start` 侧经
@@ -158,6 +169,8 @@ impl TunDevice {
         let _ = ipv6_addrs;
         #[cfg(not(target_os = "windows"))]
         let _ = desc;
+        #[cfg(not(target_os = "windows"))]
+        let _ = guid;
         let dev =
             builder.build_async().map_err(|e| TunError::DeviceCreateFailed(format!("{e}")))?;
         // GH #164：首个 IPv4 由 builder 安装，其余按配置顺序补装（Linux/Windows
@@ -417,13 +430,13 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::print_stderr)] // TUN 无权限环境 skip 探针 + 非致命错误诊断
     async fn device_create_drop() {
-        // 平台特定设备名：Linux 自由命名；macOS 用 utun 前缀；Windows 由 wintun 自动分配 GUID。
+        // 平台特定设备名：Linux 自由命名；macOS 用 utun 前缀；Windows 用 wintun 适配器名。
         let device_name = if cfg!(target_os = "linux") {
             format!("xray_test_{}", std::process::id() % 1000)
         } else if cfg!(target_os = "macos") {
             format!("utun{}", std::process::id() % 100)
         } else {
-            // Windows wintun：tun-rs 接受任意名但 GUID 由名称 MD5 派生。
+            // Windows wintun：tun-rs 接受任意名；GUID 缺省由系统选取，可经 guid 配置指定。
             format!("xray{}", std::process::id() % 100)
         };
 
@@ -433,6 +446,7 @@ mod tests {
             1280,
             &[],
             "Wintun",
+            "",
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -466,6 +480,7 @@ mod tests {
             1280,
             &[],
             &desc,
+            "",
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -479,6 +494,23 @@ mod tests {
             "configured desc must be applied to newly created Wintun adapter"
         );
         dev.close().expect("close");
+    }
+
+    /// d9131d38：配置 GUID 文本 → Windows GUID 字段映射（tun-rs 用
+    /// `windows_sys::core::GUID::from_u128` 喂 `WintunCreateAdapter`）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn configured_guid_maps_to_windows_guid_fields() {
+        let v = crate::config::guid_to_u128("01020304-0506-0708-090a-0b0c0d0e0f10")
+            .expect("canonical guid")
+            .expect("configured guid");
+        let g = windows_sys::core::GUID::from_u128(v);
+        assert_eq!(g.data1, 0x0102_0304);
+        assert_eq!(g.data2, 0x0506);
+        assert_eq!(g.data3, 0x0708);
+        assert_eq!(g.data4, [0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]);
+        assert_eq!(crate::config::guid_to_u128("").expect("empty ok"), None);
+        assert!(crate::config::guid_to_u128("xray0").is_err());
     }
 
     /// GH #164：多个 IPv4 gateway 地址全部安装到设备（Linux/Windows 同路径）；
@@ -500,6 +532,7 @@ mod tests {
             1280,
             &[],
             "Wintun",
+            "",
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -537,6 +570,7 @@ mod tests {
             1280,
             &[],
             "Wintun",
+            "",
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -849,7 +883,7 @@ mod inherit_vnet_tests {
         let guard = crate::tun_fd::tests::lock_env();
         // SAFETY（edition 2024 set_var 为 unsafe）：测试进程内单键独占（持锁）。
         unsafe { std::env::set_var(TUN_FD_KEYS[0], tun_file.as_raw_fd().to_string()) };
-        let dev = TunDevice::create(&name, &[(tun_ip, 24)], 1500, &[], "Wintun")
+        let dev = TunDevice::create(&name, &[(tun_ip, 24)], 1500, &[], "Wintun", "")
             .expect("继承 fd 必须被接管（bd y93up）");
         unsafe { std::env::remove_var(TUN_FD_KEYS[0]) };
         drop(guard);
