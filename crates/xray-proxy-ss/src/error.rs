@@ -128,6 +128,8 @@ pub enum SsError {
     Ss2022BadClientSessionId,
     #[error("ss-2022 server session changed more than once during the last minute")]
     Ss2022TooManyServerSessions,
+    #[error("ss-2022 old server session expired")]
+    Ss2022OldServerSessionExpired,
     #[error("ss-2022 request salt mismatch")]
     Ss2022BadRequestSalt,
 }

@@ -1257,4 +1257,120 @@ mod tests {
         );
         assert_eq!(ups[1], expected, "后续写必须是裸字节（无第二次前缀）");
     }
+
+    /// Go 9576662b `UDPReader.ReadFrom` 对拍（TestUDPReaderFragments +
+    /// TestUDPReaderDestinations）：
+    /// - 分片报文经复用读缓冲跨 5+ 次 `InterConn::read` 后仍重组为原字节 （Go 为此对 `FragCount>1`
+    ///   的 Data 做 clone；Rust frag 路拥有化 copy）；
+    /// - 回复地址按包解析：同地址连发两包、再换地址一包，XUDP 帧 target 不串。
+    #[tokio::test]
+    async fn hysteria_udp_down_reassembles_fragments_and_tracks_destinations() {
+        use xray_transport_hysteria::conn::InterConn;
+        use xray_xudp::packet::{PacketError, parse_packet_slice_at};
+
+        let local: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let conn = Arc::new(InterConn::new(local, remote, 7, 64));
+        let (mut client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
+        let default_dest =
+            Destination::new(Address::new_domain("default.example"), Port::new(53), Network::UDP);
+        let pump = xray_common::testing::spawn(
+            "hysteria-udp-down-fragments-destinations-test",
+            pump_hysteria_udp(Arc::clone(&conn), server_io, default_dest),
+        );
+
+        // 分片数据：每片字节模式不同，若分片借用复用读缓冲会被后续分片覆盖。
+        let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let frag_msg = UdpMessage {
+            session_id: 0,
+            packet_id: 7,
+            frag_id: 0,
+            frag_count: 1,
+            addr: "203.0.113.1:53".into(),
+            data: payload.clone(),
+        };
+        let frags = crate::protocol::frag_udp_message(&frag_msg, 1200);
+        assert!(frags.len() > 1, "payload must be fragmented");
+        let feed = |msg: &UdpMessage| {
+            let mut buf = vec![0u8; msg.size()];
+            let n = msg.serialize(&mut buf);
+            // InterConn::feed 收的是已剥 4B session id 的 body（与生产同）。
+            conn.feed(Bytes::copy_from_slice(&buf[4..n]));
+        };
+        for frag in &frags {
+            feed(frag);
+        }
+        // 同地址两包 + 换地址一包（Go TestUDPReaderDestinations 场景）。
+        for (addr, data) in [
+            ("203.0.113.1:53", b"first".as_slice()),
+            ("203.0.113.1:53", b"second"),
+            ("203.0.113.2:5353", b"third"),
+        ] {
+            feed(&UdpMessage {
+                session_id: 0,
+                packet_id: 0,
+                frag_id: 0,
+                frag_count: 1,
+                addr: addr.into(),
+                data: data.to_vec(),
+            });
+        }
+
+        // 从 XUDP 输出侧读 4 帧（分片重组 1 + 3 个普通包）。
+        let mut acc = Vec::new();
+        let mut frames: Vec<(Vec<u8>, Destination)> = Vec::new();
+        let mut buf = [0u8; 4096];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while frames.len() < 4 {
+                let parsed = {
+                    let (res, consumed) = parse_packet_slice_at(&acc);
+                    match res {
+                        Ok(Some(f)) => Some((
+                            f.data.to_vec(),
+                            f.target.clone().expect("xudp frame target"),
+                            consumed,
+                        )),
+                        Ok(None) => panic!("unexpected xudp End frame"),
+                        Err(PacketError::Io(e))
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                        {
+                            None
+                        },
+                        Err(e) => panic!("xudp parse failed: {e}"),
+                    }
+                };
+                if let Some((data, target, consumed)) = parsed {
+                    acc.drain(..consumed);
+                    frames.push((data, target));
+                    continue;
+                }
+                let n = client_io.read(&mut buf).await.expect("read xudp output");
+                assert!(n > 0, "pump ended before all xudp frames");
+                acc.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("timed out reading xudp frames from hysteria udp pump");
+
+        assert_eq!(frames[0].0, payload, "fragments must reassemble into original payload");
+        assert_eq!(
+            Some(&frames[0].1),
+            parse_udp_source("203.0.113.1:53").as_ref(),
+            "reassembled source addr"
+        );
+        assert_eq!(frames[1].0, b"first");
+        assert_eq!(frames[2].0, b"second");
+        assert_eq!(frames[3].0, b"third");
+        assert_eq!(Some(&frames[3].1), parse_udp_source("203.0.113.2:5353").as_ref());
+        for (data, target) in &frames[1..3] {
+            assert_eq!(Some(target), parse_udp_source("203.0.113.1:53").as_ref(), "data {data:?}");
+        }
+
+        drop(client_io);
+        drop(conn);
+        tokio::time::timeout(std::time::Duration::from_secs(5), pump)
+            .await
+            .expect("pump should stop when bridge input closes")
+            .unwrap();
+    }
 }

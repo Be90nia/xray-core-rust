@@ -325,14 +325,101 @@ pub struct ClientUdpSession2022 {
 }
 
 struct RemoteState {
-    remote_session_id: u64,
-    remote_cipher: Option<Box<dyn AeadCipher + Send + Sync>>,
-    last_remote_session_id: u64,
-    last_remote_cipher: Option<Box<dyn AeadCipher + Send + Sync>>,
-    /// 上次 last 代收包/轮换的 unix 秒（sing `lastRemoteSeen`，轮换时限基准）。
-    last_remote_seen: i64,
+    current: Option<RemoteGeneration>,
+    old: Option<RemoteGeneration>,
+}
+
+/// 一代 server 会话状态（Go `serverSessionState`）：独立重放窗口 + 最后
+/// 成功提交时间（`lastSeen`，两代 60s 时限语义的基准）。
+struct RemoteGeneration {
+    session_id: u64,
+    /// AES：由该 server sessionId 派生的解包 AEAD；chacha 恒 None（整包共用
+    /// [`ClientUdpSession2022::cipher`]，SIP022 §4 无 subkey 派生）。
+    cipher: Option<Box<dyn AeadCipher + Send + Sync>>,
     window: SlidingWindow,
-    last_window: SlidingWindow,
+    last_seen: i64,
+}
+
+/// 命中的 server 会话代（Go `current` / `old` 指针）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteSlot {
+    Current,
+    Old,
+}
+
+impl RemoteState {
+    /// Go `ClientUDPSession.findServerSession`：定位命中代，并执行 SIP022
+    /// §3.2.4 的两条 60s 约束（旧代静默 >60s 拒绝；旧代活跃 <60s 拒新代）。
+    fn find_server_session(&self, session_id: u64, now: i64) -> Result<Option<RemoteSlot>> {
+        if let Some(current) = &self.current {
+            if current.session_id == session_id {
+                return Ok(Some(RemoteSlot::Current));
+            }
+        }
+        if let Some(old) = &self.old {
+            if old.session_id == session_id {
+                if now - old.last_seen > 60 {
+                    return Err(SsError::Ss2022OldServerSessionExpired);
+                }
+                return Ok(Some(RemoteSlot::Old));
+            }
+            // Spec §3.2.4: reject newer server sessions when the last packet
+            // received from the old session is less than 1 minute old.
+            if now - old.last_seen < 60 {
+                return Err(SsError::Ss2022TooManyServerSessions);
+            }
+        }
+        Ok(None)
+    }
+
+    fn slot(&self, slot: RemoteSlot) -> &RemoteGeneration {
+        match slot {
+            RemoteSlot::Current => self.current.as_ref().expect("current slot exists"),
+            RemoteSlot::Old => self.old.as_ref().expect("old slot exists"),
+        }
+    }
+
+    fn slot_mut(&mut self, slot: RemoteSlot) -> &mut RemoteGeneration {
+        match slot {
+            RemoteSlot::Current => self.current.as_mut().expect("current slot exists"),
+            RemoteSlot::Old => self.old.as_mut().expect("old slot exists"),
+        }
+    }
+
+    /// Go `ClientUDPSession.transitionServerSession`：仅完整校验成功后调用；
+    /// 锁内二次判定归属后才登记新会话、把当前代降级为上一代。
+    fn transition_server_session(
+        &mut self,
+        session_id: u64,
+        cipher: Option<Box<dyn AeadCipher + Send + Sync>>,
+        now: i64,
+    ) -> Result<RemoteSlot> {
+        if let Some(slot) = self.find_server_session(session_id, now)? {
+            return Ok(slot);
+        }
+        let new_state = RemoteGeneration {
+            session_id,
+            cipher,
+            window: SlidingWindow::default(),
+            last_seen: now,
+        };
+        if let Some(previous_current) = self.current.take() {
+            self.old = Some(previous_current);
+        }
+        self.current = Some(new_state);
+        Ok(RemoteSlot::Current)
+    }
+}
+
+/// Go `serverSessionState.commit`：窗口 check+add 与 lastSeen 刷新在同一把
+/// 锁内原子完成（调用方持 `remote` 锁）。
+fn commit_remote_packet(generation: &mut RemoteGeneration, packet_id: u64, now: i64) -> Result<()> {
+    if !generation.window.check(packet_id) {
+        return Err(SsError::Ss2022PacketIdNotUnique);
+    }
+    generation.window.add(packet_id);
+    generation.last_seen = now;
+    Ok(())
 }
 
 impl ClientUdpSession2022 {
@@ -359,15 +446,7 @@ impl ClientUdpSession2022 {
             psk_list,
             session_id,
             packet_id: AtomicU64::new(u64::MAX),
-            remote: Mutex::new(RemoteState {
-                remote_session_id: 0,
-                remote_cipher: None,
-                last_remote_session_id: 0,
-                last_remote_cipher: None,
-                last_remote_seen: 0,
-                window: SlidingWindow::default(),
-                last_window: SlidingWindow::default(),
-            }),
+            remote: Mutex::new(RemoteState { current: None, old: None }),
         })
     }
 
@@ -441,14 +520,16 @@ impl ClientUdpSession2022 {
 
     /// 解码一个 server → client UDP 帧，返回 (来源地址, 端口, payload)。
     ///
-    /// 服务端 remote session 最多保留两代（server 重绑定后旧会话仍可收尾包）。
+    /// 服务端 remote session 最多保留两代（Go `serverSessionState` 两代词）；
+    /// 会话状态/`last_seen` 仅在完整解密+解析成功后提交（Go `commit`）。
     ///
     /// # Errors
     /// - [`SsError::InsufficientData`]：包过短。
     /// - [`SsError::Ss2022PacketIdNotUnique`]：重放。
     /// - [`SsError::AeadOpen`]：解密失败。
     /// - [`SsError::Ss2022BadClientSessionId`]：clientSessionId 不匹配。
-    /// - [`SsError::Ss2022TooManyServerSessions`]：60s 内第二次 server 会话轮换。
+    /// - [`SsError::Ss2022TooManyServerSessions`]：旧代会话 60s 内仍活跃时拒绝新代。
+    /// - [`SsError::Ss2022OldServerSessionExpired`]：旧代会话静默超过 60s。
     pub fn decode(&self, pkt: &[u8]) -> Result<(Address, u16, Vec<u8>)> {
         let mut payload = Vec::new();
         let (addr, port) = self.decode_into(pkt, &mut payload)?;
@@ -461,8 +542,27 @@ impl ClientUdpSession2022 {
     /// # Errors
     /// 与 [`Self::decode`] 一致。
     pub fn decode_into(&self, pkt: &[u8], payload_out: &mut Vec<u8>) -> Result<(Address, u16)> {
+        let now = now_unix();
+        self.decode_into_at(pkt, payload_out, now)
+    }
+
+    /// 注入 `now`（秒）的解码入口：两代会话 60s 语义可确定性单测；包时间戳
+    /// 校验仍按真实墙钟（Go `parsePlainUDPPacket` 同口径）。
+    #[cfg(test)]
+    fn decode_at(&self, pkt: &[u8], now: i64) -> Result<(Address, u16, Vec<u8>)> {
+        let mut payload = Vec::new();
+        let (addr, port) = self.decode_into_at(pkt, &mut payload, now)?;
+        Ok((addr, port, payload))
+    }
+
+    fn decode_into_at(
+        &self,
+        pkt: &[u8],
+        payload_out: &mut Vec<u8>,
+        now: i64,
+    ) -> Result<(Address, u16)> {
         if self.kind == CipherKind2022::ChaCha20Poly1305 {
-            return self.decode_chacha_into(pkt, payload_out);
+            return self.decode_chacha_into_at(pkt, payload_out, now);
         }
         if pkt.len() < PACKET_HEADER_LEN + MIN_PLAINTEXT {
             return Err(SsError::InsufficientData(pkt.len()));
@@ -482,25 +582,53 @@ impl ClientUdpSession2022 {
             u64::from_be_bytes(hdr[8..].try_into().expect("hdr is the 16B ecb_block output"));
 
         let mut st = self.remote.lock();
-        let slot = route_remote_generation(&mut st, session_id)?;
-        if slot == RemoteSlot::New {
-            // 新 server session：AES body cipher 从 finalPSK + 新 sessionId 派生
-            st.remote_cipher = Some(udp_aead(self.kind, last, &hdr[..8])?);
+        let slot = st.find_server_session(session_id, now)?;
+        if let Some(slot) = slot {
+            // Go AES 分支：既有会话先重放快速拒绝（CheckPacketID），再解密。
+            if !st.slot(slot).window.check(packet_id) {
+                return Err(SsError::Ss2022PacketIdNotUnique);
+            }
         }
-        decode_server_frame(
-            &mut st,
-            slot,
-            &hdr[4..16],
-            packet_id,
-            &pkt[PACKET_HEADER_LEN..],
-            self.session_id,
-            payload_out,
-        )
+        // 新 server session：AES body cipher 从 finalPSK + 新 sessionId 派生
+        //（Go DecodePacket 的 bodyAead == nil 分支）。
+        let candidate_cipher = match slot {
+            Some(_) => None,
+            None => Some(udp_aead(self.kind, last, &hdr[..8])?),
+        };
+        let plain = {
+            let cipher: &(dyn AeadCipher + Send + Sync) = match slot {
+                Some(slot) => st
+                    .slot(slot)
+                    .cipher
+                    .as_deref()
+                    .ok_or_else(|| SsError::AeadOpen("remote cipher missing".into()))?,
+                None => candidate_cipher
+                    .as_deref()
+                    .expect("candidate cipher present for an unknown server session"),
+            };
+            cipher
+                .open(&hdr[4..16], b"", &pkt[PACKET_HEADER_LEN..])
+                .map_err(|e| SsError::AeadOpen(e.to_string()))?
+        };
+        let (addr, port) = parse_server_plaintext(&plain, self.session_id, payload_out)?;
+        // 只有解密+解析+校验全部通过后才登记新会话（Go transition 在校验后）。
+        let slot = match slot {
+            Some(slot) => slot,
+            None => st.transition_server_session(session_id, candidate_cipher, now)?,
+        };
+        commit_remote_packet(st.slot_mut(slot), packet_id, now)?;
+        Ok((addr, port))
     }
 
     /// chacha 分支：整包一次 XChaCha(finalPSK) 解开，sessionId/packetId 在明文头
-    /// （Go `ClientUDPSession.DecodePacket` chacha 分支；两代会话状态机与 AES 共用）。
-    fn decode_chacha_into(&self, pkt: &[u8], payload_out: &mut Vec<u8>) -> Result<(Address, u16)> {
+    /// （Go `ClientUDPSession.DecodePacket` chacha 分支：先解析校验，再定位/
+    /// 登记会话并 commit）。
+    fn decode_chacha_into_at(
+        &self,
+        pkt: &[u8],
+        payload_out: &mut Vec<u8>,
+        now: i64,
+    ) -> Result<(Address, u16)> {
         if pkt.len() < UDP_CHACHA_NONCE_SIZE + PACKET_HEADER_LEN + MIN_PLAINTEXT {
             return Err(SsError::InsufficientData(pkt.len()));
         }
@@ -522,96 +650,17 @@ impl ClientUdpSession2022 {
                 .expect("plain.len() >= PACKET_HEADER_LEN + MIN_PLAINTEXT checked above"),
         );
 
+        let (addr, port) =
+            parse_server_plaintext(&plain[PACKET_HEADER_LEN..], self.session_id, payload_out)?;
         let mut st = self.remote.lock();
-        let slot = route_remote_generation(&mut st, session_id)?;
-        decode_server_frame(
-            &mut st,
-            slot,
-            &[],
-            packet_id,
-            &plain[PACKET_HEADER_LEN..],
-            self.session_id,
-            payload_out,
-        )
+        let slot = match st.find_server_session(session_id, now)? {
+            Some(slot) => slot,
+            None => st.transition_server_session(session_id, None, now)?,
+        };
+        commit_remote_packet(st.slot_mut(slot), packet_id, now)?;
+        Ok((addr, port))
     }
 }
-
-/// server → client 帧解码收尾：重放窗口 check → 解密（chacha 传空 nonce，明文已
-/// 在调用方整包解开）→ 解析 → add（Go DecodePacket 两分支共用次序）；
-/// payload 写入 `payload_out`。
-fn decode_server_frame(
-    st: &mut RemoteState,
-    slot: RemoteSlot,
-    nonce: &[u8],
-    packet_id: u64,
-    body: &[u8],
-    expect_client_session_id: u64,
-    payload_out: &mut Vec<u8>,
-) -> Result<(Address, u16)> {
-    {
-        let window = slot_window(st, slot);
-        if !window.check(packet_id) {
-            return Err(SsError::Ss2022PacketIdNotUnique);
-        }
-    }
-    // chacha（nonce 空）：body 已是明文，直接解析免二次拷贝；AES：open 产出
-    // owned 明文（pkt 借用不可变，open_in_place 不可用——cipher API 固有分配）
-    if nonce.is_empty() {
-        let r = parse_server_plaintext(body, expect_client_session_id, payload_out)?;
-        slot_window(st, slot).add(packet_id);
-        return Ok(r);
-    }
-    let cipher = match slot {
-        RemoteSlot::Previous => st.last_remote_cipher.as_deref(),
-        RemoteSlot::Current | RemoteSlot::New => st.remote_cipher.as_deref(),
-    };
-    let Some(cipher) = cipher else {
-        return Err(SsError::AeadOpen("remote cipher missing".into()));
-    };
-    let plain = cipher.open(nonce, b"", body).map_err(|e| SsError::AeadOpen(e.to_string()))?;
-    let r = parse_server_plaintext(&plain, expect_client_session_id, payload_out)?;
-    slot_window(st, slot).add(packet_id);
-    Ok(r)
-}
-
-fn slot_window(st: &mut RemoteState, slot: RemoteSlot) -> &mut SlidingWindow {
-    if slot == RemoteSlot::Previous { &mut st.last_window } else { &mut st.window }
-}
-
-/// client 侧两代 server session 的归属判定 + 轮换（sing protocol.go:643-653 语义）。
-///
-/// - 命中当前/上一代 → 原位返回（上一代收包刷新 `last_remote_seen`）
-/// - 新 sessionId：上一代收包 < 60s 拒绝轮换；否则当前代降级为上一代、 登记新
-///   sessionId（[`RemoteSlot::New`]，调用方按需派生 cipher）
-fn route_remote_generation(st: &mut RemoteState, session_id: u64) -> Result<RemoteSlot> {
-    if session_id != 0 && session_id == st.remote_session_id {
-        return Ok(RemoteSlot::Current);
-    }
-    if session_id != 0 && session_id == st.last_remote_session_id {
-        st.last_remote_seen = now_unix();
-        return Ok(RemoteSlot::Previous);
-    }
-    if st.remote_session_id != 0 {
-        if now_unix() - st.last_remote_seen < 60 {
-            return Err(SsError::Ss2022TooManyServerSessions);
-        }
-        st.last_remote_session_id = st.remote_session_id;
-        st.last_remote_cipher = st.remote_cipher.take();
-        st.last_window = std::mem::take(&mut st.window);
-        st.last_remote_seen = now_unix();
-    }
-    st.remote_session_id = session_id;
-    Ok(RemoteSlot::New)
-}
-
-/// [`route_remote_generation`] 的归属结果。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RemoteSlot {
-    Current,
-    Previous,
-    New,
-}
-
 fn pk_header(session_id: u64, packet_id: u64) -> [u8; 16] {
     let mut hdr = [0u8; 16];
     hdr[..8].copy_from_slice(&session_id.to_be_bytes());
@@ -1273,5 +1322,165 @@ mod tests {
             ServerUdpSession2022::new(kind, decoded.aead_psk.to_vec(), decoded.session_id).unwrap();
         let err = session.decode_body(&decoded.hdr, decoded.packet_id, &frame[16..]).unwrap_err();
         assert!(matches!(err, SsError::Ss2022TimestampCheck(_)), "got {err:?}");
+    }
+
+    /// 编码一个 server → client 回包帧（新建一代 server 会话）。
+    fn server_reply_frame(
+        kind: CipherKind2022,
+        psk: &[u8],
+        _client: &ClientUdpSession2022,
+        client_session_id: u64,
+        payload: &[u8],
+    ) -> (ServerUdpSession2022, Vec<u8>) {
+        let server = ServerUdpSession2022::new(kind, psk.to_vec(), client_session_id).unwrap();
+        let frame = server
+            .encode(&Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)), 53, payload)
+            .unwrap();
+        (server, frame)
+    }
+
+    /// Go db6664bd `ClientUDPSession.findServerSession`：旧代 server 会话静默
+    /// >60s 后其包必须报 old-server-session-expired（边界 =60s 仍收）。
+    #[test]
+    fn client_old_server_session_expires_after_sixty_seconds() {
+        let kind = CipherKind2022::Aes128Gcm;
+        let psk = psk16();
+        let client = ClientUdpSession2022::new(kind, vec![psk.clone()]).unwrap();
+        let base = now_unix();
+
+        // s1 成为当前代，s2 触发第一次轮换（old=s1，last_seen=base）
+        let (s1, f1) = server_reply_frame(kind, &psk, &client, client.session_id(), b"one");
+        client.decode_at(&f1, base).unwrap();
+        let (_s2, f2) = server_reply_frame(kind, &psk, &client, client.session_id(), b"two");
+        client.decode_at(&f2, base + 1).unwrap();
+
+        // 恰好 60s 静默：旧代仍收（Go `> 60` 才拒），并刷新 old.last_seen=base+60
+        let f1b = s1.encode(&Address::IPv4(std::net::Ipv4Addr::new(2, 2, 2, 2)), 53, b"b").unwrap();
+        client.decode_at(&f1b, base + 60).expect("old session at exactly 60s stays valid");
+
+        // 再过 61s：>60s ⇒ 明确拒绝（不再永久接受旧代）
+        let f1c = s1.encode(&Address::IPv4(std::net::Ipv4Addr::new(2, 2, 2, 2)), 53, b"c").unwrap();
+        let err = client.decode_at(&f1c, base + 121).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022OldServerSessionExpired), "got {err:?}");
+    }
+
+    /// Go db6664bd 两代 60s 门：新代拒绝基准是 old（上一代）的最后成功收包
+    /// 时刻，不是轮换时刻；且新代在 `now - old.last_seen >= 60` 时放行。
+    #[test]
+    fn client_new_server_session_gate_uses_old_last_seen() {
+        let kind = CipherKind2022::Aes128Gcm;
+        let psk = psk16();
+        let client = ClientUdpSession2022::new(kind, vec![psk.clone()]).unwrap();
+        let base = now_unix();
+
+        let (_s1, f1) = server_reply_frame(kind, &psk, &client, client.session_id(), b"s1");
+        client.decode_at(&f1, base).unwrap();
+        // 第一次 transition：old 尚不存在，s2 无条件放行（即使 s1 刚收包）
+        let (_s2, f2) = server_reply_frame(kind, &psk, &client, client.session_id(), b"s2");
+        client.decode_at(&f2, base + 50).unwrap();
+
+        // s3：old=s1 last_seen=base，61s >= 60 ⇒ 放行（旧实现按轮换时刻 base+50
+        // 计算会把 s3 误拒）
+        let (_s3, f3) = server_reply_frame(kind, &psk, &client, client.session_id(), b"s3");
+        client.decode_at(&f3, base + 61).expect("old idle >=60s allows new server session");
+
+        // s4：old=s2 last_seen=base+50，20s < 60 ⇒ 拒（边界来自成功 commit 的 last_seen）
+        let (_s4, f4) = server_reply_frame(kind, &psk, &client, client.session_id(), b"s4");
+        let err = client.decode_at(&f4, base + 70).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022TooManyServerSessions), "got {err:?}");
+    }
+
+    /// Go db6664bd：解密/解析校验失败的新 server session 包不得推进两代会话
+    /// 状态（旧 Rust 在 AEAD/parse 之前就轮换，可被单包打乱状态）。
+    #[test]
+    fn client_failed_new_server_session_does_not_rotate_state() {
+        let kind = CipherKind2022::Aes128Gcm;
+        let psk = psk16();
+        let client = ClientUdpSession2022::new(kind, vec![psk.clone()]).unwrap();
+        let base = now_unix();
+
+        let (s1, f1) = server_reply_frame(kind, &psk, &client, client.session_id(), b"a");
+        client.decode_at(&f1, base).unwrap();
+
+        // AEAD 合法但 clientSessionId 不匹配（parse 阶段失败）
+        let (_bad, bad) =
+            server_reply_frame(kind, &psk, &client, client.session_id().wrapping_add(1), b"bad");
+        let err = client.decode_at(&bad, base + 1).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022BadClientSessionId), "got {err:?}");
+
+        // AEAD 标签损坏（open 阶段失败）
+        let s2 = ServerUdpSession2022::new(kind, psk.clone(), client.session_id()).unwrap();
+        let mut corrupt =
+            s2.encode(&Address::IPv4(std::net::Ipv4Addr::new(3, 3, 3, 3)), 53, b"c").unwrap();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        let err = client.decode_at(&corrupt, base + 2).unwrap_err();
+        assert!(matches!(err, SsError::AeadOpen(_)), "got {err:?}");
+
+        // 状态仍是 s1 当前代：其后续包直接通过；新 session 仍可正常轮换
+        // （old 仍为空，若坏包推进过状态此步会被 60s 门拒绝）
+        let f1b =
+            s1.encode(&Address::IPv4(std::net::Ipv4Addr::new(2, 2, 2, 2)), 53, b"a2").unwrap();
+        client.decode_at(&f1b, base + 3).unwrap();
+        let (_s3, f3) = server_reply_frame(kind, &psk, &client, client.session_id(), b"a3");
+        client.decode_at(&f3, base + 4).expect("failed packets must not rotate session state");
+    }
+
+    /// chacha 分支同约束：AEAD 已开但 parse（clientSessionId）失败的新会话包
+    /// 不得登记/轮换两代状态（Go chacha 先 parse 后 find/transition）。
+    #[test]
+    fn chacha_client_failed_new_session_does_not_rotate_state() {
+        let kind = CipherKind2022::ChaCha20Poly1305;
+        let psk = (0..32u8).collect::<Vec<u8>>();
+        let client = ClientUdpSession2022::new(kind, vec![psk.clone()]).unwrap();
+        let base = now_unix();
+
+        let (_bad, bad) =
+            server_reply_frame(kind, &psk, &client, client.session_id().wrapping_add(1), b"bad");
+        let err = client.decode_at(&bad, base).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022BadClientSessionId), "got {err:?}");
+
+        let (_s1, f1) = server_reply_frame(kind, &psk, &client, client.session_id(), b"one");
+        client.decode_at(&f1, base + 1).unwrap();
+        // 第二次合法 server 会话轮换（old 尚不存在）必须仍放行
+        let (_s2, f2) = server_reply_frame(kind, &psk, &client, client.session_id(), b"two");
+        client.decode_at(&f2, base + 2).expect("failed chacha packet must not consume rotation");
+    }
+
+    /// Go db6664bd `ServerUDPSession.Commit`：解析/校验失败的 client 包不得提交
+    /// packetId（窗口不被消耗；同 id 的合法包仍可解）。
+    #[test]
+    fn server_failed_decode_does_not_consume_packet_id() {
+        let kind = CipherKind2022::Aes128Gcm;
+        let psk = psk16();
+        let client = ClientUdpSession2022::new(kind, vec![psk.clone()]).unwrap();
+        let session_id = client.session_id();
+
+        // 手工构造 headerType=server 的非法包（packet_id=0）
+        let hdr = pk_header(session_id, 0);
+        let mut plain = vec![HEADER_TYPE_SERVER];
+        plain.extend_from_slice(&now_unix().to_be_bytes());
+        plain.extend_from_slice(&0u16.to_be_bytes());
+        write_address_port_ss(&mut plain, &Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)), 80)
+            .unwrap();
+        plain.extend_from_slice(b"bad");
+        let mut bad_frame = ecb_block(kind, &psk, &hdr, true).unwrap().to_vec();
+        udp_aead(kind, &psk, &session_id.to_be_bytes())
+            .unwrap()
+            .seal_into(&hdr[4..16], b"", &plain, &mut bad_frame)
+            .unwrap();
+
+        let bad_hdr = server_decode_header(kind, &psk, &[], &bad_frame).unwrap();
+        let server = ServerUdpSession2022::new(kind, psk.clone(), session_id).unwrap();
+        let err =
+            server.decode_body(&bad_hdr.hdr, bad_hdr.packet_id, &bad_frame[16..]).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022InvalidHeaderType(t) if t == HEADER_TYPE_SERVER));
+
+        // 同 packetId=0 的合法包必须仍可提交
+        let good =
+            client.encode(&Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)), 80, b"ok").unwrap();
+        let h = server_decode_header(kind, &psk, &[], &good).unwrap();
+        assert_eq!(h.packet_id, 0);
+        let (_, port, payload) = server.decode_body(&h.hdr, h.packet_id, &good[16..]).unwrap();
+        assert_eq!((port, payload), (80, b"ok".to_vec()));
     }
 }
