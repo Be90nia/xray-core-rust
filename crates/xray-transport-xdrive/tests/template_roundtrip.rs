@@ -80,12 +80,8 @@ async fn handle(
                 .unwrap()),
         },
         "DELETE" => {
-            if key.starts_with("streams~") {
-                let prefix = key.to_string();
-                st.objects.retain(|k, _| !k.starts_with(&prefix));
-            } else {
-                st.objects.remove(key);
-            }
+            // Go flatten Delete：逐对象精确删除（collector 先展开子树再删 flat）。
+            st.objects.remove(key);
             Ok(Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(Full::new(Bytes::new()))

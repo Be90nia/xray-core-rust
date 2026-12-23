@@ -70,6 +70,8 @@ fn now_system() -> SystemTime {
     xray_frame::compat::clock().now_system()
 }
 const FLAT_SEPARATOR: &str = "~";
+/// 公告清理失败后的重试基delay（Go `cleanupRetryDelay`）。
+pub(crate) const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 // ── 错误面 ─────────────────────────────────────────────────────────────────
 
@@ -1889,6 +1891,10 @@ impl SlotStore for DriveStorage {
         DriveStorage::cooling(self)
     }
 
+    fn app_data_folder(&self) -> bool {
+        self.shared.space == "appDataFolder"
+    }
+
     fn is_unchecked(&self, id: &str) -> bool {
         self.child.unchecked.lock().contains_key(id)
     }
@@ -2054,7 +2060,7 @@ fn path_escape(s: &str) -> String {
     out
 }
 
-fn jitter(backoff: Duration) -> Duration {
+pub(crate) fn jitter(backoff: Duration) -> Duration {
     let half = backoff / 2;
     if half.is_zero() {
         return backoff;

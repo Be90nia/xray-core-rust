@@ -18,7 +18,7 @@ const DEFAULT_HOLE_TIMEOUT: Duration = Duration::from_millis(30_000);
 const DEFAULT_SESSION_TTL: Duration = Duration::from_millis(5 * 60 * 1000);
 const DEFAULT_CONCURRENCY: usize = 8;
 
-const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENCY: usize = 256;
 
 /// WAL 读写节拍参数（Go `params` struct）。

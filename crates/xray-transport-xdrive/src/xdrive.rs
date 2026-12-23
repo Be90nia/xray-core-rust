@@ -5,14 +5,19 @@
 //! `claimAnnouncement`（`xdriveAccepted` 末槽位）后建槽位连接。Drive 公告保留
 //! `driveAnnouncementTimeout`（105s）供发布者读回确认，过期后清理。
 //!
-//! 未对齐面（登记在报告）：`storageOwner` 会话租约/独占清理、shareKey JSON
-//! profile（Template/Xmux/TLS/Socket/Quic 维度）、Listener 吊销。
+//! 生命周期（Go `storage.go`/`xdrive.go` 对齐）：`StorageOwner` refcount +
+//! `session(id)` 独占清理租约（活会话/清理中即 `errSessionInUse`）、末持有者
+//! `release` 摘除共享表并 `Close`；collector 双轮空闲 + 独占租约；公告清理
+//! 单飞 + accepted Drive file id 直删 + deleted 标记跳过 stale listing。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -36,8 +41,8 @@ use crate::{
     params::Params,
     slots::{Ring, SLOT_INLINE_LIMIT, encode_ring, lazy_ring, new_slot_reader, new_slot_writer},
     storage::{
-        DriveFile, Entry, SlotStore, Storage, is_announcement_claimed, is_refused_payload,
-        new_storage, session_storage,
+        DriveFile, Entry, SlotStore, Storage, StorageOwner, is_announcement_claimed,
+        is_refused_payload, new_storage_owner,
     },
 };
 
@@ -217,15 +222,30 @@ pub async fn dial(
     let _ = (dest, sockopt);
     let config = Config::from_settings(settings)?;
     ensure_session_budget(&config)?;
-    let storage = session_storage(new_storage(settings)?);
+    let root = new_storage_owner(settings)?;
     let session = new_session_id()?;
+    let storage = match root.session(&session) {
+        Ok(storage) => storage,
+        Err(e) => {
+            let _ = root.release("").await;
+            return Err(e);
+        },
+    };
+    // Go Dial：root 计数在会话租约建立后即释放（会话租约仍持有 refcount）。
+    let _ = root.release("").await;
     let params = Params::for_storage(&config, storage.as_ref());
 
     if let Some(store) = Arc::clone(&storage).slot_store() {
         let depth = params.concurrency.max(2);
-        let ids = store.take_ids(depth).await.map_err(|e| {
-            io::Error::other(format!("failed to allocate the slots of session {session}: {e}"))
-        })?;
+        let ids = match store.take_ids(depth).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = storage.close().await;
+                return Err(io::Error::other(format!(
+                    "failed to allocate the slots of session {session}: {e}"
+                )));
+            },
+        };
         let ring = lazy_ring(&session, depth, &ids);
         LOG.info(format!("opened session {session} in {depth} slots"));
         let (first_tx, first_rx) = tokio::sync::mpsc::channel(1);
@@ -270,10 +290,10 @@ pub async fn dial(
     }
 
     let clock = xray_frame::compat::clock();
-    storage
-        .put(&announce_name(&session, unix_nanos_now(&clock)), &[])
-        .await
-        .map_err(|e| io::Error::other(format!("failed to announce session {session}: {e}")))?;
+    if let Err(e) = storage.put(&announce_name(&session, unix_nanos_now(&clock)), &[]).await {
+        let _ = storage.close().await;
+        return Err(io::Error::other(format!("failed to announce session {session}: {e}")));
+    }
     LOG.info(format!("opened session {session}"));
     Ok(Box::new(Conn::new_wal(
         storage,
@@ -288,17 +308,23 @@ pub async fn dial(
 
 // ── Listener ────────────────────────────────────────────────────────────────
 
+struct AcceptedAnnouncement {
+    /// 仅记被接管的那个 Drive 文件 id（来自 scoped listing；Go `acceptedAnnouncement.id`）。
+    id: String,
+    /// 该物理文件已删（stale listing 不再重复删；Go `acceptedAnnouncement.deleted`）。
+    deleted: AtomicBool,
+}
+
 #[derive(Clone)]
 struct SeenAnnouncement {
     first: SystemTime,
     last: Instant,
     warned: bool,
-    accepted_id: Option<String>,
+    accepted: Option<Arc<AcceptedAnnouncement>>,
 }
 
 #[derive(Default)]
 struct ListenerState {
-    active: HashSet<String>,
     handled: HashMap<String, Instant>,
     announcements: HashMap<String, SeenAnnouncement>,
     idle: HashMap<String, Instant>,
@@ -306,12 +332,14 @@ struct ListenerState {
 
 /// xdrive 监听器（Go `Listener`）。
 pub struct Listener {
-    storage: Arc<dyn Storage>,
+    storage: Arc<StorageOwner>,
     params: Params,
     handler: ConnHandler,
     tasks: SessionTasks,
     state: parking_lot::Mutex<ListenerState>,
     claimant: String,
+    /// 一次只跑一个公告清理任务（Go `cleaning` TryLock）。
+    cleaning: AtomicBool,
 }
 
 /// 入站监听（Go `Serve`）。
@@ -324,8 +352,8 @@ pub async fn serve(
     let _ = sockopt;
     let config = Config::from_settings(&settings)?;
     ensure_session_budget(&config)?;
-    let storage = new_storage(&settings)?;
-    let params = Params::for_storage(&config, storage.as_ref());
+    let storage = new_storage_owner(&settings)?;
+    let params = Params::for_storage(&config, storage.backend().as_ref());
 
     let tasks = SessionTasks::new(&format!("{PROTOCOL_NAME}-listener:{addr}"));
     let listener = Arc::new(Listener {
@@ -335,6 +363,7 @@ pub async fn serve(
         tasks: tasks.clone(),
         state: parking_lot::Mutex::new(ListenerState::default()),
         claimant: new_session_id()?,
+        cleaning: AtomicBool::new(false),
     });
 
     tasks
@@ -380,8 +409,10 @@ impl Listener {
         let now_sys = xray_frame::compat::clock().now_system();
         let now_inst = now_instant();
         let slot_backend = self.storage.as_slot_store().is_some();
+        let app_data =
+            slot_backend && self.storage.as_slot_store().is_some_and(SlotStore::app_data_folder);
         let mut accepted = false;
-        let mut discard: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut discard: Vec<(String, String, Option<Arc<AcceptedAnnouncement>>)> = Vec::new();
         for listed in &sessions {
             let entry_name = listed.name.clone();
             let Some((session, _)) = parse_announce(&entry_name) else {
@@ -394,101 +425,115 @@ impl Listener {
                 continue;
             }
             // 首见簿记（Go `a.first = cmp.Or(a.first, listed.created, now)`）。
-            let (a_first, mut warned) = {
+            let (a_first, handled) = {
                 let mut state = self.state.lock();
                 let seen = state.announcements.entry(entry_name.clone()).or_insert_with(|| {
                     SeenAnnouncement {
                         first: listed.created.unwrap_or(now_sys),
                         last: now_inst,
                         warned: false,
-                        accepted_id: None,
+                        accepted: None,
                     }
                 });
                 seen.last = now_inst;
-                (seen.first, seen.warned)
+                (seen.first, state.handled.contains_key(&session))
             };
             let expires_in = self.params.session_ttl;
             let expires_at = now_inst + expires_in;
             let before_expiry = now_sys < a_first + expires_in;
-            let handled = self.state.lock().handled.contains_key(&session);
             if !handled && before_expiry {
-                let admit = self.accept(&session, listed, expires_at).await;
-                let (conn_opt, err_opt) = match admit {
-                    Ok(conn) => (conn, None),
-                    Err(e) => (None, Some(e)),
-                };
-                let claimed_err = err_opt.as_ref().is_some_and(is_announcement_claimed);
-                if conn_opt.is_none() && !claimed_err {
-                    if let Some(e) = err_opt.as_ref() {
-                        if !warned {
-                            LOG.warn(format!(
-                                "xdrive: failed to accept the announcement of session {session}: {e}"
-                            ));
-                            warned = true;
-                        }
-                        if !is_refused_payload(e) {
-                            let mut state = self.state.lock();
-                            if let Some(seen) = state.announcements.get_mut(&entry_name) {
-                                seen.warned = warned;
-                                seen.last = now_inst;
+                match self.accept(&session, listed, expires_at).await {
+                    Ok(Some(conn)) => {
+                        accepted = true;
+                        let mut state = self.state.lock();
+                        state.handled.insert(session.clone(), now_inst);
+                        if let Some(seen) = state.announcements.get_mut(&entry_name) {
+                            if app_data && !listed.drive_id.is_empty() && seen.accepted.is_none() {
+                                seen.accepted = Some(Arc::new(AcceptedAnnouncement {
+                                    id: listed.drive_id.clone(),
+                                    deleted: AtomicBool::new(false),
+                                }));
                             }
-                            continue;
                         }
-                    } else {
-                        // 无连接且无错误（lease 竞争/环未就绪）：下轮重试。
+                        drop(state);
+                        (self.handler)(Box::new(conn));
+                    },
+                    Ok(None) => {
+                        // 租约竞争（另一 listener 持有）或声明环未就绪：下轮重试。
                         let mut state = self.state.lock();
                         if let Some(seen) = state.announcements.get_mut(&entry_name) {
-                            seen.warned = warned;
                             seen.last = now_inst;
                         }
                         continue;
-                    }
-                }
-                if conn_opt.is_some() {
-                    accepted = true;
-                }
-                // handled 记账（含 claim 冲突/拒绝载荷）。
-                let mut state = self.state.lock();
-                state.handled.insert(session.clone(), now_inst);
-                if let Some(seen) = state.announcements.get_mut(&entry_name) {
-                    seen.warned = warned;
-                    seen.last = now_inst;
-                    if slot_backend && !listed.drive_id.is_empty() {
-                        seen.accepted_id = Some(listed.drive_id.clone());
-                    }
-                }
-                drop(state);
-                if let Some(conn) = conn_opt {
-                    // on_close 已在 accept 内绑进 Conn；handler 交接前登记 active。
-                    self.state.lock().active.insert(session.clone());
-                    (self.handler)(Box::new(conn));
+                    },
+                    Err(e) => {
+                        let claimed = is_announcement_claimed(&e);
+                        let refused = is_refused_payload(&e);
+                        if !claimed {
+                            let mut state = self.state.lock();
+                            if let Some(seen) = state.announcements.get_mut(&entry_name) {
+                                if !seen.warned {
+                                    LOG.warn(format!(
+                                        "xdrive: failed to accept the announcement of session {session}: {e}"
+                                    ));
+                                    seen.warned = true;
+                                }
+                                seen.last = now_inst;
+                            }
+                            if !refused {
+                                // Go：非 refused 的失败公告下一轮成功 poll 再试。
+                                continue;
+                            }
+                        }
+                        // claim 冲突/拒绝载荷：按已处理记账并进入保留/清理路径。
+                        let mut state = self.state.lock();
+                        state.handled.insert(session.clone(), now_inst);
+                        if let Some(seen) = state.announcements.get_mut(&entry_name) {
+                            if app_data && !listed.drive_id.is_empty() && seen.accepted.is_none() {
+                                seen.accepted = Some(Arc::new(AcceptedAnnouncement {
+                                    id: listed.drive_id.clone(),
+                                    deleted: AtomicBool::new(false),
+                                }));
+                            }
+                        }
+                    },
                 }
             } else {
                 let mut state = self.state.lock();
+                state.handled.insert(session.clone(), now_inst);
                 if let Some(seen) = state.announcements.get_mut(&entry_name) {
                     seen.last = now_inst;
                 }
             }
             // Drive 公告保留 105s（发布者读回确认窗）；其余/过期进清理。
-            let (first, accepted_id) = {
+            let (first, accepted_file) = {
                 let state = self.state.lock();
                 let seen = state.announcements.get(&entry_name);
-                (seen.map(|s| s.first).unwrap_or(now_sys), seen.and_then(|s| s.accepted_id.clone()))
+                (seen.map(|s| s.first).unwrap_or(now_sys), seen.and_then(|s| s.accepted.clone()))
             };
-            if !(slot_backend && now_sys < first + DRIVE_ANNOUNCEMENT_TIMEOUT) {
-                discard.push((entry_name, listed.drive_id.clone(), accepted_id));
+            if slot_backend && now_sys < first + DRIVE_ANNOUNCEMENT_TIMEOUT {
+                continue;
+            }
+            if let Some(file) = accepted_file.filter(|f| f.id == listed.drive_id) {
+                if file.deleted.load(Ordering::SeqCst) {
+                    continue; // stale listing：物理文件已删成功。
+                }
+                discard.push((entry_name, listed.drive_id.clone(), Some(file)));
+            } else {
+                discard.push((entry_name, listed.drive_id.clone(), None));
             }
         }
-        self.drop_announcements(discard).await;
+        self.schedule_drop(discard);
         // 周期裁剪（Go 每 sessionTTL）：2×TTL 前的簿记收敛。
         {
             let mut state = self.state.lock();
             let cutoff = now_inst.checked_sub(2 * self.params.session_ttl);
             if let Some(cutoff) = cutoff {
                 state.announcements.retain(|_, a| a.last >= cutoff);
-                let active = state.active.clone();
                 // Go: 只剔除「2×TTL 前且无会话持有」的 handled 记账。
-                state.handled.retain(|id, last| *last >= cutoff || active.contains(id));
+                state
+                    .handled
+                    .retain(|id, last| *last >= cutoff || self.storage.session_count(id) != 0);
             }
         }
         Ok(accepted)
@@ -500,15 +545,28 @@ impl Listener {
         listed: &Entry,
         expires_at: Instant,
     ) -> io::Result<Option<Conn>> {
-        let session_view = session_storage(Arc::clone(&self.storage));
-        let slot_view = Arc::clone(&session_view).slot_store();
+        let Ok(session_view) = self.storage.session(session) else {
+            // 另一 listener 持有清理租约（Go errSessionInUse → nil, nil）。
+            return Ok(None);
+        };
         let label = format!("{PROTOCOL_NAME}-acceptor:{}", &session[..session.len().min(8)]);
-        let on_close = self.on_conn_close(Arc::clone(self), session.to_string());
-        if let Some(store) = slot_view {
-            let Some(mut ring) = store.read_ring(session, listed).await? else {
-                return Ok(None);
+        let store = Arc::clone(&session_view).slot_store();
+        if let Some(store) = store {
+            let mut ring = match store.read_ring(session, listed).await {
+                Ok(Some(ring)) => ring,
+                Ok(None) => {
+                    let _ = session_view.close().await;
+                    return Ok(None);
+                },
+                Err(e) => {
+                    let _ = session_view.close().await;
+                    return Err(e);
+                },
             };
-            store.claim_announcement(&mut ring.down, &self.claimant).await?;
+            if let Err(e) = store.claim_announcement(&mut ring.down, &self.claimant).await {
+                let _ = session_view.close().await;
+                return Err(e);
+            }
             if now_instant() < expires_at {
                 LOG.info(format!("accepted session {session} in {} slots", ring.down.slots.len()));
                 let first = (!ring.first.is_empty()).then_some(ring.first);
@@ -520,9 +578,10 @@ impl Listener {
                     &self.params,
                     first,
                     &label,
-                    Some(on_close),
+                    None,
                 )));
             }
+            let _ = session_view.close().await;
             return Ok(None);
         }
         if now_instant() < expires_at {
@@ -534,40 +593,67 @@ impl Listener {
                 &self.params,
                 &label,
                 true,
-                Some(on_close),
+                None,
             )));
         }
+        let _ = session_view.close().await;
         Ok(None)
     }
 
-    fn on_conn_close(
-        &self,
-        listener: Arc<Listener>,
-        session: String,
-    ) -> Arc<dyn Fn() + Send + Sync> {
-        Arc::new(move || {
-            listener.state.lock().active.remove(&session);
-        })
+    /// 单飞公告清理（Go `drop` + `cleaning` TryLock）：失败退避后由新一轮列举重试。
+    fn schedule_drop(
+        self: &Arc<Self>,
+        list: Vec<(String, String, Option<Arc<AcceptedAnnouncement>>)>,
+    ) {
+        if list.is_empty() || self.cleaning.swap(true, Ordering::SeqCst) {
+            return; // 稍后的完整列举会重新发现仍存在的条目。
+        }
+        let listener = Arc::clone(self);
+        let spawned = self.tasks.spawn(async move {
+            listener.run_drop(list).await;
+            listener.cleaning.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.cleaning.store(false, Ordering::SeqCst);
+        }
     }
 
-    async fn drop_announcements(&self, list: Vec<(String, String, Option<String>)>) {
-        for (entry_name, drive_id, accepted_id) in list {
-            let res = if let Some(store) = Arc::clone(&self.storage).slot_store() {
-                if accepted_id.as_deref() == Some(drive_id.as_str()) && !drive_id.is_empty() {
-                    store.delete_file(&drive_id).await
-                } else {
-                    self.storage.delete(&format!("{SESSIONS_DIR}/{entry_name}")).await
-                }
-            } else {
-                self.storage.delete(&format!("{SESSIONS_DIR}/{entry_name}")).await
-            };
-            if let Err(e) = res {
-                if !is_not_found_or_scope(&e) {
-                    LOG.debug(format!("xdrive: failed to drop {entry_name}: {e}"));
-                }
+    async fn run_drop(
+        self: &Arc<Self>,
+        list: Vec<(String, String, Option<Arc<AcceptedAnnouncement>>)>,
+    ) {
+        let drive = self.storage.slot_store_arc();
+        let mut backoff = Duration::ZERO;
+        for (entry_name, drive_id, accepted) in list {
+            if self.tasks.token.is_cancelled() {
+                return;
             }
-            let mut state = self.state.lock();
-            state.announcements.remove(&entry_name);
+            let name = format!("{SESSIONS_DIR}/{entry_name}");
+            let result = match accepted {
+                Some(file) if !drive_id.is_empty() && file.id == drive_id => {
+                    if file.deleted.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    match drive.as_ref() {
+                        Some(store) => store.delete_file(&file.id).await.map(|_| {
+                            file.deleted.store(true, Ordering::SeqCst);
+                        }),
+                        None => Ok(()),
+                    }
+                },
+                _ => self.storage.delete(&name).await,
+            };
+            if let Err(e) = result {
+                if !is_not_found_or_scope(&e) {
+                    LOG.debug(format!("xdrive: failed to drop {name}: {e}"));
+                }
+                backoff = crate::drive::CLEANUP_RETRY_DELAY
+                    + crate::drive::jitter(crate::drive::CLEANUP_RETRY_DELAY);
+            }
+        }
+        // 剩余名字留待新一轮列举重试（Go sleepContext(backoff)）。
+        if !backoff.is_zero() {
+            let _ = self.tasks.token.run_until_cancelled(tokio::time::sleep(backoff)).await;
         }
     }
 
@@ -583,7 +669,8 @@ impl Listener {
             if !safe_session_id(&id) {
                 continue;
             }
-            if self.state.lock().active.contains(&id) {
+            // 独占清理租约（Go hold(id, -1)）：活会话/已在清理即让位。
+            if !self.storage.hold(&id, -1) {
                 self.state.lock().idle.remove(&id);
                 continue;
             }
@@ -595,7 +682,7 @@ impl Listener {
                 }
             };
             if expired {
-                match self.storage.delete(&session_prefix(&id)).await {
+                match self.storage.backend().delete(&session_prefix(&id)).await {
                     Ok(()) => {
                         self.state.lock().idle.remove(&id);
                     },
@@ -603,18 +690,24 @@ impl Listener {
                         if error.is_none() {
                             error = Some(e);
                         }
-                        continue;
                     },
                 }
-                if self
+            }
+            let released = self.storage.release(&id).await;
+            if let Err(e) = released {
+                if error.is_none() {
+                    error = Some(e);
+                }
+            }
+            if expired
+                && self
                     .tasks
                     .token
                     .run_until_cancelled(tokio::time::sleep(CLEANUP_SESSION_PAUSE))
                     .await
                     .is_none()
-                {
-                    return Ok(());
-                }
+            {
+                return Ok(());
             }
         }
         self.state.lock().idle.retain(|_, last| *last == sweep);
@@ -649,7 +742,7 @@ async fn collect_loop(listener: Arc<Listener>) {
 /// `TransportListener` 句柄：close 通知 + 配置地址（xdrive 无真实 bind）。
 struct ListenerHandle {
     addr: SocketAddr,
-    storage: Arc<dyn Storage>,
+    storage: Arc<StorageOwner>,
     tasks: SessionTasks,
 }
 
@@ -658,8 +751,9 @@ impl TransportListener for ListenerHandle {
         self.tasks.close();
         let storage = Arc::clone(&self.storage);
         if let Err(e) = xray_frame::compat::spawn(async move {
-            if let Err(e) = storage.close().await {
-                LOG.warn(format!("xdrive: listener storage close failed: {e}"));
+            // Go Listener.Close：cancel + 等 loopWG 后 release("") root。
+            if let Err(e) = storage.release("").await {
+                LOG.warn(format!("xdrive: listener storage release failed: {e}"));
             }
         }) {
             LOG.warn(format!("xdrive: listener close spawn rejected: {e}"));

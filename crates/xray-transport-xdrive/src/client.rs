@@ -376,7 +376,7 @@ impl ClientCore {
     }
 }
 
-/// TCP 流包装（Go `ctxConn` 的连接面；connCtx 生命周期托管随 B5 spareBox 接入）。
+/// TCP 流包装（Go `ctxConn` 的连接面；连接寿命随请求/会话关闭收尾）。
 pub(crate) struct XdriveTcpStream(TokioIo<tokio::net::TcpStream>);
 
 impl hyper::rt::Read for XdriveTcpStream {

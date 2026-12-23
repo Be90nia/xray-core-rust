@@ -19,6 +19,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use skeleton_infra::fx::CancelToken;
 
 use crate::{
@@ -33,6 +34,9 @@ const MAX_COALESCED_TICKS: u32 = 8;
 pub(crate) const SEG_SUFFIX: &str = ".seg";
 pub(crate) const END_SUFFIX: &str = ".end";
 pub(crate) const ERR_SUFFIX: &str = ".err";
+pub(crate) const COMMIT_SUFFIX: &str = ".commit";
+const WAL_COMMIT_MAGIC: &[u8; 8] = b"XDWALC01";
+pub(crate) const WAL_COMMIT_BYTES: usize = 8 + 8 + 32;
 
 /// 段对象名（Go `objectName`）：`{prefix}/{seq:09}{suffix}`。
 #[must_use]
@@ -49,6 +53,41 @@ pub fn parse_entry(name: &str) -> Option<i64> {
         return None;
     }
     name[..dot].parse::<i64>().ok().filter(|seq| *seq >= 0)
+}
+
+/// `.commit` 条目名 → 段序号（Go `parseEntry(strings.TrimSuffix(name, commitSuffix) +
+/// segSuffix)`）。
+#[must_use]
+pub(crate) fn parse_commit_entry(name: &str) -> Option<i64> {
+    parse_entry(&format!("{}{SEG_SUFFIX}", name.strip_suffix(COMMIT_SUFFIX)?))
+}
+
+/// `.commit` 旁证（Go `encodeWALCommit`）：magic + BE len + sha256(data)。
+#[must_use]
+pub(crate) fn encode_wal_commit(data: &[u8]) -> Vec<u8> {
+    let mut commit = Vec::with_capacity(WAL_COMMIT_BYTES);
+    commit.extend_from_slice(WAL_COMMIT_MAGIC);
+    commit.extend_from_slice(&u64::try_from(data.len()).unwrap_or(u64::MAX).to_be_bytes());
+    commit.extend_from_slice(&Sha256::digest(data));
+    commit
+}
+
+/// `.commit` 校验（Go `validWALCommit`）：长度/magic/段长上限/size/sha256 全对。
+#[must_use]
+pub(crate) fn valid_wal_commit(commit: &[u8], data: &[u8]) -> bool {
+    if commit.len() != WAL_COMMIT_BYTES
+        || &commit[..8] != WAL_COMMIT_MAGIC
+        || data.is_empty()
+        || data.len() > crate::params::MAX_SEGMENT_BYTES
+    {
+        return false;
+    }
+    let Ok(len) = <[u8; 8]>::try_from(&commit[8..16]) else { return false };
+    if u64::from_be_bytes(len) != data.len() as u64 {
+        return false;
+    }
+    let sum = Sha256::digest(data);
+    commit[16..] == sum[..]
 }
 
 // ── WalWriter ────────────────────────────────────────────────────────────────
@@ -313,7 +352,12 @@ async fn wal_writer_upload(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let name = object_name(&shared.prefix, seq, SEG_SUFFIX);
-    if let Err(e) = shared.storage.put(&name, &chunk).await {
+    let mut result = shared.storage.put(&name, &chunk).await;
+    if result.is_ok() && shared.storage.requires_wal_commit() {
+        let commit_name = object_name(&shared.prefix, seq, COMMIT_SUFFIX);
+        result = shared.storage.put(&commit_name, &encode_wal_commit(&chunk)).await;
+    }
+    if let Err(e) = result {
         {
             let mut state = shared.state.lock();
             if state.err.is_none() {
@@ -359,11 +403,13 @@ impl WalReader {
         };
         let err = Arc::new(Mutex::new(None));
         let wake = Arc::new(tokio::sync::Notify::new());
+        let requires_commit = storage.requires_wal_commit();
         let runner = WalReaderRun {
             storage: Arc::clone(&storage),
             prefix: prefix.to_string(),
             concurrency: params.concurrency,
             max_segment_bytes: params.segment_bytes,
+            requires_commit,
             min_poll_interval: params.min_poll_interval,
             max_poll_interval: params.max_poll_interval,
             eager_window: params.eager_window,
@@ -412,6 +458,8 @@ struct WalReaderRun {
     storage: Arc<dyn Storage>,
     prefix: String,
     concurrency: usize,
+    /// 模板后端需要 `.commit` 旁证（Go `requiresWALCommit`）。
+    requires_commit: bool,
     /// 本端段大小上限（`Params::segment_bytes`）：对端段超此值 ⇒ typed 拒。
     ///
     /// 本端 `segmentBytes` 是**硬上限**：对端更大 ⇒ fail-closed 断连——与 Go 的
@@ -523,6 +571,7 @@ async fn wal_reader_poll(
     }
 
     let mut pending: HashMap<i64, Entry> = HashMap::with_capacity(listed.entries.len());
+    let mut observed_through: Option<i64> = None;
     for entry in listed.entries {
         if let Some(entry_seq) = parse_entry(&entry.name) {
             if entry_seq < *seq {
@@ -531,23 +580,30 @@ async fn wal_reader_poll(
             if entry_seq > *seq {
                 ahead = true;
             }
+            observed_through = Some(observed_through.map_or(entry_seq, |prev| prev.max(entry_seq)));
+            if pending.get(&entry_seq).is_some_and(|prev| prev.name.ends_with(ERR_SUFFIX)) {
+                continue;
+            }
             pending.insert(entry_seq, entry);
+        } else if runner.requires_commit && entry.name.ends_with(COMMIT_SUFFIX) {
+            // Go poll：`.commit` 不晋 pending，只推进 observedThrough（空洞判定）。
+            if let Some(entry_seq) = parse_commit_entry(&entry.name) {
+                if entry_seq >= *seq {
+                    if entry_seq > *seq {
+                        ahead = true;
+                    }
+                    observed_through =
+                        Some(observed_through.map_or(entry_seq, |prev| prev.max(entry_seq)));
+                }
+            }
         }
     }
 
-    // 空洞：期望段缺席而后段已到——超时判对端丢段（Go holeTimeout）。
-    if !pending.contains_key(seq) && ahead {
-        match hole_since {
-            None => *hole_since = Some(clock.now_instant()),
-            Some(since) => {
-                if clock.now_instant() - *since >= runner.hole_timeout {
-                    return Err(io::Error::other(format!(
-                        "segment {seq} never arrived while later ones did, the peer lost it"
-                    )));
-                }
-            },
-        }
-    } else {
+    // 空洞：期望段缺席而后段已到，或 `.commit` 已见而段未齐——超时判对端丢段。
+    let observed = ahead || observed_through.is_some_and(|through| through >= *seq);
+    if !pending.contains_key(seq) && observed {
+        note_hole_pending(clock, hole_since, *seq, runner.hole_timeout)?;
+    } else if pending.contains_key(seq) {
         *hole_since = None;
     }
 
@@ -595,7 +651,10 @@ async fn wal_reader_poll(
             } else {
                 match runner.storage.get(&format!("{}/{}", runner.prefix, entry.name)).await {
                     Ok(data) => data,
-                    Err(e) if is_not_found(&e) => return Ok((advanced, false)),
+                    Err(e) if is_not_found(&e) => {
+                        note_hole_pending(clock, hole_since, *seq, runner.hole_timeout)?;
+                        return Ok((advanced, false));
+                    },
                     Err(e) => {
                         return Err(io::Error::other(format!(
                             "failed to fetch segment {}: {e}",
@@ -616,6 +675,24 @@ async fn wal_reader_poll(
                 LOG.warn(format!("xdrive wal: {msg}"));
                 return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
             }
+            if runner.requires_commit {
+                let commit_name = object_name(&runner.prefix, *seq, COMMIT_SUFFIX);
+                let commit = runner.storage.get_limited(&commit_name, WAL_COMMIT_BYTES).await;
+                let valid = match commit {
+                    Ok(commit) => valid_wal_commit(&commit, &chunk),
+                    Err(e) if is_not_found(&e) => false,
+                    Err(e) => {
+                        return Err(io::Error::other(format!(
+                            "failed to fetch commit marker {}: {e}",
+                            commit_name
+                        )));
+                    },
+                };
+                if !valid {
+                    note_hole_pending(clock, hole_since, *seq, runner.hole_timeout)?;
+                    return Ok((advanced, false));
+                }
+            }
             let Some(send_result) = runner.token.run_until_cancelled(runner.tx.send(chunk)).await
             else {
                 return Ok((advanced, true)); // 消费者取消
@@ -623,10 +700,36 @@ async fn wal_reader_poll(
             if send_result.is_err() {
                 return Ok((advanced, true)); // 消费者已亡
             }
+            let consumed_seq = *seq;
             *seq += 1;
             advanced = true;
+            *hole_since = None;
             runner.enqueue_discard(format!("{}/{}", runner.prefix, entry.name));
+            if runner.requires_commit {
+                runner.enqueue_discard(object_name(&runner.prefix, consumed_seq, COMMIT_SUFFIX));
+            }
         }
+    }
+}
+
+/// 空洞计时（Go `pendingError(observed=true)`）：首次观察到缺口记时，超时判错。
+fn note_hole_pending(
+    clock: &std::sync::Arc<dyn skeleton::clock::Clock>,
+    hole_since: &mut Option<std::time::Instant>,
+    seq: i64,
+    timeout: Duration,
+) -> io::Result<()> {
+    match hole_since {
+        None => {
+            *hole_since = Some(clock.now_instant());
+            Ok(())
+        },
+        Some(since) if clock.now_instant().saturating_duration_since(*since) >= timeout => {
+            Err(io::Error::other(format!(
+                "segment {seq} did not complete before the stream progress timeout"
+            )))
+        },
+        Some(_) => Ok(()),
     }
 }
 
@@ -1165,6 +1268,7 @@ mod tests {
             prefix: prefix.to_string(),
             concurrency: 1,
             max_segment_bytes: 1,
+            requires_commit: false,
             min_poll_interval: Duration::ZERO,
             max_poll_interval: Duration::ZERO,
             eager_window: Duration::ZERO,
@@ -1217,6 +1321,195 @@ mod tests {
             2,
             "client reader must leave downlink .seg/.end for the session collector: {left:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// c932fd8f：`.commit` 旁证编码/校验/解析（Go `encodeWALCommit`/`validWALCommit`）。
+    #[test]
+    fn wal_commit_marker_roundtrip_and_validation() {
+        let data = b"segment-payload".to_vec();
+        let commit = encode_wal_commit(&data);
+        assert_eq!(commit.len(), WAL_COMMIT_BYTES);
+        assert_eq!(&commit[..8], b"XDWALC01");
+        assert_eq!(u64::from_be_bytes(commit[8..16].try_into().unwrap()), data.len() as u64);
+        assert!(valid_wal_commit(&commit, &data));
+
+        assert!(!valid_wal_commit(&commit, b"other-payload"), "sha mismatch must fail");
+        assert!(
+            !valid_wal_commit(&commit[..WAL_COMMIT_BYTES - 1], &data),
+            "short marker must fail"
+        );
+        let mut bad_magic = commit.clone();
+        bad_magic[7] = b'2';
+        assert!(!valid_wal_commit(&bad_magic, &data), "magic mismatch must fail");
+        let mut bad_sum = commit.clone();
+        bad_sum[20] ^= 0xFF;
+        assert!(!valid_wal_commit(&bad_sum, &data), "corrupt digest must fail");
+        assert!(!valid_wal_commit(&encode_wal_commit(b""), b""), "empty segment must fail");
+
+        assert_eq!(parse_entry("000000001.commit"), None, "parseEntry ignores .commit");
+        assert_eq!(parse_commit_entry("000000001.commit"), Some(1));
+        assert_eq!(parse_commit_entry("000000001.seg"), None);
+        assert_eq!(parse_commit_entry("junk.commit"), None);
+    }
+
+    /// c932fd8f：窗口列举保留窗内 `.commit`、窗外记 ahead。
+    #[test]
+    fn window_listing_keeps_commit_entries_in_window() {
+        let listed = vec![
+            Entry { name: "000000004.commit".to_string(), ..Entry::default() },
+            Entry { name: "000000004.seg".to_string(), ..Entry::default() },
+            Entry { name: "000000009.seg".to_string(), ..Entry::default() },
+        ];
+        let window = SegmentWindow::from_listing(listed, 4, 4);
+        assert!(window.ahead, "window must report the later segment");
+        let names: Vec<&str> = window.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["000000004.commit", "000000004.seg"]);
+    }
+
+    /// requires-commit 存储：writer 先 `.seg` 后 `.commit`，reader 校验后才投递。
+    struct CommitStore {
+        inner: LocalStorage,
+        puts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for CommitStore {
+        async fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+            self.puts.lock().push(name.to_string());
+            self.inner.put(name, data).await
+        }
+
+        async fn get(&self, name: &str) -> io::Result<Vec<u8>> {
+            self.inner.get(name).await
+        }
+
+        async fn delete(&self, name: &str) -> io::Result<()> {
+            self.inner.delete(name).await
+        }
+
+        async fn list(&self, prefix: &str) -> io::Result<Vec<Entry>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn close(&self) -> io::Result<()> {
+            self.inner.close().await
+        }
+
+        fn requires_wal_commit(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_backed_writer_writes_marker_then_reader_consumes() {
+        let root = std::env::temp_dir().join(format!("xdrive-wal-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let puts = Arc::new(Mutex::new(Vec::new()));
+        let storage: Arc<dyn Storage> = Arc::new(CommitStore {
+            inner: LocalStorage::new(&root.join("r").to_string_lossy()).unwrap(),
+            puts: Arc::clone(&puts),
+        });
+        let prefix = "streams/cm/c2s";
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: 1024,
+            concurrency: 2,
+            flush_interval_ms: 5,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-commit-writer-test");
+        let writer = WalWriter::new(Arc::clone(&storage), prefix, &params, tasks.clone());
+
+        let payload = vec![0x5Au8; 3000];
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut written = 0;
+        while written < payload.len() {
+            match writer.poll_write(&mut cx, &payload[written..]) {
+                std::task::Poll::Ready(Ok(n)) => written += n,
+                other => panic!("small writes must not pend: {other:?}"),
+            }
+        }
+        writer.close().await.unwrap();
+
+        let (seg_pos, commit_pos, end_pos, order) = {
+            let puts = puts.lock();
+            let seg = puts.iter().position(|n| n.ends_with(".seg")).expect("seg must be stored");
+            let commit =
+                puts.iter().position(|n| n.ends_with(".commit")).expect("commit must be stored");
+            let end = puts.iter().position(|n| n.ends_with(".end")).expect("end must be stored");
+            (seg, commit, end, puts.clone())
+        };
+        assert!(seg_pos < commit_pos, "commit must follow its segment: {order:?}");
+        assert!(commit_pos < end_pos, "end must follow the last segment: {order:?}");
+        let stored_seg = storage.get(&object_name(prefix, 0, SEG_SUFFIX)).await.unwrap();
+        let stored_commit = storage.get(&object_name(prefix, 0, COMMIT_SUFFIX)).await.unwrap();
+        assert!(valid_wal_commit(&stored_commit, &stored_seg));
+        assert_eq!(stored_seg, &payload[..1024]);
+
+        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone(), true);
+        let chunk = reader.receiver.recv().await.expect("the segment must arrive");
+        assert_eq!(chunk, &payload[..1024]);
+        tasks.close();
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 缺/坏 `.commit` ⇒ 段不投递、不误报；补上合法旁证 ⇒ 立刻投递。
+    #[tokio::test]
+    async fn reader_waits_for_a_valid_commit_marker() {
+        let root =
+            std::env::temp_dir().join(format!("xdrive-wal-commit-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let storage: Arc<dyn Storage> = Arc::new(CommitStore {
+            inner: LocalStorage::new(&root.to_string_lossy()).unwrap(),
+            puts: Arc::new(Mutex::new(Vec::new())),
+        });
+        let prefix = "streams/cw/c2s";
+        let name = object_name(prefix, 0, SEG_SUFFIX);
+        storage.put(&name, b"aa").await.unwrap();
+
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: 1024,
+            concurrency: 2,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-commit-wait-test");
+        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone(), true);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                matches!(reader.poll_chunk(&mut cx), std::task::Poll::Pending),
+                "no chunk may be delivered while the commit marker is missing"
+            );
+            assert!(reader.take_err().is_none(), "missing marker is a wait, not an error");
+        }
+
+        storage.put(&object_name(prefix, 0, COMMIT_SUFFIX), b"garbage").await.unwrap();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                matches!(reader.poll_chunk(&mut cx), std::task::Poll::Pending),
+                "an invalid commit marker must not unlock the segment"
+            );
+            assert!(reader.take_err().is_none());
+        }
+
+        storage
+            .put(&object_name(prefix, 0, COMMIT_SUFFIX), &encode_wal_commit(b"aa"))
+            .await
+            .unwrap();
+        let chunk = reader.receiver.recv().await.expect("the valid marker must unlock the segment");
+        assert_eq!(chunk, b"aa");
+        tasks.close();
+        drop(reader);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

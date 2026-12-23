@@ -9,15 +9,21 @@
 //! 会话视图（Go `templateStorage.session`）：基座用独立客户端（token 请求与
 //! 共享层操作），会话经 `SessionTransport` 走 XMUX 连接池。
 
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use http::{Method, StatusCode, Uri};
 use regex::Regex;
-use std_ext::{
-    cache::SyncTtlCache,
-    encode::{Base64Alphabet, base64_encode},
-};
+use skeleton_infra::fx::{CancelSource, cancel_pair};
+use std_ext::encode::{Base64Alphabet, base64_encode};
 use tokio::sync::Semaphore;
 use xray_transport::{dialer::StreamSettings, retry::exponential_backoff_if};
 
@@ -28,15 +34,20 @@ use crate::{
         UnitClient,
     },
     config::Config,
-    jsonpath::{json_number, json_string},
-    storage::{Entry, Storage, not_found},
+    jsonpath::{json_number, json_string, json_walk},
+    params::MAX_SEGMENT_BYTES,
+    storage::{Entry, Storage, adapter_permanent_error, is_adapter_permanent, not_found},
 };
 
 /// 展平分隔符（Go `flatSeparator`，drive.go 定义、template 复用）。
 pub(crate) const FLAT_SEPARATOR: &str = "~";
 
-/// token 缓存键（Go 单 token 字段；SyncTtlCache 单键承载过期判定）。
-const TOKEN_KEY: &str = "token";
+/// 响应体上限（Go `template.go` 常量）。
+const ADAPTER_MAX_LIST_RESPONSE: usize = 32 << 20;
+const ADAPTER_MAX_METADATA_BODY: usize = 1 << 20;
+const ADAPTER_MAX_ERROR_BODY: usize = 64 << 10;
+/// token 寿命上限（Go `min(lifetime, 365*24*60*60)`）。
+const TOKEN_MAX_LIFETIME_SECS: i64 = 365 * 24 * 60 * 60;
 
 /// 名字展平（Go `flatten`）：`/` → `~`。
 #[must_use]
@@ -82,6 +93,8 @@ struct OpTemplate {
     headers: BTreeMap<String, String>,
     body: String,
     names_regex: String,
+    /// 分页：从列表 JSON 取下一 token，经 QueryEscape 填入 URL 的 `{pageToken}`。
+    next_page_path: String,
     href_path: String,
     href_method: String,
     /// 第二跳（Go `presigned`）：URL 原样、不带 auth（headers 天然空——合成 op）。
@@ -203,6 +216,7 @@ impl OpTemplate {
             headers: field_map(obj, "headers")?,
             body: field_str(obj, "body")?,
             names_regex: field_str(obj, "namesRegex")?,
+            next_page_path: field_str(obj, "nextPagePath")?,
             href_path: field_str(obj, "hrefPath")?,
             href_method: field_str(obj, "hrefMethod")?,
             presigned: false,
@@ -240,6 +254,9 @@ impl StorageTemplate {
         if list.names_regex.is_empty() {
             return Err(invalid("template list needs a namesRegex"));
         }
+        if !list.next_page_path.is_empty() && !list.url.contains("{pageToken}") {
+            return Err(invalid("paginated template list URL needs {pageToken}"));
+        }
         let names =
             Regex::new(&list.names_regex).map_err(|e| invalid(&format!("bad namesRegex: {e}")))?;
         // captures_len 含第 0 组（整段匹配）；Go NumSubexp >= 1 等价 >= 2。
@@ -276,6 +293,8 @@ enum OpError {
     RetryStatus(u16),
     /// 不可重试——请求构建失败等（Go 立即返回路径）。
     Fatal(String),
+    /// 永久错误（Go `adapterPermanentError`）：停止重试且以 typed 错误上抛。
+    Permanent(String),
 }
 
 impl OpError {
@@ -287,14 +306,190 @@ impl OpError {
 impl std::fmt::Display for OpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Retry(message) => write!(f, "{message}"),
+            Self::Retry(message) | Self::Fatal(message) | Self::Permanent(message) => {
+                write!(f, "{message}")
+            },
             Self::RetryStatus(status) => write!(f, "the service answered {status}"),
-            Self::Fatal(message) => write!(f, "{message}"),
         }
     }
 }
 
+/// token 等待者守卫（Go `defer waiters--; if waiters==0 ... cancel()`）。
+struct TokenWaiterGuard<'a> {
+    shared: &'a TemplateShared,
+    flight: &'a Arc<TokenFlight>,
+}
+
+impl Drop for TokenWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let last = self.flight.waiters.fetch_sub(1, Ordering::SeqCst) == 1;
+        if !last {
+            return;
+        }
+        let mut state = self.shared.token.lock();
+        if state.flight.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, self.flight)) {
+            state.flight = None;
+            self.flight.cancel.cancel();
+        }
+    }
+}
+
+fn now_instant() -> Instant {
+    xray_frame::compat::clock().now_instant()
+}
+
+fn base_vars_from(folder: &str, secrets: &[String]) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    vars.insert("folder".to_string(), folder.to_string());
+    for (i, secret) in secrets.iter().enumerate() {
+        vars.insert(format!("secret{i}"), secret.clone());
+    }
+    vars
+}
+
+/// Go `url.QueryEscape`：unreserved 保留，空格转 `+`，其余 `%XX` 大写。
+fn query_escape(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            },
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0F)] as char);
+            },
+        }
+    }
+    out
+}
+
+/// token 寿命（Go `fetchTemplateToken` 尾部）：缺省 3600s；上限 365 天；>60s 扣 60s。
+fn token_lifetime(expiry: i64) -> Duration {
+    let mut lifetime = if expiry > 0 { expiry } else { 3600 };
+    lifetime = lifetime.min(TOKEN_MAX_LIFETIME_SECS);
+    if lifetime > 60 {
+        lifetime -= 60;
+    }
+    Duration::from_secs(u64::try_from(lifetime).unwrap_or(0))
+}
+
+impl TemplateShared {
+    /// 关闭：置 closed（拒绝新取 token）、取消在飞请求、等在飞任务收净（Go `closeTokenWorkers`）。
+    async fn close_token_workers(&self) {
+        {
+            let mut state = self.token.lock();
+            state.closed = true;
+            if let Some(flight) = state.flight.take() {
+                flight.cancel.cancel();
+            }
+        }
+        let mut active = self.token_active.subscribe();
+        loop {
+            let count = *active.borrow();
+            if count == 0 {
+                break;
+            }
+            if active.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn fetch_template_token(shared: &TemplateShared) -> io::Result<(String, Duration)> {
+    let vars = base_vars_from(&shared.folder, &shared.secrets);
+    let form = shared
+        .tmpl
+        .auth
+        .form
+        .iter()
+        .map(|(k, v)| format!("{}={}", query_escape(k), query_escape(&subst(v, &vars))))
+        .collect::<Vec<_>>()
+        .join("&");
+    let uri: Uri =
+        shared.tmpl.auth.token_url.parse().map_err(|e| {
+            adapter_permanent_error(format!("failed to build the token request: {e}"))
+        })?;
+    let scheme = uri.scheme_str().unwrap_or("");
+    if (scheme != "http" && scheme != "https") || uri.host().is_none_or(str::is_empty) {
+        return Err(adapter_permanent_error("token URL must be an http(s) URL with an authority"));
+    }
+    let (status, payload) = shared
+        .token_client
+        .round_trip(
+            OutRequest {
+                method: Method::POST,
+                uri,
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                )],
+                body: Some(Bytes::from(form)),
+            },
+            DRIVE_TIMEOUT,
+        )
+        .await
+        .map_err(|e| io::Error::other(format!("failed to fetch the token: {e}")))?;
+    let code = status.as_u16();
+    let permanent_status = (400..500).contains(&code) && code != 408 && code != 429;
+    let limit =
+        if status == StatusCode::OK { ADAPTER_MAX_METADATA_BODY } else { ADAPTER_MAX_ERROR_BODY };
+    if payload.len() > limit {
+        let msg = format!(
+            "failed to read the token response: adapter response exceeds the {limit} byte cap"
+        );
+        return Err(if permanent_status {
+            adapter_permanent_error(msg)
+        } else {
+            io::Error::other(msg)
+        });
+    }
+    if status != StatusCode::OK {
+        let msg = format!("the token endpoint answered {code}");
+        return Err(if permanent_status {
+            adapter_permanent_error(msg)
+        } else {
+            io::Error::other(msg)
+        });
+    }
+    let path = if shared.tmpl.auth.token_path.is_empty() {
+        "access_token"
+    } else {
+        shared.tmpl.auth.token_path.as_str()
+    };
+    let token = json_string(&payload, path);
+    if token.is_empty() {
+        return Err(adapter_permanent_error(format!("the token response has no token at {path}")));
+    }
+    let expiry = if shared.tmpl.auth.expiry_path.is_empty() {
+        0
+    } else {
+        json_number(&payload, &shared.tmpl.auth.expiry_path)
+    };
+    Ok((token, token_lifetime(expiry)))
+}
+
 // ── 存储（Go templateShared/templateStorage）────────────────────────────────
+
+type TokenResult = Result<String, (String, bool)>;
+
+#[derive(Default)]
+struct TokenState {
+    token: String,
+    expiry: Option<Instant>,
+    flight: Option<Arc<TokenFlight>>,
+    closed: bool,
+}
+
+struct TokenFlight {
+    result: tokio::sync::watch::Sender<Option<TokenResult>>,
+    cancel: CancelSource,
+    waiters: AtomicUsize,
+}
 
 /// 会话间共享面（Go `templateShared`）：池、模板、token 状态、folder/secrets。
 struct TemplateShared {
@@ -304,11 +499,10 @@ struct TemplateShared {
     token_client: UnitClient,
     folder: String,
     secrets: Vec<String>,
-    /// oauth2 token 缓存（Go `token`/`tokenExpiry`：单 token + 到期时刻，
-    /// SyncTtlCache 单键承载、过期由注入时钟判定）。
-    token_cache: SyncTtlCache<&'static str, String>,
-    /// 取 token 单飞闸（Go `tokenMu` 持锁跨整个取 token 流程的 async 对应）。
-    token_gate: tokio::sync::Mutex<()>,
+    /// oauth2 token 缓存 + 单飞（Go `tokenMu`/`tokenExpiry`/`tokenFlight`）。
+    token: parking_lot::Mutex<TokenState>,
+    /// 在飞 token 任务计数（Go `tokenWG.Wait`）。
+    token_active: tokio::sync::watch::Sender<usize>,
 }
 
 /// `template` 对象存储后端。基座实例（`Sink::Base`）用独立客户端；
@@ -333,7 +527,7 @@ impl TemplateStorage {
     /// 按流设置 + 配置构造（Go `newTemplateStorage`）。
     ///
     /// 直接构造**不进**共享实例表（Go 测试同款绕行；生产路径走
-    /// [`crate::storage::new_storage`] 的 `shared_storage` 去重）。
+    /// [`crate::storage::new_storage_owner`] 的共享去重 + refcount）。
     ///
     /// # Errors
     /// 模板缺失/非法、四操作 URL 缺失、namesRegex 非法、xmux/安全层配置非法。
@@ -355,15 +549,14 @@ impl TemplateStorage {
             crate::client::xdrive_xmux_config(config.xmux.as_ref(), &config.service, config.h3)?
                 .h_keep_alive_period;
         let core = ClientCore::from_settings(settings, keepalive_period, config.h3)?;
-        let clock = xray_frame::compat::clock();
         Ok(Self {
             shared: Arc::new(TemplateShared {
                 pool,
                 token_client: crate::client::build_unit_client(&core)?,
                 folder: config.remote_folder.clone(),
                 secrets: config.secrets.clone(),
-                token_cache: SyncTtlCache::new(clock, 1),
-                token_gate: tokio::sync::Mutex::new(()),
+                token: parking_lot::Mutex::new(TokenState::default()),
+                token_active: tokio::sync::watch::channel(0_usize).0,
                 tmpl,
             }),
             sink: Sink::Base(crate::client::build_unit_client(&core)?),
@@ -373,12 +566,7 @@ impl TemplateStorage {
     }
 
     fn base_vars(&self) -> BTreeMap<String, String> {
-        let mut vars = BTreeMap::new();
-        vars.insert("folder".to_string(), self.shared.folder.clone());
-        for (i, secret) in self.shared.secrets.iter().enumerate() {
-            vars.insert(format!("secret{i}"), secret.clone());
-        }
-        vars
+        base_vars_from(&self.shared.folder, &self.shared.secrets)
     }
 
     fn stored_name(&self, name: &str) -> String {
@@ -422,91 +610,100 @@ impl TemplateStorage {
                     base64_encode(format!("{user}:{pass}").as_bytes(), Base64Alphabet::Std, true);
                 Ok(vec![("Authorization".to_string(), format!("Basic {enc}"))])
             },
-            other => Err(io::Error::other(format!("unsupported auth type: {other}"))),
+            other => Err(adapter_permanent_error(format!("unsupported auth type: {other}"))),
         }
     }
 
-    /// 取 oauth2 token（Go `accessToken`）：缓存命中即返；未命中走单飞闸
-    /// POST `tokenUrl`（表单原样拼接，Go 无 URL 编码），按 `tokenPath`
-    /// （缺省 `access_token`）取值、`expiryPath` 取寿命（>60s 扣 60s 提前量）。
+    /// 取 oauth2 token（Go `accessToken`）：缓存命中即返；未命中走共享单飞
+    /// （`tokenFlight`）；最后等待者离开即取消在飞请求；关闭时取消并等任务收净。
     async fn access_token(&self) -> io::Result<String> {
-        if let Some(token) = self.shared.token_cache.get(&TOKEN_KEY) {
-            return Ok(token);
-        }
-        let _gate = self.shared.token_gate.lock().await;
-        if let Some(token) = self.shared.token_cache.get(&TOKEN_KEY) {
-            return Ok(token);
-        }
-        let vars = self.base_vars();
-        let form = self
-            .shared
-            .tmpl
-            .auth
-            .form
-            .iter()
-            .map(|(k, v)| format!("{k}={}", subst(v, &vars)))
-            .collect::<Vec<_>>()
-            .join("&");
-        let uri: Uri = self
-            .shared
-            .tmpl
-            .auth
-            .token_url
-            .parse()
-            .map_err(|e| io::Error::other(format!("failed to build the token request: {e}")))?;
-        let (status, payload) = self
-            .shared
-            .token_client
-            .round_trip(
-                OutRequest {
-                    method: Method::POST,
-                    uri,
-                    headers: vec![(
-                        "Content-Type".to_string(),
-                        "application/x-www-form-urlencoded".to_string(),
-                    )],
-                    body: Some(form.into()),
-                },
-                DRIVE_TIMEOUT,
-            )
-            .await
-            .map_err(|e| io::Error::other(format!("failed to fetch the token: {e}")))?;
-        if status != StatusCode::OK {
-            return Err(io::Error::other(format!(
-                "the token endpoint answered {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&payload)
-            )));
-        }
-        let path = if self.shared.tmpl.auth.token_path.is_empty() {
-            "access_token"
-        } else {
-            self.shared.tmpl.auth.token_path.as_str()
-        };
-        let token = json_string(&payload, path);
-        if token.is_empty() {
-            return Err(io::Error::other(format!("the token response has no token at {path}")));
-        }
-        let mut lifetime: i64 = 3600;
-        if !self.shared.tmpl.auth.expiry_path.is_empty() {
-            let n = json_number(&payload, &self.shared.tmpl.auth.expiry_path);
-            if n > 0 {
-                lifetime = n;
+        let flight = {
+            let mut state = self.shared.token.lock();
+            if state.closed {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "context canceled"));
             }
+            if !state.token.is_empty() && state.expiry.is_some_and(|e| now_instant() < e) {
+                return Ok(state.token.clone());
+            }
+            if let Some(flight) = state.flight.clone() {
+                flight
+            } else {
+                let (result_tx, _) = tokio::sync::watch::channel(None::<TokenResult>);
+                let (source, token_cancel) = cancel_pair();
+                let flight = Arc::new(TokenFlight {
+                    result: result_tx,
+                    cancel: source,
+                    waiters: AtomicUsize::new(0),
+                });
+                state.flight = Some(Arc::clone(&flight));
+                let active = *self.shared.token_active.borrow() + 1;
+                self.shared.token_active.send_replace(active);
+                let shared = Arc::clone(&self.shared);
+                let flight_task = Arc::clone(&flight);
+                let spawned = xray_frame::compat::spawn(async move {
+                    let fetch = fetch_template_token(&shared);
+                    let outcome = token_cancel.run_until_cancelled(fetch).await;
+                    let result: TokenResult = match outcome {
+                        None => Err(("context canceled".to_string(), false)),
+                        Some(Ok((token, lifetime))) => {
+                            let mut state = shared.token.lock();
+                            if state
+                                .flight
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &flight_task))
+                            {
+                                state.flight = None;
+                                state.token = token.clone();
+                                state.expiry = Some(now_instant() + lifetime);
+                            }
+                            Ok(token)
+                        },
+                        Some(Err(e)) => Err((e.to_string(), is_adapter_permanent(&e))),
+                    };
+                    let _ = flight_task.result.send_replace(Some(result));
+                    let remaining = shared.token_active.borrow().saturating_sub(1);
+                    shared.token_active.send_replace(remaining);
+                });
+                if let Err(e) = spawned {
+                    state.flight = None;
+                    let _ = flight.result.send_replace(Some(Err((
+                        format!("failed to fetch the token: {e}"),
+                        false,
+                    ))));
+                    let remaining = self.shared.token_active.borrow().saturating_sub(1);
+                    self.shared.token_active.send_replace(remaining);
+                }
+                flight
+            }
+        };
+        flight.waiters.fetch_add(1, Ordering::SeqCst);
+        let guard = TokenWaiterGuard { shared: &self.shared, flight: &flight };
+        let mut rx = flight.result.subscribe();
+        let result = loop {
+            if let Some(result) = rx.borrow().clone() {
+                break result;
+            }
+            if rx.changed().await.is_err() {
+                break Err(("context canceled".to_string(), false));
+            }
+        };
+        drop(guard);
+        match result {
+            Ok(token) => Ok(token),
+            Err((message, permanent)) => {
+                if permanent {
+                    Err(adapter_permanent_error(message))
+                } else {
+                    Err(io::Error::other(message))
+                }
+            },
         }
-        if lifetime > 60 {
-            lifetime -= 60;
-        }
-        self.shared.token_cache.insert(
-            TOKEN_KEY,
-            token.clone(),
-            std::time::Duration::from_secs(u64::try_from(lifetime).unwrap_or(u64::MAX)),
-        );
-        Ok(token)
     }
 
     fn invalidate_token(&self) {
-        let _ = self.shared.token_cache.remove(&TOKEN_KEY);
+        let mut state = self.shared.token.lock();
+        state.token.clear();
+        state.expiry = None;
     }
 
     /// 发送面（Go `client.Do` 的两路：基座独立客户端 / 会话 XMUX 池）。
@@ -524,12 +721,18 @@ impl TemplateStorage {
         url: &str,
         vars: &BTreeMap<String, String>,
         body: Option<Bytes>,
+        response_limit: Option<usize>,
     ) -> Result<(u16, Vec<u8>), OpError> {
         let mut merged = vars.clone();
         let mut headers = Vec::new();
         if !op.presigned {
-            let auth =
-                self.auth_headers(&mut merged).await.map_err(|e| OpError::Retry(e.to_string()))?;
+            let auth = match self.auth_headers(&mut merged).await {
+                Ok(auth) => auth,
+                Err(e) if is_adapter_permanent(&e) => {
+                    return Err(OpError::Permanent(e.to_string()));
+                },
+                Err(e) => return Err(OpError::Retry(e.to_string())),
+            };
             headers.extend(auth);
         }
         for (key, value) in &op.headers {
@@ -556,6 +759,17 @@ impl TemplateStorage {
             .map_err(|e| OpError::Retry(e.to_string()))?;
         drop(permit);
 
+        let status_u16 = status.as_u16();
+        let cap = if !(200..300).contains(&status_u16) {
+            ADAPTER_MAX_ERROR_BODY
+        } else if !op.href_path.is_empty() {
+            ADAPTER_MAX_METADATA_BODY
+        } else {
+            response_limit.unwrap_or(ADAPTER_MAX_METADATA_BODY)
+        };
+        if payload.len() > cap {
+            return Err(OpError::Permanent(format!("adapter response exceeds the {cap} byte cap")));
+        }
         if status == StatusCode::UNAUTHORIZED
             && self.shared.tmpl.auth.kind == "oauth2"
             && !op.presigned
@@ -563,10 +777,10 @@ impl TemplateStorage {
             self.invalidate_token();
             return Err(OpError::Retry("the service rejected the token".to_string()));
         }
-        if self.retryable(status.as_u16(), &payload) {
-            return Err(OpError::RetryStatus(status.as_u16()));
+        if self.retryable(status_u16, &payload) {
+            return Err(OpError::RetryStatus(status_u16));
         }
-        Ok((status.as_u16(), payload.to_vec()))
+        Ok((status_u16, payload.to_vec()))
     }
 
     /// 带 retry/backoff 的操作执行（Go `do()`：8 次、200ms 起倍增、总预算封顶）。
@@ -575,22 +789,25 @@ impl TemplateStorage {
         op: &OpTemplate,
         vars: &BTreeMap<String, String>,
         body: Option<Bytes>,
+        response_limit: Option<usize>,
     ) -> io::Result<(u16, Vec<u8>)> {
         let url = if op.presigned { op.url.clone() } else { subst(&op.url, vars) };
         let outcome = exponential_backoff_if(
             DRIVE_MAX_ATTEMPTS,
             DRIVE_INITIAL_BACKOFF_MS,
             DRIVE_BACKOFF_BUDGET,
-            || self.attempt_once(op, &url, vars, body.clone()),
+            || self.attempt_once(op, &url, vars, body.clone(), response_limit),
             OpError::retryable,
         )
         .await;
         outcome.map_err(|e| {
-            io::Error::other(
-                e.errors
-                    .last()
-                    .map_or_else(|| "request failed".to_string(), std::string::ToString::to_string),
-            )
+            let permanent =
+                e.errors.last().is_some_and(|last| matches!(last, OpError::Permanent(_)));
+            let message = e
+                .errors
+                .last()
+                .map_or_else(|| "request failed".to_string(), std::string::ToString::to_string);
+            if permanent { adapter_permanent_error(message) } else { io::Error::other(message) }
         })
     }
 
@@ -600,11 +817,12 @@ impl TemplateStorage {
         op: &OpTemplate,
         vars: &BTreeMap<String, String>,
         body: Option<Bytes>,
+        response_limit: Option<usize>,
     ) -> io::Result<(u16, Vec<u8>)> {
         if op.href_path.is_empty() {
-            return self.do_op(op, vars, body).await;
+            return self.do_op(op, vars, body, response_limit).await;
         }
-        let (status, payload) = self.do_op(op, vars, None).await?;
+        let (status, payload) = self.do_op(op, vars, None, response_limit).await?;
         if !(200..300).contains(&status) {
             return Ok((status, payload));
         }
@@ -621,8 +839,96 @@ impl TemplateStorage {
             },
             vars,
             body,
+            response_limit,
         )
         .await
+    }
+
+    async fn get_impl(&self, name: &str, object_limit: usize) -> io::Result<Vec<u8>> {
+        let mut vars = self.base_vars();
+        vars.insert("name".to_string(), self.stored_name(name));
+
+        let (status, payload) =
+            self.run(&self.shared.tmpl.get, &vars, None, Some(object_limit)).await?;
+        match status {
+            200..=299 => Ok(payload),
+            404 => Err(not_found()),
+            _ => Err(io::Error::other(format!(
+                "get of {name} answered {}: {}",
+                status,
+                String::from_utf8_lossy(&payload)
+            ))),
+        }
+    }
+
+    async fn delete_stored_object(&self, name: &str) -> io::Result<()> {
+        let mut vars = self.base_vars();
+        vars.insert("name".to_string(), name.to_string());
+
+        let (status, payload) = self.run(&self.shared.tmpl.delete, &vars, None, None).await?;
+        if status == 404 || (200..300).contains(&status) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "delete of {name} answered {}: {}",
+            status,
+            String::from_utf8_lossy(&payload)
+        )))
+    }
+
+    async fn list_stored_names(&self, prefix: &str, mut visit: impl FnMut(&str)) -> io::Result<()> {
+        let mut vars = self.base_vars();
+        vars.insert("prefix".to_string(), prefix.to_string());
+        vars.insert("pageToken".to_string(), String::new());
+        let mut seen = HashSet::new();
+        loop {
+            let (status, payload) = self
+                .run(&self.shared.tmpl.list, &vars, None, Some(ADAPTER_MAX_LIST_RESPONSE))
+                .await?;
+            if status == 404 && vars.get("pageToken").is_none_or(String::is_empty) {
+                return Ok(());
+            }
+            if !(200..300).contains(&status) {
+                return Err(io::Error::other(format!(
+                    "list of {prefix} answered {status}: {}",
+                    String::from_utf8_lossy(&payload)
+                )));
+            }
+            let mut token = String::new();
+            if !self.shared.tmpl.list.next_page_path.is_empty() {
+                if serde_json::from_slice::<serde_json::Value>(&payload).is_err() {
+                    return Err(adapter_permanent_error(
+                        "invalid JSON in paginated template list response",
+                    ));
+                }
+                if let Some(node) = json_walk(&payload, &self.shared.tmpl.list.next_page_path)
+                    .filter(|v| !v.is_null())
+                {
+                    let Some(value) = node.as_str() else {
+                        return Err(adapter_permanent_error(
+                            "template list continuation token must be a string",
+                        ));
+                    };
+                    token = value.to_string();
+                    if !token.is_empty() && seen.contains(&token) {
+                        return Err(adapter_permanent_error(
+                            "template list pagination did not advance",
+                        ));
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&payload);
+            for caps in self.shared.tmpl.names.captures_iter(&text) {
+                if let Some(matched) = caps.get(1) {
+                    visit(matched.as_str());
+                }
+            }
+            if token.is_empty() {
+                return Ok(());
+            }
+            seen.insert(token.clone());
+            vars.insert("pageToken".to_string(), query_escape(&token));
+        }
     }
 }
 
@@ -639,7 +945,7 @@ impl Storage for TemplateStorage {
             Bytes::from(subst(&self.shared.tmpl.put.body, &vars))
         };
 
-        let (status, payload) = self.run(&self.shared.tmpl.put, &vars, Some(body)).await?;
+        let (status, payload) = self.run(&self.shared.tmpl.put, &vars, Some(body), None).await?;
         if (200..300).contains(&status) {
             return Ok(());
         }
@@ -651,94 +957,71 @@ impl Storage for TemplateStorage {
     }
 
     async fn get(&self, name: &str) -> io::Result<Vec<u8>> {
-        let mut vars = self.base_vars();
-        vars.insert("name".to_string(), self.stored_name(name));
+        self.get_impl(name, MAX_SEGMENT_BYTES).await
+    }
 
-        let (status, payload) = self.run(&self.shared.tmpl.get, &vars, None).await?;
-        match status {
-            200..=299 => Ok(payload),
-            404 => Err(not_found()),
-            _ => Err(io::Error::other(format!(
-                "get of {name} answered {}: {}",
-                status,
-                String::from_utf8_lossy(&payload)
-            ))),
-        }
+    async fn get_limited(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        self.get_impl(name, limit.min(MAX_SEGMENT_BYTES)).await
     }
 
     async fn delete(&self, name: &str) -> io::Result<()> {
-        let mut vars = self.base_vars();
-        vars.insert("name".to_string(), self.stored_name(name));
-
-        let (status, payload) = self.run(&self.shared.tmpl.delete, &vars, None).await?;
-        if status == 404 || (200..300).contains(&status) {
-            return Ok(());
+        let flat = self.stored_name(name);
+        if !self.shared.tmpl.flatten {
+            return self.delete_stored_object(&flat).await;
         }
-        Err(io::Error::other(format!(
-            "delete of {name} answered {}: {}",
-            status,
-            String::from_utf8_lossy(&payload)
-        )))
+        let want = format!("{flat}{FLAT_SEPARATOR}");
+        let mut seen = HashSet::new();
+        let mut descendants = Vec::new();
+        // 先完成分页再删，避免 offset 分页因删除错位而漏项（Go 同款）。
+        self.list_stored_names(&want, |stored| {
+            if stored.starts_with(&want)
+                && stored.len() > want.len()
+                && seen.insert(stored.to_string())
+            {
+                descendants.push(stored.to_string());
+            }
+        })
+        .await?;
+        for stored in descendants {
+            self.delete_stored_object(&stored).await?;
+        }
+        self.delete_stored_object(&flat).await
     }
 
     async fn list(&self, prefix: &str) -> io::Result<Vec<Entry>> {
-        let mut vars = self.base_vars();
         let flat = self.stored_name(prefix);
-        vars.insert("prefix".to_string(), flat.clone());
-
-        let (status, payload) = self.run(&self.shared.tmpl.list, &vars, None).await?;
-        if status == 404 {
-            return Ok(Vec::new());
-        }
-        if !(200..300).contains(&status) {
-            return Err(io::Error::other(format!(
-                "list of {prefix} answered {}: {}",
-                status,
-                String::from_utf8_lossy(&payload)
-            )));
-        }
-
-        let text = String::from_utf8_lossy(&payload);
-        let matches = self
-            .shared
-            .tmpl
-            .names
-            .captures_iter(&text)
-            .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
-            .collect::<Vec<_>>();
-        if !self.shared.tmpl.flatten {
-            return Ok(matches
-                .into_iter()
-                .map(|name| Entry { name, ..Entry::default() })
-                .collect());
-        }
-
-        // flatten：want = flat + 分隔符；首层截断 + 去重（Go List 的展平分支）。
         let want = format!("{flat}{FLAT_SEPARATOR}");
-        let mut seen = std::collections::HashSet::with_capacity(matches.len());
-        let mut entries = Vec::with_capacity(matches.len());
-        for name in matches {
-            let Some(rest) = name.strip_prefix(&want) else { continue };
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        let flatten_on = self.shared.tmpl.flatten;
+        self.list_stored_names(&flat, |stored| {
+            if !flatten_on {
+                entries.push(Entry { name: stored.to_string(), ..Entry::default() });
+                return;
+            }
+            let Some(rest) = stored.strip_prefix(&want) else { return };
             if rest.is_empty() {
-                continue;
+                return;
             }
-            let rest = match rest.find(FLAT_SEPARATOR) {
-                Some(cut) => &rest[..cut],
-                None => rest,
-            };
-            if !seen.insert(rest.to_string()) {
-                continue;
+            let rest = rest.split(FLAT_SEPARATOR).next().unwrap_or(rest);
+            if seen.insert(rest.to_string()) {
+                entries.push(Entry { name: rest.to_string(), ..Entry::default() });
             }
-            entries.push(Entry { name: rest.to_string(), ..Entry::default() });
-        }
+        })
+        .await?;
         Ok(entries)
     }
 
     async fn close(&self) -> io::Result<()> {
-        if let Sink::Session(session) = &self.sink {
-            session.close();
+        match &self.sink {
+            Sink::Session(session) => session.close(),
+            Sink::Base(_) => self.shared.close_token_workers().await,
         }
         Ok(())
+    }
+
+    fn requires_wal_commit(&self) -> bool {
+        true
     }
 
     /// 会话视图（Go `templateStorage.session`）：共享模板/token，独立 XMUX 池
@@ -827,5 +1110,63 @@ mod tests {
         assert_eq!(clamp(-5), DRIVE_MAX_INFLIGHT);
         assert_eq!(clamp(16), 16);
         assert_eq!(clamp(100_000), MAX_TEMPLATE_CONCURRENCY);
+    }
+
+    /// Go 常量锚：响应上限矩阵与并发上限。
+    #[test]
+    fn adapter_limits_match_go() {
+        assert_eq!(ADAPTER_MAX_LIST_RESPONSE, 32 << 20);
+        assert_eq!(ADAPTER_MAX_METADATA_BODY, 1 << 20);
+        assert_eq!(ADAPTER_MAX_ERROR_BODY, 64 << 10);
+        assert_eq!(MAX_TEMPLATE_CONCURRENCY, 256);
+        assert_eq!(MAX_SEGMENT_BYTES, 16 << 20);
+        assert_eq!(crate::wal::WAL_COMMIT_BYTES, 48);
+    }
+
+    /// token 寿命：缺省 3600；>60s 扣 60s；上限 365 天。
+    #[test]
+    fn token_lifetime_caps_and_advances() {
+        assert_eq!(token_lifetime(0), Duration::from_secs(3540));
+        assert_eq!(token_lifetime(70), Duration::from_secs(10));
+        assert_eq!(token_lifetime(30), Duration::from_secs(30));
+        assert_eq!(
+            token_lifetime(999_999_999),
+            Duration::from_secs(TOKEN_MAX_LIFETIME_SECS as u64 - 60)
+        );
+    }
+
+    /// Go `url.QueryEscape` 对齐（键与值同口径）。
+    #[test]
+    fn query_escape_matches_go() {
+        assert_eq!(query_escape("a b/c&d=e~f-g_i.j"), "a+b%2Fc%26d%3De~f-g_i.j");
+        assert_eq!(query_escape("中文"), "%E4%B8%AD%E6%96%87");
+        assert_eq!(query_escape("safe-._~09Az"), "safe-._~09Az");
+    }
+
+    /// Go：分页列表 URL 必须带 `{pageToken}` 占位。
+    #[test]
+    fn paginated_list_requires_page_token_placeholder() {
+        let tmpl = serde_json::json!({
+            "put": {"url": "http://x"}, "get": {"url": "http://x"},
+            "delete": {"url": "http://x"},
+            "list": {
+                "url": "http://x/list",
+                "namesRegex": "(a)",
+                "nextPagePath": "nextPageToken"
+            }
+        });
+        let err = StorageTemplate::parse(&tmpl).unwrap_err();
+        assert!(err.to_string().contains("paginated template list URL needs {pageToken}"), "{err}");
+        // 带 {pageToken} 的 URL 放行。
+        let ok = serde_json::json!({
+            "put": {"url": "http://x"}, "get": {"url": "http://x"},
+            "delete": {"url": "http://x"},
+            "list": {
+                "url": "http://x/list?pageToken={pageToken}",
+                "namesRegex": "(a)",
+                "nextPagePath": "nextPageToken"
+            }
+        });
+        assert!(StorageTemplate::parse(&ok).is_ok());
     }
 }

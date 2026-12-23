@@ -86,6 +86,14 @@ async fn local_roundtrip_1mib_and_collector_reclaim() {
     client.read_exact(&mut echoed).await.unwrap();
     assert_eq!(echoed, payload, "1MiB downlink must arrive byte-equal");
 
+    // 存活会话受 storageOwner 租约保护（Go hold/release）：collector 连续两轮
+    // TTL 扫描（sessionTtlSeconds=1）不得回收活跃 streams/。
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        !storage.list("streams").await.unwrap().is_empty(),
+        "an open session lease must survive two collector sweeps"
+    );
+
     // 双侧关闭（Go Close 序：冲净 + `.end` → 对端 EOF）。
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
