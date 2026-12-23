@@ -704,6 +704,16 @@ where
         decoded.command,
         options.as_ref().is_some_and(|o| o.outer_tls13),
     )?;
+    // 用户删除关在途连接（Go 760df396：ctx 派生自 account.Ctx）：令牌随连接
+    // 全程观察，取消即 drop 本连接处理 future（TCP/Mux/Rvs）；UDP 分支在
+    // handle_udp_relay 内部收口（需 abort uplink 清理）。
+    let user_cancel = decoded.user.as_ref().map(|u| u.account.cancel.token());
+    if user_cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Ok(());
+    }
+    let mut access = access;
+    access.user_cancel = user_cancel.clone();
+
     // 1. 发送响应头（version + empty addons）
 
     encode_response_header(&mut write_half, VERSION, &empty_addons())
@@ -713,7 +723,6 @@ where
     // 2. AllowedNetwork 注入（Go inbound.go:607-609 + proxyman inbound.go:177-179）：
     // splithttp 传输入站 → 恒 UDP；XRV flow + Mux 命令 → UDP。mux 服务端
     // worker 据此校验子会话网络（common/mux/server.go:189-192）。
-    let mut access = access;
     if let Some(net) = options.as_ref().and_then(|o| o.allowed_network) {
         access.allowed_network = Some(net);
     }
@@ -724,16 +733,19 @@ where
     // 3. 按 command 分派（ENC 在场 ⇔ 透传指令已建，见 handle_connection_with_fallback）
     match decoded.command {
         VlessCommand::Tcp => {
-            finish_tcp_dispatch(
-                reader,
-                write_half,
-                &decoded,
-                handler,
-                raw_tcp,
-                &access,
-                splice_directives,
-                // bd 2bw8f：入站 TLS 读批窗口（TLS 分支逐连接填，缺省 0 = 8KiB）。
-                options.as_ref().map_or(0, |o| o.tls_readbuf_size),
+            run_until_user_cancel(
+                user_cancel.as_ref(),
+                finish_tcp_dispatch(
+                    reader,
+                    write_half,
+                    &decoded,
+                    handler,
+                    raw_tcp,
+                    &access,
+                    splice_directives,
+                    // bd 2bw8f：入站 TLS 读批窗口（TLS 分支逐连接填，缺省 0 = 8KiB）。
+                    options.as_ref().map_or(0, |o| o.tls_readbuf_size),
+                ),
             )
             .await
         },
@@ -741,10 +753,37 @@ where
             handle_udp_relay(reader, write_half, &decoded, handler, udp_idle_timeout(), plugin_ctx)
                 .await
         },
-        VlessCommand::Mux => handle_mux_relay(reader, write_half, &decoded, handler, &access).await,
-        VlessCommand::Rvs => {
-            handle_reverse_relay(reader, write_half, &decoded, handler, options.as_ref()).await
+        VlessCommand::Mux => {
+            run_until_user_cancel(
+                user_cancel.as_ref(),
+                handle_mux_relay(reader, write_half, &decoded, handler, &access),
+            )
+            .await
         },
+        VlessCommand::Rvs => {
+            run_until_user_cancel(
+                user_cancel.as_ref(),
+                handle_reverse_relay(reader, write_half, &decoded, handler, options.as_ref()),
+            )
+            .await
+        },
+    }
+}
+
+/// 用户被删除（令牌取消）时结束连接处理：取消即 drop `fut`（连接资源随 drop 关闭）。
+async fn run_until_user_cancel<F>(
+    token: Option<&xray_frame::CancelToken>,
+    fut: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    match token {
+        Some(t) => match t.run_until_cancelled(fut).await {
+            Some(r) => r,
+            None => Ok(()),
+        },
+        None => fut.await,
     }
 }
 
@@ -869,7 +908,20 @@ where
     let port = decoded.port.ok_or_else(|| std::io::Error::other("vless UDP: missing port"))?;
     let udp_dest = Destination::new(address, Port::new(port), Network::UDP);
 
-    let mut session = xray_app_dispatcher::UdpDispatchSession::new(handler.clone());
+    // 用户删除关在途 UDP 会话（Go 760df396）：令牌纳入 access（dispatcher 侧
+    // 取消 outbound future）并在本循环 select 收口（abort uplink cleanup 照常跑）。
+    let user_cancel = decoded.user.as_ref().map(|u| u.account.cancel.token());
+    if user_cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Ok(());
+    }
+    let mut session = xray_app_dispatcher::UdpDispatchSession::new(handler.clone()).with_access(
+        xray_app_dispatcher::AccessContext {
+            email: decoded.user.as_ref().map_or(String::new(), |u| u.email.clone()),
+            level: decoded.user.as_ref().map_or(0, |u| u.level),
+            user_cancel: user_cancel.clone(),
+            ..Default::default()
+        },
+    );
 
     // uplink 拆独立 task：`read_length_packet` 是两次 `read_exact`，非
     // cancel-safe，不能直接进 select!（对齐 vmess pump 的 up/relay 拆分）。
@@ -904,6 +956,12 @@ where
         )]
         let deadline = tokio::time::Instant::now() + idle_timeout;
         tokio::select! {
+            _ = async {
+                match &user_cancel {
+                    Some(t) => t.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => break Ok(()), // 用户被删除：会话结束（后续走 uplink abort 清理）
             _ = tokio::time::sleep_until(deadline) => break Ok(()), // 空闲到期拆除
             pkt = up_rx.recv() => match pkt {
                 Some(payload) => {
@@ -3476,5 +3534,146 @@ mod tests {
             .unwrap();
         assert!(res.is_ok(), "clean fallback transfer must return Ok: {res:?}");
         echo_task.abort();
+    }
+
+    /// Go 760df396（API RemoveUser 关在途连接）端到端：
+    /// - 已建立的 alice 连接在 `del` 后被中断（客户端读得 EOF/错误）；
+    /// - bob 的连接不受影响（继续 echo）；
+    /// - 已删除用户的新连接被认证拒绝（收不到响应头）。
+    #[tokio::test]
+    async fn remove_user_closes_in_flight_connection_keeps_others_and_rejects_new() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("vless-remove-user-echo-accept", async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                xray_common::testing::spawn("vless-remove-user-echo-conn", async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                });
+            }
+        });
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let bridge = Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()))
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>;
+        ohm.set_default(bridge);
+
+        let mk_user = |email: &str, uuid: &UUID| MemoryUser {
+            level: 0,
+            email: email.to_string(),
+            account: MemoryAccount::from_proto_account(&xray_proto::xray::proxy::vless::Account {
+                id: uuid.to_string(),
+                ..Default::default()
+            })
+            .unwrap(),
+        };
+        let alice_uuid = UUID::new();
+        let bob_uuid = UUID::new();
+        let validator = Arc::new(MemoryValidator::new());
+        validator.add(mk_user("alice@example.com", &alice_uuid)).expect("add alice");
+        validator.add(mk_user("bob@example.com", &bob_uuid)).expect("add bob");
+
+        let vless_listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        let ohm_clone = Arc::clone(&ohm);
+        let validator_dyn: Arc<dyn Validator> = validator.clone();
+        xray_common::testing::spawn("vless-remove-user-serve", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_dyn,
+                None,
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
+        });
+
+        async fn connect_and_echo(
+            addr: std::net::SocketAddr,
+            uuid: &UUID,
+            echo_port: u16,
+            payload: &[u8],
+        ) -> tokio::net::TcpStream {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let addons = empty_addons();
+            let dest_addr = Address::from_ipv4_bytes([127, 0, 0, 1]);
+            encode_request_header(
+                &mut client,
+                VERSION,
+                uuid,
+                VlessCommand::Tcp,
+                Some(&dest_addr),
+                Some(echo_port),
+                &addons,
+            )
+            .await
+            .unwrap();
+            let _ = decode_response_header(&mut client, VERSION).await.unwrap();
+            client.write_all(payload).await.unwrap();
+            let mut got = vec![0u8; payload.len()];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, payload, "echo must traverse vless inbound");
+            client
+        }
+
+        let mut alice = connect_and_echo(vless_addr, &alice_uuid, echo_port, b"alice-hello").await;
+        let mut bob = connect_and_echo(vless_addr, &bob_uuid, echo_port, b"bob-hello").await;
+
+        validator.del("alice@example.com").expect("del alice");
+
+        let mut probe = [0u8; 32];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(3), alice.read(&mut probe))
+            .await
+            .expect("del must close alice's in-flight connection");
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "alice connection should end with EOF/error, got {res:?}"
+        );
+
+        bob.write_all(b"bob-still-alive").await.unwrap();
+        let mut got = vec![0u8; b"bob-still-alive".len()];
+        tokio::time::timeout(std::time::Duration::from_secs(3), bob.read_exact(&mut got))
+            .await
+            .expect("bob connection must survive alice removal")
+            .unwrap();
+        assert_eq!(&got, b"bob-still-alive");
+
+        let mut alice_new = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+        let addons = empty_addons();
+        let dest_addr = Address::from_ipv4_bytes([127, 0, 0, 1]);
+        encode_request_header(
+            &mut alice_new,
+            VERSION,
+            &alice_uuid,
+            VlessCommand::Tcp,
+            Some(&dest_addr),
+            Some(echo_port),
+            &addons,
+        )
+        .await
+        .unwrap();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            decode_response_header(&mut alice_new, VERSION),
+        )
+        .await
+        .expect("removed user's new connection must be rejected promptly");
+        assert!(resp.is_err(), "removed user must be rejected, got {resp:?}");
     }
 }

@@ -44,13 +44,56 @@ use std::{
 };
 
 // masque H3 每流 ConnScope 的任务句柄（close 时 abort 用）。
+pub use skeleton_infra::fx::CancelToken;
 pub use skeleton_infra::fx::Spawned as ScopedSpawned;
 use skeleton_infra::fx::{
-    AdmissionError, CancelSource, CancelToken, FxCounts, FxScope, ShutdownReport, Spawned,
-    cancel_pair,
+    AdmissionError, CancelSource, FxCounts, FxScope, ShutdownReport, Spawned, cancel_pair,
 };
 
 use crate::logging::LogFacade;
+
+/// 轻量取消句柄（udf `cancel_pair` 的组合包装）：对应 Go `MemoryAccount.Ctx/Cancel`
+/// 一类的「随对象存活、显式 cancel 后所有克隆可见」语义（用户被删除时切断在途
+/// 连接，760df396）。
+///
+/// Clone = 同一取消态（共享 source/token）；[`Self::cancel`] 幂等粘性。
+#[derive(Clone)]
+pub struct CancelHandle {
+    source: CancelSource,
+    token: CancelToken,
+}
+
+impl CancelHandle {
+    /// 新建未取消句柄（一对 source/token）。
+    #[must_use]
+    pub fn new() -> Self {
+        let (source, token) = cancel_pair();
+        Self { source, token }
+    }
+
+    /// 触发取消（幂等；所有克隆与 [`Self::token`] 观察者可见）。
+    pub fn cancel(&self) {
+        self.source.cancel();
+    }
+
+    /// 取消态读侧。
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// 观察令牌（`run_until_cancelled` / `cancelled` 用；Clone = 同一取消态）。
+    #[must_use]
+    pub fn token(&self) -> CancelToken {
+        self.token.clone()
+    }
+}
+
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// 三轴有界准入上限（#744）。
 ///
@@ -1452,6 +1495,23 @@ mod tests {
     };
 
     use super::*;
+
+    /// `CancelHandle`（760df396 用户删除语义）：Clone 共享取消态、cancel 幂等粘性、
+    /// `run_until_cancelled` 走 None 形状。
+    #[tokio::test]
+    async fn cancel_handle_shares_state_across_clones() {
+        let handle = CancelHandle::new();
+        let clone = handle.clone();
+        let token = clone.token();
+        assert!(!handle.is_cancelled());
+        assert_eq!(token.run_until_cancelled(std::future::ready(7)).await, Some(7));
+        handle.cancel();
+        assert!(clone.is_cancelled());
+        assert!(token.is_cancelled());
+        assert_eq!(token.run_until_cancelled(std::future::pending::<i32>()).await, None);
+        clone.cancel(); // 幂等
+        assert!(handle.is_cancelled());
+    }
 
     /// ADR-0004 §2.2 Q4 形态①机制面：任务体只持弱引用句柄时，账本强引用不增
     /// （A4 的机制锚）。

@@ -31,6 +31,9 @@ pub struct MemoryAccount {
     pub password: String,
     /// `hex(sha224(password))` 的字节表示（固定 56 字节，作为协议头哈希 key）。
     pub key: [u8; HEX_KEY_LEN],
+    /// 用户级取消句柄（Go `MemoryAccount.Ctx/Cancel`，760df396）：`del` 触发
+    /// `cancel` 关闭在途连接；`add` 重置为新鲜句柄。
+    pub cancel: xray_frame::CancelHandle,
 }
 
 // Debug 脱敏：password/key 为认证凭据，禁止经 derive(Debug) 泄露
@@ -49,7 +52,7 @@ impl MemoryAccount {
     pub fn new(password: impl Into<String>) -> Self {
         let password = password.into();
         let key = hex_sha224(&password);
-        Self { password, key }
+        Self { password, key, cancel: xray_frame::CancelHandle::new() }
     }
 
     /// 比较两个账户是否相等（按 password 字段），对应 Go `Equals`。

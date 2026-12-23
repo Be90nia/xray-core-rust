@@ -346,6 +346,13 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         },
     };
 
+    // 用户删除关在途连接（Go 760df396：ctx 派生自 account.Ctx）：令牌随连接
+    // 全程观察，取消即 drop 本连接处理 future（TCP join / UDP pump 同口）。
+    let user_cancel = user.account.cancel.token();
+    if user_cancel.is_cancelled() {
+        return Ok(());
+    }
+
     // 2. TCP/UDP/Mux 同走数据路径。Mux command 无地址字段，decode 已把 dest 钉为
     //    `v1.mux.cool:0`（Go encoding/server.go:207-211）——carrier 拦截不在本层， 由上层
     //    MuxCarrierHandler（Go proxyman always.go:89 `mux.NewServer`）按 dest 域名接管，与 vless
@@ -446,10 +453,11 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         // Go `proxy/vmess/inbound/inbound.go:265`：`inbound.Name = "vmess"`——协议名随
         // 会话进 dispatcher（XUDP cone 白名单判定、loopback/access 透传等消费，GH #549）。
         inbound_name: "vmess".to_string(),
+        user_cancel: Some(user_cancel.clone()),
         ..Default::default()
     };
     if header.command == Command::Udp {
-        return pump_udp_session(
+        let fut = pump_udp_session(
             stream_r,
             stream_w,
             &dest,
@@ -463,8 +471,11 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             global_padding,
             no_termination,
             access,
-        )
-        .await;
+        );
+        return match user_cancel.run_until_cancelled(fut).await {
+            Some(r) => r,
+            None => Ok(()),
+        };
     }
 
     // 7. TCP：chunk 编解码 + **MultiBuffer 中转**（Go `proxy/vmess/inbound` 同构）。 旧实现是「wire
@@ -542,9 +553,15 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     };
 
     let dispatch_fut = handler.dispatch_with_access(&dest, link, access);
-    let (req_res, resp_res, ()) = tokio::join!(req_task, resp_task, dispatch_fut);
-    req_res?;
-    resp_res
+    let join_fut = async {
+        let (req_res, resp_res, ()) = tokio::join!(req_task, resp_task, dispatch_fut);
+        req_res?;
+        resp_res
+    };
+    match user_cancel.run_until_cancelled(join_fut).await {
+        Some(r) => r,
+        None => Ok(()),
+    }
 }
 /// 将 payload 加密为单个 response chunk 写入 stream（VMess UDP 会话专用）。
 ///

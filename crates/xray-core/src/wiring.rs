@@ -578,11 +578,17 @@ impl MuxCarrierHandler {
             // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
             // 归 ArmScope::spawn（xray-frame R3 共享件）；拒发 = link 随 drop 断开
             //（持有件留痕，此处不再复述「scope closed」——容量拒绝不是停机）。
+            // 用户删除（760df396）随 access.user_cancel 拆整条 carrier。
+            let inner = Arc::clone(&self.inner);
+            let allowed_network = access.as_ref().and_then(|a| a.allowed_network);
+            let user_cancel = access.as_ref().and_then(|a| a.user_cancel.clone());
+            let xudp_manager = Arc::clone(&self.xudp_manager);
             let _ = self.plugin_ctx.spawn(crate::inbound::handle_mux_inbound_link(
                 link,
-                Arc::clone(&self.inner),
-                access.as_ref().and_then(|a| a.allowed_network),
-                Some(Arc::clone(&self.xudp_manager)),
+                inner,
+                allowed_network,
+                Some(xudp_manager),
+                user_cancel,
             ));
             return Box::pin(std::future::ready(()));
         }

@@ -506,11 +506,14 @@ const MUX_MONITOR_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// 其余 inbound（vless/trojan/ss/…）统一按 destination 判定调用。
 /// `allowed_network`：入站会话允许的网络（Go `ContextWithAllowedNetwork` →
 /// server.go:189-192 消费）；Some 时 New 帧网络不匹配 → 错误 → 整条 carrier 拆除。
+/// `user_cancel`：认证用户在途取消令牌（Go 760df396：ctx 派生自 account.Ctx）——
+/// 用户被删除时整条 carrier 连同全部子会话拆除。
 pub(crate) async fn handle_mux_inbound_link(
     link: Link,
     handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
     allowed_network: Option<Network>,
     xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
+    user_cancel: Option<xray_frame::CancelToken>,
 ) {
     use xray_buf::reader::BufferedReader;
     use xray_mux::worker::{DispatchHandlerAdapter, ServerWorker};
@@ -535,7 +538,23 @@ pub(crate) async fn handle_mux_inbound_link(
 
     // 主帧处理循环
     loop {
-        match worker.process_frame(&mut reader, &link_writer).await {
+        let step = match &user_cancel {
+            Some(token) => {
+                match token
+                    .run_until_cancelled(worker.process_frame(&mut reader, &link_writer))
+                    .await
+                {
+                    Some(r) => r,
+                    // 用户被删除：拆整条 carrier（子会话随 worker.close 终止）。
+                    None => {
+                        tracing::debug!("mux carrier closed: authenticated user removed");
+                        break;
+                    },
+                }
+            },
+            None => worker.process_frame(&mut reader, &link_writer).await,
+        };
+        match step {
             Ok(true) => continue,
             Ok(false) => break, // 干净 EOF
             Err(e) => {
@@ -879,8 +898,14 @@ pub(crate) async fn serve_mixed_conn_with_xudp<S>(
                 let link = Link::new(reader, writer);
                 if is_mux_destination(&dest) {
                     // W4 面 6：carrier 归 arm scope（与 inbound 同寿命）。
-                    ctx.spawn(handle_mux_inbound_link(link, handler, None, xudp_manager.clone()))
-                        .at_shutdown("mixed mux carrier");
+                    ctx.spawn(handle_mux_inbound_link(
+                        link,
+                        handler,
+                        None,
+                        xudp_manager.clone(),
+                        None,
+                    ))
+                    .at_shutdown("mixed mux carrier");
                 } else {
                     let _ = handler.dispatch_with_access(&dest, link, access).await;
                 }
@@ -957,7 +982,7 @@ pub(crate) async fn serve_mixed_conn_with_xudp<S>(
             let link = Link::new(reader, writer);
             if is_mux_destination(&dest) {
                 // W4 面 6：carrier 归 arm scope（与 inbound 同寿命）。
-                ctx.spawn(handle_mux_inbound_link(link, handler, None, xudp_manager.clone()))
+                ctx.spawn(handle_mux_inbound_link(link, handler, None, xudp_manager.clone(), None))
                     .at_shutdown("socks mux carrier");
             } else {
                 let _ = handler.dispatch_with_access(&dest, link, access).await;
@@ -1082,6 +1107,7 @@ pub async fn serve_http_with_xudp(
                             handler,
                             None,
                             xudp_manager.clone(),
+                            None,
                         ))
                         .at_shutdown("http mux carrier");
                         return;
@@ -2428,10 +2454,16 @@ pub(crate) async fn ss_legacy_pipeline<C>(
     };
     match handshake {
         Ok((header, ss_stream)) => {
+            // 用户被删除关在途连接（Go 760df396：ctx 派生自 account.Ctx）。
+            let user_cancel = header.user.account.cancel.token();
+            if user_cancel.is_cancelled() {
+                return;
+            }
             // 会话 policy 层级 = 命中用户的 level（Go server.go:235）。
             let access = xray_app_dispatcher::AccessContext {
                 email: header.user.email.clone(),
                 level: header.user.level,
+                user_cancel: Some(user_cancel),
                 ..Default::default()
             };
             let dest = Destination::new(header.address, Port::new(header.port), Network::TCP);
@@ -2501,7 +2533,7 @@ pub async fn serve_ss(
         Ss2022 {
             kind: xray_proxy_ss::ss2022::key::CipherKind2022,
             server_psk: Vec<u8>,
-            users: Vec<([u8; 16], Vec<u8>, String, u32)>,
+            users: Vec<xray_proxy_ss::ss2022::Ss2022UdpUserRow>,
             /// 单用户模式（`users` 空）的会话 identity：配置的 email/level
             /// （Go `sessionItem.User = i.user`，inbound.go:172-176，GH #524）。
             single_identity: (String, u32),
@@ -2600,42 +2632,53 @@ pub(crate) async fn ss_mode_conn_pipeline<C>(
         SsInboundMode::Ss2022(ib) => {
             let handshake = tokio::time::timeout(handshake_timeout, ib.handle_conn(stream)).await;
             let handshake = match handshake {
-                Ok(r) => r
-                    .map(|resp| (resp.address, resp.port, resp.stream, resp.user_email, resp.level))
-                    .map_err(|e| std::io::Error::other(e.to_string())),
+                Ok(r) => r.map_err(|e| std::io::Error::other(e.to_string())),
                 Err(_) => {
                     tracing::debug!("ss2022 inbound handshake timeout");
                     return;
                 },
             };
-            if let Ok((address, port, ss_stream, email, level)) = handshake {
-                let access =
-                    xray_app_dispatcher::AccessContext { email, level, ..Default::default() };
-                let dest = Destination::new(address, Port::new(port), Network::TCP);
-                ss_dispatch(ss_stream, dest, handler, access).await;
-            } else if let Err(e) = handshake {
-                tracing::debug!(error = %e, "ss inbound handshake failed");
+            match handshake {
+                Ok(resp) => {
+                    let access = xray_app_dispatcher::AccessContext {
+                        email: resp.user_email,
+                        level: resp.level,
+                        user_cancel: resp.user_cancel,
+                        ..Default::default()
+                    };
+                    let dest = Destination::new(resp.address, Port::new(resp.port), Network::TCP);
+                    ss_dispatch(resp.stream, dest, handler, access).await;
+                },
+                Err(e) => tracing::debug!(error = %e, "ss inbound handshake failed"),
             }
         },
         SsInboundMode::Ss2022Multi(ib) => {
             let handshake =
                 tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, ib.handle_conn(stream)).await;
             let handshake = match handshake {
-                Ok(r) => r
-                    .map(|resp| (resp.address, resp.port, resp.stream, resp.user_email, resp.level))
-                    .map_err(|e| std::io::Error::other(e.to_string())),
+                Ok(r) => r.map_err(|e| std::io::Error::other(e.to_string())),
                 Err(_) => {
                     tracing::debug!("ss2022 multi inbound handshake timeout");
                     return;
                 },
             };
-            if let Ok((address, port, ss_stream, email, level)) = handshake {
-                let access =
-                    xray_app_dispatcher::AccessContext { email, level, ..Default::default() };
-                let dest = Destination::new(address, Port::new(port), Network::TCP);
-                ss_dispatch(ss_stream, dest, handler, access).await;
-            } else if let Err(e) = handshake {
-                tracing::debug!(error = %e, "ss inbound handshake failed");
+            match handshake {
+                Ok(resp) => {
+                    // 用户被删除关在途连接（Go 760df396：ctx 派生自 account.Ctx，
+                    // 握手命中后删除的竞态在派发前收口）。
+                    if resp.user_cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+                        return;
+                    }
+                    let access = xray_app_dispatcher::AccessContext {
+                        email: resp.user_email,
+                        level: resp.level,
+                        user_cancel: resp.user_cancel,
+                        ..Default::default()
+                    };
+                    let dest = Destination::new(resp.address, Port::new(resp.port), Network::TCP);
+                    ss_dispatch(resp.stream, dest, handler, access).await;
+                },
+                Err(e) => tracing::debug!(error = %e, "ss inbound handshake failed"),
             }
         },
         SsInboundMode::Ss2022Relay(ib) => {
@@ -2816,6 +2859,8 @@ pub async fn serve_ss_udp(
             // 会话 identity 取首包认证用户（Go `sessionItem.User` 置一次即定，
             // server.go handleUDPPayload；后续同源地址异用户不换 identity——GH #524）。
             let (email, level) = (header.user.email.clone(), header.user.level);
+            // 用户被删除关在途会话（Go 760df396：ctx 派生自 account.Ctx）。
+            let user_cancel = header.user.account.cancel.token();
             plugin_ctx
                 .spawn_conn(async move {
                     // scope 生命周期锚：client 会话任务存活期间 arm scope 不 drop
@@ -2823,8 +2868,8 @@ pub async fn serve_ss_udp(
                     ss_udp_client_relay(
                         relay_udp,
                         client,
-                        email,
-                        level,
+                        (email, level),
+                        user_cancel,
                         rx,
                         relay_handler,
                         relay_failures,
@@ -2853,13 +2898,18 @@ async fn ss_udp_client_relay(
     client: SocketAddr,
     // 会话 identity：首包认证用户的 email/level（Go inbound.User =
     // request.User → access log / stats / per-level policy 同源，GH #524）。
-    email: String,
-    level: u32,
+    identity: (String, u32),
+    // 首包认证用户的在途取消令牌（Go 760df396：ctx 派生自 account.Ctx）。
+    user_cancel: xray_frame::CancelToken,
     mut rx: tokio::sync::mpsc::Receiver<SsUdpItem>,
     handler: Arc<dyn DispatchHandler>,
     establish_failures: Arc<AtomicU64>,
 ) {
     use xray_proxy_ss::protocol::encode_udp_packet_into;
+    if user_cancel.is_cancelled() {
+        return;
+    }
+    let (email, level) = identity;
     // bd kol4a：源 + 协议名随 relay 下传（GlobalID 白名单族 "shadowsocks"）。
     let mut session =
         UdpDispatchSession::new(handler).with_access(xray_app_dispatcher::AccessContext {
@@ -2867,6 +2917,7 @@ async fn ss_udp_client_relay(
             inbound_name: "shadowsocks".to_string(),
             email,
             level,
+            user_cancel: Some(user_cancel.clone()),
             ..xray_app_dispatcher::AccessContext::default()
         });
     // 回包加密 account：跟随最近请求的用户（Go 按 client NAT entry 记 user）
@@ -2880,6 +2931,10 @@ async fn ss_udp_client_relay(
             item = rx.recv() => {
                 match item {
                     Some((dest, payload, acct)) => {
+                        // 用户被删除（Go 每包按 request.User 重派生 ctx）：结束会话。
+                        if acct.cancel.is_cancelled() {
+                            break;
+                        }
                         account = Some(acct);
                         // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）必须
                         // 默认可见——旧实现直接 break，运维只见「无回包」。限频判定
@@ -2932,6 +2987,7 @@ async fn ss_udp_client_relay(
                 std::future::pending::<()>(),
                 idle.remaining(),
             ) => break, // 60s 空闲淘汰
+            _ = user_cancel.cancelled() => break, // 用户被删除：会话结束
         }
     }
 }
@@ -2943,13 +2999,13 @@ async fn ss_udp_client_relay(
 /// `ss2022_udp_client_relay`，Go `udpNat` cone 会话模型）。回包由 relay
 /// task 用该会话的 server sessionId/cipher `encode` 后 send_to 客户端。
 ///
-/// `users` = (identity, psk, email, level) 行（多用户）；空 = 单用户，会话
-/// identity 取 `single_identity`（Go `sessionItem.User = i.user`，GH #524）。
+/// `users` = (identity, psk, email, level, 取消令牌) 行（多用户）；空 = 单用户，
+/// 会话 identity 取 `single_identity`（Go `sessionItem.User = i.user`，GH #524）。
 pub async fn serve_ss2022_udp(
     udp: Arc<dyn xray_transport::finalmask::UdpIo>,
     kind: xray_proxy_ss::ss2022::key::CipherKind2022,
     server_psk: Vec<u8>,
-    users: Vec<([u8; 16], Vec<u8>, String, u32)>,
+    users: Vec<xray_proxy_ss::ss2022::Ss2022UdpUserRow>,
     single_identity: (String, u32),
     handler: Arc<dyn DispatchHandler>,
     plugin_ctx: Arc<PluginContext>,
@@ -2961,7 +3017,7 @@ pub async fn serve_ss2022_udp(
     type Item = (Destination, Vec<u8>, SocketAddr);
     // EIH 识别表一次性建好（每包零重建）：identity → psk。
     let eih_rows: Vec<([u8; 16], Vec<u8>)> =
-        users.iter().map(|(id, psk, _, _)| (*id, psk.clone())).collect();
+        users.iter().map(|(id, psk, _, _, _)| (*id, psk.clone())).collect();
     let mut sessions: HashMap<u64, tokio::sync::mpsc::Sender<Item>> = HashMap::new();
     let mut server_sessions: HashMap<u64, (Arc<ServerUdpSession2022>, std::time::Instant)> =
         HashMap::new();
@@ -3044,9 +3100,9 @@ pub async fn serve_ss2022_udp(
             // 会话 identity：命中用户（多用户）/ 配置 identity（单用户）——首包定，
             // Go `sessionItem.User` 置一次即定（inbound.go:172-176 / inbound_multi.go，
             // GH #524）。
-            let (email, level) = match hdr.user_index {
-                Some(i) => (users[i].2.clone(), users[i].3),
-                None => single_identity.clone(),
+            let (email, level, user_cancel) = match hdr.user_index {
+                Some(i) => (users[i].2.clone(), users[i].3, Some(users[i].4.clone())),
+                None => (single_identity.0.clone(), single_identity.1, None),
             };
             plugin_ctx
                 .spawn_conn(async move {
@@ -3056,7 +3112,7 @@ pub async fn serve_ss2022_udp(
                         relay_udp,
                         client,
                         Some(relay_session),
-                        (email, level),
+                        (email, level, user_cancel),
                         rx,
                         relay_handler,
                         relay_failures,
@@ -3128,7 +3184,7 @@ pub async fn serve_ss2022_relay_udp(
                         relay_udp,
                         client,
                         None,
-                        (email, level),
+                        (email, level, None),
                         rx,
                         relay_handler,
                         relay_failures,
@@ -3159,20 +3215,25 @@ async fn ss2022_udp_client_relay(
     udp: Arc<dyn xray_transport::finalmask::UdpIo>,
     mut client: SocketAddr,
     session: Option<Arc<xray_proxy_ss::ss2022::packet::ServerUdpSession2022>>,
-    identity: (String, u32),
+    // (email, level, 在途取消令牌)：Go sessionItem.User + MemoryAccount.Ctx（760df396）。
+    identity: (String, u32, Option<xray_frame::CancelToken>),
     mut rx: tokio::sync::mpsc::Receiver<(Destination, Vec<u8>, SocketAddr)>,
     handler: Arc<dyn DispatchHandler>,
     establish_failures: Arc<AtomicU64>,
 ) {
+    let (email, level, user_cancel) = identity;
+    if user_cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return;
+    }
     // bd kol4a：源 + 协议名随 relay 下传（GlobalID 白名单族 "shadowsocks"）。
     // client 随每包更新（最新源地址），会话建立取首包源——Go udpNat entry 同语义。
-    let (email, level) = identity;
     let mut dispatch =
         UdpDispatchSession::new(handler).with_access(xray_app_dispatcher::AccessContext {
             from: client.to_string(),
             inbound_name: "shadowsocks".to_string(),
             email,
             level,
+            user_cancel: user_cancel.clone(),
             ..xray_app_dispatcher::AccessContext::default()
         });
     // 回包帧编码 scratch（每包复用，AUDIT-PERF-003）
@@ -3242,6 +3303,12 @@ async fn ss2022_udp_client_relay(
                 std::future::pending::<()>(),
                 idle.remaining(),
             ) => break, // 60s 空闲淘汰
+            _ = async {
+                match &user_cancel {
+                    Some(t) => t.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => break, // 用户被删除：会话结束
         }
     }
 }
@@ -3744,7 +3811,9 @@ fn user_proto(email: &str, level: u32) -> ProtoUser {
 // 载荷约定：`user.account.value` = 该协议配置里同一用户的 **JSON**（与 CLI
 // `api add-user` 用 `extract_users_from_inbound` 产出的形态同源，也与既有 ss
 // 实现一致）。各协议的 validator 都在 serve 循环里以 `Arc` 共享，故运行时增删
-// 对**后续**连接立即生效（在途连接不切断，与 Go 同语义）。
+// 对**后续**连接立即生效；**删除**同时取消该用户在途连接（Go 760df396
+// `MemoryAccount.Ctx/Cancel`：vless/vmess/trojan/ss/ss2022 已接线，wireguard 经
+// `remove_peer` 拆 peer；hysteria/masque 尚未接线，见 2026-12-23 报告）。
 //
 // `get_user`/`list_users` 只回 email+level：validator 不保留原始 account 载荷
 // （与 [`SsUserManager`] 同款已知差异，避免把凭据经 gRPC 回吐）。
@@ -8458,6 +8527,10 @@ mod tests {
                     assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
                     assert_eq!(snapshot[0].level, 6, "用户 level 必须进会话 policy 层级");
                     assert_eq!(snapshot[0].email, "lv@ss.test");
+                    assert!(
+                        snapshot[0].user_cancel.as_ref().is_some_and(|t| !t.is_cancelled()),
+                        "认证用户 access 必须携带在途取消令牌"
+                    );
                     break;
                 }
             }
@@ -8540,6 +8613,10 @@ mod tests {
                     assert_eq!(snapshot[0].email, "udp@ss.test", "UDP 会话 identity.email");
                     assert_eq!(snapshot[0].level, 4, "UDP 会话 identity.level");
                     assert_eq!(snapshot[0].inbound_name, "shadowsocks");
+                    assert!(
+                        snapshot[0].user_cancel.as_ref().is_some_and(|t| !t.is_cancelled()),
+                        "UDP 会话 access 必须携带在途取消令牌"
+                    );
                     break;
                 }
             }
@@ -8585,7 +8662,9 @@ mod tests {
 
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("hit@ss"), 3u32)];
+        let cancel = xray_frame::CancelHandle::new();
+        let users =
+            vec![(psk_identity(&upsk), upsk.clone(), String::from("hit@ss"), 3u32, cancel.token())];
 
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = sock.local_addr().unwrap();
@@ -8618,6 +8697,10 @@ mod tests {
                     assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
                     assert_eq!(snapshot[0].email, "hit@ss", "命中用户的 email 必须进会话 identity");
                     assert_eq!(snapshot[0].level, 3, "命中用户的 level 必须进会话 identity");
+                    assert!(
+                        snapshot[0].user_cancel.as_ref().is_some_and(|t| !t.is_cancelled()),
+                        "SS-2022 UDP 会话 access 必须携带命中用户的取消令牌"
+                    );
                     break;
                 }
             }
@@ -9973,7 +10056,9 @@ mod tests {
         // 1. PSK（多用户：server iPSK + user uPSK）+ serve_ss2022_udp
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32)];
+        let cancel = xray_frame::CancelHandle::new();
+        let users =
+            vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32, cancel.token())];
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
@@ -10068,7 +10153,9 @@ mod tests {
         // 2. PSK（多用户）+ serve_ss2022_udp + FreedomDispatchBridge
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32)];
+        let cancel = xray_frame::CancelHandle::new();
+        let users =
+            vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32, cancel.token())];
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
@@ -10239,7 +10326,9 @@ mod tests {
         // 2. SS-2022 server（inbound 侧，多用户）
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32)];
+        let cancel = xray_frame::CancelHandle::new();
+        let users =
+            vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32, cancel.token())];
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_port = relay.local_addr().unwrap().port();
         let echo_handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =

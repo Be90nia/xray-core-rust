@@ -43,6 +43,9 @@ use crate::{
 // 公共类型
 // ============================================================================
 
+/// UDP relay 用户表行：(identity, psk, email, level, 取消令牌)。
+pub type Ss2022UdpUserRow = ([u8; 16], Vec<u8>, String, u32, xray_frame::CancelToken);
+
 /// SS-2022 入站请求结果：目标地址 + 加密流 + 匹配的用户标识。
 ///
 /// `C` 为承载流：裸 TCP 时为 `TcpStream`（缺省），transport inbound（ws/grpc 等
@@ -59,6 +62,9 @@ pub struct InboundResult<C = TcpStream> {
     /// 匹配用户的策略层级（Go `ForLevel(User.Level)` 的入参；单用户模式为
     /// 配置顶层 `level`）。会话建立后由装配层放进 `AccessContext.level`。
     pub level: u32,
+    /// 匹配用户的在途取消令牌（Go `MemoryAccount.Ctx`，760df396）：单用户模式与
+    /// 无用户管理面时为 `None`；多用户模式随 `RemoveUser` 取消。
+    pub user_cancel: Option<xray_frame::CancelToken>,
 }
 
 /// SS-2022 用户条目（PSK + email）。
@@ -142,6 +148,7 @@ impl Ss2022Inbound {
             stream: result.2,
             user_email: self.email.clone(),
             level: self.level,
+            user_cancel: None,
         })
     }
 
@@ -180,9 +187,21 @@ impl Ss2022Inbound {
 ///
 /// 多用户表共享句柄：(user, psk_identity(user.psk)) 预计算 identity。
 ///
+/// 多用户表条目：用户 + identity + 取消句柄（Go `MemoryAccount.Ctx/Cancel`，
+/// 760df396：`RemoveUser` 取消 ⇒ 该用户在途 TCP/UDP 会话结束）。
+///
+/// `Clone` 是 `Arc::make_mut` 写时复制所需；`CancelHandle` Clone 共享同一取消态，
+/// 故写侧复制表项后 `remove_user` 取消的仍是命中连接持有的同一令牌。
+#[derive(Clone)]
+struct Ss2022UserEntry {
+    user: Ss2022User,
+    identity: [u8; 16],
+    cancel: xray_frame::CancelHandle,
+}
+
 /// 写时复制快照：读侧只 `Arc::clone`（O(1)，bd x1ldn），写侧（gRPC 增删用户，
 /// 罕见）`Arc::make_mut` 重建整表。
-type UserTable = Arc<parking_lot::RwLock<Arc<Vec<(Ss2022User, [u8; 16])>>>>;
+type UserTable = Arc<parking_lot::RwLock<Arc<Vec<Ss2022UserEntry>>>>;
 
 /// TCP 多用户识别：EIH（identity header）= AES-ECB(identitySubkey(iPSK, salt))，
 /// 解密得 `psk_identity(uPSK)` 查用户表；session key 由命中的 uPSK 派生。
@@ -226,7 +245,11 @@ impl MultiUserInbound {
             .map(|u| {
                 let psk = derive_psk(&u.psk, kind)?;
                 let identity = psk_identity(&psk);
-                Ok::<_, SsError>((Ss2022User { email: u.email, level: u.level, psk }, identity))
+                Ok::<_, SsError>(Ss2022UserEntry {
+                    user: Ss2022User { email: u.email, level: u.level, psk },
+                    identity,
+                    cancel: xray_frame::CancelHandle::new(),
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
@@ -278,13 +301,17 @@ impl MultiUserInbound {
         let identity = psk_identity(&psk);
         let mut table = self.users.write();
         let users = Arc::make_mut(&mut *table);
-        if users.iter().any(|(u, _)| u.email == user.email) {
+        if users.iter().any(|e| e.user.email == user.email) {
             return Err(SsError::UserNotFoundByEmail(format!(
                 "User {} already exists",
                 user.email
             )));
         }
-        users.push((Ss2022User { email: user.email, level: user.level, psk }, identity));
+        users.push(Ss2022UserEntry {
+            user: Ss2022User { email: user.email, level: user.level, psk },
+            identity,
+            cancel: xray_frame::CancelHandle::new(),
+        });
         Ok(())
     }
 
@@ -295,11 +322,12 @@ impl MultiUserInbound {
     pub fn remove_user(&self, email: &str) -> Result<()> {
         let mut table = self.users.write();
         let users = Arc::make_mut(&mut *table);
-        let len_before = users.len();
-        users.retain(|(u, _)| u.email != email);
-        if users.len() == len_before {
+        let Some(pos) = users.iter().position(|e| e.user.email == email) else {
             return Err(SsError::UserNotFoundByEmail(email.to_string()));
-        }
+        };
+        let removed = users.remove(pos);
+        // 用户被删除：关闭该用户在途连接（Go RemoveUser → account.Cancel()）。
+        removed.cancel.cancel();
         Ok(())
     }
 
@@ -315,14 +343,25 @@ impl MultiUserInbound {
         &self.psk
     }
 
-    /// 返回用户 (identity, psk, email, level) 表快照（UDP relay 的 EIH 用户
-    /// 识别 + 会话 identity：Go `sessionItem.User`，GH #524）。
+    /// 返回用户 (identity, psk, email, level, 取消令牌) 表快照（UDP relay 的
+    /// EIH 用户识别 + 会话 identity：Go `sessionItem.User`，GH #524）。
+    ///
+    /// 取消令牌与表项同快照返回：`RemoveUser` 取消句柄（Clone 共享取消态）后，
+    /// 已建会话观察到的同一令牌即触发取消（760df396）。
     #[must_use]
-    pub fn udp_user_table(&self) -> Vec<([u8; 16], Vec<u8>, String, u32)> {
+    pub fn udp_user_table(&self) -> Vec<Ss2022UdpUserRow> {
         self.users
             .read()
             .iter()
-            .map(|(u, identity)| (*identity, u.psk.clone(), u.email.clone(), u.level))
+            .map(|e| {
+                (
+                    e.identity,
+                    e.user.psk.clone(),
+                    e.user.email.clone(),
+                    e.user.level,
+                    e.cancel.token(),
+                )
+            })
             .collect()
     }
 
@@ -336,7 +375,7 @@ impl MultiUserInbound {
     /// PSK 不回吐——凭据不经管理面外泄）。
     #[must_use]
     pub fn user_emails(&self) -> Vec<(String, u32)> {
-        self.users.read().iter().map(|(u, _)| (u.email.clone(), u.level)).collect()
+        self.users.read().iter().map(|e| (e.user.email.clone(), e.user.level)).collect()
     }
 }
 
@@ -643,7 +682,7 @@ async fn read_ss2022_request_multi<C>(
     mut conn: C,
     server_psk: &[u8],
     kind: CipherKind2022,
-    users: &[(Ss2022User, [u8; 16])],
+    users: &[Ss2022UserEntry],
     timestamp_tolerance: u64,
     replay: &SaltReplayFilter,
 ) -> Result<InboundResult<C>>
@@ -671,9 +710,9 @@ where
         Err(_) => return Err(SsError::Ss2022NoUserMatched),
     };
 
-    let matched = users.iter().find(|(_, identity)| identity == &plaintext);
+    let matched = users.iter().find(|e| e.identity == plaintext);
 
-    let Some(user) = matched else {
+    let Some(entry) = matched else {
         return Err(SsError::Ss2022NoUserMatched);
     };
 
@@ -682,7 +721,7 @@ where
     conn.read_exact(&mut fixed_wire).await?;
 
     // 4. 命中用户：uPSK 派生 session subkey，解 fixed/variable header
-    let user = &user.0;
+    let user = &entry.user;
     let subkey = derive_session_subkey(&user.psk, &salt, kind);
     let aead = build_aead(kind, &subkey)?;
     let nonce = vec![0u8; aead.nonce_size()];
@@ -746,7 +785,14 @@ where
     // 下行首写时发 sing writeResponse 响应头（新 salt + echo request salt）
     stream.mark_server_response_2022(user.psk.clone(), kind, salt);
 
-    Ok(InboundResult { address, port, stream, user_email: user.email.clone(), level: user.level })
+    Ok(InboundResult {
+        address,
+        port,
+        stream,
+        user_email: user.email.clone(),
+        level: user.level,
+        user_cancel: Some(entry.cancel.token()),
+    })
 }
 
 /// 验证时间戳：与当前时间差在 tolerance 内。
@@ -875,6 +921,36 @@ mod tests {
         out.extend_from_slice(&sealed_fixed);
         out.extend_from_slice(&sealed_var);
         out
+    }
+
+    /// Go 760df396：`RemoveUser` 取消该用户在途会话令牌（UDP 表快照同令牌）；
+    /// 重加同一用户换新句柄。
+    #[test]
+    fn remove_user_cancels_in_flight_token_and_readd_gets_fresh_handle() {
+        use base64::Engine as _;
+
+        let server_psk = [0x11u8; 32];
+        let alice_psk = [0x22u8; 32];
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let inbound = MultiUserInbound::new(
+            "2022-blake3-aes-256-gcm",
+            &b64(&server_psk),
+            vec![Ss2022User { email: "alice".into(), level: 0, psk: alice_psk.to_vec() }],
+        )
+        .unwrap();
+        let rows = inbound.udp_user_table();
+        assert_eq!(rows.len(), 1);
+        let stale = rows[0].4.clone();
+        assert!(!stale.is_cancelled());
+        inbound.remove_user("alice").unwrap();
+        assert!(stale.is_cancelled(), "RemoveUser must cancel in-flight token");
+        inbound
+            .add_user(Ss2022User { email: "alice".into(), level: 0, psk: alice_psk.to_vec() })
+            .unwrap();
+        let rows = inbound.udp_user_table();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].4.is_cancelled(), "re-added user must get a fresh token");
+        assert!(stale.is_cancelled());
     }
 
     /// 多 PSK roundtrip（对齐 Go `MultiService.UpdateUsersWithPasswords`）：

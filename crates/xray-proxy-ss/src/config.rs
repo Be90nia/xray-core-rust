@@ -316,6 +316,9 @@ pub struct MemoryAccount {
     pub password: String,
     /// IV 唯一性检查（反重放）。true 时 Validator 会跟踪已见 IV 并拒绝重复。
     pub iv_check: bool,
+    /// 用户级取消句柄（Go `MemoryAccount.Ctx/Cancel`，760df396）：validator
+    /// `del` 触发 `cancel` 关闭在途连接；`add` 重置为新鲜句柄。
+    pub cancel: xray_frame::CancelHandle,
 }
 
 // Debug 脱敏：key/password 为认证凭据，禁止经 derive(Debug) 泄露
@@ -355,6 +358,7 @@ impl MemoryAccount {
             key,
             password: p.password.clone(),
             iv_check: p.iv_check,
+            cancel: xray_frame::CancelHandle::new(),
         })
     }
 

@@ -156,12 +156,13 @@ impl Validator {
     ///
     /// # Errors
     /// - [`SsError::NoMultiUserForStreamCipher`]：已有用户且新用户是非 AEAD。
-    pub fn add(&self, user: MemoryUser) -> Result<()> {
+    pub fn add(&self, mut user: MemoryUser) -> Result<()> {
         let mut inner = self.inner.lock();
-        let account = &user.account;
-        if !account.cipher.is_aead() && !inner.users.is_empty() {
+        if !user.account.cipher.is_aead() && !inner.users.is_empty() {
             return Err(SsError::NoMultiUserForStreamCipher);
         }
+        // Go validator.Add：每次 Add 新建用户取消上下文（重加不复用已取消句柄）。
+        user.account.cancel = xray_frame::CancelHandle::new();
         inner.users.push(user);
 
         if !inner.behavior_fused {
@@ -198,7 +199,10 @@ impl Validator {
         // swap with last（保持顺序不重要，O(1) 删除）
         let last = inner.users.len() - 1;
         inner.users.swap(idx, last);
-        inner.users.pop();
+        if let Some(removed) = inner.users.pop() {
+            // 用户被删除：关闭该用户在途连接（Go validator.Del → account.Cancel()）。
+            removed.account.cancel.cancel();
+        }
         Ok(())
     }
 
@@ -395,6 +399,21 @@ mod tests {
         v.add(make_user("U1@X.com", CipherType::Aes128Gcm, "p1")).expect("add");
         v.del("u1@x.com").expect("del");
         assert_eq!(v.count(), 0);
+    }
+
+    /// Go 760df396：Del 取消该用户在途连接令牌；重加同一用户换新句柄。
+    #[test]
+    fn del_cancels_in_flight_token_and_readd_gets_fresh_handle() {
+        let v = Validator::new();
+        v.add(make_user("u1@x.com", CipherType::Aes128Gcm, "p1")).expect("add");
+        let stale = v.get_by_email("u1@x.com").expect("found").account.cancel.token();
+        assert!(!stale.is_cancelled());
+        v.del("u1@x.com").expect("del");
+        assert!(stale.is_cancelled(), "del must cancel removed user's in-flight token");
+        v.add(make_user("u1@x.com", CipherType::Aes128Gcm, "p1")).expect("re-add");
+        let fresh = v.get_by_email("u1@x.com").expect("found").account.cancel.token();
+        assert!(!fresh.is_cancelled(), "re-added user must get a fresh token");
+        assert!(stale.is_cancelled());
     }
 
     #[test]

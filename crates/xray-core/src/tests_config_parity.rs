@@ -858,8 +858,14 @@ fn ss_parity_ss2022_multi_users() {
     assert_eq!(plugin_in.users_count(), 2);
     assert_eq!(plugin_in.users_count(), core_in.users_count());
     // udp_user_table = (psk identity, psk) 有序表（配置序）：覆盖两用户 PSK 与
-    // identity 预计算；bool 比较（失败面不打印 PSK）。
-    assert!(plugin_in.udp_user_table() == core_in.udp_user_table(), "identity/PSK 表");
+    // identity 预计算；bool 比较（失败面不打印 PSK）。取消令牌每实例独立不参与比较。
+    let project = |t: Vec<xray_proxy_ss::ss2022::Ss2022UdpUserRow>| {
+        t.into_iter().map(|(id, psk, email, level, _)| (id, psk, email, level)).collect::<Vec<_>>()
+    };
+    assert!(
+        project(plugin_in.udp_user_table()) == project(core_in.udp_user_table()),
+        "identity/PSK 表"
+    );
 }
 
 /// ss2022 中继（Go 形 `users[].address`）：两侧同判 relay，destination 的

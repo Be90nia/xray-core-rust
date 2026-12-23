@@ -476,6 +476,10 @@ pub struct AccessContext {
     /// 入站预置的 content attributes（Go `session.Content.Attributes`，如 PlainHTTP
     /// 已设置请求头属性）。非空时按 Go `ShouldSniffAttr` 抑制 HTTP 嗅探的合成属性。
     pub attributes: HashMap<String, String>,
+    /// 认证用户的在途连接取消令牌（Go 760df396：用户被删除时取消其 `Ctx`）。
+    /// `Some` 时 [`DefaultDispatcher::dispatch_link`] 把本次连接的 outbound
+    /// future 包进 `run_until_cancelled`——取消触发即 drop link/远端连接。
+    pub user_cancel: Option<xray_frame::CancelToken>,
 }
 
 impl std::fmt::Debug for AccessContext {
@@ -495,6 +499,7 @@ impl std::fmt::Debug for AccessContext {
             .field("splice_down_out", &self.splice_down_out.is_some())
             .field("splice_down_in", &self.splice_down_in.is_some())
             .field("attributes_len", &self.attributes.len())
+            .field("has_user_cancel", &self.user_cancel.is_some())
             .finish()
     }
 }
@@ -1554,6 +1559,8 @@ impl DefaultDispatcher {
         // DNS 上游查询自身不再解析目标（Go `Content.SkipDNSResolve`）：`DialFn` 无
         // ctx 参数，与 `CONN_POLICY` 同款 task-local 是跨进 outbound 的唯一通道。
         let skip_dns_resolve = access.as_ref().is_some_and(|a| a.skip_dns_resolve);
+        // 用户删除关在途连接（Go 760df396）：令牌在 outbound future 外层等取消。
+        let user_cancel = access.as_ref().and_then(|a| a.user_cancel.clone());
         // 入站预置属性（Go content.Attributes）：空表不 clone，嗅探侧按 ShouldSniffAttr 抑制。
         let inbound_attributes =
             access.as_ref().map(|a| a.attributes.clone()).filter(|a| !a.is_empty());
@@ -1854,7 +1861,17 @@ impl DefaultDispatcher {
         // 超时）。分流留痕与计数归 ComponentScope::spawn（xray-frame R3 共享件），
         // 此处把 typed 原因交给调用方（F-6：容量拒绝不得改写成「shutting down」
         // ——那会让排障指向停机而非过载）。
-        self.scope.spawn(fut).map(|_| ()).map_err(|err| {
+        let spawned = match user_cancel {
+            // 取消 = drop 本连接 outbound future（link 与远端随 drop 关闭）。
+            Some(token) => self
+                .scope
+                .spawn(async move {
+                    let _ = token.run_until_cancelled(fut).await;
+                })
+                .map(|_| ()),
+            None => self.scope.spawn(fut).map(|_| ()),
+        };
+        spawned.map_err(|err| {
             DispatcherError::Other(match err {
                 skeleton_infra::fx::AdmissionError::Closed => "dispatcher shutting down".into(),
                 other => format!("dispatcher spawn admission rejected: {other}"),
