@@ -88,7 +88,16 @@ fn rng_f64() -> f64 {
     rand::rng().random::<f64>()
 }
 
-/// Chrome 版本（偏态分布，对齐 Go `ChromeVersion`）。
+/// Chrome/Firefox 每两周一个版本后的滚动版本（对齐 Go `twoWeekVersion`）。
+///
+/// `released_days`/`now_days` 为 UTC epoch 天数；`late` ∈ [0,1) 表达发布后的
+/// 慢更新分布（平方后最多拖延 42 天）。时钟早于发布日时钳回锚点版本。
+fn two_week_version(version: i64, released_days: i64, now_days: i64, late: f64) -> i64 {
+    let days = (now_days - released_days) - 7 - (late * late * 42.0).floor() as i64;
+    version + days.max(0) / 16
+}
+
+/// Chrome 版本（偏态分布，对齐 Go `ChromeVersion`：Chrome 153 @ 2026-09-08）。
 ///
 /// 进程级锚定（对齐 Go 包级 `AnchoredChromeVersion`，browser.go:155）：
 /// 首次调用抽样后恒定，UA 与 Sec-CH-UA 的版本号全进程一致。
@@ -99,15 +108,10 @@ pub fn chrome_version() -> i64 {
 }
 
 fn sample_chrome_version() -> i64 {
-    // Chrome 144 发布于 2026-01-13。
-    let start_version: i64 = 144;
-    let time_start: i64 = days_from_civil(2026, 1, 13);
-    let time_current: i64 = today_unix_days();
-    let time_diff = (time_current - time_start - 35) - (rng_f64().powi(2) * 105.0).floor() as i64;
-    start_version + time_diff / 35
+    two_week_version(153, days_from_civil(2026, 9, 8), today_unix_days(), rng_f64())
 }
 
-/// Firefox 版本（对齐 Go `FirefoxVersion`，含其 2024-07-29 锚点；进程级
+/// Firefox 版本（对齐 Go `FirefoxVersion`：Firefox 155 @ 2026-09-01；进程级
 /// 锚定对齐 Go 包级 `AnchoredFirefoxVersion`）。
 #[must_use]
 pub fn firefox_version() -> i64 {
@@ -116,11 +120,7 @@ pub fn firefox_version() -> i64 {
 }
 
 fn sample_firefox_version() -> i64 {
-    // Firefox 128 ESR：Go 代码锚点为 2024-07-29。
-    let time_start: i64 = days_from_civil(2024, 7, 29);
-    let time_current: i64 = today_unix_days();
-    let time_diff = time_current - time_start - 25 - (rng_f64().powi(2) * 50.0).floor() as i64;
-    time_diff / 30 + 128
+    two_week_version(155, days_from_civil(2026, 9, 1), today_unix_days(), rng_f64())
 }
 
 /// curl 版本字符串（对齐 Go `CurlVersion`；进程级锚定对齐 Go 包级 `CurlUA`）。
@@ -518,7 +518,20 @@ mod tests {
     #[test]
     fn chrome_version_in_plausible_range() {
         let v = chrome_version();
-        assert!((144..=200).contains(&v), "chrome version {v}");
+        assert!((153..=200).contains(&v), "chrome version {v}");
+    }
+
+    #[test]
+    fn two_week_version_matches_go_formula() {
+        let chrome = days_from_civil(2026, 9, 8);
+        assert_eq!(two_week_version(153, chrome, chrome, 0.0), 153, "release day");
+        assert_eq!(two_week_version(153, chrome, chrome + 7, 0.0), 153, "rollout week");
+        assert_eq!(two_week_version(153, chrome, chrome + 23, 0.0), 154, "7+16 days");
+        assert_eq!(two_week_version(153, chrome, chrome + 39, 0.0), 155);
+        assert_eq!(two_week_version(153, chrome, chrome + 7 + 42 + 16, 1.0), 154, "42d late");
+        assert_eq!(two_week_version(153, chrome, chrome - 100, 0.0), 153, "clock in past");
+        let firefox = days_from_civil(2026, 9, 1);
+        assert_eq!(two_week_version(155, firefox, firefox + 7 + 16, 0.0), 156);
     }
 
     /// 提取 UA 中 `Chrome/{major}.0.0.0` 的主版本号。
@@ -586,6 +599,7 @@ mod tests {
                 ch_ua_major(ch),
                 "iteration {i}: ua={ua} sec-ch-ua={ch}"
             );
+            assert!(ua.contains(" Edg/"), "Edge UA 的 Edg/ 前必须有空格（Go MSEdgeUA）: {ua}");
             let edg_major: i64 =
                 ua.split("Edg/").nth(1).unwrap().split('.').next().unwrap().parse().unwrap();
             assert_eq!(edg_major, ua_chrome_major(&ua), "ua={ua}");

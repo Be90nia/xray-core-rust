@@ -49,6 +49,7 @@ pub enum Fingerprint {
     HelloChrome120,
     HelloChrome131,
     HelloChrome133,
+    HelloChrome155,
     HelloIos13,
     HelloIos14,
     HelloEdge106,
@@ -111,18 +112,14 @@ impl Fingerprint {
 ///
 /// 对应 Go `init()` 中 `for _, v := range ModernFingerprints` 的迭代源。
 /// 实际「选 random」逻辑等接入真实 uTLS 后再做（依赖 PRNG + weights）。
+/// 全部候选必须带 X25519MLKEM768 且排在可选 X25519 之前，否则 REALITY
+/// 服务端（v26.9.9+）会拒绝（Go `ModernFingerprints` 注释同款）。
 pub const MODERN_FINGERPRINTS: &[Fingerprint] = &[
-    Fingerprint::HelloFirefox120,
     Fingerprint::HelloFirefox148,
-    Fingerprint::HelloChrome120,
     Fingerprint::HelloChrome131,
     Fingerprint::HelloChrome133,
-    Fingerprint::HelloIos13,
-    Fingerprint::HelloIos14,
-    Fingerprint::HelloEdge106,
+    Fingerprint::HelloChrome155,
     Fingerprint::HelloSafari26_3,
-    Fingerprint::Hello360_11_0,
-    Fingerprint::HelloQq_11_1,
 ];
 
 /// 按名查指纹。
@@ -189,17 +186,11 @@ fn lookup_preset(name: &str) -> Option<Fingerprint> {
 
 fn lookup_modern(name: &str) -> Option<Fingerprint> {
     let fp = match name {
-        "hellofirefox_120" => Fingerprint::HelloFirefox120,
         "hellofirefox_148" => Fingerprint::HelloFirefox148,
-        "hellochrome_120" => Fingerprint::HelloChrome120,
         "hellochrome_131" => Fingerprint::HelloChrome131,
         "hellochrome_133" => Fingerprint::HelloChrome133,
-        "helloios_13" => Fingerprint::HelloIos13,
-        "helloios_14" => Fingerprint::HelloIos14,
-        "helloedge_106" => Fingerprint::HelloEdge106,
+        "hellochrome_155" => Fingerprint::HelloChrome155,
         "hellosafari_26_3" => Fingerprint::HelloSafari26_3,
-        "hello360_11_0" => Fingerprint::Hello360_11_0,
-        "helloqq_11_1" => Fingerprint::HelloQq_11_1,
         _ => return None,
     };
     Some(fp)
@@ -219,6 +210,7 @@ fn lookup_other(name: &str) -> Option<Fingerprint> {
         "hellofirefox_99" => Fingerprint::HelloFirefox99,
         "hellofirefox_102" => Fingerprint::HelloFirefox102,
         "hellofirefox_105" => Fingerprint::HelloFirefox105,
+        "hellofirefox_120" => Fingerprint::HelloFirefox120,
         "hellochrome_auto" => Fingerprint::HelloChromeAuto,
         "hellochrome_58" => Fingerprint::HelloChrome58,
         "hellochrome_62" => Fingerprint::HelloChrome62,
@@ -230,17 +222,23 @@ fn lookup_other(name: &str) -> Option<Fingerprint> {
         "hellochrome_100" => Fingerprint::HelloChrome100,
         "hellochrome_102" => Fingerprint::HelloChrome102,
         "hellochrome_106_shuffle" => Fingerprint::HelloChrome106Shuffle,
+        "hellochrome_120" => Fingerprint::HelloChrome120,
         "helloios_auto" => Fingerprint::HelloIosAuto,
         "helloios_11_1" => Fingerprint::HelloIos11_1,
         "helloios_12_1" => Fingerprint::HelloIos12_1,
+        "helloios_13" => Fingerprint::HelloIos13,
+        "helloios_14" => Fingerprint::HelloIos14,
         "helloandroid_11_okhttp" => Fingerprint::HelloAndroid11OkHttp,
         "helloedge_85" => Fingerprint::HelloEdge85,
+        "helloedge_106" => Fingerprint::HelloEdge106,
         "helloedge_auto" => Fingerprint::HelloEdgeAuto,
         "hellosafari_16_0" => Fingerprint::HelloSafari16_0,
         "hellosafari_auto" => Fingerprint::HelloSafariAuto,
         "hello360_auto" => Fingerprint::Hello360Auto,
         "hello360_7_5" => Fingerprint::Hello360_7_5,
+        "hello360_11_0" => Fingerprint::Hello360_11_0,
         "helloqq_auto" => Fingerprint::HelloQqAuto,
+        "helloqq_11_1" => Fingerprint::HelloQq_11_1,
         "hellochrome_100_psk" => Fingerprint::HelloChrome100Psk,
         "hellochrome_112_psk_shuf" => Fingerprint::HelloChrome112PskShuf,
         "hellochrome_114_padding_psk_shuf" => Fingerprint::HelloChrome114PaddingPskShuf,
@@ -286,17 +284,11 @@ mod tests {
     #[test]
     fn modern_table_complete() {
         for key in [
-            "hellofirefox_120",
             "hellofirefox_148",
-            "hellochrome_120",
             "hellochrome_131",
             "hellochrome_133",
-            "helloios_13",
-            "helloios_14",
-            "helloedge_106",
+            "hellochrome_155",
             "hellosafari_26_3",
-            "hello360_11_0",
-            "helloqq_11_1",
         ] {
             assert!(get_fingerprint(key).is_ok(), "modern key {key} should resolve");
         }
@@ -304,12 +296,25 @@ mod tests {
 
     #[test]
     fn other_table_complete() {
-        // 抽样几个有代表性的
+        // 抽样几个有代表性的 + 从 Modern 移入 Other 的条目
         assert!(get_fingerprint("hellogolang").is_ok());
         assert!(get_fingerprint("hellochrome_58").is_ok());
         assert!(get_fingerprint("hellofirefox_55").is_ok());
         assert!(get_fingerprint("hellochrome_120_pq").is_ok());
         assert!(get_fingerprint("hellochrome_114_padding_psk_shuf").is_ok());
+        for key in [
+            "hellofirefox_120",
+            "hellochrome_120",
+            "helloios_13",
+            "helloios_14",
+            "helloedge_106",
+            "hello360_11_0",
+            "helloqq_11_1",
+        ] {
+            assert!(get_fingerprint(key).is_ok(), "moved key {key} should resolve via Other");
+            assert!(lookup_modern(key).is_none(), "{key} must not be in modern pool");
+            assert!(lookup_other(key).is_some(), "{key} must be in Other");
+        }
     }
 
     /// 票 daqq：每个配置名 → 枚举 → btls 实际生效模板的映射必须**显式**
@@ -330,6 +335,7 @@ mod tests {
             ("hellochrome_133", F::HelloChrome133, n),
             ("hellochrome_131", F::HelloChrome131, n),
             ("hellochrome_120", F::HelloChrome120, n),
+            ("hellochrome_155", F::HelloChrome155, d(F::HelloChrome133)),
             ("firefox", F::Firefox, n),
             ("hellofirefox_148", F::HelloFirefox148, n),
             ("hellofirefox_120", F::HelloFirefox120, n),
@@ -404,7 +410,7 @@ mod tests {
             // ---- 显式不支持 ----
             ("unsafe", F::Unsafe, Res::Unsupported),
         ];
-        assert_eq!(table.len(), 64, "64 配置名（13 preset + 11 modern + 40 other）全显式");
+        assert_eq!(table.len(), 65, "65 配置名（13 preset + 5 modern + 47 other）全显式");
         for (name, fp, expected) in table {
             assert_eq!(
                 get_fingerprint(name).ok().as_ref(),
@@ -436,6 +442,7 @@ mod tests {
                 | F::HelloChrome120
                 | F::HelloChrome131
                 | F::HelloChrome133
+                | F::HelloChrome155
                 | F::HelloIos13
                 | F::HelloIos14
                 | F::HelloEdge106
@@ -511,7 +518,18 @@ mod tests {
         for fp in MODERN_FINGERPRINTS {
             assert!(seen.insert(*fp), "duplicate {:?} in MODERN_FINGERPRINTS", fp);
         }
-        assert_eq!(MODERN_FINGERPRINTS.len(), 11);
+        assert_eq!(MODERN_FINGERPRINTS.len(), 5);
+        // Go ModernFingerprints 安全性质：随机池全部带 X25519MLKEM768（REALITY 兼容）。
+        assert_eq!(
+            MODERN_FINGERPRINTS,
+            &[
+                Fingerprint::HelloFirefox148,
+                Fingerprint::HelloChrome131,
+                Fingerprint::HelloChrome133,
+                Fingerprint::HelloChrome155,
+                Fingerprint::HelloSafari26_3,
+            ]
+        );
     }
 
     #[test]
