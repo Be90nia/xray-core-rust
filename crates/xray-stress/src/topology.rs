@@ -971,8 +971,8 @@ mod tests {
         assert_eq!(iv["clients"][0]["password"], STRESS_TROJAN_PASSWORD);
         let out = trojan_outbound(23456, trojan_grpc_stream());
         let ov: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        assert_eq!(ov["servers"][0]["port"], 23456);
-        assert_eq!(ov["servers"][0]["password"], STRESS_TROJAN_PASSWORD);
+        assert_eq!(ov["port"], 23456);
+        assert_eq!(ov["password"], STRESS_TROJAN_PASSWORD);
         let stream = out.stream_settings_json.unwrap();
         assert_eq!(stream["network"], "grpc");
         assert_eq!(stream["grpcSettings"]["serviceName"], "GunService");
@@ -985,8 +985,8 @@ mod tests {
         assert_eq!(iv["clients"][0]["method"], "aes-256-gcm");
         let out = ss_outbound(34567, serde_json::json!({"network":"tcp","security":"none"}));
         let ov: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        assert_eq!(ov["servers"][0]["method"], "aes-256-gcm");
-        assert_eq!(ov["servers"][0]["password"], iv["clients"][0]["password"]);
+        assert_eq!(ov["method"], "aes-256-gcm");
+        assert_eq!(ov["password"], iv["clients"][0]["password"]);
     }
 
     /// s8 模板：tuic uuid 两端一致（=TEST_UUID）+ insecure 放行自签 + 端口对齐。
@@ -1031,8 +1031,8 @@ mod tests {
         let out = http_outbound(34567);
         assert_eq!(out.entry.kind, "http");
         let ov: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        assert_eq!(ov["servers"][0]["address"], "127.0.0.1");
-        assert_eq!(ov["servers"][0]["port"], 34567);
+        assert_eq!(ov["address"], "127.0.0.1");
+        assert_eq!(ov["port"], 34567);
     }
 
     /// s12 模板：双端 security=tls + alpn=["h3"]（isH3/dial_h3 判定条件），
