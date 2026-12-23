@@ -818,6 +818,14 @@ fn fill_bridge(
             );
             continue;
         };
+        if let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&ob.entry.data) {
+            if let Err(err) =
+                xray_conf::validate_outbound_flat_format(&ob.entry.kind, Some(&settings))
+            {
+                record_failure(&mut fill, &ob.tag, err.to_string());
+                continue;
+            }
+        }
         if let Err(reason) = guard_outbound_entry(ob, family) {
             record_failure(&mut fill, &ob.tag, reason);
             continue;
