@@ -23,10 +23,14 @@ pub mod derivation;
 pub mod padding;
 pub mod padding_preset;
 pub mod protocol;
+pub mod yggdrasil;
 
 use std::io;
 
 use super::{AsyncIo, Tcpmask, UDP_SIZE};
+
+/// 最长预共享密码（verify token 4B 与 password 同进一块 RSA-1024 PKCS#1 v1.5）。
+pub const MAX_LEGACY_PASSWORD_LENGTH: usize = 128 - 11 - 4;
 
 /// 登录档案（对应 Go `loginProfile` / config.proto `Profile`）。
 ///
@@ -38,6 +42,33 @@ pub struct Profile {
     pub uuid: [u8; 16],
     pub textures_value: String,
     pub textures_signature: String,
+}
+
+/// 第三方 Yggdrasil 登录配置（对应 Go `xmc.Yggdrasil` / config.proto field 13）。
+///
+/// `api` 是 Yggdrasil API 根（如 `https://skin.example.com/api/yggdrasil`）：
+/// 客户端登录并 join session，服务端经 `hasJoined` 校验玩家；API 的
+/// `signaturePublickey` 用于校验已签名 textures 属性。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Yggdrasil {
+    pub api: String,
+    /// 账号（通常是邮箱，取决于 API 实现）。
+    pub username: String,
+    pub password: String,
+    /// 可选角色名；账号拥有多个角色时必填。
+    pub player: String,
+}
+
+// Debug 脱敏：Yggdrasil 登录口令不得落入日志/panic 输出。
+impl std::fmt::Debug for Yggdrasil {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Yggdrasil")
+            .field("api", &self.api)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("player", &self.player)
+            .finish()
+    }
 }
 
 /// 配置化的启动 padding 回合（对应 Go `xmc.Padding`）。
@@ -71,6 +102,9 @@ pub struct Config {
     pub paddings: Vec<Padding>,
     /// 禁用启动 padding（对应 Go `Config.NoPadding`）。
     pub no_padding: bool,
+    /// 可选 Yggdrasil 登录（对应 Go `Config.Yggdrasil`）；Yggdrasil 模式下
+    /// `password` 不再用于派生密钥或认证传输。
+    pub yggdrasil: Option<Yggdrasil>,
 }
 
 fn io_err(msg: impl Into<String>) -> io::Error {
@@ -124,6 +158,7 @@ impl std::fmt::Debug for Config {
             .field("hostname", &self.hostname)
             .field("paddings", &self.paddings)
             .field("no_padding", &self.no_padding)
+            .field("yggdrasil", &self.yggdrasil)
             .finish()
     }
 }
@@ -131,6 +166,17 @@ impl std::fmt::Debug for Config {
 impl Tcpmask for Config {
     fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let padding_schedule = self.padding_schedule(true)?;
+        if let Some(yggdrasil) = &self.yggdrasil {
+            yggdrasil::yggdrasil_auth_for(
+                &yggdrasil.api,
+                &yggdrasil.username,
+                &yggdrasil.password,
+                &yggdrasil.player,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        } else if self.profiles.is_empty() {
+            return Err(io_err("empty profiles"));
+        }
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
         #[allow(
@@ -143,6 +189,12 @@ impl Tcpmask for Config {
 
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let padding_schedule = self.padding_schedule(false)?;
+        if let Some(yggdrasil) = &self.yggdrasil {
+            yggdrasil::yggdrasil_verifier_for(&yggdrasil.api)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        } else if self.profiles.is_empty() {
+            return Err(io_err("empty profiles"));
+        }
         let (client, server) = tokio::io::duplex(UDP_SIZE * 2);
         let config = self.clone();
         #[allow(
@@ -175,6 +227,7 @@ mod tests {
             hostname: "localhost".into(),
             paddings: Vec::new(),
             no_padding: false,
+            yggdrasil: None,
         }
     }
 
@@ -297,6 +350,24 @@ mod tests {
         assert!(s.contains("[REDACTED]"), "secrets must be redacted: {s}");
         assert!(s.contains("localhost"), "non-secret fields must stay readable: {s}");
         assert!(s.contains("test_user"), "profiles must stay readable: {s}");
+    }
+
+    #[test]
+    fn debug_redacts_yggdrasil_password() {
+        let cfg = Config {
+            yggdrasil: Some(Yggdrasil {
+                api: "https://skin.example.com/api/yggdrasil".into(),
+                username: "user@example.com".into(),
+                password: "ygg-secret-login".into(),
+                player: "TestUser".into(),
+            }),
+            ..test_config("legacy-secret", vec![], vec![])
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("ygg-secret-login"), "yggdrasil password leaked: {rendered}");
+        assert!(!rendered.contains("legacy-secret"), "legacy password leaked: {rendered}");
+        assert!(rendered.contains("skin.example.com"), "api must stay readable: {rendered}");
+        assert!(rendered.contains("user@example.com"), "username must stay readable: {rendered}");
     }
 
     #[test]

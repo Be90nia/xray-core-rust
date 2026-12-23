@@ -25,7 +25,7 @@ use std::{
 };
 
 use rand::{Rng, RngCore};
-use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePublicKey};
+use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
@@ -38,6 +38,10 @@ use super::{
     Config, Profile, UDP_SIZE,
     cfb8::{Cfb8Dec, Cfb8Enc},
     protocol,
+    yggdrasil::{
+        self, MAX_LOGIN_PROPERTIES, YggdrasilAuth, YggdrasilVerifier, minecraft_server_id,
+        normalize_minecraft_uuid,
+    },
 };
 
 // hot-log 归口（能力收敛方案 §2 面 4）: xmc 伪装桥读循环内每包失败记录
@@ -50,6 +54,11 @@ pub const SHARED_SECRET_SIZE: usize = 16;
 pub const PROTOCOL_VERSION: i32 = 775;
 /// 握手整体 deadline（对应 Go `deadline.go` `handshakeTimeout`）。
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Yggdrasil hasJoined 校验总时限（对应 Go `yggdrasilVerifyTimeout`）。
+const YGGDRASIL_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// hasJoined 首次轮询间隔；未命中时指数退避到 [`YGGDRASIL_VERIFY_MAX_POLL`]。
+const YGGDRASIL_VERIFY_FIRST_POLL: Duration = Duration::from_millis(10);
+const YGGDRASIL_VERIFY_MAX_POLL: Duration = Duration::from_millis(200);
 
 // packetStream 常量（对应 Go `packet_stream.go`）。
 pub(super) const CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD: i32 = 0x01;
@@ -159,7 +168,7 @@ fn encode_custom_payload(packet_id: i32, data: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// CFB8 解密流包装：实现 AsyncRead（对应 Go `cryptoStream` 读侧）。
-struct DecryptReader<R> {
+pub(crate) struct DecryptReader<R> {
     inner: R,
     dec: Option<Cfb8Dec>,
     buf: Box<[u8]>,
@@ -328,43 +337,212 @@ struct HandshakeDone {
     enc: Cfb8Enc,
 }
 
-/// 服务端写 Login Success（0x02）：uuid + username + 1 项 signed textures 属性
-/// （对应 Go `server.go` login finished 段）。
+/// 登录档案属性（对应 Go `loginProperty`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoginProperty {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) signature: String,
+    pub(crate) signed: bool,
+}
+
+/// 登录档案（对应 Go `loginProfile`：配置档案或 Yggdrasil hasJoined 结果转成）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoginProfile {
+    pub(crate) username: String,
+    pub(crate) uuid: [u8; 16],
+    pub(crate) properties: Vec<LoginProperty>,
+}
+
+impl LoginProfile {
+    pub(crate) fn from_config(profile: &Profile) -> Self {
+        Self {
+            username: profile.username.clone(),
+            uuid: profile.uuid,
+            properties: vec![LoginProperty {
+                name: "textures".into(),
+                value: profile.textures_value.clone(),
+                signature: profile.textures_signature.clone(),
+                signed: true,
+            }],
+        }
+    }
+
+    pub(crate) fn textures(&self) -> Option<&LoginProperty> {
+        self.properties.iter().find(|property| property.name == "textures")
+    }
+}
+
+fn same_profile_identity(a: &LoginProfile, b: &LoginProfile) -> bool {
+    a.username == b.username && a.uuid == b.uuid
+}
+
+/// 同身份 + 已签名 textures 相等（对应 Go `sameLoginProfile`）。
+fn same_login_profile(a: &LoginProfile, b: &LoginProfile) -> bool {
+    if !same_profile_identity(a, b) {
+        return false;
+    }
+    match (a.textures(), b.textures()) {
+        (Some(a), Some(b)) => a.value == b.value && a.signature == b.signature,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn property_list_from_yggdrasil(properties: &[yggdrasil::YggdrasilProperty]) -> Vec<LoginProperty> {
+    properties
+        .iter()
+        .map(|property| LoginProperty {
+            name: property.name.clone(),
+            value: property.value.clone(),
+            signature: property.signature.clone(),
+            signed: !property.signature.is_empty(),
+        })
+        .collect()
+}
+
+/// 服务端写 Login Success（0x02）：uuid + username + 属性列表（旧模式 = 1 项
+/// signed textures；Yggdrasil 模式 = hasJoined 返回的属性，对应 Go
+/// `writeLoginSuccess`）。
 async fn write_login_success<W: AsyncWrite + Unpin>(
     w: &mut W,
     enc: &mut Cfb8Enc,
-    profile: &Profile,
+    profile: &LoginProfile,
 ) -> io::Result<()> {
     let mut p = Vec::new();
     protocol::write_uuid(&mut p, &profile.uuid)?;
     protocol::write_string(&mut p, &profile.username)?;
-    protocol::write_varint(&mut p, 1)?;
-    protocol::write_string(&mut p, "textures")?;
-    protocol::write_string(&mut p, &profile.textures_value)?;
-    protocol::write_bool(&mut p, true)?;
-    protocol::write_string(&mut p, &profile.textures_signature)?;
+    protocol::write_varint(&mut p, profile.properties.len() as i32)?;
+    for property in &profile.properties {
+        protocol::write_string(&mut p, &property.name)?;
+        protocol::write_string(&mut p, &property.value)?;
+        protocol::write_bool(&mut p, property.signed)?;
+        if property.signed {
+            protocol::write_string(&mut p, &property.signature)?;
+        }
+    }
     write_encrypted_packet_len(w, enc, 0x02, &p).await?;
     Ok(())
 }
 
-/// 客户端读 + 校验 Login Success（对应 Go `readLoginSuccess` + profile 全等比较）。
-fn read_login_success(data: &[u8], expected: &Profile) -> io::Result<()> {
+/// 客户端读 Login Success 的 uuid + username + 属性列表（对应 Go
+/// `readLoginSuccess` + `loginProperties.readFrom`，属性数上限 16）。
+fn read_login_success(data: &[u8]) -> io::Result<LoginProfile> {
     let mut cur = io::Cursor::new(data);
     let uuid = protocol::read_uuid(&mut cur)?;
     let username = protocol::read_string(&mut cur)?;
-    let property_count = protocol::read_varint(&mut cur)?;
-    let property_name = protocol::read_string(&mut cur)?;
-    let value = protocol::read_string(&mut cur)?;
-    let signed = protocol::read_bool(&mut cur)?;
-    let signature = protocol::read_string(&mut cur)?;
-    if property_count != 1 || property_name != "textures" || !signed {
-        return Err(io_err("invalid login profile properties"));
+    let count = protocol::read_varint(&mut cur)?;
+    if count < 0 || count as usize > MAX_LOGIN_PROPERTIES {
+        return Err(io_err(format!("read property count: bad value: {count}")));
     }
-    let received = Profile { username, uuid, textures_value: value, textures_signature: signature };
-    if received != *expected {
-        return Err(io_err("login profile mismatch"));
+    let mut properties = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = protocol::read_string(&mut cur)?;
+        let value = protocol::read_string(&mut cur)?;
+        let signed = protocol::read_bool(&mut cur)?;
+        let signature = if signed { protocol::read_string(&mut cur)? } else { String::new() };
+        properties.push(LoginProperty { name, value, signature, signed });
     }
-    Ok(())
+    Ok(LoginProfile { username, uuid, properties })
+}
+
+/// 服务端 Yggdrasil 校验错误（区分未 join session 与 API/校验其他失败，对应
+/// Go `errYggdrasilNotJoined` 与两条 disconnect 文案）。
+#[derive(Debug)]
+pub(crate) enum YggdrasilVerifyError {
+    NotJoined(String),
+    Other(String),
+}
+
+impl YggdrasilVerifyError {
+    pub(crate) fn is_not_joined(&self) -> bool {
+        matches!(self, Self::NotJoined(_))
+    }
+}
+
+impl std::fmt::Display for YggdrasilVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotJoined(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// 服务端经 hasJoined 轮询校验玩家（对应 Go `verifyYggdrasilLogin`）：10ms 起步
+/// 指数退避到 200ms，整体受 [`YGGDRASIL_VERIFY_TIMEOUT`] 约束。
+async fn verify_yggdrasil_login(
+    verifier: &YggdrasilVerifier,
+    username: &str,
+    uuid: &[u8; 16],
+    server_id: &str,
+) -> Result<LoginProfile, YggdrasilVerifyError> {
+    verify_yggdrasil_login_with(
+        verifier,
+        username,
+        uuid,
+        server_id,
+        YGGDRASIL_VERIFY_TIMEOUT,
+        YGGDRASIL_VERIFY_FIRST_POLL,
+        YGGDRASIL_VERIFY_MAX_POLL,
+    )
+    .await
+}
+
+pub(crate) async fn verify_yggdrasil_login_with(
+    verifier: &YggdrasilVerifier,
+    username: &str,
+    uuid: &[u8; 16],
+    server_id: &str,
+    timeout: Duration,
+    first_poll: Duration,
+    max_poll: Duration,
+) -> Result<LoginProfile, YggdrasilVerifyError> {
+    let mut waiting_for_session = false;
+    let result = tokio::time::timeout(timeout, async {
+        let mut poll = first_poll;
+        loop {
+            waiting_for_session = false;
+            let account = verifier
+                .has_joined(username, server_id)
+                .await
+                .map_err(YggdrasilVerifyError::Other)?;
+            if let Some(account) = account {
+                let profile_uuid =
+                    normalize_minecraft_uuid(&account.id).map_err(YggdrasilVerifyError::Other)?;
+                if profile_uuid != *uuid {
+                    return Err(YggdrasilVerifyError::Other(
+                        "yggdrasil profile UUID mismatch".into(),
+                    ));
+                }
+                if account.name != username {
+                    return Err(YggdrasilVerifyError::Other(
+                        "yggdrasil profile name mismatch".into(),
+                    ));
+                }
+                return Ok(LoginProfile {
+                    username: account.name,
+                    uuid: profile_uuid,
+                    properties: property_list_from_yggdrasil(&account.properties),
+                });
+            }
+            waiting_for_session = true;
+            tokio::time::sleep(poll).await;
+            if poll < max_poll {
+                poll = (poll * 2).min(max_poll);
+            }
+        }
+    })
+    .await;
+
+    match result {
+        Ok(result) => result,
+        Err(_) if waiting_for_session => Err(YggdrasilVerifyError::NotJoined(format!(
+            "player did not join the minecraft session: {username:?}"
+        ))),
+        Err(_) => Err(YggdrasilVerifyError::Other(
+            "yggdrasil hasJoined: yggdrasil request: context deadline exceeded".into(),
+        )),
+    }
 }
 
 /// 白名单查找（对应 Go `findProfile`：username + uuid 双匹配）。
@@ -383,17 +561,32 @@ async fn client_handshake<RW>(
     profiles: &[Profile],
     rsa_public_key_der: &[u8],
     password: &str,
+    yggdrasil: Option<&YggdrasilAuth>,
 ) -> io::Result<HandshakeDone>
 where
     RW: AsyncRead + AsyncWrite + Unpin,
 {
-    if profiles.is_empty() {
+    if password.len() > super::MAX_LEGACY_PASSWORD_LENGTH {
+        return Err(io_err(format!(
+            "password is longer than {} bytes",
+            super::MAX_LEGACY_PASSWORD_LENGTH
+        )));
+    }
+    if profiles.is_empty() && yggdrasil.is_none() {
         return Err(io_err("empty profiles"));
     }
-    let rsa_public_key =
-        rsa::RsaPublicKey::from_public_key_der(rsa_public_key_der).map_err(|e| {
+    // Yggdrasil 模式不锚定配置公钥：服务端公钥经 session hash 认证，Encryption
+    // Request 下发的公钥只需是 ≥1024 bit 的 RSA 公钥。
+    let pinned_public_key = if yggdrasil.is_none() {
+        if rsa_public_key_der.is_empty() {
+            return Err(io_err("empty rsa public key"));
+        }
+        Some(rsa::RsaPublicKey::from_public_key_der(rsa_public_key_der).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("parse rsa public key: {e}"))
-        })?;
+        })?)
+    } else {
+        None
+    };
 
     // 1. Handshake (0x00)。端口与 Go 缺省一致用 25565（服务端不校验该字段； Go 会用 RemoteAddr
     //    实际端口覆盖，Rust 的 Tcpmask 接口拿不到 dest 端口）。
@@ -404,9 +597,16 @@ where
     protocol::write_varint(&mut p, 2)?; // nextState = Login
     write_packet_with_length_async(raw, 0x00, &p).await?;
 
-    // 2. Login Start (0x00)：随机选一个 profile（对应 Go rand.Int 选 profile）。
-    let idx = rand::rng().random_range(0..profiles.len());
-    let selected = &profiles[idx];
+    // 2. Login Start (0x00)：Yggdrasil 模式用登录所得角色；否则随机选一个配置档案。
+    let mut selected = if let Some(auth) = yggdrasil {
+        let token = auth.login().await.map_err(|e| io_err(format!("yggdrasil login: {e}")))?;
+        let uuid = normalize_minecraft_uuid(&token.profile.id)
+            .map_err(|e| io_err(format!("yggdrasil login: {e}")))?;
+        LoginProfile { username: token.profile.name, uuid, properties: Vec::new() }
+    } else {
+        let idx = rand::rng().random_range(0..profiles.len());
+        LoginProfile::from_config(&profiles[idx])
+    };
     let mut p = Vec::new();
     protocol::write_string(&mut p, &selected.username)?;
     protocol::write_uuid(&mut p, &selected.uuid)?;
@@ -418,13 +618,21 @@ where
         return Err(io_err(format!("expected encryption request 0x01, got {packet_id:#x}")));
     }
     let mut cursor = io::Cursor::new(data);
-    let _server_id = protocol::read_string(&mut cursor)?;
+    let server_id = protocol::read_string(&mut cursor)?;
     let server_public_key = protocol::read_bytes(&mut cursor)?;
     let verify_token = protocol::read_bytes(&mut cursor)?;
     // shouldAuthenticate 字段客户端不使用，跳过
 
-    if server_public_key != rsa_public_key_der {
+    if pinned_public_key.is_some() && server_public_key != rsa_public_key_der {
         return Err(io_err("server public key mismatch"));
+    }
+    let rsa_public_key =
+        rsa::RsaPublicKey::from_public_key_der(&server_public_key).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("parse server public key: {e}"))
+        })?;
+    let public_key_bits = rsa_public_key.n().bits();
+    if public_key_bits < 1024 {
+        return Err(io_err(format!("server public key is too short: {public_key_bits} bits")));
     }
 
     // 4. 生成 sharedSecret + RSA 加密
@@ -437,7 +645,9 @@ where
         .map_err(|e| io::Error::other(format!("rsa encrypt shared: {e}")))?;
 
     let mut verify_with_pw = verify_token.clone();
-    verify_with_pw.extend_from_slice(password.as_bytes());
+    if yggdrasil.is_none() {
+        verify_with_pw.extend_from_slice(password.as_bytes());
+    }
     let enc_verify = rsa_public_key
         .encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &verify_with_pw)
         .map_err(|e| io::Error::other(format!("rsa encrypt verify: {e}")))?;
@@ -448,10 +658,23 @@ where
     protocol::write_bytes(&mut p, &enc_verify)?;
     write_packet_with_length_async(raw, 0x01, &p).await?;
 
-    // 6. 启用加密流：读 Login Success (0x02) 或 Disconnect (0x00)
+    // 6. 启用加密流；Yggdrasil 模式先 join session（hash 含服务端实际公钥）， 再读 Login Success
+    //    (0x02) 或 Disconnect (0x00)。
     let mut enc = Cfb8Enc::new(&shared_secret, &shared_secret);
     let mut dec_reader =
         DecryptReader::new(&mut *raw, Cfb8Dec::new(&shared_secret, &shared_secret));
+
+    if let Some(auth) = yggdrasil {
+        let session_hash = minecraft_server_id(&server_id, &shared_secret, &server_public_key);
+        let token = auth
+            .join(&session_hash)
+            .await
+            .map_err(|e| io_err(format!("yggdrasil session join: {e}")))?;
+        let uuid = normalize_minecraft_uuid(&token.profile.id)
+            .map_err(|e| io_err(format!("yggdrasil session join: {e}")))?;
+        selected = LoginProfile { username: token.profile.name, uuid, properties: Vec::new() };
+    }
+
     let (packet_id, data) = read_packet_async(&mut dec_reader).await?;
     if packet_id == 0x00 {
         let mut cursor = io::Cursor::new(data);
@@ -461,7 +684,17 @@ where
     if packet_id != 0x02 {
         return Err(io_err(format!("bad login finished packet id: {packet_id}")));
     }
-    read_login_success(&data, selected)?;
+    let received = read_login_success(&data)?;
+    if let Some(auth) = yggdrasil {
+        if !same_profile_identity(&received, &selected) {
+            return Err(io_err("login profile mismatch"));
+        }
+        auth.verify_login_profile(&received)
+            .await
+            .map_err(|e| io_err(format!("verify login profile: {e}")))?;
+    } else if !same_login_profile(&received, &selected) {
+        return Err(io_err("login profile mismatch"));
+    }
     let (_, dec) = dec_reader.into_parts();
 
     // 7. 写 Login Acknowledged (0x03)：空 payload，wire 长度并入 padding 首轮。
@@ -477,12 +710,19 @@ async fn server_handshake<RW>(
     rsa_private_key_der: &[u8],
     rsa_public_key_der: &[u8],
     password: &str,
+    yggdrasil: Option<&YggdrasilVerifier>,
 ) -> io::Result<HandshakeDone>
 where
     RW: AsyncRead + AsyncWrite + Unpin,
 {
-    if profiles.is_empty() {
+    if profiles.is_empty() && yggdrasil.is_none() {
         return Err(io_err("empty profiles"));
+    }
+    if rsa_private_key_der.is_empty() {
+        return Err(io_err("empty rsa private key"));
+    }
+    if rsa_public_key_der.is_empty() {
+        return Err(io_err("empty rsa public key"));
     }
     let rsa_private_key = rsa::RsaPrivateKey::from_pkcs1_der(rsa_private_key_der).map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidData, format!("parse rsa private key: {e}"))
@@ -565,15 +805,15 @@ where
     let shared_secret = rsa_private_key
         .decrypt_blinded(&mut rsa::rand_core::OsRng, rsa::Pkcs1v15Encrypt, &enc_shared)
         .map_err(|e| io::Error::other(format!("rsa decrypt shared: {e}")))?;
+    if shared_secret.len() != SHARED_SECRET_SIZE {
+        return Err(io_err(format!("bad shared secret length: {}", shared_secret.len())));
+    }
     let decrypted_verify = rsa_private_key
         .decrypt_blinded(&mut rsa::rand_core::OsRng, rsa::Pkcs1v15Encrypt, &enc_verify)
         .map_err(|e| io::Error::other(format!("rsa decrypt verify: {e}")))?;
 
     if decrypted_verify.len() < 4 || decrypted_verify[..4] != verify_token {
         return Err(io_err("verify token mismatch"));
-    }
-    if shared_secret.len() != SHARED_SECRET_SIZE {
-        return Err(io_err(format!("bad shared secret length: {}", shared_secret.len())));
     }
     let secret16: [u8; SHARED_SECRET_SIZE] =
         shared_secret.as_slice().try_into().expect("length checked above");
@@ -582,32 +822,55 @@ where
     //    writeDisconnectPacket）。
     let mut enc = Cfb8Enc::new(&secret16, &secret16);
 
-    let received_pw = &decrypted_verify[4..];
-    if !ct_password_eq(received_pw, password.as_bytes()) {
-        write_encrypted_disconnect(
-            raw,
-            &mut enc,
-            r#"{"type":"translatable","translate":"multiplayer.disconnect.authservers_down"}"#,
-        )
-        .await?;
-        return Err(io_err("bad password"));
-    }
-
-    let profile = match find_profile(profiles, &username, &uuid) {
-        Some(p) => p,
-        None => {
+    let profile = if let Some(verifier) = yggdrasil {
+        // 在线模式登录：verify token 必须原样 4 字节（无追加共享密码），玩家由
+        // session server 的 hasJoined 校验，不再看静态档案白名单。
+        if decrypted_verify.as_slice() != verify_token.as_slice() {
+            return Err(io_err("verify token mismatch"));
+        }
+        let server_id = minecraft_server_id("", &secret16, rsa_public_key_der);
+        match verify_yggdrasil_login(verifier, &username, &uuid, &server_id).await {
+            Ok(profile) => profile,
+            Err(err) => {
+                let reason = if err.is_not_joined() {
+                    r#"{"type":"translatable","translate":"multiplayer.disconnect.unverified_username"}"#
+                } else {
+                    r#"{"type":"translatable","translate":"multiplayer.disconnect.authservers_down"}"#
+                };
+                write_encrypted_disconnect(raw, &mut enc, reason)
+                    .await
+                    .map_err(|e| io_err(format!("write yggdrasil disconnect: {e}")))?;
+                return Err(io_err(format!("verify yggdrasil login: {err}")));
+            },
+        }
+    } else {
+        let received_pw = &decrypted_verify[4..];
+        if !ct_password_eq(received_pw, password.as_bytes()) {
             write_encrypted_disconnect(
                 raw,
                 &mut enc,
-                r#"{"text":"You are not white-listed on this server!"}"#,
+                r#"{"type":"translatable","translate":"multiplayer.disconnect.authservers_down"}"#,
             )
             .await?;
-            return Err(io_err(format!("unknown login profile: {username}")));
-        },
+            return Err(io_err("bad password"));
+        }
+
+        match find_profile(profiles, &username, &uuid) {
+            Some(p) => LoginProfile::from_config(p),
+            None => {
+                write_encrypted_disconnect(
+                    raw,
+                    &mut enc,
+                    r#"{"text":"You are not white-listed on this server!"}"#,
+                )
+                .await?;
+                return Err(io_err(format!("unknown login profile: {username}")));
+            },
+        }
     };
 
     // 7. 写 Login Success (0x02)
-    write_login_success(raw, &mut enc, profile).await?;
+    write_login_success(raw, &mut enc, &profile).await?;
 
     // 8. 读 Login Acknowledged (0x03)：空 payload，记录完整 wire 长度。
     let mut dec_reader = DecryptReader::new(&mut *raw, Cfb8Dec::new(&secret16, &secret16));
@@ -626,7 +889,7 @@ where
 /// 握手 + padding 阶段（受 2 分钟整体 deadline，对应 Go `beginHandshake`/
 /// `endHandshake` 包住的整段）。成功返回数据面所需的读半（含解密流状态）、
 /// 写半与加密流状态。
-async fn handshake_phase(
+pub(crate) async fn handshake_phase(
     mut raw: DynIo,
     is_client: bool,
     config: &Config,
@@ -634,21 +897,34 @@ async fn handshake_phase(
 ) -> io::Result<(DecryptReader<ReadHalf<DynIo>>, WriteHalf<DynIo>, Cfb8Enc, Vec<u8>)> {
     let phase = async {
         let done = if is_client {
+            let auth = match config.yggdrasil.as_ref() {
+                Some(y) => Some(
+                    yggdrasil::yggdrasil_auth_for(&y.api, &y.username, &y.password, &y.player)
+                        .map_err(io_err)?,
+                ),
+                None => None,
+            };
             client_handshake(
                 &mut raw,
                 &config.hostname,
                 &config.profiles,
                 &config.rsa_public_key,
                 &config.password,
+                auth.as_deref(),
             )
             .await?
         } else {
+            let verifier = match config.yggdrasil.as_ref() {
+                Some(y) => Some(yggdrasil::yggdrasil_verifier_for(&y.api).map_err(io_err)?),
+                None => None,
+            };
             server_handshake(
                 &mut raw,
                 &config.profiles,
                 &config.rsa_private_key,
                 &config.rsa_public_key,
                 &config.password,
+                verifier.as_deref(),
             )
             .await?
         };
@@ -965,6 +1241,7 @@ mod tests {
             hostname: "localhost".into(),
             paddings: Vec::new(),
             no_padding: false,
+            yggdrasil: None,
         }
     }
 

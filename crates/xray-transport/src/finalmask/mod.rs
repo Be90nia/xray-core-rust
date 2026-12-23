@@ -2038,47 +2038,34 @@ fn percent_decode(s: &str) -> io::Result<String> {
     String::from_utf8(out).map_err(|e| mask_err(format!("invalid utf-8 in URL: {e}")))
 }
 
-/// Go `XMC.Build` → `xmc::Config`（RSA-1024 密钥从 password 确定性派生）。
+fn valid_mc_username(username: &str) -> bool {
+    (3..=16).contains(&username.len())
+        && username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Yggdrasil 字符串字段：缺席/null → `""`，非字符串拒启（Go encoding/json 同语义）。
+fn yggdrasil_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> io::Result<&'a str> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(""),
+        Some(serde_json::Value::String(value)) => Ok(value.as_str()),
+        Some(_) => Err(mask_err(format!("xmc: minecraft yggdrasil {key} must be a string"))),
+    }
+}
+
+/// Go `XMC.Build` → `xmc::Config`。
 ///
-/// `paddings` / `noPadding` 仅在 JSON 配置面实现：`protos/` 为红线，本地
-/// `xmc/config.proto` 尚未同步 Go a32023be 的 field 12/14 与 `Padding` 消息，
-/// TypedMessage 解码路径缺口见报告（恢复点：同步 proto + 重新生成 xray-proto
-/// 后在 `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传两字段）。
+/// 旧模式：RSA-1024 密钥从 password 确定性派生。Yggdrasil 模式（5225121a）：
+/// 每进程随机生成 RSA-1024 密钥、`password` 置空且不再派发；登录与玩家校验走
+/// Yggdrasil API（client /join，server /hasJoined）。
+///
+/// `paddings` / `noPadding` / `yggdrasil` 仅在 JSON 配置面实现：`protos/` 为红线，
+/// 本地 `xmc/config.proto` 尚未同步 Go 的 field 12/13/14，TypedMessage 解码路径
+/// 缺口见报告（恢复点：同步 proto + 重新生成 xray-proto 后在
+/// `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传三字段）。
 fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
-    let profiles = settings
-        .get("profiles")
-        .and_then(|x| x.as_array())
-        .ok_or_else(|| mask_err("xmc: minecraft profiles are required"))?;
-    if profiles.is_empty() {
-        return Err(mask_err("xmc: minecraft profiles are required"));
-    }
-    let password = json_str(settings, "password");
-    if password.is_empty() {
-        return Err(mask_err("xmc: empty password"));
-    }
-    let mut profiles_out = Vec::with_capacity(profiles.len());
-    for p in profiles {
-        let username = json_str(p, "username");
-        let valid = (3..=16).contains(&username.len())
-            && username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid {
-            return Err(mask_err(format!("invalid minecraft profile username: {username:?}")));
-        }
-        let uuid = json_str(p, "uuid")
-            .parse::<uuid::Uuid>()
-            .map_err(|e| mask_err(format!("invalid minecraft profile UUID: {e}")))?;
-        let textures_value = json_str(p, "texturesValue");
-        let textures_signature = json_str(p, "texturesSignature");
-        if textures_value.is_empty() || textures_signature.is_empty() {
-            return Err(mask_err(format!("incomplete minecraft profile textures: {username:?}")));
-        }
-        profiles_out.push(xmc::Profile {
-            username: username.to_string(),
-            uuid: *uuid.as_bytes(),
-            textures_value: textures_value.to_string(),
-            textures_signature: textures_signature.to_string(),
-        });
-    }
     // 与 Go encoding/json 同语义：缺席与 null 都按未配置处理（nil slice）。
     let paddings_value = match settings.get("paddings") {
         None | Some(serde_json::Value::Null) => None,
@@ -2138,29 +2125,142 @@ fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
     if no_padding && !paddings_out.is_empty() {
         return Err(mask_err("xmc: minecraft padding: noPadding and paddings are exclusive"));
     }
-    let mut config = xmc::Config {
+
+    let yggdrasil_value = match settings.get("yggdrasil") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value),
+    };
+    let mut yggdrasil_out = None;
+    if let Some(value) = yggdrasil_value {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| mask_err("xmc: minecraft yggdrasil must be an object"))?;
+        let api = yggdrasil_str(obj, "api")?;
+        if api.is_empty() {
+            return Err(mask_err("xmc: empty minecraft yggdrasil api"));
+        }
+        let api_url = reqwest::Url::parse(api)
+            .map_err(|e| mask_err(format!("xmc: invalid minecraft yggdrasil api: {e}")))?;
+        if api_url.scheme() != "http" && api_url.scheme() != "https" {
+            return Err(mask_err(format!(
+                "xmc: invalid minecraft yggdrasil api scheme: {:?}",
+                api_url.scheme()
+            )));
+        }
+        if api_url.host_str().is_none_or(str::is_empty) {
+            return Err(mask_err("xmc: invalid minecraft yggdrasil api: missing host"));
+        }
+        if api_url.query().is_some_and(|q| !q.is_empty())
+            || api_url.fragment().is_some_and(|f| !f.is_empty())
+        {
+            return Err(mask_err(
+                "xmc: invalid minecraft yggdrasil api: query and fragment are not allowed",
+            ));
+        }
+        let username = yggdrasil_str(obj, "username")?;
+        let password = yggdrasil_str(obj, "password")?;
+        let player = yggdrasil_str(obj, "player")?;
+        if username.is_empty() != password.is_empty() {
+            return Err(mask_err(
+                "xmc: minecraft yggdrasil username and password must be set together",
+            ));
+        }
+        if !player.is_empty() && !valid_mc_username(player) {
+            return Err(mask_err(format!("xmc: invalid minecraft yggdrasil player: {player:?}")));
+        }
+        yggdrasil_out = Some(xmc::Yggdrasil {
+            api: api.strip_suffix('/').unwrap_or(api).to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+            player: player.to_string(),
+        });
+    }
+
+    let profiles_value = match settings.get("profiles") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value.as_array().ok_or_else(|| mask_err("xmc: minecraft profiles must be an array"))?,
+        ),
+    };
+    if yggdrasil_out.is_none() && profiles_value.is_none_or(|profiles| profiles.is_empty()) {
+        return Err(mask_err("xmc: minecraft profiles are required"));
+    }
+    let mut profiles_out = Vec::new();
+    if let Some(profiles) = profiles_value {
+        profiles_out.reserve(profiles.len());
+        for p in profiles {
+            let username = json_str(p, "username");
+            if !valid_mc_username(username) {
+                return Err(mask_err(format!("invalid minecraft profile username: {username:?}")));
+            }
+            let uuid = json_str(p, "uuid")
+                .parse::<uuid::Uuid>()
+                .map_err(|e| mask_err(format!("invalid minecraft profile UUID: {e}")))?;
+            let textures_value = json_str(p, "texturesValue");
+            let textures_signature = json_str(p, "texturesSignature");
+            if textures_value.is_empty() || textures_signature.is_empty() {
+                return Err(mask_err(format!(
+                    "incomplete minecraft profile textures: {username:?}"
+                )));
+            }
+            profiles_out.push(xmc::Profile {
+                username: username.to_string(),
+                uuid: *uuid.as_bytes(),
+                textures_value: textures_value.to_string(),
+                textures_signature: textures_signature.to_string(),
+            });
+        }
+    }
+
+    let password = json_str(settings, "password");
+    use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::EncodePublicKey};
+    let (private_key, config_password) = if let Some(yggdrasil) = &yggdrasil_out {
+        // Yggdrasil 模式：密钥对每进程随机生成，password 不再用于派生密钥或认证。
+        let generated = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)
+            .map_err(|e| mask_err(format!("xmc: generate minecraft rsa key: {e}")))?;
+        let mut warning = format!(
+            "XMC: Yggdrasil mode is enabled. The RSA key pair is generated randomly and \"password\" is no longer used to derive it or to authenticate the transport; players are verified through {} (client /join, server /hasJoined). Both ends must be able to reach the Yggdrasil API.",
+            yggdrasil.api
+        );
+        if !password.is_empty() {
+            warning.push_str(" The configured \"password\" is ignored.");
+        }
+        crate::LOG.warn(warning);
+        (generated, String::new())
+    } else {
+        if password.is_empty() {
+            return Err(mask_err("xmc: empty password"));
+        }
+        if password.len() > xmc::MAX_LEGACY_PASSWORD_LENGTH {
+            return Err(mask_err(format!(
+                "xmc: minecraft password is longer than {} bytes",
+                xmc::MAX_LEGACY_PASSWORD_LENGTH
+            )));
+        }
+        let derived = xmc::derivation::derive_rsa_key(password)
+            .map_err(|e| mask_err(format!("derive minecraft rsa key: {e}")))?;
+        (derived, password.to_string())
+    };
+
+    let config = xmc::Config {
         profiles: profiles_out,
-        password: password.to_string(),
-        rsa_private_key: Vec::new(),
-        rsa_public_key: Vec::new(),
+        password: config_password,
+        rsa_private_key: private_key
+            .to_pkcs1_der()
+            .map_err(|e| mask_err(format!("marshal minecraft rsa private key: {e}")))?
+            .as_bytes()
+            .to_vec(),
+        rsa_public_key: rsa::RsaPublicKey::from(&private_key)
+            .to_public_key_der()
+            .map_err(|e| mask_err(format!("marshal minecraft rsa public key: {e}")))?
+            .as_bytes()
+            .to_vec(),
         hostname: json_str(settings, "hostname").to_string(),
         paddings: paddings_out,
         no_padding,
+        yggdrasil: yggdrasil_out,
     };
     config.validate_padding().map_err(|e| mask_err(format!("xmc: minecraft padding: {e}")))?;
-    let private_key = xmc::derivation::derive_rsa_key(password)
-        .map_err(|e| mask_err(format!("derive minecraft rsa key: {e}")))?;
-    use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::EncodePublicKey};
-    config.rsa_private_key = private_key
-        .to_pkcs1_der()
-        .map_err(|e| mask_err(format!("marshal minecraft rsa private key: {e}")))?
-        .as_bytes()
-        .to_vec();
-    config.rsa_public_key = rsa::RsaPublicKey::from(&private_key)
-        .to_public_key_der()
-        .map_err(|e| mask_err(format!("marshal minecraft rsa public key: {e}")))?
-        .as_bytes()
-        .to_vec();
     Ok(config)
 }
 
@@ -3097,6 +3197,82 @@ mod tests {
             r#"{"password":"p","profiles":[{"username":"abc","uuid":"not-a-uuid","texturesValue":"v","texturesSignature":"s"}]}"#
         ))
         .is_err());
+    }
+
+    #[test]
+    fn parse_json_xmc_yggdrasil() {
+        use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::EncodePublicKey};
+
+        let cfg = build_xmc_config(&fm(r#"{
+            "password": "legacy-password",
+            "yggdrasil": {
+                "api": "https://skin.example.com/api/yggdrasil/",
+                "username": "user@example.com",
+                "password": "login-password",
+                "player": "TestUser"
+            }
+        }"#))
+        .unwrap();
+        let yggdrasil = cfg.yggdrasil.as_ref().expect("yggdrasil config");
+        assert_eq!(yggdrasil.api, "https://skin.example.com/api/yggdrasil");
+        assert_eq!(yggdrasil.username, "user@example.com");
+        assert_eq!(yggdrasil.password, "login-password");
+        assert_eq!(yggdrasil.player, "TestUser");
+        assert!(cfg.profiles.is_empty());
+        assert_eq!(cfg.password, "", "legacy password must be ignored in yggdrasil mode");
+        assert!(!cfg.rsa_private_key.is_empty());
+        assert!(!cfg.rsa_public_key.is_empty());
+        let private_key = rsa::RsaPrivateKey::from_pkcs1_der(&cfg.rsa_private_key).unwrap();
+        let derived_public =
+            rsa::RsaPublicKey::from(&private_key).to_public_key_der().unwrap().as_bytes().to_vec();
+        assert_eq!(derived_public, cfg.rsa_public_key, "generated rsa key pair must match");
+
+        // 服务端无需账号凭据即可构建。
+        let server = build_xmc_config(&fm(
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil"}}"#,
+        ))
+        .unwrap();
+        assert!(server.yggdrasil.is_some());
+        assert!(server.profiles.is_empty());
+        assert_eq!(server.password, "");
+    }
+
+    #[test]
+    fn parse_json_xmc_rejects_invalid_yggdrasil() {
+        for bad in [
+            r#"{"yggdrasil":{"api":""}}"#,
+            r#"{"yggdrasil":{"api":"ftp://skin.example.com/api/yggdrasil"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil?foo=bar"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil#fragment"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","username":"user@example.com"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","password":"login-password"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","player":"bad name"}}"#,
+            r#"{"yggdrasil":"not-an-object"}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","username":123,"password":"p"}}"#,
+        ] {
+            assert!(build_xmc_config(&fm(bad)).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_json_xmc_legacy_password_limits() {
+        let profile = r#"{"username":"TestUser","uuid":"00112233-4455-6677-8899-aabbccddeeff","texturesValue":"v","texturesSignature":"s"}"#;
+        let settings =
+            |password: &str| fm(&format!(r#"{{"password":"{password}","profiles":[{profile}]}}"#));
+
+        let valid = "p".repeat(xmc::MAX_LEGACY_PASSWORD_LENGTH);
+        let cfg = build_xmc_config(&settings(&valid)).unwrap();
+        assert_eq!(cfg.password.len(), xmc::MAX_LEGACY_PASSWORD_LENGTH);
+
+        let too_long = "p".repeat(xmc::MAX_LEGACY_PASSWORD_LENGTH + 1);
+        let err = build_xmc_config(&settings(&too_long)).unwrap_err().to_string();
+        assert!(err.contains("longer than"), "{err}");
+
+        let err = build_xmc_config(&settings("")).unwrap_err().to_string();
+        assert!(err.contains("empty password"), "{err}");
+
+        // 无 yggdrasil 时 profiles 仍必填。
+        assert!(build_xmc_config(&fm(r#"{"password":"p"}"#)).is_err());
     }
 
     #[test]
