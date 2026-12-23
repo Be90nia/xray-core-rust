@@ -54,10 +54,9 @@ impl EnvFlag {
     /// 获取标志值的布尔形式，默认为 `false`。
     ///
     /// **只有字面量 `"true"` 视为真**（大小写敏感，无 trim）——Go 侧没有
-    /// `GetValueAsBool`，实际写法是 `GetValue(默认 "") == "true"`
-    /// （`core/xray.go:195-196` cone 判定即此形）。故 `"1"`/`"yes"`/`"on"`/`""`
-    /// 一律为假（bd 3317m(c)：旧实现接受 `"1"`，让 `xray.cone.disabled=1`
-    /// 在 Rust 侧真的关掉 cone，而 Go 侧保持开启 = 语义反向）。
+    /// `GetValueAsBool`，实际写法是 `GetValue(默认 "") == "true"`。故
+    /// `"1"`/`"yes"`/`"on"`/`""` 一律为假（bd 3317m(c)：旧实现接受 `"1"`，
+    /// 与 Go `== "true"` 口径相反）。
     pub fn get_value_as_bool(&self) -> bool {
         self.get_value().as_deref() == Some("true")
     }
@@ -188,14 +187,6 @@ pub fn xudp_basekey_raw() -> Option<String> {
         env_first_set(&["xray.xudp.basekey", "XRAY_XUDP_BASEKEY", "XUDP_BASE_KEY"])
     });
     FLAG.clone()
-}
-
-/// `xray.cone.disabled`（alt `XRAY_CONE_DISABLED`）== "true" 时禁用 cone 模式。
-///
-/// 对应 Go `platform.UseCone`（core/xray.go:191：`!= "true"` 决定 cone 是否启用）。
-/// 返回值即 Go 「disabled」含义，调用方需取反得到 cone 启用状态。
-pub fn cone_disabled() -> bool {
-    EnvFlag::new("xray.cone.disabled").get_value_as_bool()
 }
 
 /// `xray.tun.fd`（alt `XRAY_TUN_FD`）— Tun Fd 整数字符串。
@@ -393,9 +384,8 @@ mod tests {
     /// bd 3317m(c)：`EnvFlag` 的空串与布尔语义对齐 Go。
     ///
     /// Go `platform.go:38-50` 用 `os.LookupEnv` ⇒ **设置为空串 = 命中 = 返回 ""**；
-    /// `core/xray.go:195` 的 cone 判定是 `GetValue(默认 "") != "true"` ⇒ 只有字面量
-    /// `"true"` 才翻转。旧实现：空串当未设置 + 布尔接受 `"1"|"yes"|"on"` ⇒
-    /// `xray.cone.disabled=1` 在 Rust 侧关掉 cone、Go 侧保持开启（语义反向）。
+    /// Go 布尔判定写法 `GetValue(默认 "") == "true"` ⇒ 只有字面量 `"true"` 才为真。
+    /// 旧实现：空串当未设置 + 布尔接受 `"1"|"yes"|"on"`，与 Go 语义相反。
     #[test]
     fn env_flag_matches_go_empty_and_bool_semantics() {
         static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -523,11 +513,6 @@ mod tests {
     #[test]
     fn test_xudp_basekey_raw_returns_option() {
         let _val: Option<String> = xudp_basekey_raw();
-    }
-
-    #[test]
-    fn test_cone_disabled_returns_bool() {
-        let _val: bool = cone_disabled();
     }
 
     #[test]
