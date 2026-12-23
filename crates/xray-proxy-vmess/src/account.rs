@@ -33,6 +33,9 @@ pub struct MemoryAccount {
     pub authenticated_length_experiment: bool,
     /// 不发送 termination signal。
     pub no_termination_signal: bool,
+    /// 用户级取消句柄（Go `MemoryAccount.Ctx/Cancel`，760df396）：validator
+    /// `remove` 触发 `cancel` 关闭在途连接；`add` 重置为新鲜句柄。
+    pub cancel: xray_frame::CancelHandle,
 }
 
 // Debug 脱敏：id 含 UUID/cmd_key 认证凭据，禁止经 derive(Debug) 泄露
@@ -57,6 +60,7 @@ impl MemoryAccount {
             security: protocol::SecurityType::Auto,
             authenticated_length_experiment: false,
             no_termination_signal: false,
+            cancel: xray_frame::CancelHandle::new(),
         }
     }
 
@@ -134,6 +138,7 @@ impl MemoryAccount {
             security,
             authenticated_length_experiment: authenticated_length,
             no_termination_signal,
+            cancel: xray_frame::CancelHandle::new(),
         })
     }
 

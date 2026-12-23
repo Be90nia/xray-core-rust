@@ -56,6 +56,9 @@ pub struct MemoryAccount {
     pub testpre: u32,
     /// 随机种子列表（Testseed）。
     pub testseed: Vec<u32>,
+    /// 用户级取消句柄（Go `MemoryAccount.Ctx/Cancel`，760df396）：validator
+    /// `del` 触发 `cancel` ⇒ 该用户在途连接结束；validator `add` 重置为新鲜句柄。
+    pub cancel: xray_frame::CancelHandle,
 }
 
 // Debug 脱敏：id 含 UUID/cmd_key 认证凭据，禁止经 derive(Debug) 泄露
@@ -90,6 +93,7 @@ impl MemoryAccount {
             reverse: a.reverse.as_ref().map(Reverse::from_proto),
             testpre: a.testpre,
             testseed: a.testseed.clone(),
+            cancel: xray_frame::CancelHandle::new(),
         })
     }
 

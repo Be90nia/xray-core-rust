@@ -94,7 +94,9 @@ impl Validator for MemoryValidator {
         self.lookup_processed(processed)
     }
 
-    fn add(&self, u: MemoryUser) -> Result<()> {
+    fn add(&self, mut u: MemoryUser) -> Result<()> {
+        // Go validator.Add：每次 Add 新建用户取消上下文（重加同一用户不复用已取消句柄）。
+        u.account.cancel = xray_frame::CancelHandle::new();
         if !u.email.is_empty() {
             let key = u.email.to_lowercase();
             let mut email_guard = self.email_index.write();
@@ -119,6 +121,8 @@ impl Validator for MemoryValidator {
         };
         let uuid_key = process_uuid(*user.account.uuid().as_bytes());
         self.uuid_index.write().remove(&uuid_key);
+        // 用户被删除：关闭该用户在途连接（Go validator.Del → account.Cancel()）。
+        user.account.cancel.cancel();
         Ok(())
     }
 
@@ -243,6 +247,21 @@ mod tests {
         let uuid = UUID::parse(UUID_A).expect("parse");
         assert!(v.get(&uuid).is_none());
         assert!(v.get_by_email("a@example.com").is_none());
+    }
+
+    /// Go 760df396：Del 取消该用户在途连接令牌；重加同一用户换新句柄（不复用已取消态）。
+    #[test]
+    fn del_cancels_in_flight_token_and_readd_gets_fresh_handle() {
+        let v = MemoryValidator::new();
+        v.add(sample_user("a@example.com", UUID_A)).expect("add");
+        let stale = v.get_by_email("a@example.com").expect("found").account.cancel.token();
+        assert!(!stale.is_cancelled());
+        v.del("a@example.com").expect("del");
+        assert!(stale.is_cancelled(), "del must cancel removed user's in-flight token");
+        v.add(sample_user("a@example.com", UUID_A)).expect("re-add");
+        let fresh = v.get_by_email("a@example.com").expect("found").account.cancel.token();
+        assert!(!fresh.is_cancelled(), "re-added user must get a fresh token");
+        assert!(stale.is_cancelled());
     }
 
     #[test]

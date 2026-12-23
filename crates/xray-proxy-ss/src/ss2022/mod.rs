@@ -12,7 +12,8 @@ pub mod replay;
 
 pub use client::Client2022;
 pub use inbound::{
-    InboundResult, MultiUserInbound, RelayDestination, RelayInbound, Ss2022Inbound, Ss2022User,
+    InboundResult, MultiUserInbound, RelayDestination, RelayInbound, Ss2022Inbound,
+    Ss2022UdpUserRow, Ss2022User,
 };
 pub use key::{CipherKind2022, derive_psk, derive_session_subkey, psk_from_base64};
 pub use outbound::{Ss2022Outbound, Ss2022OutboundConfig};

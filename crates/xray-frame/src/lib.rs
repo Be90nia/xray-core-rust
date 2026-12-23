@@ -123,7 +123,8 @@ pub use reload::{
     RetiredApply, Swap, clean, swap_all, swap_one,
 };
 pub use scope::{
-    ArmScope, ArmScopeRegistration, ArmScopeRegistry, ComponentScope, ConnScope, ScopeLimits,
+    ArmScope, ArmScopeRegistration, ArmScopeRegistry, CancelHandle, CancelToken, ComponentScope,
+    ConnScope, ScopeLimits,
 };
 
 #[cfg(test)]

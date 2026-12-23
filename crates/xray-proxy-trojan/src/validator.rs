@@ -97,7 +97,9 @@ impl Validator {
     ///
     /// # Errors
     /// - [`TrojanError::UserAlreadyExists`]：email 已存在。
-    pub fn add(&self, user: MemoryUser) -> Result<()> {
+    pub fn add(&self, mut user: MemoryUser) -> Result<()> {
+        // Go validator.Add：每次 Add 新建用户取消上下文（重加不复用已取消句柄）。
+        user.account.cancel = xray_frame::CancelHandle::new();
         if !user.email.is_empty() {
             let email_lower = user.email.to_lowercase();
             if self.email.contains_key(&email_lower) {
@@ -127,6 +129,8 @@ impl Validator {
             .remove(&email_lower)
             .ok_or_else(|| TrojanError::UserNotFoundByEmail(email.into()))?;
         self.users.remove(&user.key_hash());
+        // 用户被删除：关闭该用户在途连接（Go validator.Del → account.Cancel()）。
+        user.account.cancel.cancel();
         Ok(())
     }
 
@@ -242,6 +246,20 @@ mod tests {
         v.del("del@x.com").expect("del");
         assert_eq!(v.get_count(), 0);
         assert!(v.get_by_email("del@x.com").is_none());
+    }
+
+    /// Go 760df396：Del 取消该用户在途连接令牌；重加同一用户换新句柄。
+    #[test]
+    fn test_del_cancels_in_flight_token() {
+        let v = Validator::new();
+        v.add(user("del@x.com", "p")).expect("add");
+        let stale = v.get_by_email("del@x.com").expect("found").account.cancel.token();
+        assert!(!stale.is_cancelled());
+        v.del("del@x.com").expect("del");
+        assert!(stale.is_cancelled(), "del must cancel removed user's in-flight token");
+        v.add(user("del@x.com", "p")).expect("re-add");
+        let fresh = v.get_by_email("del@x.com").expect("found").account.cancel.token();
+        assert!(!fresh.is_cancelled(), "re-added user must get a fresh token");
     }
 
     #[test]
