@@ -447,7 +447,7 @@ fn freedom_family(
             let final_rules = if uses_dialer_proxy {
                 if !cfg.final_rules.is_empty() {
                     crate::LOG.warn(format!(
-                        "framework: freedom tag={:?}: The \"finalRules\" setting is ignored when \
+                        "framework: freedom tag={:?}: The \"firewall\" setting is ignored when \
                          \"sockopt.dialerProxy\" is set, since freedom is not the final outbound.",
                         ob.tag
                     ));
@@ -1706,8 +1706,8 @@ mod tests {
                 "protocol": "blackhole", "tag": "block", "settings": {}
             }, {
                 "protocol": "freedom", "tag": "freedom-out",
-                "settings": {"finalRules": [{"action": "allow"}]},
-                "proxySettings": {"tag": "block"}
+            "settings": {"firewall": [{"action": "allow"}]},
+            "proxySettings": {"tag": "block"}
             }]
         }"#,
         );

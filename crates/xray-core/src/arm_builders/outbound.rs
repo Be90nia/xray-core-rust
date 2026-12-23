@@ -88,7 +88,7 @@ pub(crate) fn build_freedom_outbound(
         if !config.final_rules.is_empty() {
             tracing::warn!(
                 tag = %ob.tag,
-                "The \"finalRules\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
+                "The \"firewall\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
             );
         }
         Vec::new()

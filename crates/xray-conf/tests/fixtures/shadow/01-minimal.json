@@ -24,6 +24,6 @@
       },
       "mux": { "enabled": true, "concurrency": 8 }
     },
-    { "protocol": "freedom", "tag": "direct", "settings": { "finalRules": [ { "action": "allow" } ] } }
+    { "protocol": "freedom", "tag": "direct", "settings": { "firewall": [ { "action": "allow" } ] } }
   ]
 }

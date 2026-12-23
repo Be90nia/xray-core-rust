@@ -15,10 +15,10 @@
 //! 插件只负责配置注入与构建（构建接缝 = [`FreedomHandler::new`] /
 //! [`FreedomInboundHandler::new`] 既有构造器）。
 //!
-//! finalRules 语义不变（FREEDOM-FINALRULES）：settings 缺 `finalRules` →
+//! firewall 语义（FREEDOM-FINALRULES）：settings 缺 `firewall`/`finalRules` →
 //! 空规则表，**不静默注入** `{action: allow}`（默认规则 blackholing 行为保留，
-//! 部署面显式配置责任不因插件化转移）；单条非法 → 硬错拒启（Go freedom.go
-//! Build 语义，同规 xray-core `parse_freedom_config`）。
+//! 部署面显式配置责任不因插件化转移）；旧 `finalRules` 兼容读并告警；
+//! 单条非法 → 硬错拒启（Go freedom.go Build 语义，同规 xray-core `parse_freedom_config`）。
 //!
 //! udf 判定（A7，非通用件）：freedom 直连拨号 + finalRules 匹配 + fragment
 //! 分片是网络/协议方向件——按 CLAUDE.md §3.5.3「带领域方向的件不进
@@ -33,7 +33,10 @@ use xray_frame::{
 };
 
 use crate::{
-    config::{Config, DestinationOverride, DomainStrategy, FinalRuleConfig, Fragment, Noise},
+    config::{
+        Config, DestinationOverride, DomainStrategy, Fragment, Noise, parse_firewall_rules,
+        warn_deprecated_proxy_protocol,
+    },
     handler::FreedomHandler,
     inbound::FreedomInboundHandler,
 };
@@ -59,7 +62,7 @@ static FREEDOM_EXTRA: &[(&str, &str)] = &[
     ("FREEDOM-SPLICE", "splice 直连面禁动（判定点 dispatcher default.rs:1805-1818），插件化不触碰"),
     (
         "FREEDOM-FINALRULES",
-        "裸 freedom outbound 必带 settings.finalRules=[{action:allow}]，否则 final rule 默认 blackholing，会伪装成数据面 bug",
+        "裸 freedom outbound 必带 settings.firewall=[{action:allow}]（旧 finalRules 兼容），否则 final rule 默认 blackholing，会伪装成数据面 bug",
     ),
 ];
 
@@ -200,24 +203,12 @@ fn parse_settings_section(section: &serde_json::Value) -> Result<Config, PluginE
     let destination_override = DestinationOverride::from_settings(settings)
         .map_err(|e| PluginError::Other(e.to_string().into()))?;
     let user_level = plugin_json_u32(settings, "userLevel")?;
-    // Go :182-184：`if c.ProxyProtocol > 0 && c.ProxyProtocol <= 2` 才生效，其余留 0。
+    // 兼容读 + 废弃警告；D8：不再生效（运行时不写 PROXY 头），迁移到 finalmask。
     let raw_proxy_protocol = plugin_json_u32(settings, "proxyProtocol")?;
+    warn_deprecated_proxy_protocol(raw_proxy_protocol);
     let proxy_protocol = if (1..=2).contains(&raw_proxy_protocol) { raw_proxy_protocol } else { 0 };
-    let final_rules = match settings.get("finalRules") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .map(|rv| {
-                FinalRuleConfig::from_json(rv)
-                    .map_err(|e| PluginError::Other(format!("freedom finalRule: {e}").into()))
-            })
-            .collect::<Result<Vec<_>, PluginError>>()?,
-        Some(other) => {
-            return Err(PluginError::Other(
-                format!("freedom finalRules: expected array, got {other}").into(),
-            ));
-        },
-    };
+    let final_rules = parse_firewall_rules(settings)
+        .map_err(|e| PluginError::Other(format!("freedom finalRule: {e}").into()))?;
     let fragment = match settings.get("fragment") {
         None | Some(serde_json::Value::Null) => None,
         Some(f) => {
@@ -305,19 +296,25 @@ mod tests {
             "userLevel": 2,
             "proxyProtocol": 2,
             "redirect": "9.9.9.9:1080",
-            "finalRules": [{"action": "allow"}]
+            "firewall": [{
+                "action": "block",
+                "reply": {"type": "custom", "customResponseData": "Y3VzdG9t"}
+            }]
         }});
         let parsed = parse_settings_section(&section).expect("valid settings");
         assert_eq!(parsed.domain_strategy, DomainStrategy::UseIP as i32);
         assert_eq!(parsed.user_level, 2);
-        assert_eq!(parsed.proxy_protocol, 2);
+        assert_eq!(parsed.proxy_protocol, 2, "旧键兼容读保留；运行时不生效");
         assert_eq!(
             parsed.destination_override.and_then(|o| o.server).map(|s| s.port),
             Some(1080),
             "Go redirect 键接线"
         );
         assert_eq!(parsed.final_rules.len(), 1);
-        assert_eq!(parsed.final_rules[0].action, crate::config::RuleAction::Allow);
+        assert_eq!(parsed.final_rules[0].action, crate::config::RuleAction::Block);
+        let reply = parsed.final_rules[0].reply.as_ref().expect("reply 接线");
+        assert_eq!(reply.reply_type, "custom");
+        assert_eq!(reply.custom_response_data.as_slice(), b"custom");
     }
 
     /// 非法 `redirect` → 整出站拒启（Go `FreedomConfig.Build` 语义）。
@@ -363,11 +360,28 @@ mod tests {
 
     #[test]
     fn section_invalid_final_rule_hard_error() {
-        let err = parse_settings_section(&json!({"settings": {
-            "finalRules": [{"action": "bogus"}]
+        for settings in [
+            json!({"firewall": [{"action": "bogus"}]}),
+            json!({"finalRules": [{"action": "bogus"}]}),
+        ] {
+            let err = parse_settings_section(&json!({ "settings": settings }))
+                .expect_err("单条非法整出站拒启（Go Build 硬错语义）");
+            assert!(err.to_string().contains("freedom finalRule"), "实际: {err}");
+        }
+    }
+
+    #[test]
+    fn section_legacy_final_rules_warns_and_proxy_protocol_warns() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let parsed = parse_settings_section(&json!({"settings": {
+            "proxyProtocol": 1,
+            "finalRules": [{"action": "allow"}]
         }}))
-        .expect_err("单条非法整出站拒启（Go Build 硬错语义）");
-        assert!(err.to_string().contains("freedom finalRule"), "实际: {err}");
+        .expect("legacy settings parse");
+        assert_eq!(parsed.final_rules.len(), 1);
+        assert!(capture.has_line_with(&["finalRules is deprecated"]));
+        assert!(capture.has_line_with(&["\"proxyProtocol\" in Freedom is deprecated"]));
     }
 
     #[test]

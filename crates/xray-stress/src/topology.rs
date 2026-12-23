@@ -156,11 +156,11 @@ fn socks_inbound(port: u16) -> BuiltInbound {
 
 fn freedom_outbound() -> BuiltOutbound {
     // 默认规则按入站协议推导（Go getDefaultFinalRule：vless → BlockPrivate
-    // 封禁 127.0.0.0/8）——harness 全链 loopback，显式 finalRules 放行回环。
+    // 封禁 127.0.0.0/8）——harness 全链 loopback，显式 firewall 放行回环。
     BuiltOutbound {
         entry: BuiltEntry {
             kind: "freedom".into(),
-            data: br#"{"finalRules":[{"action":"allow","network":"tcp,udp","ip":["127.0.0.0/8","::1/128"]}]}"#.to_vec(),
+            data: br#"{"firewall":[{"action":"allow","network":"tcp,udp","ip":["127.0.0.0/8","::1/128"]}]}"#.to_vec(),
         },
         tag: "direct".into(),
         send_through: None,

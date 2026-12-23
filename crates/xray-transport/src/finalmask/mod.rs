@@ -39,6 +39,7 @@ pub mod filter;
 pub mod fragment;
 pub mod mkcp;
 pub mod noise;
+pub mod proxyprotocol;
 pub mod realm;
 pub mod salamander;
 pub mod salamander_gecko;
@@ -1038,6 +1039,8 @@ fn build_mkcp_legacy_udpmask(settings: &serde_json::Value) -> io::Result<Box<dyn
 /// `infra/conf` `tcpmaskLoader`）：
 ///
 /// - `fragment` —— `FragmentConfig{ packets_from, packets_to, length, interval }`
+/// - `proxy-protocol` —— `proxyprotocol::Config{ version }`（PROXY protocol v1/v2 头； 对应 Go
+///   `finalmask/proxyprotocol`）
 /// - `sudoku` —— `SudokuConfig`（与 UDP 同一配置形态）
 /// - `xmc` —— `xmc::Config`（Minecraft 握手伪装，profiles + password 派生 RSA）
 /// - `header-custom` —— `custom::Config`（自定义 TCP 序列 clients/servers/errors）
@@ -1075,6 +1078,9 @@ fn build_tcpmask_entry(entry: &serde_json::Value) -> io::Result<Box<dyn Tcpmask>
     let settings = obj.get("settings").cloned().unwrap_or(serde_json::Value::Null);
     match mask_type {
         "fragment" => build_fragment_config(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>),
+        "proxy-protocol" => {
+            proxyprotocol::Config::from_json(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>)
+        },
         "sudoku" => Ok(Box::new(build_sudoku_config(&settings))),
         "xmc" => build_xmc_config(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>),
         "header-custom" => build_custom_tcp(&settings).map(|tcp| {

@@ -16,7 +16,7 @@
     { "protocol": "http", "listen": "127.0.0.1", "port": 1081, "tag": "in-b" }
   ],
   "outbounds": [
-    { "protocol": "freedom", "tag": "direct", "settings": { "finalRules": [ { "action": "allow" } ] } },
+    { "protocol": "freedom", "tag": "direct", "settings": { "firewall": [ { "action": "allow" } ] } },
     { "protocol": "blackhole", "tag": "block" }
   ]
 }

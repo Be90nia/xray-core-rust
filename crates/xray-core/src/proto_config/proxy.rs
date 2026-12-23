@@ -729,7 +729,8 @@ fn freedom_to_json(cfg: &freedom::Config) -> Result<Value, TypedMessageError> {
         Value::String(freedom_domain_strategy_name(cfg.domain_strategy)?.into()),
     );
     obj.insert("userLevel".into(), Value::from(cfg.user_level));
-    obj.insert("proxyProtocol".into(), Value::from(cfg.proxy_protocol));
+    // Go 7daa8e4b：proto field 6 已 reserved（旧 `proxyProtocol` 废弃不生效），
+    // proto→JSON 不再回填该键；迁移走 streamSettings.finalmask.tcp proxy-protocol。
     if let Some(override_cfg) = &cfg.destination_override {
         if let Some(server) = &override_cfg.server {
             let mut s = Map::new();
@@ -780,6 +781,7 @@ fn freedom_to_json(cfg: &freedom::Config) -> Result<Value, TypedMessageError> {
         obj.insert("noises".into(), Value::Array(noises));
     }
     if !cfg.final_rules.is_empty() {
+        // Go 7daa8e4b 键改名：proto repeated final_rules (tag 8) → JSON `firewall`。
         let mut rules = Vec::with_capacity(cfg.final_rules.len());
         for rule in &cfg.final_rules {
             let action = RuleAction::try_from(rule.action).map_err(|_| {
@@ -844,7 +846,7 @@ fn freedom_to_json(cfg: &freedom::Config) -> Result<Value, TypedMessageError> {
             }
             rules.push(Value::Object(r));
         }
-        obj.insert("finalRules".into(), Value::Array(rules));
+        obj.insert("firewall".into(), Value::Array(rules));
     }
     Ok(Value::Object(obj))
 }

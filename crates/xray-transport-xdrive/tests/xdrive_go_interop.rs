@@ -157,7 +157,7 @@ fn server_config(folder: &Path, port: u16) -> Value {
         "outbounds": [{
             "protocol": "freedom",
             "tag": "direct",
-            "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1"]}]},
+            "settings": {"firewall": [{"action": "allow", "ip": ["127.0.0.1"]}]},
         }],
     })
 }

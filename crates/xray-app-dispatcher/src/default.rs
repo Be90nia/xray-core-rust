@@ -1848,7 +1848,12 @@ impl DefaultDispatcher {
         // GH #625：`{{.Source}}` 消费面（HTTP 出站）在 outbound 侧读，scope 与
         // `SKIP_DNS_RESOLVE` 同层——整个 dispatch（含 handler.dispatch_with_access）
         // 都能看到。
+        let inbound_source_addr = inbound_source.parse::<std::net::SocketAddr>().ok();
         let fut = INBOUND_SOURCE.scope(inbound_source, fut);
+        // finalmask `proxy-protocol` 客户端头源地址（Go `finalmask.go DialTCP`：
+        // `dialer.Source = inbound.Source.RawNetAddr()`）；与上面同层。
+        let fut = xray_transport::finalmask::proxyprotocol::INBOUND_SOURCE_ADDR
+            .scope(inbound_source_addr, fut);
         // bd q1p5z：dispatch scope 内 `dial_system` 读本实例钩子（Go
         // `outbound.ManagerFromContext(ctx)` 同构）——scope 外才退回进程级兼容槽。
         let fut = xray_transport::system_dialer::DIALER_PROXY.scope(dialer_proxy_hook, fut);
