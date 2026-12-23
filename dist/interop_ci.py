@@ -150,16 +150,16 @@ def build(proto, P):
     if proto == 'vmess':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vmess",
               "settings": {"clients": [{"id": UUID, "alterId": 0}]}}
-        co = {"protocol": "vmess", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "alterId": 0, "security": "auto"}]}]}}
+        co = {"protocol": "vmess", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID,
+            "alterId": 0, "security": "auto"}}
     elif proto == 'vless_vision_tls':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"decryption": "none", "clients": [{"id": UUID, "flow": "xtls-rprx-vision"}]},
               "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID,
+            "encryption": "none", "flow": "xtls-rprx-vision"},
             "streamSettings": {"network": "tcp", "security": "tls",
                                "tlsSettings": {"serverName": "localhost", **tls_cli()}}}
     elif proto == 'vless_vision_enc':
@@ -174,37 +174,37 @@ def build(proto, P):
               "settings": {"decryption": dec,
                            "clients": [{"id": UUID, "flow": "xtls-rprx-vision"}]},
               "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": enc, "flow": "xtls-rprx-vision"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID,
+            "encryption": enc, "flow": "xtls-rprx-vision"},
             "streamSettings": {"network": "tcp", "security": "tls",
                                "tlsSettings": {"serverName": "localhost", **tls_cli()}}}
     elif proto == 'vless_ws':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"decryption": "none", "clients": [{"id": UUID}]},
               "streamSettings": {"network": "ws", "wsSettings": {"path": "/ws"}}}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
             "streamSettings": {"network": "ws", "wsSettings": {"path": "/ws"}}}
     elif proto == 'trojan_tls':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "trojan",
               "settings": {"clients": [{"password": TPW}]},
               "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
-        co = {"protocol": "trojan", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": P, "password": TPW}]},
+        co = {"protocol": "trojan", "settings": {
+            "address": "127.0.0.1", "port": P, "password": TPW},
             "streamSettings": {"network": "tcp", "security": "tls",
                                "tlsSettings": {"serverName": "localhost", **tls_cli()}}}
     elif proto == 'ss':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "shadowsocks",
               "settings": {"method": "aes-256-gcm", "password": TPW, "network": "tcp"}}
-        co = {"protocol": "shadowsocks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": P, "method": "aes-256-gcm", "password": TPW}]}}
+        co = {"protocol": "shadowsocks", "settings": {
+            "address": "127.0.0.1", "port": P, "method": "aes-256-gcm", "password": TPW}}
     elif proto == 'ss2022':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "shadowsocks",
               "settings": {"method": "2022-blake3-aes-128-gcm", "password": SS22_KEY, "network": "tcp"}}
-        co = {"protocol": "shadowsocks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": P, "method": "2022-blake3-aes-128-gcm", "password": SS22_KEY}]}}
+        co = {"protocol": "shadowsocks", "settings": {
+            "address": "127.0.0.1", "port": P,
+            "method": "2022-blake3-aes-128-gcm", "password": SS22_KEY}}
     else:
         raise ValueError(proto)
     return si, co
@@ -261,9 +261,8 @@ def build_x(proto, P):
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"clients": [{"id": UUID}], "decryption": "none"},
               "streamSettings": ss_srv}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
               "streamSettings": ss_cli}
     elif proto == 'grpc':
         ss_srv = {"network": "grpc", "security": "tls",
@@ -275,9 +274,8 @@ def build_x(proto, P):
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"clients": [{"id": UUID}], "decryption": "none"},
               "streamSettings": ss_srv}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
               "streamSettings": ss_cli}
     elif proto == 'reality':
         # REALITY 服务端必盲区：dest 不能指向 vless 端口本身（自身死循环）,
@@ -303,9 +301,8 @@ def build_x(proto, P):
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"clients": [{"id": UUID}], "decryption": "none"},
               "streamSettings": ss_srv}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
               "streamSettings": ss_cli}
     elif proto == 'hysteria2':
         # QUIC+TLS+auth; Rust↔Rust 同栈测试可行性高, 跨栈 REALITY 经验: Go/Rust
@@ -346,9 +343,9 @@ def build_x(proto, P):
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"clients": [{"id": UUID}], "decryption": XDRIVE_DEC},
               "streamSettings": ss_xd}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": XDRIVE_ENC}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID,
+            "encryption": XDRIVE_ENC},
               "streamSettings": {"network": "xdrive", "xdriveSettings": xd},
               "mux": {"enabled": True}}
     elif proto == 'anytls':

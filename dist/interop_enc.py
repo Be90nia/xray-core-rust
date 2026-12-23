@@ -87,8 +87,8 @@ def build(mode_word, P, rust_client, vision=False):
     si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
           "settings": {"decryption": dec, "clients": [srv_user]},
           "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
-    co = {"protocol": "vless", "settings": {"vnext": [
-        {"address": "127.0.0.1", "port": P, "users": [cli_user]}]},
+    co = {"protocol": "vless", "settings": {
+        "address": "127.0.0.1", "port": P, **cli_user},
         "streamSettings": {"network": "tcp", "security": "tls",
                            "tlsSettings": {"serverName": "localhost", **tls_cli(rust_client)}}}
     return si, co

@@ -276,13 +276,10 @@ def tunnel_outbound(proto: str, port: int, cone: bool) -> dict:
             "tag": "tun-out",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": port,
-                        "users": [{"id": UUID, "encryption": "none"}],
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": port,
+                "id": UUID,
+                "encryption": "none",
             },
         }
     elif proto == "vmess":
@@ -290,22 +287,18 @@ def tunnel_outbound(proto: str, port: int, cone: bool) -> dict:
             "tag": "tun-out",
             "protocol": "vmess",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": port,
-                        "users": [{"id": UUID, "alterId": 0, "security": "auto"}],
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": port,
+                "id": UUID,
+                "alterId": 0,
+                "security": "auto",
             },
         }
     elif proto == "trojan":
         ob = {
             "tag": "tun-out",
             "protocol": "trojan",
-            "settings": {
-                "servers": [{"address": "127.0.0.1", "port": port, "password": PASSWORD}]
-            },
+            "settings": {"address": "127.0.0.1", "port": port, "password": PASSWORD},
         }
     else:
         raise ValueError(proto)

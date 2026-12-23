@@ -33,7 +33,7 @@ def _cfg_impl(uri, socks_port=11080):
     if u.startswith("vmess://"):
         raw = base64.b64decode(u[8:] + '='*4).decode()
         j = json.loads(raw)
-        out = {"protocol":"vmess","tag":tag,"settings":{"vnext":[{"address":j["add"],"port":int(j["port"]),"users":[{"id":j["id"],"alterId":int(j.get("aid","0")),"security":j.get("scy","auto")}]}]}}
+        out = {"protocol":"vmess","tag":tag,"settings":{"address":j["add"],"port":int(j["port"]),"id":j["id"],"alterId":int(j.get("aid","0")),"security":j.get("scy","auto")}}
         net = j.get("net","tcp"); host = j.get("host",""); path = j.get("path",""); tls = j.get("tls","")
         ss = {"network": net}
         if net in ("ws","httpupgrade","xhttp","grpc","splithttp"):
@@ -49,7 +49,7 @@ def _cfg_impl(uri, socks_port=11080):
         user = p.username; host = p.hostname; port = p.port
         enc = q.get("encryption","none"); flow = q.get("flow"); net = q.get("type","tcp")
         sec = q.get("security","none"); sni = q.get("sni",""); fp = q.get("fp","chrome"); pbk = q.get("pbk",""); sid = q.get("sid","")
-        out = {"protocol":"vless","tag":tag,"settings":{"vnext":[{"address":host,"port":port,"users":[{"id":user,"encryption":enc,"flow":flow,"level":0}]}]}}
+        out = {"protocol":"vless","tag":tag,"settings":{"address":host,"port":port,"id":user,"encryption":enc,"flow":flow,"level":0}}
         ss = {"network":net}
         if net in ("ws","httpupgrade","xhttp","grpc","splithttp"):
             ws = {"path":q.get("path","")}
@@ -67,7 +67,7 @@ def _cfg_impl(uri, socks_port=11080):
     if u.startswith("trojan://"):
         pw = p.username; host = p.hostname; port = p.port
         net = q.get("type","tcp"); sec = q.get("security",""); sni=q.get("sni",""); fp=q.get("fp","chrome"); pbk=q.get("pbk",""); sid=q.get("sid","")
-        out = {"protocol":"trojan","tag":tag,"settings":{"servers":[{"address":host,"port":port,"password":pw}]}}
+        out = {"protocol":"trojan","tag":tag,"settings":{"address":host,"port":port,"password":pw}}
         ss={"network":net}
         if net in ("ws","httpupgrade","xhttp","grpc","splithttp"):
             ws={"path":q.get("path","")}
@@ -82,7 +82,7 @@ def _cfg_impl(uri, socks_port=11080):
         return out
     if u.startswith("ss://"):
         method,pw,host,port = parse_ss(u)
-        out = {"protocol":"shadowsocks","tag":tag,"settings":{"servers":[{"address":host,"port":port,"method":method,"password":pw}]}}
+        out = {"protocol":"shadowsocks","tag":tag,"settings":{"address":host,"port":port,"method":method,"password":pw}}
         net=q.get("type","")
         plugin = q.get("plugin","")
         # SIP002 plugin 串: "v2ray-plugin;mode=websocket;host=X;path=/Y;tls;mux=0"

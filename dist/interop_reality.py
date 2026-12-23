@@ -118,9 +118,8 @@ def build(P, dest_port, srv_priv, cli_pub):
     si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
           "settings": {"decryption": "none", "clients": [{"id": UUID}]},
           "streamSettings": reality_srv_stream(srv_priv, dest_port)}
-    co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+    co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
           "streamSettings": reality_cli_stream(cli_pub)}
     return si, co
 

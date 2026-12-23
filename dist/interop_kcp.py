@@ -62,9 +62,9 @@ def build(idx, server_bin, client_bin):
     si = {"port": P, "listen": "127.0.0.1", "protocol": "vmess",
           "settings": {"clients": [{"id": UUID, "alterId": 0}]},
           "streamSettings": kcp_stream()}
-    co = {"protocol": "vmess", "settings": {"vnext": [
-        {"address": "127.0.0.1", "port": P,
-         "users": [{"id": UUID, "alterId": 0, "security": "auto"}]}]},
+    co = {"protocol": "vmess", "settings": {
+        "address": "127.0.0.1", "port": P, "id": UUID,
+        "alterId": 0, "security": "auto"},
           "streamSettings": kcp_stream()}
     return P, S, si, co
 
