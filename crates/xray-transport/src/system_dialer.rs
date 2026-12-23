@@ -1607,7 +1607,7 @@ pub async fn dial_system_with_context(
                 crate::LOG.info(format!("to={dest} replace destination with resolved ip"));
             },
             Err(e) => {
-                crate::LOG.warn(format!("domain={domain} error={e} failed to resolve ip"));
+                log_resolve_failure(&domain, strategy.force_ip(), &e);
                 if strategy.force_ip() {
                     // Go dialer.go:258-261：ForceIP 解析失败即失败。
                     return Err(e);
@@ -1632,6 +1632,18 @@ pub async fn dial_system_with_context(
     }
 
     TUN_OUTBOUND_IFACE.scope(iface_policy, dialer.dial(src, &dest, sockopt)).await
+}
+
+/// Go dialer.go:258-262：ForceIP 解析失败记 Error，非 Force（USEIP*）降 Info 并
+/// 说明继续走系统解析。
+fn log_resolve_failure(domain: &str, force_ip: bool, err: &io::Error) {
+    if force_ip {
+        crate::LOG.error(format!("domain={domain} error={err} failed to resolve ip for: {domain}"));
+    } else {
+        crate::LOG.info(format!(
+            "domain={domain} error={err} failed to resolve ip for: {domain}, but continue due to USEIP* strategy"
+        ));
+    }
 }
 
 // ===== dial + 重试共享一份墙钟预算（bd n8abk）=====
@@ -3077,6 +3089,74 @@ mod tests {
             "non-Force should not surface LookupForIP error, got: {err}"
         );
         set_dns_client(None);
+    }
+
+    /// 最小 Subscriber：捕获 `LEVEL message`（同 accept_policy::CaptureLogs）。
+    #[derive(Clone)]
+    struct LogCapture(Arc<parking_lot::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _a: &tracing::span::Id, _b: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct MsgVisitor(String);
+            impl tracing::field::Visit for MsgVisitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!("{value:?}"));
+                    }
+                }
+            }
+            let mut v = MsgVisitor(String::new());
+            event.record(&mut v);
+            self.0.lock().push(format!("{} {}", event.metadata().level(), v.0));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Go dialer.go:258-262：ForceIP 失败 Error，USEIP* 非 Force 降 Info 并注明继续。
+    #[test]
+    fn resolve_failure_log_level_matches_go_strategy() {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _guard = tracing::subscriber::set_default(LogCapture(Arc::clone(&logs)));
+            let err = io::Error::other("domain not found");
+            log_resolve_failure("nonexistent.invalid", true, &err);
+            log_resolve_failure("nonexistent.invalid", false, &err);
+        }
+        let logs = logs.lock();
+        assert!(
+            logs.iter().any(|m| m.starts_with("ERROR ")
+                && m.contains("domain=nonexistent.invalid")
+                && m.contains("failed to resolve ip for: nonexistent.invalid")
+                && !m.contains("continue due to")),
+            "ForceIP 失败必须是 ERROR 且不写 continue: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|m| m.starts_with("INFO ")
+                && m.contains("domain=nonexistent.invalid")
+                && m.contains("failed to resolve ip for: nonexistent.invalid")
+                && m.contains("continue due to USEIP* strategy")),
+            "非 Force 解析失败必须是 INFO 并注明 USEIP* 继续: {logs:?}"
+        );
+        assert!(!logs.iter().any(|m| m.starts_with("WARN ")), "解析失败不再记 WARN: {logs:?}");
     }
 
     // ===== GH #190：resolveOnOwn 租约与物理出口解析路径 =====

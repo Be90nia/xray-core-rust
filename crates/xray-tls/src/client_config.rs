@@ -1004,9 +1004,9 @@ mod tests {
         }));
         assert_eq!(p.kx_groups.len(), 2);
         assert_eq!(p.kx_groups[0].name(), rustls::NamedGroup::secp384r1);
-        // 全不可用 → 保留默认 3 组
+        // 全不可用 → 保留默认 3 组（含 Go 1.27 新增命名曲线 mlkem1024）
         let (p, _) = security_params(&serde_json::json!({
-            "curvePreferences": ["x25519mlkem768"]
+            "curvePreferences": ["x25519mlkem768", "mlkem1024"]
         }));
         assert_eq!(p.kx_groups.len(), 3);
         // 单字符串形态（Go StringList 兼容）

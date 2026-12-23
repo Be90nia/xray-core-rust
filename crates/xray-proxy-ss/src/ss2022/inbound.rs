@@ -209,8 +209,17 @@ impl MultiUserInbound {
     /// - [`SsError::InvalidCipherName`]：cipher 不支持。
     /// - [`SsError::InvalidPassword`]：PSK base64 解码失败或长度不匹配。
     /// - [`SsError::Ss2022MissingKey`]：server PSK 为空。
+    /// - [`SsError::Ss2022UnsupportedMethod`]：chacha20 多用户不支持（Go `NewMultiServer` 仅
+    ///   AES）。
     pub fn new(cipher: &str, server_psk_b64: &str, users: Vec<Ss2022User>) -> Result<Self> {
         let kind = CipherKind2022::from_name(cipher)?;
+        // Go NewMultiServer：`if method.IsChaCha { return errors.New(
+        // "shadowsocks 2022 multi-user: only aes methods are supported") }`
+        if kind == CipherKind2022::ChaCha20Poly1305 {
+            return Err(SsError::Ss2022UnsupportedMethod(
+                "shadowsocks 2022 multi-user: only aes methods are supported".to_string(),
+            ));
+        }
         let psk = derive_psk(&psk_from_base64(server_psk_b64)?, kind)?;
         let users = users
             .into_iter()
@@ -1491,6 +1500,23 @@ mod tests {
         let sealed = aead.seal(&nonce, b"", plaintext).expect("seal");
         let opened = aead.open(&nonce, b"", &sealed).expect("open");
         assert_eq!(opened.as_slice(), &plaintext[..]);
+    }
+
+    /// Go `NewMultiServer`：chacha20 多用户配置必须在构造期硬拒。
+    #[test]
+    fn multi_user_new_rejects_chacha() {
+        use base64::Engine as _;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let err = match MultiUserInbound::new(
+            "2022-blake3-chacha20-poly1305",
+            &b64(&[0x11u8; 32]),
+            vec![Ss2022User { email: "alice".into(), level: 0, psk: vec![0x22u8; 32] }],
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("chacha20 multi-user must be rejected"),
+        };
+        assert!(matches!(err, SsError::Ss2022UnsupportedMethod(_)), "got {err:?}");
+        assert!(err.to_string().contains("only aes methods are supported"), "got {err}");
     }
 
     #[test]
