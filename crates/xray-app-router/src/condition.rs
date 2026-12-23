@@ -1463,10 +1463,7 @@ mod proc_linux {
 
     use xray_common::net::{interface::is_local_ip, network::Network};
 
-    use super::{
-        ProcessInfo,
-        proc_parse::{find_inode_in_tables, pids_in_name_order},
-    };
+    use super::{ProcessInfo, proc_parse::pids_in_name_order};
 
     pub(super) fn find_process(
         network: Network,
@@ -1490,7 +1487,7 @@ mod proc_linux {
             Network::TCP => {
                 // Go: v4 源查 tcp + tcp6（Java/.NET 的 IPv6 socket 以 v4-mapped
                 // 形态出现在 tcp6）；第二张表缺失按 not-exist 跳过。
-                let (files, targets) = proc_parse::proc_lookup_targets(source_ip);
+                let (files, targets) = super::proc_parse::proc_lookup_targets(source_ip);
                 let mut contents = Vec::with_capacity(files.len());
                 for (i, file) in files.iter().enumerate() {
                     match fs::read_to_string(file) {
@@ -1500,7 +1497,7 @@ mod proc_linux {
                     }
                 }
                 let tables: Vec<&str> = contents.iter().map(String::as_str).collect();
-                proc_parse::find_inode_in_tables_any(&tables, &targets, source_port, false)
+                super::proc_parse::find_inode_in_tables_any(&tables, &targets, source_port, false)
             },
             Network::UDP => find_udp_socket_inode(source_ip, source_port),
             // Go `FindProcess` 只接受 tcp/udp，其余 panic；本仓按「条件不命中」处理。
@@ -1525,8 +1522,8 @@ mod proc_linux {
         let first_content = fs::read_to_string(first).ok()?;
         let second_content = fs::read_to_string(second).ok();
         let tables = [first_content.as_str(), second_content.as_deref().unwrap_or_default()];
-        let targets = proc_parse::proc_lookup_targets(source_ip).1;
-        find_inode_in_tables_any(&tables, &targets, source_port, true)
+        let targets = super::proc_parse::proc_lookup_targets(source_ip).1;
+        super::proc_parse::find_inode_in_tables_any(&tables, &targets, source_port, true)
     }
 
     /// 扫描 `/proc/*/fd/*`，找到拥有该 socket inode 的 PID。
