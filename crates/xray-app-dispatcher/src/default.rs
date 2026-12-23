@@ -24,6 +24,7 @@ use xray_buf::multi::MultiBuffer;
 use xray_frame::scope::ComponentScope;
 
 use crate::{
+    drop_udp::{XTLS_REJECTED_UDP443, drop_udp, udp443_drop_window},
     error::DispatcherError,
     sniffer::{SniffMetadataSource, SniffOutcome, SniffResult},
 };
@@ -1763,13 +1764,10 @@ impl DefaultDispatcher {
             // 仅 mux 启用的出站有 Some（Go h.udp443 只在 MultiplexSettings.Enabled 时设置）。
             if final_dest.network() == Network::UDP && final_dest.port().value() == 443 {
                 if let Some(Udp443Policy::Reject) = handler.udp443_policy() {
-                    // Go: test(errors.New("XUDP rejected UDP/443 traffic").AtInfo()) →
-                    // Interrupt 双向
+                    // Go multiplex/client.go 5d8b2023 起改 proxy.DropUDP：先排水入向
+                    // 数据至不活动窗到期，再中断 reader + 关下行（k057p 两腿收口保留）。
                     tracing::info!(tag = %out_tag, "XUDP rejected UDP/443 traffic");
-                    writer.shutdown(); // 关下行 → inbound reader EOF
-                    // k057p（GH #106 同形）：reader 腿同样不靠 drop 收口；走 trait
-                    // 中断以穿透统计包装（SizeStatReader::interrupt 转发）。
-                    reader.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
+                    drop_udp(reader, writer, udp443_drop_window()).await;
                     return;
                 }
                 // skip（Go goto out 直发）/ allow（xudp dispatch，mbc/nww 接入前等价直发）
@@ -2365,9 +2363,19 @@ impl DispatchHandler for DialBridge {
                     // dest 必须进日志：dial 失败的真实目标是定位"哪个端点被黑"的唯一线索
                     // （无路由/IPv6 与 SYN 静默丢弃是两族错，缺 dest 就只能靠 accepted 行配对猜）。
                     tracing::error!(tag = %tag, dest = %dest, "dial failed: {e}");
-                    // 拨号失败也必须关下行：pipe Writer 的 drop 不传播 close，
-                    // 对端 reader 会永远挂在 wait_close（批次 A 503 兜底实测挂死）。
-                    link.writer.shutdown();
+                    let (reader, writer) = link.into_parts();
+                    // Go proxy.DropUDP（5d8b2023 outbound.go:186-190）：VLESS XRV 拒绝
+                    // UDP/443 时先排水入向数据至不活动窗到期再收口，防 QUIC 重连绕过嗅探。
+                    if dest.network() == Network::UDP
+                        && dest.port().value() == 443
+                        && e == XTLS_REJECTED_UDP443
+                    {
+                        drop_udp(reader, writer, udp443_drop_window()).await;
+                    } else {
+                        // 拨号失败也必须关下行：pipe Writer 的 drop 不传播 close，
+                        // 对端 reader 会永远挂在 wait_close（批次 A 503 兜底实测挂死）。
+                        writer.shutdown();
+                    }
                 },
             }
         })
@@ -4676,24 +4684,60 @@ mod tests {
         Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(443), Network::UDP)
     }
 
-    #[tokio::test]
-    async fn udp443_reject_interrupts_udp_443_dispatch() {
-        use xray_buf::io::Reader;
+    /// Go multiplex/client.go 5d8b2023：拒绝 UDP/443 后先排水（不活动窗
+    /// 30+rand(60)s），窗内不关下行、上行持续被静默丢弃，超时后才收口。
+    #[tokio::test(start_paused = true)]
+    async fn udp443_reject_drains_then_closes_after_inactivity_window() {
+        use xray_buf::{
+            io::{Reader, Writer},
+            multi::MultiBuffer,
+        };
         let (d, called) = udp443_dispatcher(Some(Udp443Policy::Reject));
 
-        let inbound = d
+        let mut inbound = d
             .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
             .expect("dispatch returns inbound Link");
 
-        // 下行被关闭：inbound reader 收到 EOF（pipe 约定 Err(Eof)）
-        let mut r = inbound.reader;
-        let res = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
-            .await
-            .expect("timeout waiting EOF");
-        assert!(
-            matches!(res, Err(xray_buf::io::Error::Eof)),
-            "reject should close downlink, got: {res:?}"
-        );
+        // 窗内（下界 30s）不得立即关闭下行。
+        let early = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            inbound.reader.read_multi_buffer(),
+        )
+        .await;
+        assert!(early.is_err(), "reject must drain, not close downlink at once: {early:?}");
+
+        // 上行 UDP 数据被静默排水（写成功），不触达 handler，且重置不活动窗。
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-initial");
+        inbound.writer.write_multi_buffer(mb).await.expect("uplink drained while rejecting");
+        tokio::task::yield_now().await;
+
+        // 距上次活动 29s（< 30s 下界）仍不得关闭。
+        let still_open = tokio::time::timeout(
+            std::time::Duration::from_secs(29),
+            inbound.reader.read_multi_buffer(),
+        )
+        .await;
+        assert!(still_open.is_err(), "activity must reset the drain window: {still_open:?}");
+
+        // 越过上界（30+60-1=89s）不活动后收口：下行 EOF、上行写报错。
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            inbound.reader.read_multi_buffer(),
+        )
+        .await
+        .expect("drain window expiry must close downlink");
+        assert!(closed.is_err(), "downlink must close after inactivity window: {closed:?}");
+
+        let mut late = MultiBuffer::new();
+        late.merge_bytes(b"late-quic");
+        let write = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            inbound.writer.write_multi_buffer(late),
+        )
+        .await;
+        assert!(matches!(write, Ok(Err(_))), "uplink must error after drain window: {write:?}");
         assert_eq!(
             called.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -5680,10 +5724,11 @@ mod tests {
         );
     }
 
-    /// k057p：UDP/443 Reject 分支此前只关下行（writer.shutdown），上行写端静默
-    /// 缓冲（pipe 两端 drop 都不传播 close）。两腿都必须 2s 内确定性收口。
-    #[tokio::test]
-    async fn udp443_reject_closes_both_legs_not_hang() {
+    /// k057p：UDP/443 Reject 收口必须两腿都关（writer.shutdown + reader.interrupt；
+    /// pipe 两端 drop 都不传播 close）。5d8b2023 起收口延后到排水不活动窗到期。
+    #[tokio::test(start_paused = true)]
+    async fn udp443_reject_closes_both_legs_after_drain_window() {
+        use xray_buf::io::Reader;
         let (d, called) = udp443_dispatcher(Some(Udp443Policy::Reject));
 
         let inbound = d
@@ -5692,30 +5737,120 @@ mod tests {
         let mut r = inbound.reader;
         let mut w = inbound.writer;
 
+        // 窗内不关闭。
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), r.read_multi_buffer());
+        assert!(early.await.is_err(), "downlink must stay open while draining");
+
+        // 越过最大不活动窗（89s）→ 两腿确定性收口。
+        tokio::time::advance(std::time::Duration::from_secs(90)).await;
         let eof =
-            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+            match tokio::time::timeout(std::time::Duration::from_secs(1), r.read_multi_buffer())
                 .await
             {
-                Err(_) => panic!("inbound reader hung: no EOF after UDP/443 reject"),
+                Err(_) => panic!("inbound reader hung: no EOF after UDP/443 drain window"),
                 Ok(Err(_)) => true, // shutdown → 管道 EOF
                 Ok(Ok(mb)) => mb.is_empty(),
             };
         assert!(eof, "downlink must close deterministically");
 
-        // 上行主判据（k057p）：写入端未关闭时，Interrupt 后写入必须报错。
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // 上行主判据（k057p）：窗口到期 reader.interrupt 后写入必须报错。
         let mut mb = MultiBuffer::new();
         mb.merge_bytes(b"late-quic");
         let write =
-            tokio::time::timeout(std::time::Duration::from_secs(2), w.write_multi_buffer(mb)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), w.write_multi_buffer(mb)).await;
         assert!(
             matches!(write, Ok(Err(_))),
-            "uplink write must error after UDP/443 reject, got {write:?}"
+            "uplink write must error after UDP/443 drain window, got {write:?}"
         );
         assert_eq!(
             called.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "reject must not reach handler"
+        );
+    }
+
+    /// Go proxy.DropUDP（5d8b2023 outbound.go:186-190）：DialBridge 在 VLESS
+    /// XRV 拒绝 UDP/443 时先排水入向数据至不活动窗到期，再关下行/中断 reader。
+    #[tokio::test(start_paused = true)]
+    async fn dial_bridge_xtls_udp443_reject_drains_until_window_then_closes() {
+        use xray_buf::multi::MultiBuffer;
+        let dial: DialFn =
+            Arc::new(|_dest| Box::pin(async { Err(XTLS_REJECTED_UDP443.to_string()) }));
+        let bridge = DialBridge::new("vless-xrv", dial);
+        let (up_r, mut up_w) = xray_buf::pipe::new();
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let dest = udp_dest_port_443();
+        let task = tokio::spawn(async move {
+            let link = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+            bridge.dispatch(&dest, link).await;
+        });
+
+        let early =
+            tokio::time::timeout(std::time::Duration::from_secs(1), dn_r.read_multi_buffer()).await;
+        assert!(early.is_err(), "XTLS reject must drain before closing: {early:?}");
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-xrv");
+        up_w.write_multi_buffer(mb).await.expect("uplink drained while rejecting");
+        tokio::task::yield_now().await;
+
+        // 越过最大不活动窗（89s）：下行关闭、dispatch 结束、上行写报错。
+        tokio::time::advance(std::time::Duration::from_secs(90)).await;
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(1), dn_r.read_multi_buffer())
+                .await
+                .expect("drain window expiry must close downlink");
+        assert!(read.is_err(), "downlink must close after window: {read:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("dispatch must finish after window")
+            .expect("join ok");
+        let mut late = MultiBuffer::new();
+        late.merge_bytes(b"late");
+        assert!(
+            up_w.write_multi_buffer(late).await.is_err(),
+            "uplink must error after drain window"
+        );
+    }
+
+    /// 连接结束（上行读端 EOF）时 DropUDP 立即收口并关闭两腿。
+    #[tokio::test]
+    async fn dial_bridge_xtls_udp443_reject_ends_on_reader_eof() {
+        use xray_buf::{io::Writer, multi::MultiBuffer};
+        let dial: DialFn =
+            Arc::new(|_dest| Box::pin(async { Err(XTLS_REJECTED_UDP443.to_string()) }));
+        let bridge = DialBridge::new("vless-xrv", dial);
+        let (up_r, mut up_w) = xray_buf::pipe::new();
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let dest = udp_dest_port_443();
+        let task = tokio::spawn(async move {
+            let link = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+            bridge.dispatch(&dest, link).await;
+        });
+
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(100), dn_r.read_multi_buffer())
+                .await;
+        assert!(early.is_err(), "XTLS reject must drain before closing: {early:?}");
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-xrv");
+        up_w.write_multi_buffer(mb).await.expect("uplink drained while rejecting");
+
+        // 对端关闭上行（EOF）：排水立即收口，两腿关闭。
+        up_w.shutdown();
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(1), dn_r.read_multi_buffer())
+                .await
+                .expect("reader EOF must end drain");
+        assert!(read.is_err(), "downlink must close on reader EOF: {read:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("dispatch must finish on reader EOF")
+            .expect("join ok");
+        let mut late = MultiBuffer::new();
+        late.merge_bytes(b"late");
+        assert!(
+            up_w.write_multi_buffer(late).await.is_err(),
+            "uplink must error after drain close"
         );
     }
 
@@ -7127,21 +7262,22 @@ mod tests {
         let mut d = DefaultDispatcher::new();
         d.ohm = Some(std::sync::Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
 
-        // 新 handler 自带 Reject → 立即拒绝，且不触达 handler。
+        // 新 handler 自带 Reject → 拒绝并排水（Go 5d8b2023 DropUDP）：窗内不关
+        // 下行、不触达 handler；关闭上行读端后排水任务随即收口。
         let mut inbound = d
             .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
             .expect("dispatch returns inbound Link");
-        let eof = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let no_downlink = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
             inbound.reader.read_multi_buffer(),
         )
-        .await
-        .expect("timeout waiting EOF after reject");
-        match eof {
-            Err(_) => {},
-            Ok(mb) => assert!(mb.is_empty(), "reject must not deliver downlink data"),
-        }
+        .await;
+        assert!(no_downlink.is_err(), "reject must drain before closing: {no_downlink:?}");
         assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // 结束排水（模拟入站关闭）：关上行写端 → 排水读端 EOF → 两腿收口。
+        inbound.writer.shutdown();
+        tokio::task::yield_now().await;
+        drop(inbound);
 
         // 同 tag Remove 后以 Allow 重加：dispatch 立即按新策略放行，不残留旧 Reject。
         assert!(ohm.remove("udp-out"), "remove old generation");
