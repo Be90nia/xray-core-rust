@@ -139,15 +139,21 @@ impl Conn {
         write: SlotTable,
         read: SlotTable,
         params: &Params,
-        tuning: crate::slots::SlotTuning,
         first: Option<Vec<u8>>,
         label: &str,
         on_close: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let tasks = SessionTasks::new(label);
         let store_reader = Arc::clone(&store);
-        let writer = new_slot_writer(store, write, params, tuning, tasks.clone(), None);
-        let reader = new_slot_reader(store_reader, read, params, tuning, tasks.clone(), first);
+        let writer = new_slot_writer(store, write, params, tasks.clone(), None);
+        let reader = new_slot_reader(
+            store_reader,
+            read,
+            params,
+            tasks.clone(),
+            first,
+            writer.shared_handle(),
+        );
         Self::new_slot_parts(writer, reader, storage, tasks, on_close)
     }
 
@@ -176,28 +182,52 @@ impl Conn {
         let storage = Arc::clone(&self.storage);
         let tasks = self.tasks.clone();
         let on_close = self.on_close.take();
-        let close_writer: Pin<Box<dyn Future<Output = io::Result<()>> + Send>> = match &self.pipe {
+        match &self.pipe {
             ConnPipe::Wal { writer, .. } => {
                 let writer = Arc::clone(writer);
-                Box::pin(async move { writer.close().await })
+                Box::pin(async move {
+                    let close_result = writer.close().await;
+                    tasks.close();
+                    if let Some(on_close) = on_close {
+                        on_close();
+                    }
+                    let storage_result = storage.close().await;
+                    match close_result {
+                        Ok(()) => storage_result,
+                        Err(e) => Err(e),
+                    }
+                })
             },
-            ConnPipe::Slots { writer, .. } => {
+            ConnPipe::Slots { writer, reader } => {
                 let writer = Arc::clone(writer);
-                Box::pin(async move { writer.close().await })
+                let reader = reader.shared_handle();
+                Box::pin(async move {
+                    // Go closeOrdered (slot): writer.Close → publishWG / reader.wait → onClose.
+                    let close_result = writer.close().await;
+                    reader.wait().await;
+                    let reader_err = reader.take_err();
+                    tasks.close();
+                    if let Some(on_close) = on_close {
+                        on_close();
+                    }
+                    let storage_result = storage.close().await;
+                    let result = match close_result {
+                        Err(e) => Err(e),
+                        Ok(()) => match reader_err {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        },
+                    };
+                    match result {
+                        Ok(()) => storage_result,
+                        Err(e) => {
+                            let _ = storage_result;
+                            Err(e)
+                        },
+                    }
+                })
             },
-        };
-        Box::pin(async move {
-            let close_result = close_writer.await;
-            tasks.close();
-            if let Some(on_close) = on_close {
-                on_close();
-            }
-            let storage_result = storage.close().await;
-            match close_result {
-                Ok(()) => storage_result,
-                Err(e) => Err(e),
-            }
-        })
+        }
     }
 }
 

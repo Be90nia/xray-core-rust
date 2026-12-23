@@ -707,7 +707,10 @@ impl Storage for TemplateStorage {
             .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
             .collect::<Vec<_>>();
         if !self.shared.tmpl.flatten {
-            return Ok(matches.into_iter().map(|name| Entry { name, inline: None }).collect());
+            return Ok(matches
+                .into_iter()
+                .map(|name| Entry { name, ..Entry::default() })
+                .collect());
         }
 
         // flatten：want = flat + 分隔符；首层截断 + 去重（Go List 的展平分支）。
@@ -726,7 +729,7 @@ impl Storage for TemplateStorage {
             if !seen.insert(rest.to_string()) {
                 continue;
             }
-            entries.push(Entry { name: rest.to_string(), inline: None });
+            entries.push(Entry { name: rest.to_string(), ..Entry::default() });
         }
         Ok(entries)
     }

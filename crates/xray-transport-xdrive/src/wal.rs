@@ -723,7 +723,7 @@ mod tests {
             }
 
             async fn list(&self, _prefix: &str) -> std::io::Result<Vec<Entry>> {
-                Ok(vec![Entry { name: "000000000.seg".to_string(), inline: None }])
+                Ok(vec![Entry { name: "000000000.seg".to_string(), ..Entry::default() }])
             }
 
             async fn close(&self) -> std::io::Result<()> {
@@ -874,8 +874,9 @@ mod tests {
     /// GH #732 / bd 8da8i：缺省窗口列举丢掉历史段、封住条数、报告窗口后仍有键。
     #[test]
     fn window_listing_drops_stale_and_reports_ahead() {
-        let listed: Vec<Entry> =
-            (0..5000).map(|seq| Entry { name: format!("{seq:09}.seg"), inline: None }).collect();
+        let listed: Vec<Entry> = (0..5000)
+            .map(|seq| Entry { name: format!("{seq:09}.seg"), ..Entry::default() })
+            .collect();
         let window = SegmentWindow::from_listing(listed, 4000, 8);
         assert!(window.ahead);
         let seqs: Vec<i64> = window.entries.iter().filter_map(|e| parse_entry(&e.name)).collect();
@@ -1034,9 +1035,10 @@ mod tests {
                         entries.push(Entry {
                             name: format!("{seq:09}.seg"),
                             inline: Some(vec![seq as u8; SEG]),
+                            ..Entry::default()
                         });
                     } else if seq == TOTAL {
-                        entries.push(Entry { name: format!("{seq:09}.end"), inline: None });
+                        entries.push(Entry { name: format!("{seq:09}.end"), ..Entry::default() });
                     }
                 }
                 Ok(SegmentWindow { entries, ahead: false })

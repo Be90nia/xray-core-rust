@@ -963,7 +963,7 @@ impl Storage for S3Storage {
                 let Some(rest) = full.as_str().strip_prefix(list_prefix.as_str()) else { continue };
                 let name = rest.split('/').next().unwrap_or("");
                 if !name.is_empty() && valid_s3_name(name) && seen.insert(name.to_string()) {
-                    entries.push(Entry { name: name.to_string(), inline: None });
+                    entries.push(Entry { name: name.to_string(), ..Entry::default() });
                 }
             }
             Ok(())
@@ -1015,7 +1015,7 @@ impl Storage for S3Storage {
                     window.ahead = true;
                     return Ok(window);
                 }
-                window.entries.push(Entry { name: name.to_string(), inline: None });
+                window.entries.push(Entry { name: name.to_string(), ..Entry::default() });
             }
             if !page.is_truncated {
                 return Ok(window);

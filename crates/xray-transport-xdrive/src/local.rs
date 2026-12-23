@@ -263,7 +263,7 @@ impl Storage for LocalStorage {
             if name.starts_with(TEMP_PREFIX) || name.starts_with(FSX_ATOMIC_TEMP_PREFIX) {
                 continue;
             }
-            found.push(Entry { name, inline: None });
+            found.push(Entry { name, ..Entry::default() });
         }
         // Go os.ReadDir 按文件名字典序（轮询 accept/collect 顺序确定性依赖它）。
         found.sort_by(|a, b| a.name.cmp(&b.name));

@@ -1,10 +1,10 @@
 //! `Storage` 契约 + 构造分派 + 共享实例表。对应 Go `storage.go`。
 //!
 //! 归属（规划 §4.1）：对象名布局是 xdrive 的 wire 契约 → 协议方向件留本 crate。
-//! [`SlotStore`] 是 B5 环形槽位的 trait 形态（Go `slotStore`）；B4 落 Drive 实现、
-//! B5 填四方法并由 `slots.rs` 消费。
+//! [`SlotStore`] 是 Go `driveStorage` 槽位/媒体帧线协议面的 trait 形态（B5 环形
+//! 槽位 v2 由 `slots.rs` 消费）。
 
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, fmt, io, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -16,11 +16,17 @@ use crate::{config::Config, local::LocalStorage};
 pub const TEMP_PREFIX: &str = ".xdrive-tmp-";
 
 /// 单条 list 结果（Go `Entry`）。`inline` 只有槽位/announce 内联载荷才有值；
-/// local 后端恒 `None`。
-#[derive(Debug, Clone)]
+/// local 后端恒 `None`。`created` / `drive_*` 仅 google-drive 列表填充
+/// （Go `Entry.created` / `driveID` / `driveDescription` / `driveParentID`）。
+#[derive(Debug, Clone, Default)]
 pub struct Entry {
     pub name: String,
     pub inline: Option<Vec<u8>>,
+    /// 后端给出的创建时刻（已换算到本端时钟；Go `Entry.created`）。
+    pub created: Option<SystemTime>,
+    pub drive_id: String,
+    pub drive_description: String,
+    pub drive_parent_id: String,
 }
 
 /// 序号窗口列举结果（GH #732 / bd 8da8i）：只带序号落在 `[from, from + limit]`
@@ -108,29 +114,104 @@ pub trait Storage: Send + Sync {
     }
 }
 
-/// 环形槽位存储契约（Go `slotStore`）：按 id 写读对象（description + body）。
-/// `lane=true` 走 Drive reserved 车道（Go `laneKey`，槽位控制面）；仅
-/// google-drive 实现（Go 实测 template/s3/local 均无 makeSlot/setSlot）。
+/// Drive 文件元数据（Go `driveFile`）。槽位/公告对象除 `description` 外还携带
+/// `properties` / 名字 / 父目录等确认字段。
+#[derive(Debug, Clone, Default)]
+pub struct DriveFile {
+    pub properties: HashMap<String, String>,
+    pub mime_type: String,
+    pub trashed: bool,
+    pub created_time: String,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub parents: Vec<String>,
+}
+
+impl DriveFile {
+    /// Go `driveFile.regular`：非 Google 原生文档（对象创建用 `application/octet-stream`）。
+    #[must_use]
+    pub fn regular(&self) -> bool {
+        !self.mime_type.is_empty() && !self.mime_type.starts_with("application/vnd.google-apps.")
+    }
+}
+
+/// Drive 写回确认钩子（Go `driveWriteCredit`）：写后读回确认等待期间，可由
+/// 缓存命中或对端信用先行判定成功，避免整段宽限窗空等。
+#[async_trait]
+pub trait WriteCreditCheck: Send + Sync {
+    /// 已缓存/带内信用是否已证实该帧（Go `cached()`）。
+    fn cached(&self) -> bool;
+    /// 主动读对端水位线核验（Go `poll(ctx)`）。
+    async fn poll(&self) -> io::Result<bool>;
+}
+
+/// 环形槽位 + 媒体帧存储契约（Go `*driveStorage` 的槽位读写面）。
 #[async_trait]
 pub trait SlotStore: Send + Sync {
-    /// 槽位创建（Go `makeSlot`）：空 description 建档，返回后端对象 id。
-    async fn make_slot(&self, name: &str, lane: bool) -> io::Result<String>;
+    /// 预留 `2*(depth+1)+1` 个槽位/公告对象 ID（Go `takeIDs` → `generateIds`）。
+    async fn take_ids(&self, depth: usize) -> io::Result<Vec<String>>;
 
-    /// 槽位写（Go `setSlot`）：description 必写；`body` 有则一并写入。
-    async fn set_slot(
+    /// 按 id 读对象元数据（Go `readFile`；字段列表逗号分隔）。
+    async fn read_file(&self, id: &str, fields: &str) -> io::Result<DriveFile>;
+
+    /// 写对象（Go `writeFile`）：`name` 非空 = 创建（展平名字），空 = PATCH 既有
+    /// id；`payload` 非空 = multipart（`tag` 为每 256KiB 块前缀的 8B 序列 tag）。
+    async fn write_file(
         &self,
         id: &str,
-        description: &str,
-        body: Option<&[u8]>,
-        lane: bool,
+        name: &str,
+        file: DriveFile,
+        payload: Option<&[u8]>,
+        tag: &[u8],
+        check_ack: Option<Arc<dyn WriteCreditCheck>>,
     ) -> io::Result<()>;
 
-    /// 槽位描述读（Go `readDescription`）；缺失 →
-    /// [`ErrorKind::NotFound`](std::io::ErrorKind)（[`is_not_found`] 判定）。
-    async fn read_description(&self, id: &str, lane: bool) -> io::Result<String>;
+    /// 流式读一帧媒体体（Go `readFrameStream`）：256KiB 块 8B tag + Range 续传。
+    async fn read_frame_stream(
+        &self,
+        id: &str,
+        frame: &crate::slots::SlotFrame,
+        out: tokio::sync::mpsc::Sender<Vec<u8>>,
+        verified: Arc<std::sync::atomic::AtomicI64>,
+    ) -> io::Result<()>;
 
-    /// 槽位体读（Go `readBody`）；缺失 → NotFound。
-    async fn read_body(&self, id: &str) -> io::Result<Vec<u8>>;
+    /// 从公告条目读并解码环（Go `readRing`）；不合法 → `Ok(None)`。
+    async fn read_ring(
+        &self,
+        session: &str,
+        entry: &Entry,
+    ) -> io::Result<Option<crate::slots::Ring>>;
+
+    /// 认领下行环末槽位（写 `xdriveAccepted` 属性，Go `claimAnnouncement`）。
+    async fn claim_announcement(
+        &self,
+        table: &mut crate::slots::SlotTable,
+        owner: &str,
+    ) -> io::Result<()>;
+
+    /// 目录列举（Go `lookup`）：`cleanup=false` 列目录条目；`cleanup=true` 列
+    /// 待删物理 id（键为 id，含空键占位）。仅 `sessions`/`streams` 及其清理面。
+    async fn lookup(&self, path: &str, cleanup: bool) -> io::Result<HashMap<String, Entry>>;
+
+    /// 按物理 id 删对象（Go `deleteFile`）；404 视为成功。
+    async fn delete_file(&self, id: &str) -> io::Result<()>;
+
+    /// 读媒体体（Go `getMedia`），带上限。
+    async fn get_media(&self, id: &str, limit: usize) -> io::Result<Vec<u8>>;
+
+    /// Drive 共享冷却窗是否生效（Go `rideStorage.cooling`；环槽读写据此让路）。
+    fn cooling(&self) -> bool;
+
+    /// 该 id 是否仍在对端预选未核验集合中（Go `driveStorage.unchecked.Load`）。
+    fn is_unchecked(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// 媒体读并发车道数（Go `len(store.pools[mediaLane].lanes)`，至少 4）。
+    fn media_lanes(&self) -> usize {
+        4
+    }
 }
 
 /// 「对象不存在」哨兵（Go `errNotFound`）。
@@ -142,6 +223,94 @@ pub fn not_found() -> io::Error {
 #[must_use]
 pub fn is_not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
+}
+
+macro_rules! typed_error {
+    ($name:ident, $text:expr) => {
+        #[derive(Debug)]
+        pub struct $name;
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str($text)
+            }
+        }
+
+        impl std::error::Error for $name {}
+    };
+}
+
+typed_error!(DriveSizeError, "Drive response exceeds size limit");
+typed_error!(DriveScopeError, "Drive file does not belong to the announced session");
+typed_error!(DriveRangeError, "Drive range not yet available");
+typed_error!(InvalidCreditError, "invalid receiver watermark");
+typed_error!(AnnouncementClaimedError, "Drive announcement already claimed");
+
+/// 拒收上传载荷（Go `refusedPayload`，400/413 on POST/PATCH）：不可重试/不可覆写。
+#[derive(Debug)]
+pub struct RefusedPayloadError(pub String);
+impl fmt::Display for RefusedPayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RefusedPayloadError {}
+
+/// 可重放的创建失败（Go `retryableDriveCreate`）：POST 5xx 可换生成 ID 重放一次。
+#[derive(Debug)]
+pub struct RetryableDriveCreateError(pub String);
+impl fmt::Display for RetryableDriveCreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RetryableDriveCreateError {}
+
+pub(crate) fn drive_size_error() -> io::Error {
+    io::Error::other(DriveSizeError)
+}
+pub(crate) fn drive_scope_error() -> io::Error {
+    io::Error::other(DriveScopeError)
+}
+pub(crate) fn drive_range_error() -> io::Error {
+    io::Error::other(DriveRangeError)
+}
+pub(crate) fn invalid_credit_error() -> io::Error {
+    io::Error::other(InvalidCreditError)
+}
+pub(crate) fn announcement_claimed_error() -> io::Error {
+    io::Error::other(AnnouncementClaimedError)
+}
+pub(crate) fn refused_payload_error(message: impl Into<String>) -> io::Error {
+    io::Error::other(RefusedPayloadError(message.into()))
+}
+pub(crate) fn retryable_create_error(message: impl Into<String>) -> io::Error {
+    io::Error::other(RetryableDriveCreateError(message.into()))
+}
+
+#[must_use]
+pub(crate) fn is_drive_scope(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<DriveScopeError>())
+}
+#[must_use]
+pub(crate) fn is_drive_range(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<DriveRangeError>())
+}
+#[must_use]
+pub(crate) fn is_invalid_credit(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<InvalidCreditError>())
+}
+#[must_use]
+pub(crate) fn is_announcement_claimed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<AnnouncementClaimedError>())
+}
+#[must_use]
+pub(crate) fn is_refused_payload(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<RefusedPayloadError>())
+}
+#[must_use]
+pub(crate) fn is_retryable_create(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<RetryableDriveCreateError>())
 }
 
 /// 该 `service` 是否提供槽位后端（`Storage::as_slot_store` 的覆写面：当前仅

@@ -24,12 +24,14 @@
 use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Buf as _, Bytes};
-use http::{Request, StatusCode};
+use http::{HeaderMap, Request, StatusCode};
 use rustls::ClientConfig as RustlsClientConfig;
 use xray_common::net::address::Address;
 use xray_transport::memory_settings::QuicParamsConfig;
 
-use crate::client::{ClientCore, OutRequest, REQUEST_PROGRESS_CHUNK, StallGuard, with_stall};
+use crate::client::{
+    ChunkStream, ClientCore, OutRequest, REQUEST_PROGRESS_CHUNK, StallGuard, with_stall,
+};
 
 /// h3 单独 ALPN（Go `client.go:235` 的触发值；quinn 握手只协商一个）。
 const H3_ALPN: &[u8] = b"h3";
@@ -166,6 +168,34 @@ impl H3Client {
         req: OutRequest,
         stall: Duration,
     ) -> io::Result<(StatusCode, Bytes)> {
+        let (status, _headers, mut stream) = self.round_trip_stream(req, stall).await?;
+        let mut payload = Vec::new();
+        while let Some(chunk) = stream.next_chunk().await? {
+            payload.extend_from_slice(&chunk);
+        }
+        Ok((status, payload.into()))
+    }
+
+    /// 带响应头的全量缓冲面（Drive 需要 Content-Range/Retry-After/Date/Location）。
+    pub(crate) async fn round_trip_parts(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+    ) -> io::Result<(StatusCode, HeaderMap, Bytes)> {
+        let (status, headers, mut stream) = self.round_trip_stream(req, stall).await?;
+        let mut payload = Vec::new();
+        while let Some(chunk) = stream.next_chunk().await? {
+            payload.extend_from_slice(&chunk);
+        }
+        Ok((status, headers, payload.into()))
+    }
+
+    /// 流式响应面（Drive `readFrameStream` 的逐块消费 + 早停）。
+    pub(crate) async fn round_trip_stream(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+    ) -> io::Result<(StatusCode, HeaderMap, Box<dyn ChunkStream>)> {
         let uri = req.uri.clone();
         // Go http3.Transport 只发 https URL（h3 恒 TLS）；http 目标在此 fail-visible。
         if uri.scheme_str() != Some("https") {
@@ -222,24 +252,12 @@ impl H3Client {
         .await?;
         guard.bump();
         let status = response.status();
-
-        let mut payload = Vec::new();
-        loop {
-            let chunk = with_stall(
-                async { stream.recv_data().await.map_err(h3_err("recv_data")) },
-                &guard,
-                stall,
-            )
-            .await?;
-            match chunk {
-                Some(data) => {
-                    payload.extend_from_slice(data.chunk());
-                    guard.bump();
-                },
-                None => break,
-            }
-        }
-        Ok((status, payload.into()))
+        let headers = response.headers().clone();
+        Ok((
+            status,
+            headers,
+            Box::new(H3ChunkStream { stream, guard, stall }) as Box<dyn ChunkStream>,
+        ))
     }
 
     /// 取（必要时建立）origin 连接。握手失败不落缓存（下次重试）。
@@ -321,6 +339,31 @@ impl H3Client {
             .ok_or_else(|| {
                 io::Error::other(format!("failed to dial to dest: no address for {host}"))
             })
+    }
+}
+
+struct H3ChunkStream {
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    guard: Arc<StallGuard>,
+    stall: Duration,
+}
+
+#[async_trait::async_trait]
+impl ChunkStream for H3ChunkStream {
+    async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        let chunk = with_stall(
+            async { self.stream.recv_data().await.map_err(h3_err("recv_data")) },
+            &self.guard,
+            self.stall,
+        )
+        .await?;
+        match chunk {
+            Some(data) => {
+                self.guard.bump();
+                Ok(Some(Bytes::copy_from_slice(data.chunk())))
+            },
+            None => Ok(None),
+        }
     }
 }
 

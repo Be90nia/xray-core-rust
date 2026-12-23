@@ -1,36 +1,25 @@
-//! 会话环形槽位：每方向一圈按 id 直读直写的对象，段 n 写入/读出槽 n % depth，
-//! 无 list、无索引等待；读侧以水位线（watermark）记账已读进度，写侧仅在水位线
-//! 表明上一圈内容已被取走、且同槽上一圈的上传已结束后才复用槽位。对应 Go
-//! `slots.go` @ `676eaf66`。
+//! 会话环形槽位 v2（Go `slots.go` @ `c932fd8f`，v26.12.22）。
 //!
-//! 语义锚（bd hjtlk B5）：环槽不是池——udf ObjectPool 的独占借还模型套环槽是
-//! §3.5.4 假同构（B0 已举证），本文件按 Go slots.go 直译槽位状态机/轮转/回收。
+//! 线格式：
+//! - description = base64(std, padded) of `magic(8) | descriptor(seq 8 | mode 1 | size 4) | ack(seq
+//!   8 | rate 8 | mask_low 4) | [wide: words 1 + words*4] | data`； magic =
+//!   `XDRVSL07`（窄）/`XDRVSL08`（mask 高字非零）。
+//! - `slotInline=1`（≤16KiB 载荷内联在 description）、`slotStream=5`（媒体体经 Drive
+//!   multipart/alt=media，带每 256KiB 块 8B 序列 tag）、`slotEnd=3`、`slotErr=4`。
+//! - `slotCredit{Mask(256b),Seq,Rate}` 选择性确认；水位线对象 JSON `{m,s,r,x?}`。
+//! - 环公告 JSON `{u:{s,w},d:{s,w},first?,lazy:true}`；lazy 环的槽位/水位线对象
+//!   首次写才创建（`writeFile` 带名字）。
 //!
-//! Go→Rust 对应：goroutine → `SessionTasks` 托管 spawn（§3.5.6 ①类）；reader
-//! 专属的 runCtx 停机面 → 本地 `cancel_pair`（stop）；`chan` → mpsc/`Notify`/
-//! `watch`；slotWriter 阻塞等 slot 的 token → `Semaphore` try-acquire + 写侧
-//! waker（poll_write Pending 回压，读者落后即握住 Write）。
-//!
-//! 对 Go 的三处已声明偏差：① `drained` 的水位线读取不跨 await 持锁（Go ackMu
-//! 串行化两次读取；TTL 100ms 下并发重复读一次，结局一致）；② 逐段 Debug 日志
-//! 不落（goese to LOG.debug 面，本 crate 未接 Debug 通道）；③ 同槽写排序——段
-//! `seq` 写槽前先等同槽上一圈 `seq − depth` 的上传结束（Go `flushLocked` 起
-//! `go w.upload`、`upload` 经 `write` 直接落槽，无此约束）。为什么：水位线授权
-//! 可被「首段经 announce 内嵌」预热——读端带 `first` 创建即落水位线 0，于是
-//! `seq = depth` 在 `seq = 0` 的写仍在飞时就被放行，两者并发落同一槽，后落的
-//! 旧帧把新帧覆盖回去，读端永远等不到 `seq = depth`（整条会话挂死）；Go 的
-//! 协作式调度让其测试碰不到该交错，真实后端（首个 PUT 慢于后续 PUT）同样可
-//! 触发。影响面：只排序，不动线格式与配置；`seq − depth ≥ 1` 的同槽写本就被
-//! 水位线隐含排序（`drained(seq)` 要求水位线到 `seq − depth`，即读者已读到槽内
-//! 上一圈的 `seq − depth` 帧），实际新增的等待只落在「首段预置时的 seq 0 →
-//! seq depth」这一处。
+//! 并发模型：Go goroutine → `SessionTasks` 托管任务；channel/notifier → tokio
+//! `mpsc`/`watch`/`Semaphore`。语义按 Go 直译，HTTP 级 `spanRescue` 对冲在
+//! [`SlotStore`] 侧收敛（本文件保留轮询节拍/DelayedPoll/frontier/信用闭环）。
 
 use std::{
     collections::HashMap,
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -39,934 +28,1733 @@ use std::{
 use parking_lot::Mutex;
 use skeleton_infra::fx::{CancelSource, CancelToken, cancel_pair};
 use std_ext::encode::{Base64Alphabet, base64_decode, base64_encode};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use crate::{
-    LOG,
     conn::SessionTasks,
     drive::is_auth_error,
     params::Params,
-    storage::{SlotStore, is_not_found},
+    storage::{
+        DriveFile, SlotStore, WriteCreditCheck, drive_size_error, invalid_credit_error,
+        is_drive_scope, is_invalid_credit, is_not_found,
+    },
     xdrive::{downlink_prefix, uplink_prefix},
 };
 
-/// 槽位描述魔数（Go `slotMagic`）。
-const SLOT_MAGIC: &[u8; 8] = b"XDRVSL01";
-/// 描述头长：魔数 8 + seq 8 + mode 1 + size 4 + crc 4（Go `slotHeaderLen`）。
-const SLOT_HEADER_LEN: usize = 8 + 8 + 1 + 4 + 4;
-/// description 长度上限（base64 字符）：合法帧 = 头 + 内联载荷（Go `slotInlineLimit`
-/// = 14KiB）⇒ 4·ceil((25 + 14336)/3)。对端可控的输入，超限即拒（免解码期放大）。
-const MAX_DESCRIPTION_LEN: usize = 4 * (SLOT_HEADER_LEN + SLOT_INLINE_LIMIT).div_ceil(3);
-/// 段内联上限：≤ 此值随 description 一请求送达，省一次 body 读（Go `slotInlineLimit`）。
-pub(crate) const SLOT_INLINE_LIMIT: usize = 14 << 10;
-/// 同尺寸连续段数达此值即倍增段大小，从内联上限涨到 segmentBytes（Go `inlineRampSegments`）。
-const INLINE_RAMP_SEGMENTS: u32 = 8;
+// ── 常量（Go slots.go 顶部）─────────────────────────────────────────────────
 
-const SLOT_INLINE: u8 = 1;
-const SLOT_MEDIA: u8 = 2;
-const SLOT_END: u8 = 3;
-const SLOT_ERR: u8 = 4;
+pub const SLOT_MAGIC: &[u8; 8] = b"XDRVSL07";
+pub const SLOT_WIDE_MAGIC: &[u8; 8] = b"XDRVSL08";
+/// sequence 8 + mode 1 + payload length 4。
+pub const SLOT_DESCRIPTOR_LEN: usize = 8 + 1 + 4;
+pub const SLOT_ACK_OFFSET: usize = 8 + SLOT_DESCRIPTOR_LEN;
+/// ack: seq 8 + rate 8 + mask low word 4。
+pub const SLOT_HEADER_LEN: usize = SLOT_ACK_OFFSET + 20;
+pub const SLOT_INLINE_LIMIT: usize = 16 << 10;
+pub const SLOT_INLINE: u8 = 1;
+pub const SLOT_END: u8 = 3;
+pub const SLOT_ERR: u8 = 4;
+pub const SLOT_STREAM: u8 = 5;
+pub const SLOT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 对端槽位/水位线 id 的长度上限（Go `maxSlotIDLen`）。
-const MAX_SLOT_ID_LEN: usize = 128;
-/// 环槽深度上限（Go `maxConcurrency`，params 已封顶；decodeRing 复核）。
-const MAX_CONCURRENCY: usize = 256;
-/// 合并 tick 上限（Go `maxCoalescedTicks`，与 wal 同值）。
-const MAX_COALESCED_TICKS: u32 = 8;
+pub const SLOT_BODY_HEADER: usize = 8;
+pub const SLOT_TAG_BLOCK: usize = 256 << 10;
+pub const SLOT_READ_CHUNK: usize = 32 << 10;
+pub const SLOT_MAX_FRAME: usize = 4 << 20;
+pub const SLOT_INITIAL_FRAME_MAX: usize = 1 << 20;
+pub const SLOT_MAX_MEDIA_BODY: usize = 6 * (1 << 20) / 5;
+pub const SLOT_MAX_UPLOAD_FRAME: usize =
+    SLOT_MAX_MEDIA_BODY - SLOT_MAX_MEDIA_BODY.div_ceil(SLOT_TAG_BLOCK) * SLOT_BODY_HEADER;
+pub const SLOT_READ_AHEAD: i64 = 24;
+pub const SLOT_POLL_AHEAD: i64 = 4;
+pub const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(40);
+pub const MAX_CONCURRENCY: usize = 256;
+pub const SLOT_MASK_WORDS: usize = MAX_CONCURRENCY / 32;
+const MAX_SEGMENT_BYTES: usize = 16 << 20;
+const HINT_REQUEST_W1: u8 = 1 << 7;
 
-/// 环槽节拍（Go 包级变量的快照形态；测试以字段覆盖替代 Go 的全局换置）。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SlotTuning {
-    /// 头段轮询下限（Go `slotHuntFloor`）。
-    pub(crate) hunt_floor: Duration,
-    /// 头段轮询上限（Go `slotHuntCeiling`）。
-    pub(crate) hunt_ceiling: Duration,
-    /// 尾随段首等下限（Go `slotTailMin`）。
-    pub(crate) tail_min: Duration,
-    /// 尾随段首等上限（Go `slotTailMax`）。
-    pub(crate) tail_max: Duration,
-    /// 头之外同时取的段数（Go `slotFetchAhead`）。
-    pub(crate) fetch_ahead: i64,
-    /// 预取窗口内即刻起跑的段数（Go `slotReadAhead`）。
-    pub(crate) read_ahead: i64,
-    /// 突发窗内预取段的重询周期（Go `slotReadAheadPoll`）。
-    pub(crate) read_ahead_poll: Duration,
-    /// 突发窗：段间空闲 ≤ 此值仍按突发节拍取段（Go `slotReadAheadBurst`）。
-    pub(crate) read_ahead_burst: Duration,
-    /// 水位线写重试起点（Go `slotAckRetry`）。
-    pub(crate) ack_retry: Duration,
-    /// 水位线缓存 TTL（Go `slotWatermarkTTL`）。
-    pub(crate) watermark_ttl: Duration,
-    /// 无进展判停（Go `slotStallTimeout`）。
-    pub(crate) stall_timeout: Duration,
-    /// 写侧关闭后的收尾宽限（Go `slotCloseGrace`）。
-    pub(crate) close_grace: Duration,
-    /// 槽位消失判停（Go `slotGoneTimeout`）。
-    pub(crate) gone_timeout: Duration,
-    /// body 读对冲延迟（Go `slotBodyHedge`）。
-    pub(crate) body_hedge: Duration,
-    /// 段间节奏下限（Go pace 的 300ms）。
-    pub(crate) pace_floor: Duration,
-    /// 段间节奏上限（Go pace 的 3s）。
-    pub(crate) pace_ceiling: Duration,
-    /// 在飞段上传上限（Go `slotWriteInflight`）。
-    pub(crate) write_inflight: usize,
+pub fn slot_blocks(size: usize) -> usize {
+    size.div_ceil(SLOT_TAG_BLOCK)
 }
 
-/// 生产缺省（Go 包级变量初值）。
-pub(crate) const DEFAULT_TUNING: SlotTuning = SlotTuning {
-    hunt_floor: Duration::from_millis(10),
-    hunt_ceiling: Duration::from_millis(25),
-    tail_min: Duration::from_millis(150),
-    tail_max: Duration::from_millis(800),
-    fetch_ahead: 12,
-    read_ahead: 3,
-    read_ahead_poll: Duration::from_millis(40),
-    read_ahead_burst: Duration::from_millis(500),
-    ack_retry: Duration::from_millis(30),
-    watermark_ttl: Duration::from_millis(100),
-    stall_timeout: Duration::from_secs(60),
-    close_grace: Duration::from_secs(10),
-    gone_timeout: Duration::from_secs(60),
-    body_hedge: Duration::from_secs(2),
-    pace_floor: Duration::from_millis(300),
-    pace_ceiling: Duration::from_secs(3),
-    write_inflight: 12,
-};
+fn now_instant() -> Instant {
+    xray_frame::compat::clock().now_instant()
+}
 
-// ── 槽位描述帧（Go slotFrame）───────────────────────────────────────────────
+// ── slotMask（256-bit 选择性确认）───────────────────────────────────────────
 
-/// 槽位 description 的内容：持有哪一段，以及段本体（内联）或其大小与校验和（media）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SlotMask {
+    pub words: [u32; SLOT_MASK_WORDS],
+}
+
+fn low_bits(n: i64) -> u32 {
+    if n <= 0 {
+        0
+    } else if n >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << n) - 1
+    }
+}
+
+impl SlotMask {
+    /// offset 1 是交付头，永不选择性确认。
+    #[must_use]
+    pub fn has(&self, offset: i64) -> bool {
+        if offset <= 1 || offset > MAX_CONCURRENCY as i64 {
+            return false;
+        }
+        let bit = offset - 1;
+        let word = (bit / 32) as usize;
+        self.words[word] & (1u32 << (bit % 32)) != 0
+    }
+
+    pub fn set(&mut self, offset: i64) {
+        let bit = offset - 1;
+        let word = (bit / 32) as usize;
+        self.words[word] |= 1u32 << (bit % 32);
+    }
+
+    #[must_use]
+    pub fn bounded(&self, width: i64) -> Self {
+        let mut out = *self;
+        for (i, word) in out.words.iter_mut().enumerate() {
+            let n = (width - 32 * i as i64).clamp(0, 32);
+            *word &= low_bits(n);
+        }
+        out.words[0] &= !1;
+        out
+    }
+
+    #[must_use]
+    pub fn shifted(&self, delta: u64) -> Self {
+        let mut out = Self::default();
+        if delta < MAX_CONCURRENCY as u64 {
+            let words = (delta / 32) as usize;
+            let shift = (delta % 32) as u32;
+            for i in words..SLOT_MASK_WORDS {
+                let mut value = self.words[i] >> shift;
+                if shift != 0 && i + 1 < SLOT_MASK_WORDS {
+                    value |= self.words[i + 1] << (32 - shift);
+                }
+                out.words[i - words] = value;
+            }
+        }
+        out.words[0] &= !1;
+        out
+    }
+
+    #[must_use]
+    pub fn with(&self, other: Self) -> Self {
+        let mut out = *self;
+        for (a, b) in out.words.iter_mut().zip(other.words) {
+            *a |= b;
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn extra(&self) -> usize {
+        for i in (1..SLOT_MASK_WORDS).rev() {
+            if self.words[i] != 0 {
+                return i;
+            }
+        }
+        0
+    }
+
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.words.iter().all(|w| *w == 0)
+    }
+}
+
+/// Seq 覆盖连续前缀（帧 0 之前为 -1）。Mask 确认已验证的后继帧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SlotCredit {
+    pub mask: SlotMask,
+    pub seq: i64,
+    pub rate: i64,
+}
+
+impl SlotCredit {
+    pub(crate) fn initial() -> Self {
+        Self { mask: SlotMask::default(), seq: -1, rate: 0 }
+    }
+}
+
+fn bounded_mask(a: &SlotCredit, last: i64, depth: usize) -> SlotMask {
+    if a.seq < -1 || last <= a.seq {
+        return SlotMask::default();
+    }
+    let width = (last - a.seq).min(depth as i64).max(0);
+    a.mask.bounded(width)
+}
+
+fn bound_and_validate(mut a: SlotCredit, last: i64, depth: usize) -> Option<SlotCredit> {
+    a.mask = bounded_mask(&a, last, depth);
+    if a.seq == -1 {
+        return (a.rate == 0 && !a.mask.is_zero()).then_some(a);
+    }
+    let max_rate = SLOT_MAX_FRAME as i64 * MAX_CONCURRENCY as i64;
+    (a.seq >= 0 && a.seq <= last && a.rate >= 0 && a.rate <= max_rate).then_some(a)
+}
+
+fn selectively_confirms(a: &SlotCredit, seq: i64) -> bool {
+    if seq <= a.seq {
+        return false;
+    }
+    let delta = (seq as u64).wrapping_sub(a.seq as u64) as i64;
+    delta <= MAX_CONCURRENCY as i64 && a.mask.has(delta)
+}
+
+fn advances(a: &SlotCredit, seq: i64, mask: SlotMask) -> bool {
+    a.seq > seq || (a.seq == seq && mask.with(a.mask) != mask)
+}
+
+// ── 水位线（Go slotWatermark）───────────────────────────────────────────────
+
+#[must_use]
+pub fn encode_watermark(a: &SlotCredit) -> String {
+    let mut s = format!("{{\"m\":{},\"s\":{},\"r\":{}", a.mask.words[0], a.seq, a.rate);
+    let extra = a.mask.extra();
+    if extra > 0 {
+        s.push_str(",\"x\":[");
+        for (i, word) in a.mask.words[1..=extra].iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&word.to_string());
+        }
+        s.push(']');
+    }
+    s.push('}');
+    s
+}
+
+#[must_use]
+pub fn decode_watermark(text: &str) -> Option<SlotCredit> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    let mut credit = SlotCredit { mask: SlotMask::default(), seq: -1, rate: -1 };
+    if let Some(m) = obj.get("m") {
+        credit.mask.words[0] = u32::try_from(m.as_u64()?).ok()?;
+    }
+    if let Some(s) = obj.get("s") {
+        credit.seq = s.as_i64()?;
+    }
+    if let Some(r) = obj.get("r") {
+        credit.rate = r.as_i64()?;
+    }
+    if let Some(x) = obj.get("x") {
+        let arr = x.as_array()?;
+        if arr.len() >= SLOT_MASK_WORDS {
+            return None;
+        }
+        for (i, item) in arr.iter().enumerate() {
+            credit.mask.words[1 + i] = u32::try_from(item.as_u64()?).ok()?;
+        }
+    }
+    Some(credit)
+}
+
+// ── 槽位帧（Go slotFrame）──────────────────────────────────────────────────
+
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SlotFrame {
-    seq: i64,
-    mode: u8,
-    size: usize,
-    crc: u32,
-    /// 仅 `mode == SLOT_INLINE` 非空（Go 同款：media 帧不携带数据）。
-    data: Vec<u8>,
+pub struct SlotFrame {
+    pub request_w1: bool,
+    pub seq: i64,
+    pub mode: u8,
+    pub size: usize,
+    pub ack: SlotCredit,
+    pub data: Vec<u8>,
+    /// 并行发布前捕获的前一数据帧 hint（Go `previous`）。
+    pub previous: String,
+}
+
+fn descriptor_bytes(seq: i64, mode: u8, size: usize) -> [u8; SLOT_DESCRIPTOR_LEN] {
+    let mut b = [0u8; SLOT_DESCRIPTOR_LEN];
+    b[..8].copy_from_slice(&seq.to_be_bytes());
+    b[8] = mode;
+    b[9..].copy_from_slice(&(u32::try_from(size).unwrap_or(u32::MAX)).to_be_bytes());
+    b
 }
 
 impl SlotFrame {
-    pub(crate) fn new(seq: i64, mode: u8, data: &[u8]) -> Self {
-        let mut f =
-            Self { seq, mode, size: data.len(), crc: crc32fast::hash(data), data: Vec::new() };
-        if mode == SLOT_INLINE {
-            f.data = data.to_vec();
+    pub(crate) fn inline(seq: i64, data: Vec<u8>) -> Self {
+        let size = data.len();
+        Self { seq, mode: SLOT_INLINE, size, data, ack: SlotCredit::initial(), ..Self::default() }
+    }
+
+    pub(crate) fn stream(seq: i64, data: Vec<u8>) -> Self {
+        let size = data.len();
+        Self { seq, mode: SLOT_STREAM, size, data, ack: SlotCredit::initial(), ..Self::default() }
+    }
+
+    pub(crate) fn end(seq: i64) -> Self {
+        Self { seq, mode: SLOT_END, ack: SlotCredit::initial(), ..Self::default() }
+    }
+
+    pub(crate) fn err(seq: i64) -> Self {
+        Self { seq, mode: SLOT_ERR, ack: SlotCredit::initial(), ..Self::default() }
+    }
+
+    pub(crate) fn append_descriptor(&self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(&descriptor_bytes(self.seq, self.mode, self.size));
+    }
+
+    /// 精确 seq+mode+size 绑定提示（`xdrivePrev` 属性；`hintRequestW1` 位借 mode 高位）。
+    pub(crate) fn hint(&self) -> String {
+        let mode = if self.request_w1 { self.mode | HINT_REQUEST_W1 } else { self.mode };
+        let bytes = descriptor_bytes(self.seq, mode, self.size);
+        base64_encode(&bytes, Base64Alphabet::Std, true)
+    }
+
+    pub(crate) fn wire_bytes(&self) -> Vec<u8> {
+        let words = self.ack.mask.extra();
+        let magic = if words > 0 { SLOT_WIDE_MAGIC } else { SLOT_MAGIC };
+        let mut header = SLOT_HEADER_LEN;
+        if words > 0 {
+            header += 1 + 4 * words;
         }
-        f
-    }
-
-    /// base64(std, padding) 编码（Go `encode`）。
-    pub(crate) fn encode(&self) -> String {
-        let mut b = Vec::with_capacity(SLOT_HEADER_LEN + self.data.len());
-        b.extend_from_slice(SLOT_MAGIC);
-        b.extend_from_slice(&self.seq.to_be_bytes());
-        b.push(self.mode);
-        b.extend_from_slice(&(u32::try_from(self.size).unwrap_or(u32::MAX)).to_be_bytes());
-        b.extend_from_slice(&self.crc.to_be_bytes());
+        let mut b = Vec::with_capacity(header + self.data.len());
+        b.extend_from_slice(magic);
+        self.append_descriptor(&mut b);
+        b.extend_from_slice(&self.ack.seq.to_be_bytes());
+        b.extend_from_slice(&self.ack.rate.to_be_bytes());
+        // bit 0 从不信用头帧；本 wire 版本用它承载 requestW1。
+        let mut mask = self.ack.mask.words[0] & !1;
+        if self.request_w1 {
+            mask |= 1;
+        }
+        b.extend_from_slice(&mask.to_be_bytes());
+        if words > 0 {
+            b.push(words as u8);
+            for word in &self.ack.mask.words[1..=words] {
+                b.extend_from_slice(&word.to_be_bytes());
+            }
+        }
         b.extend_from_slice(&self.data);
-        base64_encode(&b, Base64Alphabet::Std, true)
-    }
-
-    /// body 是否就是本帧所描述的段——描述读紧接着的 body 读可能还未到位（Go `holds`）。
-    pub(crate) fn holds(&self, body: &[u8]) -> bool {
-        body.len() == self.size && crc32fast::hash(body) == self.crc
+        b
     }
 }
 
-/// 解码槽位描述（Go `decodeSlot`）：魔数/长度不符、内联帧校验和不匹配 → `None`。
-pub(crate) fn decode_slot(description: &str) -> Option<SlotFrame> {
+/// 解码槽位 description（Go `decodeSlot`）；不合法/超限 → `None`。
+#[must_use]
+pub fn decode_slot(description: &str) -> Option<SlotFrame> {
     let b = base64_decode(description, Base64Alphabet::Std).ok()?;
-    if b.len() < SLOT_HEADER_LEN || b[..SLOT_MAGIC.len()] != *SLOT_MAGIC {
+    if b.len() < SLOT_HEADER_LEN {
         return None;
     }
-    let f = SlotFrame {
-        seq: i64::from_be_bytes(b[8..16].try_into().ok()?),
-        mode: b[16],
-        size: u32::from_be_bytes(b[17..21].try_into().ok()?) as usize,
-        crc: u32::from_be_bytes(b[21..25].try_into().ok()?),
-        data: Vec::new(),
-    };
-    if f.mode == SLOT_INLINE {
-        let data = b[SLOT_HEADER_LEN..].to_vec();
-        let intact = data.len() == f.size && crc32fast::hash(&data) == f.crc;
-        return intact.then_some(SlotFrame { data, ..f });
+    let desc = &b[8..SLOT_ACK_OFFSET];
+    let seq = i64::from_be_bytes(desc[..8].try_into().ok()?);
+    let mode = desc[8];
+    let size = u32::from_be_bytes(desc[9..13].try_into().ok()?) as usize;
+    let ack_seq = i64::from_be_bytes(b[SLOT_ACK_OFFSET..SLOT_ACK_OFFSET + 8].try_into().ok()?);
+    let ack_rate =
+        i64::from_be_bytes(b[SLOT_ACK_OFFSET + 8..SLOT_ACK_OFFSET + 16].try_into().ok()?);
+    let mut mask_low =
+        u32::from_be_bytes(b[SLOT_ACK_OFFSET + 16..SLOT_ACK_OFFSET + 20].try_into().ok()?);
+    let request_w1 = mask_low & 1 != 0;
+    mask_low &= !1;
+    let mut ack = SlotCredit { mask: SlotMask::default(), seq: ack_seq, rate: ack_rate };
+    ack.mask.words[0] = mask_low;
+    let mut header = SLOT_HEADER_LEN;
+    match &b[..8] {
+        m if m == SLOT_MAGIC => {},
+        m if m == SLOT_WIDE_MAGIC => {
+            if b.len() <= header {
+                return None;
+            }
+            let words = b[header] as usize;
+            header += 1;
+            if words == 0 || words >= SLOT_MASK_WORDS || b.len() < header + 4 * words {
+                return None;
+            }
+            for i in 1..=words {
+                ack.mask.words[i] = u32::from_be_bytes(b[header..header + 4].try_into().ok()?);
+                header += 4;
+            }
+        },
+        _ => return None,
     }
-    Some(f)
+    let data = b[header..].to_vec();
+    let n = data.len();
+    let inline = mode == SLOT_INLINE && n > 0 && n == size;
+    let stream = mode == SLOT_STREAM && n == 0 && size > 0;
+    let terminal = (mode == SLOT_END || mode == SLOT_ERR) && n == 0 && size == 0;
+    let valid = seq >= 0
+        && size <= MAX_SEGMENT_BYTES
+        && n <= SLOT_INLINE_LIMIT
+        && (inline || stream || terminal);
+    valid.then_some(SlotFrame { request_w1, seq, mode, size, ack, data, previous: String::new() })
+}
+
+/// 上一数据帧的 metadata hint（Go `previousHint`）。
+#[must_use]
+pub fn previous_hint(value: &str, seq: i64) -> Option<SlotFrame> {
+    let encoded_len = SLOT_DESCRIPTOR_LEN.div_ceil(3) * 4;
+    if seq <= 0 || value.len() != encoded_len {
+        return None;
+    }
+    let b = base64_decode(value, Base64Alphabet::Std).ok()?;
+    if b.len() != SLOT_DESCRIPTOR_LEN {
+        return None;
+    }
+    let pseq = i64::from_be_bytes(b[..8].try_into().ok()?);
+    let raw_mode = b[8];
+    let size = u32::from_be_bytes(b[9..13].try_into().ok()?) as usize;
+    let request_w1 = raw_mode & HINT_REQUEST_W1 != 0;
+    let mode = raw_mode & !HINT_REQUEST_W1;
+    if pseq != seq - 1
+        || size == 0
+        || size > SLOT_MAX_FRAME
+        || (mode != SLOT_INLINE && mode != SLOT_STREAM)
+        || (mode == SLOT_INLINE && size > SLOT_INLINE_LIMIT)
+    {
+        return None;
+    }
+    Some(SlotFrame {
+        request_w1,
+        seq: pseq,
+        mode,
+        size,
+        ack: SlotCredit::initial(),
+        data: Vec::new(),
+        previous: String::new(),
+    })
 }
 
 // ── 环（Go slotTable / ring）────────────────────────────────────────────────
 
-/// 单方向一圈：槽位 id 序列 + 读侧水位线对象 id（Go `slotTable`）。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SlotTable {
-    pub(crate) slots: Vec<String>,
-    pub(crate) watermark: String,
+pub struct SlotTable {
+    pub slots: Vec<String>,
+    pub watermark: String,
+    /// 本端前缀（uplink/downlink），不参与 JSON。
+    pub name: String,
+    /// 对端已在下行末槽位建立 admission 对象（Go `claimed`）。
+    pub claimed: bool,
 }
 
-/// 会话环：客户端 announce 的内容；表名以客户端视角命名（Go `ring`）。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Ring {
-    pub(crate) up: SlotTable,
-    pub(crate) down: SlotTable,
-    /// Go `json:"first,omitempty"`：首段经 announce 内嵌（[]byte → JSON base64 串）。
-    pub(crate) first: Vec<u8>,
+pub struct Ring {
+    pub up: SlotTable,
+    pub down: SlotTable,
+    pub first: Vec<u8>,
+    pub lazy: bool,
 }
 
-fn slot_table_json(t: &SlotTable) -> serde_json::Value {
-    serde_json::json!({ "s": t.slots, "w": t.watermark })
+/// 槽位/水位线/公告对象 ID 形态（Go `slotIDPattern`：`^[A-Za-z0-9_-]{1,128}$`）。
+#[must_use]
+pub fn slot_id_pattern(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// 编码环（Go `json.Marshal(ring)` 的 wire 形态：`u`/`d` 表 + 可选 `first`）。
-pub(crate) fn encode_ring(r: &Ring) -> Vec<u8> {
-    let mut obj = serde_json::Map::new();
-    obj.insert("u".to_string(), slot_table_json(&r.up));
-    obj.insert("d".to_string(), slot_table_json(&r.down));
+fn slot_table_json(t: &SlotTable) -> String {
+    let slots = serde_json::to_string(&t.slots).unwrap_or_else(|_| "[]".to_string());
+    let watermark = serde_json::to_string(&t.watermark).unwrap_or_else(|_| "\"\"".to_string());
+    format!("{{\"s\":{slots},\"w\":{watermark}}}")
+}
+
+/// 编码环（Go `json.Marshal(ring)` 字段序：u, d, first, lazy）。
+#[must_use]
+pub fn encode_ring(r: &Ring) -> Vec<u8> {
+    let mut s = String::from("{\"u\":");
+    s.push_str(&slot_table_json(&r.up));
+    s.push_str(",\"d\":");
+    s.push_str(&slot_table_json(&r.down));
     if !r.first.is_empty() {
-        obj.insert(
-            "first".to_string(),
-            serde_json::Value::String(base64_encode(&r.first, Base64Alphabet::Std, true)),
-        );
+        let first = base64_encode(&r.first, Base64Alphabet::Std, true);
+        s.push_str(",\"first\":");
+        s.push_str(&serde_json::to_string(&first).unwrap_or_else(|_| "\"\"".to_string()));
     }
-    serde_json::Value::Object(obj).to_string().into_bytes()
+    if r.lazy {
+        s.push_str(",\"lazy\":true");
+    }
+    s.push('}');
+    s.into_bytes()
 }
 
-fn decode_slot_table(v: &serde_json::Value) -> Option<SlotTable> {
-    let slots = v.get("s")?.as_array()?;
-    let mut out = Vec::with_capacity(slots.len());
-    for item in slots {
-        out.push(item.as_str()?.to_string());
+/// lazy 环：`ids` = up slots(depth) + up watermark + down slots(depth) + down
+/// watermark + announcement（Go `lazyRing`）。
+pub fn lazy_ring(session: &str, depth: usize, ids: &[String]) -> Ring {
+    let table = |name: String, batch: &[String]| SlotTable {
+        slots: batch[..depth].to_vec(),
+        watermark: batch[depth].clone(),
+        name,
+        claimed: false,
+    };
+    Ring {
+        up: table(uplink_prefix(session), ids),
+        down: table(downlink_prefix(session), &ids[depth + 1..]),
+        first: Vec::new(),
+        lazy: true,
+    }
+}
+
+fn decode_table(v: &serde_json::Value, name: String) -> Option<SlotTable> {
+    let arr = v.get("s")?.as_array()?;
+    let mut slots = Vec::with_capacity(arr.len());
+    for item in arr {
+        slots.push(item.as_str()?.to_string());
     }
     let watermark = v.get("w")?.as_str()?.to_string();
-    Some(SlotTable { slots: out, watermark })
+    Some(SlotTable { slots, watermark, name, claimed: false })
 }
 
-/// 解码环并复核对端声明的合法性（Go `decodeRing`）：双表非空、水位线非空、
-/// 槽数 ≤ 上限、全部 id ∈ (0, 128] 字符。
-pub(crate) fn decode_ring(b: &[u8]) -> Option<Ring> {
+/// 解码环（Go `decodeRing`）：强制 `lazy=true`、`first ≤ 16KiB`；ID 形态 + 全局
+/// 唯一绑定进 `unchecked`（id → 期望落盘名），供后续 `readFile` 校验作用域。
+pub fn decode_ring(
+    b: &[u8],
+    session: &str,
+    unchecked: &mut HashMap<String, String>,
+) -> Option<Ring> {
     let v: serde_json::Value = serde_json::from_slice(b).ok()?;
-    let up = decode_slot_table(v.get("u")?)?;
-    let down = decode_slot_table(v.get("d")?)?;
-    if up.slots.is_empty()
-        || down.slots.is_empty()
-        || up.watermark.is_empty()
-        || down.watermark.is_empty()
-    {
+    if v.get("lazy").and_then(|x| x.as_bool()) != Some(true) {
         return None;
-    }
-    if up.slots.len() > MAX_CONCURRENCY || down.slots.len() > MAX_CONCURRENCY {
-        return None;
-    }
-    for t in [&up, &down] {
-        if t.watermark.len() > MAX_SLOT_ID_LEN {
-            return None;
-        }
-        for id in &t.slots {
-            if id.is_empty() || id.len() > MAX_SLOT_ID_LEN {
-                return None;
-            }
-        }
     }
     let first = match v.get("first") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::String(s)) => base64_decode(s, Base64Alphabet::Std).ok()?,
         Some(_) => return None,
     };
-    Some(Ring { up, down, first })
-}
-
-/// 一次建齐会话的全部槽位与水位线（Go `makeRing`）：2×depth+2 个对象并发创建，
-/// 任一失败（首个错误）整体失败。Go 的 wg 并发 → `JoinSet` 内联收敛（任务寿命
-/// 被本函数 await 界定，非逃逸任务）。
-pub(crate) async fn make_ring(
-    store: Arc<dyn SlotStore>,
-    session: &str,
-    p: &Params,
-) -> io::Result<Ring> {
-    let depth = p.concurrency.max(2);
-    let mut jobs: Vec<(usize, String)> = Vec::with_capacity(depth * 2 + 2);
-    for i in 0..depth {
-        jobs.push((i, format!("{}/s{i}", uplink_prefix(session))));
+    if first.len() > SLOT_INLINE_LIMIT {
+        return None;
     }
-    for i in 0..depth {
-        jobs.push((depth + i, format!("{}/s{i}", downlink_prefix(session))));
+    let mut r = Ring {
+        up: decode_table(v.get("u")?, uplink_prefix(session))?,
+        down: decode_table(v.get("d")?, downlink_prefix(session))?,
+        first,
+        lazy: true,
+    };
+    if r.up.slots.is_empty()
+        || r.up.slots.len() > MAX_CONCURRENCY
+        || r.down.slots.is_empty()
+        || r.down.slots.len() > MAX_CONCURRENCY
+    {
+        return None;
     }
-    let (up_wm, down_wm) = (depth * 2, depth * 2 + 1);
-    jobs.push((up_wm, format!("{}/w", uplink_prefix(session))));
-    jobs.push((down_wm, format!("{}/w", downlink_prefix(session))));
-
-    let mut set = tokio::task::JoinSet::new();
-    for (idx, name) in &jobs {
-        let store = Arc::clone(&store);
-        let idx = *idx;
-        let name = name.clone();
-        set.spawn(async move { (idx, store.make_slot(&name, false).await) });
-    }
-    let mut ids: Vec<Option<String>> = vec![None; jobs.len()];
-    let mut first_err: Option<io::Error> = None;
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok((idx, Ok(id))) => ids[idx] = Some(id),
-            Ok((_, Err(e))) => {
-                first_err.get_or_insert(e);
-            },
-            Err(e) => {
-                first_err
-                    .get_or_insert(io::Error::other(format!("slot creation task failed: {e}")));
-            },
+    // 水位线先于槽位绑定（Go 同序）；重复/坏形态整体拒。
+    for table in [&r.up, &r.down] {
+        let wname = format!("{}/w", table.name);
+        if !bind_slot_id(unchecked, &table.watermark, &wname) {
+            return None;
+        }
+        for (i, id) in table.slots.iter().enumerate() {
+            if !bind_slot_id(unchecked, id, &format!("{}/s{i}", table.name)) {
+                return None;
+            }
         }
     }
-    if let Some(e) = first_err {
-        return Err(e);
-    }
-    let all: Vec<String> = ids
-        .into_iter()
-        .map(|id| id.ok_or_else(|| io::Error::other("slot creation returned no id")))
-        .collect::<io::Result<_>>()?;
-    Ok(Ring {
-        up: SlotTable { slots: all[..depth].to_vec(), watermark: all[up_wm].clone() },
-        down: SlotTable { slots: all[depth..depth * 2].to_vec(), watermark: all[down_wm].clone() },
-        first: Vec::new(),
-    })
+    r.up.claimed = false;
+    r.down.claimed = false;
+    Some(r)
 }
 
-/// 读水位线（Go `readWatermark`；reserved 车道）。空 description = 尚无进度 → -1。
-pub(crate) async fn read_watermark(store: &dyn SlotStore, id: &str) -> io::Result<i64> {
-    let d = store.read_description(id, true).await?;
-    if d.is_empty() {
-        return Ok(-1);
+fn bind_slot_id(unchecked: &mut HashMap<String, String>, id: &str, name: &str) -> bool {
+    if !slot_id_pattern(id) {
+        return false;
     }
-    d.parse::<i64>().map_err(|e| io::Error::other(format!("watermark {id} is not a number: {e}")))
+    if unchecked.contains_key(id) {
+        return false;
+    }
+    unchecked.insert(id.to_string(), name.replace('/', "~"));
+    true
 }
 
-/// 段号 → 槽位 id（Go `slotID`）。
-fn slot_id_of(table: &SlotTable, seq: i64) -> String {
-    let depth = table.slots.len().max(1) as i64;
-    let idx = seq.rem_euclid(depth) as usize;
-    table.slots.get(idx).cloned().unwrap_or_default()
+/// W1 请求阈值（Go `needCredit`）。
+#[must_use]
+pub fn need_credit(used: i64, depth: i64, queued: i64, window: i64) -> bool {
+    used >= (1i64).max(depth * 5 / 8) || queued * 2 >= window
 }
 
 // ── 写侧（Go slotWriter）────────────────────────────────────────────────────
 
-#[derive(Default)]
-struct WriterState {
-    buf: Vec<u8>,
+#[derive(Debug, Clone)]
+struct HeldFrame {
     seq: i64,
-    /// 当前切段大小（内联上限起、按突发倍增到 segmentBytes；Go `size`）。
-    size: usize,
-    /// 同尺寸连续段计数（Go `full`）。
-    full: u32,
-    last_size: usize,
-    held: u32,
-    closed: bool,
-    /// 首个失败原因（io::Error 不可克隆，存消息重建）。
-    err: Option<String>,
+    gate: watch::Sender<bool>,
 }
 
-/// 水位线面（Go ackMu 保护字段；Rust 不跨 await 持锁——偏差①）。
-#[derive(Clone, Copy)]
-struct AckState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarriedCredit {
+    first: i64,
+    last: i64,
+    through: i64,
+    rate: i64,
+}
+
+struct WriterCore {
     acked: i64,
-    acked_at: Instant,
-    progress: Instant,
+    started: i64,
+    selective: SlotMask,
+    through: Vec<i64>,
+    next: i64,
+    frame: usize,
+    window: i64,
+    media_sent: i64,
+    media_acked: i64,
+    applied_rate: i64,
+    peer_rate: i64,
+    held: Vec<HeldFrame>,
+    held_seq: i64,
+    previous: String,
+    last_service: Option<Instant>,
+    spacing: Duration,
 }
 
-struct WriterShared {
+#[derive(Default)]
+struct InputLoad {
+    drain: Option<Instant>,
+    through: Option<Instant>,
+}
+
+impl InputLoad {
+    fn add(&mut self, now: Instant, n: usize) {
+        let load_interval = (Duration::from_secs(1) + Duration::from_nanos(8)) / 9;
+        let mut drain = match self.drain {
+            Some(d) if d >= now => d,
+            _ => now,
+        };
+        let advance_ns = u128::try_from(n)
+            .ok()
+            .and_then(|n| n.checked_mul(load_interval.as_nanos()))
+            .map(|v| v / SLOT_INLINE_LIMIT as u128)
+            .unwrap_or(u128::MAX);
+        let advance = Duration::from_nanos(u64::try_from(advance_ns).unwrap_or(u64::MAX));
+        drain = drain.checked_add(advance).unwrap_or(now + Duration::from_secs(3600));
+        if drain.saturating_duration_since(now) > 4 * load_interval {
+            drain = now + 4 * load_interval;
+            self.through = Some(now + Duration::from_millis(600));
+        }
+        self.drain = Some(drain);
+    }
+}
+
+fn bulk_rate(bytes_per_second: i64) -> f64 {
+    const LOW: i64 = 340_000;
+    const HIGH: i64 = 820_000;
+    let clamped = bytes_per_second.clamp(LOW, HIGH);
+    6.0 - 2.0 * (clamped - LOW) as f64 / (HIGH - LOW) as f64
+}
+
+pub(crate) struct SlotWriterShared {
     store: Arc<dyn SlotStore>,
     table: SlotTable,
-    tuning: SlotTuning,
-    segment_bytes: usize,
-    flush_interval: Duration,
-    /// 在飞段闸（Go `slots` chan，容量 min(depth, slotWriteInflight)）。
-    sem: Arc<Semaphore>,
-    slot_cap: usize,
+    params: Params,
     tasks: SessionTasks,
-    state: Mutex<WriterState>,
-    /// 首段捕获钩子（Go `w.first`；Dial 的 announce 任务消费）。
+    input: mpsc::Sender<Vec<u8>>,
+    write_waker: Mutex<Option<Waker>>,
+    state: Mutex<WriterCore>,
+    local_credit: Arc<Mutex<SlotCredit>>,
+    frame_credit: Mutex<Option<SlotCredit>>,
+    credit_gen: watch::Sender<u64>,
+    credit_ready: Notify,
+    carried: Mutex<Option<CarriedCredit>>,
+    flight: Arc<Semaphore>,
+    limit: i64,
+    slot_done: watch::Sender<Vec<i64>>,
+    uploads: watch::Sender<usize>,
+    closing: watch::Sender<bool>,
+    done: watch::Sender<bool>,
+    error: Mutex<Option<String>>,
+    progress: Mutex<Instant>,
     first: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    ack: Mutex<AckState>,
-    /// poll_write 的回压 waker（permit 释放侧唤醒）。单一登记位：只有写者的
-    /// `poll_write` 登记（`&mut Conn` 单任务面）；取出唯一出口 = `wake_write`。
-    write_wake: Mutex<Option<Waker>>,
-    /// 已交上传未落定的段数（Go `wg`）；watch 是 await 侧唤醒源。
-    inflight: Arc<(AtomicUsize, watch::Sender<usize>)>,
-    /// 每槽已结束上传的最大段号（偏差③；下标 = 段号 % depth，初值 = 尚未写过）。
-    slot_done: Vec<AtomicI64>,
-    /// `slot_done` 前移的唤醒源（`notify_waiters` 广播给全部等槽者，不存许可）。
-    slot_free: Notify,
-    /// 测试注入（bd lsp01）：关窗重查的会合门——把「另一线程放回 permit」的时刻钉在
-    /// 两次试探之间，稳定复现「重查成功分支吞掉已登记 waker」。生产构建无此字段。
-    #[cfg(test)]
-    recheck_gate: AtomicUsize,
 }
 
-impl WriterShared {
-    fn finish_upload(&self) {
-        let remaining = self.inflight.0.fetch_sub(1, Ordering::SeqCst) - 1;
-        // `send_replace` 而非 `send`：无订阅者时 tokio `send` 回 Err 且**不落值**
-        // （close 之前的整个写入期都没有订阅者），计数会永远停在初值 0 ——
-        // 关闭序会据此误判「在飞已收净」而提前落 `.end`（丢段）。
-        self.inflight.1.send_replace(remaining);
-        // 槽位已空：唤醒等在 poll_write 上的写侧（Go token 释放即放行 Write）。
-        self.wake_write();
-    }
-
-    /// 登记位唯一的取出出口：取出必唤醒。**禁**直接 `.take()` 后丢弃——登记过的人
-    /// 可能是另一个任务（写者登记、flush 循环/close 的重查来取），吞掉即永久 Pending
-    /// （bd lsp01 现场：buf=0 / permits 满 / 无人再唤醒）。
-    fn wake_write(&self) {
-        if let Some(w) = self.write_wake.lock().take() {
-            w.wake();
-        }
-    }
-
-    fn fail(&self, msg: String) {
-        let mut state = self.state.lock();
-        if state.err.is_none() {
-            state.err = Some(msg);
-        }
-    }
-
-    /// 段号 → 槽位下标。
-    fn slot_index(&self, seq: i64) -> usize {
-        seq.rem_euclid(self.table.slots.len() as i64) as usize
-    }
-
-    /// 等同槽上一圈 `seq − depth` 的上传结束（偏差③）。水位线授权不足以保证槽内
-    /// 无在飞写：首段经 announce 内嵌时读端一创建就落水位线 0，`seq = depth` 会在
-    /// `seq = 0` 的写仍在飞时被放行。
-    async fn await_slot_free(&self, seq: i64) {
-        let prev = seq - self.table.slots.len() as i64;
-        if prev < 0 {
-            return;
-        }
-        let done = &self.slot_done[self.slot_index(seq)];
-        loop {
-            // `notified()` 先于读条件创建：`notify_waiters` 不存许可。
-            let notified = self.slot_free.notified();
-            if done.load(Ordering::SeqCst) >= prev {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    /// 登记 `seq` 的上传结束（成功 / ERR 帧 / 判停三条出口皆经此）并唤醒等槽者。
-    fn mark_slot_written(&self, seq: i64) {
-        self.slot_done[self.slot_index(seq)].fetch_max(seq, Ordering::SeqCst);
-        self.slot_free.notify_waiters();
-    }
-}
-
-#[cfg(test)]
-impl WriterShared {
-    /// 关窗重查的会合点（bd lsp01 回归用例）。`recheck_gate`：0 = 不启用（既有用例
-    /// 恒 0，行为与无此拍一致）；1 = 宣告「第一次试探已失败」并等测试把 permit 放回
-    /// （2）；3 = 已到达会合点（测试据此排定释放时刻）。
-    fn recheck_rendezvous(&self) {
-        if self.recheck_gate.load(Ordering::SeqCst) != 1 {
-            return;
-        }
-        self.recheck_gate.store(3, Ordering::SeqCst);
-        // 有界自旋：测试失约时照常往下走（重查随即失败），不把 worker 钉死。
-        let mut spins = 0u32;
-        while self.recheck_gate.load(Ordering::SeqCst) != 2 && spins < 200_000_000 {
-            std::hint::spin_loop();
-            spins += 1;
-        }
-    }
-}
-
-/// 环槽写侧（Go `slotWriter`）：缓冲、切段、水位线授权后上传、关闭冲净 + `.end`。
+/// 环槽写侧句柄（Go `slotWriter`）。
 pub(crate) struct SlotWriter {
-    shared: Arc<WriterShared>,
+    shared: Arc<SlotWriterShared>,
 }
 
 pub(crate) fn new_slot_writer(
     store: Arc<dyn SlotStore>,
     table: SlotTable,
-    p: &Params,
-    tuning: SlotTuning,
+    params: &Params,
     tasks: SessionTasks,
     first: Option<mpsc::Sender<Vec<u8>>>,
 ) -> Arc<SlotWriter> {
-    let clock = xray_frame::compat::clock();
     let depth = table.slots.len();
-    let slot_cap = depth.min(tuning.write_inflight);
-    let shared = Arc::new(WriterShared {
+    let lanes = store.media_lanes().max(1) as i64;
+    let limit = lanes * SLOT_MAX_FRAME as i64;
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let (credit_gen, _) = watch::channel(0u64);
+    let (slot_done_tx, _) = watch::channel(vec![i64::MIN; depth]);
+    let (uploads_tx, uploads_rx) = watch::channel(0usize);
+    let (closing_tx, closing_rx) = watch::channel(false);
+    let (done_tx, _) = watch::channel(false);
+    let local_credit = Arc::new(Mutex::new(SlotCredit::initial()));
+    let shared = Arc::new(SlotWriterShared {
         store,
         table,
-        tuning,
-        segment_bytes: p.segment_bytes,
-        flush_interval: p.flush_interval,
-        sem: Arc::new(Semaphore::new(slot_cap)),
-        slot_cap,
+        params: *params,
         tasks: tasks.clone(),
-        state: Mutex::new(WriterState {
-            size: SLOT_INLINE_LIMIT.min(p.segment_bytes),
-            ..WriterState::default()
+        input: input_tx,
+        write_waker: Mutex::new(None),
+        state: Mutex::new({
+            let mut core = WriterCore {
+                acked: -1,
+                started: 0,
+                selective: SlotMask::default(),
+                through: vec![0; 2 * depth],
+                next: 0,
+                frame: SLOT_TAG_BLOCK,
+                window: 4 << 20,
+                media_sent: 0,
+                media_acked: 0,
+                applied_rate: 0,
+                peer_rate: 0,
+                held: Vec::new(),
+                held_seq: 0,
+                previous: String::new(),
+                last_service: None,
+                spacing: Duration::ZERO,
+            };
+            set_rate_locked(&mut core, 0, params.segment_bytes);
+            core
         }),
+        local_credit,
+        frame_credit: Mutex::new(None),
+        credit_gen,
+        credit_ready: Notify::new(),
+        carried: Mutex::new(None),
+        flight: Arc::new(Semaphore::new(usize::try_from(limit).unwrap_or(usize::MAX))),
+        limit,
+        slot_done: slot_done_tx,
+        uploads: uploads_tx,
+        closing: closing_tx,
+        done: done_tx,
+        error: Mutex::new(None),
+        progress: Mutex::new(now_instant()),
         first: Mutex::new(first),
-        ack: Mutex::new(AckState {
-            acked: -1,
-            acked_at: clock.now_instant(),
-            progress: clock.now_instant(),
-        }),
-        write_wake: Mutex::new(None),
-        inflight: Arc::new((AtomicUsize::new(0), watch::channel(0_usize).0)),
-        slot_done: (0..depth).map(|_| AtomicI64::new(i64::MIN)).collect(),
-        slot_free: Notify::new(),
-        #[cfg(test)]
-        recheck_gate: AtomicUsize::new(0),
     });
     let writer = Arc::new(SlotWriter { shared: Arc::clone(&shared) });
-    if let Err(e) = tasks.spawn(slot_writer_flush_loop(Arc::clone(&writer))) {
-        LOG.warn(format!("xdrive slots: writer flush loop spawn rejected: {e}"));
+    let run_shared = Arc::clone(&shared);
+    if let Err(e) = tasks.spawn(async move {
+        slot_writer_run(run_shared, input_rx, uploads_rx, closing_rx).await;
+    }) {
+        shared.set_error(format!("slot writer run spawn rejected: {e}"));
+        shared.done.send_replace(true);
     }
     writer
 }
 
-impl SlotWriter {
-    /// 追加数据（Go `Write`）的 poll 形态：无空闲槽位时不吞新字节（Pending +
-    /// 登记 waker），读者落后即回压写侧。重入安全：Pending 返回时 `data` 未入缓冲。
-    pub(crate) fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        let mut state = self.shared.state.lock();
-        if let Some(err) = &state.err {
-            return Poll::Ready(Err(io::Error::other(err.clone())));
+fn set_rate_locked(core: &mut WriterCore, rate: i64, segment_bytes: usize) {
+    let seed = segment_bytes.min(SLOT_INITIAL_FRAME_MAX) as i64;
+    let chosen = if rate != 0 { rate } else { seed };
+    let chosen = usize::try_from(chosen).unwrap_or(usize::MAX);
+    core.frame = SLOT_MAX_UPLOAD_FRAME.min(SLOT_TAG_BLOCK.max(chosen));
+    core.window = (24i64 << 20).min((4i64 << 20).max(4 * rate + SLOT_MAX_UPLOAD_FRAME as i64));
+    core.applied_rate = rate;
+}
+
+impl SlotWriterShared {
+    fn segment_bytes(&self) -> usize {
+        self.params.segment_bytes
+    }
+
+    fn set_error(&self, msg: String) {
+        let mut err = self.error.lock();
+        if err.is_none() {
+            *err = Some(msg);
         }
-        if state.closed {
+    }
+
+    pub(crate) fn error_text(&self) -> Option<String> {
+        self.error.lock().clone()
+    }
+
+    fn fail(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.set_error(msg);
+        self.closing.send_replace(true);
+        self.tasks.cancel.cancel();
+        self.wake_write();
+    }
+
+    fn wake_write(&self) {
+        if let Some(waker) = self.write_waker.lock().take() {
+            waker.wake();
+        }
+    }
+
+    fn mark_progress(&self) {
+        *self.progress.lock() = now_instant();
+    }
+
+    fn last_progress(&self) -> Instant {
+        *self.progress.lock()
+    }
+
+    fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    fn wake_text(&self, cx: &mut Context<'_>) {
+        *self.write_waker.lock() = Some(cx.waker().clone());
+    }
+
+    fn take_input(&self, tail: &mut Vec<u8>, chunk: Vec<u8>, load: &mut InputLoad) {
+        if tail.is_empty() {
+            *tail = chunk;
+        } else {
+            tail.extend_from_slice(&chunk);
+        }
+        load.add(now_instant(), tail.len());
+    }
+
+    fn has_tail(&self, tail: &mut Vec<u8>, rx: &mut mpsc::Receiver<Vec<u8>>) -> bool {
+        if !tail.is_empty() {
+            return true;
+        }
+        match rx.try_recv() {
+            Ok(chunk) => {
+                *tail = chunk;
+                self.wake_write();
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn selective_bytes_locked(&self, core: &WriterCore) -> i64 {
+        let base = core.acked;
+        let span = core.through.len() as i64;
+        if span == 0 {
+            return 0;
+        }
+        let mut saved = 0i64;
+        for (word_idx, word) in core.selective.words.iter().enumerate() {
+            let mut mask = *word;
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as i64;
+                let prev = base + word_idx as i64 * 32 + tz;
+                let p = prev.rem_euclid(span) as usize;
+                let np = (prev + 1).rem_euclid(span) as usize;
+                saved += core.through[np] - core.through[p];
+                mask &= mask - 1;
+            }
+        }
+        saved
+    }
+
+    fn credit_limit_locked(&self, core: &WriterCore) -> i64 {
+        if core.held_seq != 0 { core.started.min(core.held_seq - 1) } else { core.started }
+    }
+
+    fn credit_limit(&self) -> i64 {
+        let core = self.state.lock();
+        self.credit_limit_locked(&core)
+    }
+
+    fn release_held_locked(&self, core: &mut WriterCore, seq: i64) {
+        let depth = self.table.slots.len() as i64;
+        let mut keep = Vec::with_capacity(core.held.len());
+        for h in core.held.drain(..) {
+            let offset = h.seq - depth - seq;
+            if offset <= 0 || core.selective.has(offset) {
+                h.gate.send_replace(true);
+            } else {
+                keep.push(h);
+            }
+        }
+        core.held = keep;
+        core.held_seq = core.held.first().map(|h| h.seq).unwrap_or(0);
+    }
+
+    fn can_hold_locked(&self, core: &WriterCore, offset: i64) -> bool {
+        let available = 4usize.saturating_sub(core.held.len()) as i64;
+        let charge = (SLOT_MAX_UPLOAD_FRAME as i64).max(self.limit / 32);
+        for holes in 0..=available {
+            if available <= 0 {
+                return false;
+            }
+            if core.selective.has(offset + holes) {
+                return (core.held.len() as i64 + holes + 1) * charge <= self.limit;
+            }
+        }
+        false
+    }
+
+    fn apply_rate_locked(&self, core: &mut WriterCore, cooling: bool) {
+        if core.peer_rate != core.applied_rate && !cooling {
+            let rate = core.peer_rate;
+            set_rate_locked(core, rate, self.segment_bytes());
+        }
+    }
+
+    fn apply_credit(&self, ack: Option<SlotCredit>) -> bool {
+        let cooling = self.store.cooling();
+        let mut core = self.state.lock();
+        let old = core.acked;
+        let depth = self.table.slots.len();
+        let valid = match ack {
+            Some(a) => {
+                !(a.seq < old
+                    || a.seq >= core.next
+                    || (!core.held.is_empty() && a.seq >= core.held_seq))
+            },
+            None => false,
+        };
+        if !valid {
+            self.apply_rate_locked(&mut core, cooling);
+            return false;
+        }
+        let a = ack.expect("validated above");
+        if a.seq > old && a.rate > 0 {
+            core.peer_rate = a.rate;
+        }
+        self.apply_rate_locked(&mut core, cooling);
+        let prev = core.selective;
+        let bounded = bounded_mask(&a, core.next - 1, depth);
+        core.selective = prev.shifted((a.seq - old) as u64).with(bounded);
+        if a.seq == old && prev == core.selective {
+            return false;
+        }
+        if !core.held.is_empty() {
+            self.release_held_locked(&mut core, a.seq);
+        }
+        if a.seq == old {
+            return true;
+        }
+        let span = core.through.len() as i64;
+        if span > 0 {
+            let pos = a.seq.rem_euclid(span) as usize;
+            core.media_acked = core.through[pos];
+        }
+        core.acked = a.seq;
+        drop(core);
+        self.mark_progress();
+        true
+    }
+
+    fn offer_frame_credit(&self, ack: SlotCredit) {
+        let (last, depth, acked) = {
+            let core = self.state.lock();
+            (self.credit_limit_locked(&core), self.table.slots.len(), core.acked)
+        };
+        let Some(mut ack) = bound_and_validate(ack, last, depth) else { return };
+        if !advances(&ack, acked, SlotMask::default()) {
+            return;
+        }
+        {
+            let mut fc = self.frame_credit.lock();
+            if let Some(prev) = *fc {
+                if prev.seq > ack.seq {
+                    return;
+                }
+                let shifted = prev.mask.shifted((ack.seq - prev.seq) as u64);
+                ack.mask = ack.mask.with(shifted);
+                if prev.seq == ack.seq && prev.mask == ack.mask {
+                    return;
+                }
+            }
+            *fc = Some(ack);
+        }
+        self.credit_gen.send_modify(|g| *g = g.wrapping_add(1));
+        self.credit_ready.notify_one();
+    }
+
+    fn remember_carrier(&self, seq: i64, credit: SlotCredit) {
+        let mut carried = self.carried.lock();
+        let next = CarriedCredit { first: seq, last: seq, through: credit.seq, rate: credit.rate };
+        if let Some(prior) = *carried {
+            if prior.through > credit.seq {
+                return;
+            }
+            if prior.through == credit.seq && prior.rate == credit.rate {
+                if self.carrier_received(&prior) {
+                    return;
+                }
+                let merged = CarriedCredit {
+                    first: prior.first.min(seq),
+                    last: prior.last.max(seq),
+                    ..next
+                };
+                if merged == prior {
+                    return;
+                }
+                *carried = Some(merged);
+                return;
+            }
+            if prior.through == credit.seq && prior.last >= seq {
+                return;
+            }
+        }
+        *carried = Some(next);
+    }
+
+    fn carrier_received(&self, carried: &CarriedCredit) -> bool {
+        if self.state.lock().acked >= carried.first {
+            return true;
+        }
+        let peer = *self.frame_credit.lock();
+        peer.is_some_and(|p| {
+            p.seq >= carried.first
+                || selectively_confirms(&p, carried.first)
+                || selectively_confirms(&p, carried.last)
+        })
+    }
+
+    pub(crate) fn credit_carried(&self, current: SlotCredit) -> bool {
+        let carried = *self.carried.lock();
+        let Some(carried) = carried else { return false };
+        if !current.mask.is_zero()
+            || carried.through < current.seq
+            || (current.rate != 0 && carried.rate != current.rate)
+        {
+            return false;
+        }
+        self.carrier_received(&carried)
+    }
+
+    fn service_pause(&self, changed: bool) -> Duration {
+        let now = now_instant();
+        if !changed {
+            return Duration::from_millis(200);
+        }
+        let mut core = self.state.lock();
+        if let Some(last) = core.last_service {
+            let gap = now.saturating_duration_since(last);
+            if gap > Duration::ZERO && gap < Duration::from_millis(1500) {
+                if core.spacing.is_zero() {
+                    core.spacing = gap;
+                } else {
+                    core.spacing = (core.spacing * 3 + gap) / 4;
+                }
+            } else {
+                core.spacing = Duration::ZERO;
+            }
+        }
+        core.last_service = Some(now);
+        let spacing = core.spacing;
+        Duration::from_millis(100)
+            .max(Duration::from_millis(425).min(spacing.saturating_sub(Duration::from_millis(300))))
+    }
+
+    async fn read_credit(&self) -> io::Result<SlotCredit> {
+        let file = self.store.read_file(&self.table.watermark, "description").await;
+        let last = self.credit_limit();
+        let depth = self.table.slots.len();
+        match file {
+            Ok(f) if !f.description.is_empty() => {
+                let a = decode_watermark(&f.description).ok_or_else(invalid_credit_error)?;
+                bound_and_validate(a, last, depth).ok_or_else(invalid_credit_error)
+            },
+            Ok(_) => {
+                let mut a = SlotCredit::initial();
+                a.rate = -1;
+                Ok(a)
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 合并输入成帧（Go `gather`）：低负压时把短突发拆进 16KiB 内联帧。
+    async fn gather(
+        &self,
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        closing_rx: &mut watch::Receiver<bool>,
+        mut buf: Vec<u8>,
+        submitted: Option<Instant>,
+        load: &mut InputLoad,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        if buf.is_empty() {
+            loop {
+                if self.tasks.token.is_cancelled() {
+                    return None;
+                }
+                if *closing_rx.borrow() {
+                    // 关闭时仍要排空已入缓冲的尾块（Rust mpsc 有 1 格前瞻，
+                    // Go 无缓冲 chan 不存在此窗口）。
+                    match rx.try_recv() {
+                        Ok(chunk) => {
+                            load.add(now_instant(), chunk.len());
+                            buf = chunk;
+                            break;
+                        },
+                        Err(_) => return None,
+                    }
+                }
+                tokio::select! {
+                    chunk = rx.recv() => match chunk {
+                        Some(chunk) => { buf = chunk; load.add(now_instant(), buf.len()); self.wake_write(); break; }
+                        None => return None,
+                    },
+                    _ = closing_rx.changed() => { continue; },
+                    _ = self.tasks.token.cancelled() => return None,
+                }
+            }
+        }
+        let (media_unconfirmed, peer_rate_delta, applied_rate) = {
+            let core = self.state.lock();
+            (
+                core.media_sent > core.media_acked,
+                core.peer_rate != core.applied_rate,
+                core.applied_rate,
+            )
+        };
+        if media_unconfirmed || peer_rate_delta {
+            let ack = *self.frame_credit.lock();
+            self.apply_credit(ack);
+        }
+        let frame = self.state.lock().frame;
+        if buf.len() >= frame {
+            let tail = buf.split_off(frame);
+            return Some((buf, tail));
+        }
+        let now = now_instant();
+        let mut high = load.through.is_some_and(|t| now < t) || {
+            let core = self.state.lock();
+            core.media_sent - core.media_acked > self.selective_bytes_locked(&core)
+        };
+        let rate = bulk_rate(applied_rate);
+        let bulk_gap = Duration::from_nanos((1_000_000_000.0 / rate).ceil().max(1.0) as u64);
+        let bulk_due = submitted.map(|s| s + bulk_gap).unwrap_or(now + bulk_gap);
+        let mut due = now + Duration::from_millis(2);
+        if high && bulk_due > now && (buf.len() > SLOT_INLINE_LIMIT || bulk_due < due) {
+            due = bulk_due;
+        }
+        while buf.len() < frame {
+            let left = due.saturating_duration_since(now_instant());
+            if left.is_zero() {
+                break;
+            }
+            if *closing_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                chunk = rx.recv() => match chunk {
+                    Some(chunk) => {
+                        let at = now_instant();
+                        load.add(at, chunk.len());
+                        buf.extend_from_slice(&chunk);
+                        self.wake_write();
+                        high = high || load.through.is_some_and(|t| at < t);
+                        if high && buf.len() > SLOT_INLINE_LIMIT && bulk_due > due {
+                            due = bulk_due;
+                        }
+                    },
+                    None => break,
+                },
+                _ = tokio::time::sleep(left) => break,
+                _ = closing_rx.changed() => { if *closing_rx.borrow() { break; } },
+                _ = self.tasks.token.cancelled() => return None,
+            }
+        }
+        if *closing_rx.borrow() {
+            while let Ok(chunk) = rx.try_recv() {
+                let at = now_instant();
+                load.add(at, chunk.len());
+                buf.extend_from_slice(&chunk);
+                self.wake_write();
+            }
+        }
+        let mut n = buf.len().min(frame);
+        if !high && buf.len() <= 4 * SLOT_INLINE_LIMIT {
+            n = n.min(SLOT_INLINE_LIMIT);
+        }
+        let tail = buf.split_off(n);
+        Some((buf, tail))
+    }
+
+    async fn admit(
+        &self,
+        size: i64,
+        entry_window: i64,
+        tail: Option<&mut Vec<u8>>,
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        load: &mut InputLoad,
+    ) -> Option<i64> {
+        let draining = size == 0 && !self.state.lock().held.is_empty();
+        let idle_tail = draining && tail.is_some();
+        let mut tail = tail;
+        let start = now_instant();
+        let depth = self.table.slots.len() as i64;
+        let media = size > SLOT_INLINE_LIMIT as i64;
+        let mut retry_at: Option<Instant> = None;
+        while !self.tasks.token.is_cancelled() {
+            let ack = *self.frame_credit.lock();
+            self.apply_credit(ack);
+            let (queued, limit, draining_done, offset) = {
+                let core = self.state.lock();
+                let queued =
+                    core.media_sent - core.media_acked - self.selective_bytes_locked(&core);
+                (
+                    queued,
+                    core.window.max(entry_window).max(size),
+                    draining && core.held.is_empty(),
+                    core.next - core.acked - depth,
+                )
+            };
+            if draining_done {
+                return Some(queued);
+            }
+            if !draining && (!media || queued + size <= limit) {
+                let mut eligible = offset <= 0;
+                if !eligible && size > 0 && depth >= 32 && offset <= depth {
+                    eligible = self.state.lock().selective.has(offset);
+                    if !eligible {
+                        if let Some(t) = tail.as_deref_mut() {
+                            let can = {
+                                let core = self.state.lock();
+                                self.can_hold_locked(&core, offset)
+                            };
+                            if can && self.has_tail(t, rx) {
+                                let mut core = self.state.lock();
+                                if core.held.is_empty() {
+                                    core.held_seq = core.next;
+                                }
+                                let (gate, _) = watch::channel(false);
+                                let seq = core.next;
+                                core.held.push(HeldFrame { seq, gate });
+                                eligible = true;
+                            }
+                        }
+                    }
+                }
+                if eligible {
+                    return Some(queued);
+                }
+            }
+            if let Some(at) = retry_at {
+                if let Some(delay) = at.checked_duration_since(now_instant()) {
+                    if !delay.is_zero() {
+                        if idle_tail {
+                            tokio::select! {
+                                chunk = rx.recv() => {
+                                    let chunk = chunk?;
+                                    self.wake_write();
+                                    if let Some(t) = tail.as_deref_mut() {
+                                        self.take_input(t, chunk, load);
+                                        return Some(queued);
+                                    }
+                                },
+                                _ = tokio::time::sleep(delay) => {},
+                                _ = self.tasks.token.cancelled() => return None,
+                                _ = self.credit_ready.notified() => {},
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = tokio::time::sleep(delay) => {},
+                                _ = self.tasks.token.cancelled() => return None,
+                                _ = self.credit_ready.notified() => {},
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            // 读水位线（15s 上限），与带内信用/空闲输入赛跑。
+            let credit_rx = self.credit_gen.subscribe();
+            let mut credit_rx = credit_rx;
+            let mut poll = Box::pin(async {
+                tokio::time::timeout(Duration::from_secs(15), self.read_credit()).await
+            });
+            enum Outcome {
+                Credit(Result<SlotCredit, io::Error>),
+                Input(Vec<u8>),
+                InBand,
+                Cancel,
+            }
+            let outcome = tokio::select! {
+                r = poll.as_mut() => Outcome::Credit(match r {
+                    Ok(inner) => inner,
+                    Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "context deadline exceeded")),
+                }),
+                chunk = rx.recv(), if idle_tail => match chunk {
+                    Some(chunk) => { self.wake_write(); Outcome::Input(chunk) }
+                    None => return None,
+                },
+                _ = wait_credit_change(&mut credit_rx) => Outcome::InBand,
+                _ = self.tasks.token.cancelled() => Outcome::Cancel,
+            };
+            match outcome {
+                Outcome::Cancel => return None,
+                Outcome::Input(chunk) => {
+                    if let Some(t) = tail.as_deref_mut() {
+                        self.take_input(t, chunk, load);
+                    }
+                    let ack = *self.frame_credit.lock();
+                    self.apply_credit(ack);
+                    return if self.tasks.token.is_cancelled() { None } else { Some(queued) };
+                },
+                Outcome::InBand => {
+                    let ack = *self.frame_credit.lock();
+                    if self.apply_credit(ack) {
+                        retry_at = None;
+                        continue;
+                    }
+                    retry_at = Some(now_instant() + self.service_pause(false));
+                },
+                Outcome::Credit(Err(e)) => {
+                    if is_auth_error(&e) || is_invalid_credit(&e) || is_drive_scope(&e) {
+                        self.fail(e.to_string());
+                        return None;
+                    }
+                    retry_at = Some(now_instant() + self.service_pause(false));
+                    if timeout_stalled(self, start) {
+                        self.fail("timed out waiting for receiver watermark");
+                        return None;
+                    }
+                },
+                Outcome::Credit(Ok(ack)) => {
+                    self.offer_frame_credit(ack);
+                    if let Some(t) = tail.as_deref_mut() {
+                        if !t.is_empty() {
+                            let latest = *self.frame_credit.lock();
+                            self.apply_credit(latest);
+                            return if self.tasks.token.is_cancelled() {
+                                None
+                            } else {
+                                Some(queued)
+                            };
+                        }
+                    }
+                    let latest = *self.frame_credit.lock();
+                    let changed = self.apply_credit(latest);
+                    retry_at = Some(now_instant() + self.service_pause(changed));
+                    if changed || self.apply_credit(*self.frame_credit.lock()) {
+                        continue;
+                    }
+                    if timeout_stalled(self, start) {
+                        self.fail("timed out waiting for receiver watermark");
+                        return None;
+                    }
+                },
+            }
+        }
+        None
+    }
+
+    async fn write_frame(self: &Arc<Self>, mut f: SlotFrame) -> io::Result<()> {
+        let depth = self.table.slots.len();
+        if depth == 0 {
+            return Err(io::Error::other("slot table is empty"));
+        }
+        let id = self.table.slots[(f.seq.rem_euclid(depth as i64)) as usize].clone();
+        let body = if f.mode == SLOT_STREAM { Some(std::mem::take(&mut f.data)) } else { None };
+        let mut name = String::new();
+        if f.seq < depth as i64 && !(self.table.claimed && f.seq == depth as i64 - 1) {
+            name = format!("{}/s{}", self.table.name, f.seq);
+        }
+        let check_ack: Option<Arc<dyn WriteCreditCheck>> = if f.seq > 0 && f.size > 0 {
+            {
+                let mut core = self.state.lock();
+                if f.seq > core.started {
+                    core.started = f.seq;
+                }
+            }
+            Some(Arc::new(WriterAckCheck { shared: Arc::clone(self), seq: f.seq, id: id.clone() }))
+        } else {
+            None
+        };
+        f.ack = *self.local_credit.lock();
+        if f.seq > 0 && f.size > 0 && f.ack.seq >= 0 {
+            self.remember_carrier(f.seq, f.ack);
+        }
+        let wire = f.wire_bytes();
+        let mut file = DriveFile {
+            description: base64_encode(&wire, Base64Alphabet::Std, true),
+            ..DriveFile::default()
+        };
+        if !f.previous.is_empty() {
+            file.properties.insert("xdrivePrev".to_string(), f.previous.clone());
+        }
+        let tag = &wire[8..16];
+        self.store.write_file(&id, &name, file, body.as_deref(), tag, check_ack).await
+    }
+
+    async fn publish_frame(self: &Arc<Self>, f: SlotFrame, credit: Duration) {
+        let _ = credit;
+        let seq = f.seq;
+        let started = now_instant();
+        if let Err(e) = self.write_frame(f).await {
+            if crate::storage::is_refused_payload(&e) && !self.tasks.token.is_cancelled() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.write_frame(SlotFrame::err(seq)),
+                )
+                .await;
+            }
+            self.fail(e.to_string());
+            return;
+        }
+        let _ = started;
+        self.mark_progress();
+    }
+
+    async fn submit(
+        self: &Arc<Self>,
+        data: Vec<u8>,
+        entry_window: i64,
+        tail: Option<&mut Vec<u8>>,
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        load: &mut InputLoad,
+    ) {
+        let size = data.len() as i64;
+        let charge_i = size.max(self.limit / self.table.slots.len().clamp(1, 32) as i64);
+        let charge = u32::try_from(charge_i).unwrap_or(u32::MAX);
+        let started = now_instant();
+        let Some(mut queued) = self.admit(size, entry_window, tail, rx, load).await else {
+            return;
+        };
+        let permit = tokio::select! {
+            p = self.flight.clone().acquire_many_owned(charge) => match p { Ok(p) => p, Err(_) => return },
+            _ = self.tasks.token.cancelled() => return,
+        };
+        let credit_delay = started.elapsed();
+        let (seq, previous, mut f) = {
+            let mut core = self.state.lock();
+            let seq = core.next;
+            let previous = core.previous.clone();
+            if size > SLOT_INLINE_LIMIT as i64 {
+                core.media_sent += size;
+                queued += size;
+                (seq, previous, SlotFrame::stream(seq, data))
+            } else {
+                (seq, previous, SlotFrame::inline(seq, data))
+            }
+        };
+        if seq == 0 {
+            // 先取 sender 再发：if-let 的锁临时量不得跨 try_send 后再次加锁。
+            let first = self.first.lock().take();
+            if let Some(first) = first {
+                let _ = first.try_send(f.data.clone());
+            }
+        }
+        let used = seq - self.state.lock().acked;
+        let depth = self.table.slots.len() as i64;
+        let window = self.state.lock().window;
+        f.request_w1 = need_credit(used, depth, queued, window);
+        f.previous = previous;
+        let hint = f.hint();
+        let (gate_rx, slot) = {
+            let mut core = self.state.lock();
+            let gate_rx = core.held.last().filter(|h| h.seq == seq).map(|h| h.gate.subscribe());
+            core.previous = hint;
+            core.next = seq + 1;
+            let pos = seq.rem_euclid(core.through.len() as i64) as usize;
+            core.through[pos] = core.media_sent;
+            let slot = seq.rem_euclid(depth) as usize;
+            (gate_rx, slot)
+        };
+        self.uploads.send_modify(|n| *n += 1);
+        let shared = Arc::clone(self);
+        let upload = async move {
+            if let Some(mut gate) = gate_rx {
+                tokio::select! {
+                    _ = wait_watch_true(&mut gate) => {},
+                    _ = shared.tasks.token.cancelled() => {},
+                }
+            }
+            let prior = seq - depth;
+            if prior >= 0 {
+                let mut done_rx = shared.slot_done.subscribe();
+                let _ = wait_slot_done(&mut done_rx, slot, prior, &shared.tasks.token).await;
+            }
+            if !shared.tasks.token.is_cancelled() {
+                shared.publish_frame(f, credit_delay).await;
+            }
+            shared.slot_done.send_modify(|v| {
+                if let Some(entry) = v.get_mut(slot) {
+                    *entry = (*entry).max(seq);
+                }
+            });
+            shared.uploads.send_modify(|n| *n = n.saturating_sub(1));
+            drop(permit);
+        };
+        if self.tasks.spawn(upload).is_err() {
+            self.uploads.send_modify(|n| *n = n.saturating_sub(1));
+            self.fail(format!("failed to store segment {seq}: task spawn rejected"));
+        }
+    }
+}
+
+impl SlotWriter {
+    pub(crate) fn shared_handle(&self) -> Arc<SlotWriterShared> {
+        Arc::clone(&self.shared)
+    }
+
+    /// 写侧（Go `Write` → `writeUntil`）：无空闲输入位 → 登记 waker 回压。
+    pub(crate) fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let shared = &self.shared;
+        if let Some(err) = shared.error_text() {
+            return Poll::Ready(Err(io::Error::other(err)));
+        }
+        if shared.is_closing() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "io.ErrClosedPipe: slot writer closed",
             )));
         }
-        loop {
-            if state.buf.len() >= state.size {
-                if !self.flush_locked(&mut state, Some(cx.waker()))? {
-                    return Poll::Pending;
-                }
-                continue;
-            }
-            break;
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        state.buf.extend_from_slice(data);
-        Poll::Ready(Ok(data.len()))
-    }
-
-    /// 关闭（Go `Close`）：冲净缓冲 + 等在飞收净 + 等读者排干 + 落 `slotEnd`。
-    /// 幂等（二次关闭恒 `Ok(())`）。
-    ///
-    /// # Errors
-    /// 段上传失败、读者排干等待判停、`.end` 写入失败、任务取消。
-    pub(crate) async fn close(&self) -> io::Result<()> {
-        let mut marked = false;
-        let seq = loop {
-            // 同步段：标记 + 冲净一刀（guard 不跨 await——rustc Send 分析保守）。
-            let (seq_now, blocked) = {
-                let mut state = self.shared.state.lock();
-                if !marked {
-                    if state.closed {
-                        return Ok(());
-                    }
-                    state.closed = true;
-                    marked = true;
-                }
-                if !state.buf.is_empty() && state.err.is_none() {
-                    let flushed = self.flush_locked(&mut state, None)?;
-                    if flushed {
-                        continue; // 锁内循环，无 await 点
-                    }
-                    // 切不动（无空闲槽位）：等一个（Go flushLocked 阻塞等 token）。
-                    (state.seq, true)
-                } else {
-                    (state.seq, false)
-                }
-            };
-            if !blocked {
-                break seq_now;
-            }
-            match self.shared.tasks.token.run_until_cancelled(self.shared.sem.acquire()).await {
-                None => return Err(io::Error::other("context canceled")),
-                Some(Err(e)) => return Err(io::Error::other(e.to_string())),
-                Some(Ok(permit)) => drop(permit),
-            }
-        };
-        // 收尾宽限从此刻起算（Go：progress = time.Now()）。
-        self.shared.ack.lock().progress = xray_frame::compat::clock().now_instant();
-        // 等在飞上传收净（Go wg.Wait；watch 唤醒，无轮询）。计数以原子为准、
-        // watch 只作唤醒源——订阅前的唤醒一律不可靠，唯有原子是真相。
-        let mut inflight_rx = self.shared.inflight.1.subscribe();
-        while self.shared.inflight.0.load(Ordering::SeqCst) > 0 {
-            if inflight_rx.changed().await.is_err() {
-                break; // 发送端已亡——防御性退出（本 writer 存活时不发生）
-            }
-        }
-        if let Some(err) = &self.shared.state.lock().err {
-            return Err(io::Error::other(err.clone()));
-        }
-        self.await_drained(seq).await?;
-        let end = SlotFrame::new(seq, SLOT_END, &[]);
-        let id = slot_id_of(&self.shared.table, seq);
-        self.shared.store.set_slot(&id, &end.encode(), None, false).await
-    }
-
-    /// 切段交上传（调用方须已持 `state` 锁；Go `flushLocked`）。返回 `false` =
-    /// 无空闲槽位（waker 已登记，data 未消费——调用方以 Pending 回压）。
-    fn flush_locked(&self, state: &mut WriterState, waker: Option<&Waker>) -> io::Result<bool> {
-        if let Some(err) = &state.err {
-            return Err(io::Error::other(err.clone()));
-        }
-        if state.buf.is_empty() {
-            return Ok(true);
-        }
-        // 取槽位 token（Go `w.slots <- struct{}{}` 的非阻塞形态）。
-        let permit = match self.shared.sem.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                if let Some(w) = waker {
-                    *self.shared.write_wake.lock() = Some(w.clone());
-                }
-                // 关窗重查：waker 登记与 permit 释放的竞态闭窗（防丢唤醒）。
-                #[cfg(test)]
-                self.shared.recheck_rendezvous();
-                match self.shared.sem.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        // 重查成功说明 permit 已回池：登记的 waker 可能是写者的（本拍
-                        // waker=None 时必然是），取出即唤醒——丢弃会把写者钉死在 Pending。
-                        self.shared.wake_write();
-                        permit
+        let max_chunk = shared.segment_bytes().clamp(1, SLOT_MAX_FRAME);
+        let n = data.len().min(max_chunk);
+        let chunk = data[..n].to_vec();
+        match shared.input.try_send(chunk) {
+            Ok(()) => Poll::Ready(Ok(n)),
+            Err(mpsc::error::TrySendError::Full(chunk)) => {
+                shared.wake_text(cx);
+                match shared.input.try_send(chunk) {
+                    Ok(()) => {
+                        let _ = shared.write_waker.lock().take();
+                        Poll::Ready(Ok(n))
                     },
-                    Err(_) => return Ok(false),
+                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+                    Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "io.ErrClosedPipe: slot writer closed",
+                    ))),
                 }
             },
-        };
-        // 段大小自适应（Go 同序：token 已取后的 len(slots) 判定）。
-        if state.size < self.shared.segment_bytes
-            && state.buf.len() >= state.size
-            && self.shared.sem.available_permits() * 4 > self.shared.slot_cap * 3
-        {
-            state.size = self.shared.segment_bytes;
-            state.full = 0;
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "io.ErrClosedPipe: slot writer closed",
+            ))),
         }
-        let mut n = state.buf.len().min(state.size);
-        if state.buf.len() > 4 * SLOT_INLINE_LIMIT {
-            // 突发直接按全尺寸切（Go 同款）。
-            n = state.buf.len().min(self.shared.segment_bytes);
-        }
-        if n > SLOT_INLINE_LIMIT && state.buf.len() <= 2 * self.shared.slot_cap * SLOT_INLINE_LIMIT
-        {
-            n = SLOT_INLINE_LIMIT;
-        }
-        if n == state.size && state.size < self.shared.segment_bytes {
-            state.full += 1;
-            if state.full == INLINE_RAMP_SEGMENTS {
-                state.full = 0;
-                state.size = (state.size * 2).min(self.shared.segment_bytes);
-            }
-        }
-
-        let chunk = state.buf[..n].to_vec();
-        state.buf.drain(..n);
-        let seq = state.seq;
-        state.seq += 1;
-        if seq == 0 {
-            if let Some(first) = self.shared.first.lock().take() {
-                let _ = first.try_send(chunk.clone());
-            }
-        }
-        state.last_size = state.buf.len();
-        state.held = 0;
-
-        self.shared.inflight.0.fetch_add(1, Ordering::SeqCst);
-        self.shared.inflight.1.send_replace(self.shared.inflight.0.load(Ordering::SeqCst));
-        let upload = slot_writer_upload(Arc::clone(&self.shared), seq, chunk, permit);
-        let spawned = self.shared.tasks.spawn(upload);
-        if let Err(e) = spawned {
-            // 托管口拒绝（scope 已关）：连接已在拆除，段不会落盘——按存储失败记账。
-            self.shared.finish_upload();
-            if state.err.is_none() {
-                state.err = Some(format!("failed to store segment: {e}"));
-            }
-            // spawn 拒发 ⇒ 毒化 writer ⇒ 无后继等待者；mark 是防御，将来若给 spawn 加重试必须保留。
-            self.shared.mark_slot_written(seq);
-        }
-        Ok(true)
     }
 
-    /// 合并判定（Go `readyToFlush` 的槽位版）：槽位有余且缓冲过半则再合并一拍。
-    fn ready_to_flush(&self, state: &mut WriterState) -> bool {
-        let grew = state.buf.len() > state.last_size;
-        state.last_size = state.buf.len();
-        if self.shared.sem.available_permits() > 0
-            && state.held < MAX_COALESCED_TICKS
-            && state.buf.len() < state.size / 2
-        {
-            state.held += 1;
-            return false;
+    /// 关闭（Go `Close`）：发 closing → 等 run 冲净 + END 落盘。
+    pub(crate) async fn close(&self) -> io::Result<()> {
+        self.shared.closing.send_replace(true);
+        self.shared.wake_write();
+        wait_watch_true_sender(&self.shared.done).await;
+        match self.shared.error_text() {
+            Some(msg) => Err(io::Error::other(msg)),
+            None => Ok(()),
         }
-        if grew && state.held < MAX_COALESCED_TICKS {
-            state.held += 1;
-            return false;
-        }
-        state.held = 0;
-        true
     }
 
-    /// 记首个失败（Go `fail`）。
     pub(crate) fn fail(&self, msg: String) {
         self.shared.fail(msg);
     }
-
-    /// 等读者排干（Go `await`）：水位线到齐 / 判停 / 关闭宽限 / 取消。
-    async fn await_drained(&self, seq: i64) -> io::Result<()> {
-        await_drained(&self.shared, seq).await
-    }
 }
 
-async fn slot_writer_flush_loop(writer: Arc<SlotWriter>) {
-    // sleep 轮（每次新建 sleep）而非 `Interval`：Go `time.NewTicker` 首拍即在
-    // period 后、错过的拍不补——sleep 轮天然同语义；且实测 `Interval` 的第二拍
-    // 在本仓测试 runtime 下死等不返回（sleep 模式可靠），顺带去掉 Interval 状态机。
-    loop {
-        let slept = writer
-            .shared
-            .tasks
-            .token
-            .run_until_cancelled(tokio::time::sleep(writer.shared.flush_interval));
-        if slept.await.is_none() {
-            return;
-        }
-        let done = {
-            let mut state = writer.shared.state.lock();
-            if !state.closed
-                && state.err.is_none()
-                && !state.buf.is_empty()
-                && writer.ready_to_flush(&mut state)
-            {
-                // 无空闲槽位则本拍跳过（Go 阻塞等 token；此处持锁不可等——写侧
-                // waker 会在槽位空出时推进）。失败即记账（此后条件短路）。
-                let _ = writer.flush_locked(&mut state, None);
-            }
-            state.closed || state.err.is_some()
-        };
-        if done {
-            return;
-        }
-    }
-}
-
-async fn slot_writer_upload(
-    shared: Arc<WriterShared>,
+struct WriterAckCheck {
+    shared: Arc<SlotWriterShared>,
     seq: i64,
-    chunk: Vec<u8>,
-    permit: OwnedSemaphorePermit,
+    id: String,
+}
+
+impl WriterAckCheck {
+    fn bound(&self) -> bool {
+        !self.shared.store.is_unchecked(&self.id)
+    }
+
+    fn confirms(ack: &SlotCredit, seq: i64, depth: i64) -> bool {
+        selectively_confirms(ack, seq) || (ack.seq >= seq && ack.seq - seq < depth)
+    }
+
+    fn cached_ack(&self) -> SlotCredit {
+        let mut ack =
+            SlotCredit { mask: SlotMask::default(), seq: self.shared.state.lock().acked, rate: 0 };
+        if let Some(latest) = *self.shared.frame_credit.lock() {
+            if latest.seq >= ack.seq {
+                ack = latest;
+            }
+        }
+        ack
+    }
+
+    fn cached_inner(&self) -> bool {
+        let depth = self.shared.table.slots.len() as i64;
+        Self::confirms(&self.cached_ack(), self.seq, depth)
+    }
+}
+
+#[async_trait::async_trait]
+impl WriteCreditCheck for WriterAckCheck {
+    fn cached(&self) -> bool {
+        self.bound() && self.cached_inner()
+    }
+
+    async fn poll(&self) -> io::Result<bool> {
+        if !self.bound() {
+            return Ok(false);
+        }
+        if self.cached_inner() {
+            return Ok(true);
+        }
+        let ack = self.shared.read_credit().await?;
+        self.shared.offer_frame_credit(ack);
+        let depth = self.shared.table.slots.len() as i64;
+        Ok(Self::confirms(&ack, self.seq, depth))
+    }
+}
+
+async fn wait_slot_done(
+    rx: &mut watch::Receiver<Vec<i64>>,
+    slot: usize,
+    prior: i64,
+    token: &CancelToken,
 ) {
-    let mode = if chunk.len() <= SLOT_INLINE_LIMIT { SLOT_INLINE } else { SLOT_MEDIA };
-    if let Err(e) = await_drained(&shared, seq).await {
-        shared.fail(format!("failed to store segment {seq}: {e}"));
-    } else {
-        // 同槽上一圈仍在飞则先等它结束（偏差③）：水位线放行 ≠ 槽内无在飞写。
-        shared.await_slot_free(seq).await;
-        let id = slot_id_of(&shared.table, seq);
-        let frame = SlotFrame::new(seq, mode, &chunk);
-        let body = if mode == SLOT_MEDIA { Some(chunk.as_slice()) } else { None };
-        if let Err(e) = shared.store.set_slot(&id, &frame.encode(), body, false).await {
-            shared.fail(format!("failed to store segment {seq}: {e}"));
-            // 槽位已空，读端经 slotErr 学到结局（标记自身失败不可恢复，Go 同款）。
-            let err_frame = SlotFrame::new(seq, SLOT_ERR, &[]);
-            if let Err(e2) = shared.store.set_slot(&id, &err_frame.encode(), None, false).await {
-                LOG.warn(format!(
-                    "xdrive slots: failed to store the error marker of segment {seq}: {e2}"
-                ));
+    loop {
+        if rx.borrow_and_update().get(slot).copied().unwrap_or(i64::MIN) >= prior {
+            return;
+        }
+        tokio::select! {
+            r = rx.changed() => { if r.is_err() { return; } },
+            _ = token.cancelled() => return,
+        }
+    }
+}
+
+fn timeout_stalled(shared: &SlotWriterShared, start: Instant) -> bool {
+    let now = now_instant();
+    now.saturating_duration_since(start) > SLOT_STALL_TIMEOUT
+        && now.saturating_duration_since(shared.last_progress()) > SLOT_STALL_TIMEOUT
+}
+
+async fn slot_writer_run(
+    shared: Arc<SlotWriterShared>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut uploads_rx: watch::Receiver<usize>,
+    mut closing_rx: watch::Receiver<bool>,
+) {
+    let mut submitted: Option<Instant> = None;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut load = InputLoad::default();
+    while !shared.tasks.token.is_cancelled() {
+        let entry_window = shared.state.lock().window;
+        let Some((buf, new_tail)) = shared
+            .gather(&mut rx, &mut closing_rx, std::mem::take(&mut tail), submitted, &mut load)
+            .await
+        else {
+            break;
+        };
+        tail = new_tail;
+        if buf.is_empty() || shared.tasks.token.is_cancelled() {
+            break;
+        }
+        shared.submit(buf, entry_window, Some(&mut tail), &mut rx, &mut load).await;
+        submitted = Some(now_instant());
+        if !shared.state.lock().held.is_empty() && !shared.has_tail(&mut tail, &mut rx) {
+            let window = shared.state.lock().window;
+            if shared.admit(0, window, Some(&mut tail), &mut rx, &mut load).await.is_none() {
+                break;
             }
         }
     }
-    drop(permit); // Go defer ①：token 先释放
-    shared.finish_upload(); // Go defer ②：wg.Done
-    shared.mark_slot_written(seq); // 偏差③：成功 / ERR 帧 / 判停三条出口皆至此
-}
-
-/// 水位线判定（Go `drained`）：seq 上一圈的内容是否已被读者取走。TTL 内复用缓存。
-/// 持锁不跨 await——并发重复读一次（偏差①，结局一致）。
-async fn drained(
-    shared: &WriterShared,
-    seq: i64,
-    clock: &Arc<dyn skeleton::clock::Clock>,
-) -> (bool, Option<io::Error>) {
-    let before = seq - shared.table.slots.len() as i64;
-    {
-        let ack = shared.ack.lock();
-        if ack.acked >= before {
-            return (true, None);
-        }
-        if clock.now_instant().duration_since(ack.acked_at) < shared.tuning.watermark_ttl {
-            return (false, None);
-        }
-    }
-    let acked = match read_watermark(shared.store.as_ref(), &shared.table.watermark).await {
-        Ok(v) => v,
-        Err(e) => return (false, Some(e)),
-    };
-    let now = clock.now_instant();
-    let mut ack = shared.ack.lock();
-    ack.acked_at = now;
-    if acked > ack.acked {
-        ack.acked = acked;
-        ack.progress = now;
-    }
-    (ack.acked >= before, None)
-}
-
-/// 等排干（Go `await`）：判停 / 关闭宽限 / 水位线错误退避重试。
-async fn await_drained(shared: &WriterShared, seq: i64) -> io::Result<()> {
-    let clock = xray_frame::compat::clock();
-    let began = clock.now_instant();
-    let mut wait = shared.tuning.ack_retry;
+    // 等待全部在飞上传落定（Go `for _, done := range w.stored { <-done }`）。
     loop {
-        let (ok, poll_err) = drained(shared, seq, &clock).await;
-        if ok {
-            return Ok(());
+        if *uploads_rx.borrow_and_update() == 0 {
+            break;
         }
-        let closed = shared.state.lock().closed;
-        let still = clock.now_instant().duration_since(shared.ack.lock().progress);
-        if began.elapsed().min(still) > shared.tuning.stall_timeout
-            || (closed && still > shared.tuning.close_grace)
-        {
-            let base = poll_err.map(|e| format!(": {e}")).unwrap_or_default();
-            return Err(io::Error::other(format!(
-                "the reader took nothing from slot {} for {:?}{base}",
-                slot_id_of(&shared.table, seq),
-                still
-            )));
-        }
-        wait = if poll_err.is_some() {
-            (wait * 2).min(Duration::from_secs(2))
-        } else {
-            shared.tuning.ack_retry
-        };
-        let slept = tokio::time::sleep(wait);
-        tokio::pin!(slept);
-        tokio::select! {
-            _ = shared.tasks.token.cancelled() => {
-                return Err(io::Error::other("context canceled"));
-            },
-            _ = &mut slept => {},
+        if uploads_rx.changed().await.is_err() {
+            break;
         }
     }
+    if !shared.tasks.token.is_cancelled() {
+        let window = shared.state.lock().window;
+        if shared.admit(0, window, None, &mut rx, &mut load).await.is_some() {
+            let seq = shared.state.lock().next;
+            let previous = shared.state.lock().previous.clone();
+            let mut end = SlotFrame::end(seq);
+            end.previous = previous;
+            shared.publish_frame(end, Duration::ZERO).await;
+        }
+    }
+    shared.done.send_replace(true);
 }
 
 // ── 读侧（Go slotReader）────────────────────────────────────────────────────
 
-/// 单段取件（Go `slotFetch` 直译）：promoted/near 双信号 + 结果槽/ready 通知。
-/// 结果存共享槽由 run 消化（Go `f.body`/`f.ready` 同构）——不经中转通道，
-/// 无容量、无丢弃；head 的结果对 run 恒可见。
-struct FetchSignal {
-    promoted: AtomicBool,
-    promoted_notify: Notify,
-    near: AtomicBool,
-    near_notify: Notify,
-    ready_notify: Notify,
-    slot: Mutex<Option<FetchOutcome>>,
+struct DeliveryRate {
+    state: Mutex<DeliveryState>,
 }
 
-impl FetchSignal {
+#[derive(Default)]
+struct DeliveryState {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    fast: f64,
+    slow: f64,
+}
+
+impl DeliveryRate {
     fn new() -> Self {
-        Self {
-            promoted: AtomicBool::new(false),
-            promoted_notify: Notify::new(),
-            near: AtomicBool::new(false),
-            near_notify: Notify::new(),
-            ready_notify: Notify::new(),
-            slot: Mutex::new(None),
+        Self { state: Mutex::new(DeliveryState::default()) }
+    }
+
+    fn observe(&self, now: Instant, size: usize) -> i64 {
+        const TAU: f64 = 2.0;
+        let mut st = self.state.lock();
+        let now = match st.last {
+            Some(last) if now < last => last,
+            _ => now,
+        };
+        let stale = match st.last {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= Duration::from_secs_f64(5.0 * TAU),
+        };
+        if stale {
+            if size > 0 {
+                st.first = Some(now);
+                st.last = Some(now);
+                st.fast = size as f64 / TAU;
+                st.slow = 0.0;
+            }
+            return 0;
         }
-    }
-
-    /// 预取起跑（Go `enter`）：near 置位后该段的重询不再等首等节拍。
-    fn enter(&self) {
-        self.near.store(true, Ordering::SeqCst);
-        self.near_notify.notify_one();
-    }
-
-    /// 升为头段（Go `close(next.promoted)`）。
-    fn promote(&self) {
-        self.promoted.store(true, Ordering::SeqCst);
-        self.promoted_notify.notify_one();
-    }
-
-    fn is_near(&self) -> bool {
-        self.near.load(Ordering::SeqCst)
-    }
-
-    /// 存结果并通知 run（Go `close(f.ready)`；槽内已置值）。
-    fn complete(&self, outcome: FetchOutcome) {
-        *self.slot.lock() = Some(outcome);
-        self.ready_notify.notify_one();
-    }
-
-    /// run 取头段结果（调用方保证已 complete；None = 尚未）。
-    fn take(&self) -> Option<FetchOutcome> {
-        self.slot.lock().take()
+        let last = st.last.expect("checked non-none");
+        let x = now.saturating_duration_since(last).as_secs_f64() / TAU;
+        let decay = (-x).exp();
+        let slow = decay * (st.slow + x * st.fast);
+        if size > 0 {
+            st.fast = decay * st.fast + size as f64 / TAU;
+            st.last = Some(now);
+            st.slow = slow;
+        }
+        let first = st.first.expect("set with last");
+        if now.saturating_duration_since(first).as_secs_f64() < TAU {
+            return 0;
+        }
+        let max_rate = (SLOT_MAX_FRAME * MAX_CONCURRENCY) as f64;
+        slow.min(max_rate) as i64
     }
 }
 
-enum FetchOutcome {
-    Body(Vec<u8>),
+struct DelayedPoll {
+    through: i64,
+    reached: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FrameOutcome {
+    Done,
     End,
-    /// 读侧错误（typed：`io::ErrorKind` 可分；对端越界数据 = `InvalidData`）。
-    Err(io::Error),
 }
 
-struct ReaderState {
-    head: i64,
-    started: bool,
-    /// 本会话见过的最大段号（窗口扩张依据；Go `frontier`）。
-    frontier: i64,
-    hit_at: Instant,
-    /// 段间间隔的指数平滑（0 = 未测；Go `gap`）。
-    gap: Duration,
-    active_at: Instant,
-    /// 读侧错误（typed：`io::ErrorKind` 可分）。
-    err: Option<io::Error>,
-    /// body 读速率的指数平滑（字节/秒；Go `bodyRate`）。
-    body_rate: f64,
-}
-
-/// 环槽读侧共享核（`SlotReader.shared`；announce 失败等外部错误面经它注入）。
 pub(crate) struct ReaderShared {
     store: Arc<dyn SlotStore>,
     table: SlotTable,
-    tuning: SlotTuning,
-    eager_window: Duration,
-    max_poll_interval: Duration,
-    /// 本端段大小上限（`Params::segment_bytes`）：对端帧/段体超此值 ⇒ typed 拒。
-    ///
-    /// 本端 `segmentBytes` 是**硬上限**：对端更大 ⇒ fail-closed 断连——与 Go 的
-    /// 宽松口径**有意偏离**（内存安全优先，见 crate 文档「读侧大小闸」）。
-    max_segment_bytes: usize,
-    /// 读侧取件窗口上界 = min(环深, 本端并发)（Go `window` 的 depth 项 + 本端闸）。
-    window_bound: usize,
-    state: Mutex<ReaderState>,
-    /// 有段到了/ Wake（Go `r.wake`）。
-    wake: Notify,
-    /// frontier 前移（Go `r.grow`）。
-    grow: Notify,
-    /// 头部推进 → 水位线写（Go `r.acks`）。
-    acks: Notify,
-    /// idle→active 转换代次（Go close(active) 的广播等价面）。
-    active_gen: watch::Sender<u64>,
-    /// 读侧专属停机（Go reader runCtx + setErr 的 stop）。
-    stop: CancelSource,
-    stop_token: CancelToken,
+    params: Params,
+    writer: Arc<SlotWriterShared>,
+    hints: Vec<Mutex<Option<SlotFrame>>>,
+    delayed_polls: Vec<Mutex<Option<Arc<DelayedPoll>>>>,
+    request_through: AtomicI64,
+    frontier: AtomicI64,
+    verified: Arc<AtomicI64>,
+    delivery: DeliveryRate,
+    active_at: Mutex<Instant>,
+    wake_gen: watch::Sender<u64>,
+    ack_gen: watch::Sender<u64>,
+    run_cancel: CancelSource,
+    run_token: CancelToken,
+    peer_end: AtomicBool,
+    error: Mutex<Option<io::Error>>,
+    done: watch::Sender<bool>,
+    budget: Arc<Semaphore>,
 }
 
-impl ReaderShared {
-    fn idle(&self, st: &ReaderState, now: Instant) -> bool {
-        now.duration_since(st.active_at) > self.eager_window
-    }
-}
-
-/// 环槽读侧句柄（Go `slotReader`）：run/fetch/ack 任务族 + 消费通道。
+/// 环槽读侧句柄（Go `slotReader`）：任务族 + 段通道。
 pub(crate) struct SlotReader {
     shared: Arc<ReaderShared>,
     receiver: mpsc::Receiver<Vec<u8>>,
@@ -975,2360 +1763,1000 @@ pub(crate) struct SlotReader {
 pub(crate) fn new_slot_reader(
     store: Arc<dyn SlotStore>,
     table: SlotTable,
-    p: &Params,
-    tuning: SlotTuning,
+    params: &Params,
     tasks: SessionTasks,
     first: Option<Vec<u8>>,
+    writer: Arc<SlotWriterShared>,
 ) -> SlotReader {
-    let clock = xray_frame::compat::clock();
-    let now = clock.now_instant();
-    let primed = first.as_ref().is_some_and(|f| !f.is_empty());
-    let (tx, receiver) = mpsc::channel(p.concurrency.max(1));
-    let (stop, stop_token) = cancel_pair();
-    let (active_gen, _) = watch::channel(0_u64);
-    // 读侧窗口上界：环深（可能由对端声明）与本端并发的较小者（GH #729 评审 B1）。
-    // 对端环深更大 ⇒ 取本端并发；更小 ⇒ 不放大（环深即协议约束，不可抬）。
     let depth = table.slots.len();
-    let local_concurrency = p.concurrency.max(1);
-    let window_bound = depth.min(local_concurrency);
-    if window_bound < depth {
-        LOG.warn(format!(
-            "xdrive slots: the ring depth {depth} exceeds the local concurrency \
-             {local_concurrency}; the read window is clamped to {window_bound}"
-        ));
-    }
+    let (tx, receiver) = mpsc::channel(2);
+    let (wake_gen, _) = watch::channel(0u64);
+    let (ack_gen, _) = watch::channel(0u64);
+    let (run_cancel, run_token) = cancel_pair();
+    let (done_tx, _) = watch::channel(false);
+    let budget =
+        Arc::new(Semaphore::new(usize::try_from(writer.limit.max(1)).unwrap_or(usize::MAX)));
     let shared = Arc::new(ReaderShared {
         store,
         table,
-        tuning,
-        eager_window: p.eager_window,
-        max_poll_interval: p.max_poll_interval,
-        max_segment_bytes: p.segment_bytes,
-        window_bound,
-        state: Mutex::new(ReaderState {
-            head: i64::from(primed),
-            started: primed,
-            frontier: 0,
-            hit_at: now,
-            gap: Duration::ZERO,
-            active_at: now,
-            err: None,
-            body_rate: 0.0,
-        }),
-        wake: Notify::new(),
-        grow: Notify::new(),
-        acks: Notify::new(),
-        active_gen,
-        stop,
-        stop_token: stop_token.clone(),
+        params: *params,
+        writer,
+        hints: (0..depth).map(|_| Mutex::new(None)).collect(),
+        delayed_polls: (0..depth).map(|_| Mutex::new(None)).collect(),
+        request_through: AtomicI64::new(0),
+        frontier: AtomicI64::new(-1),
+        verified: Arc::new(AtomicI64::new(-1)),
+        delivery: DeliveryRate::new(),
+        active_at: Mutex::new(now_instant()),
+        wake_gen,
+        ack_gen,
+        run_cancel,
+        run_token,
+        peer_end: AtomicBool::new(false),
+        error: Mutex::new(None),
+        done: done_tx,
+        budget,
     });
-    if let Some(first) = first.filter(|f| !f.is_empty()) {
-        if first.len() > p.segment_bytes {
-            // 对端首段超本端段上限 ⇒ typed 错误 + 留痕（不入通道、不缓存毒对象）。
-            let msg = format!(
-                "the peer first segment is {}B over the local limit of {}B",
-                first.len(),
-                p.segment_bytes
-            );
-            LOG.warn(format!("xdrive slots: {msg}"));
-            set_err(&shared, io::Error::new(io::ErrorKind::InvalidData, msg));
-        } else {
-            // 容量 ≥ 1 且通道全新：try_send 恒成功（Go `r.ch <- first` 的等价面）。
-            let _ = tx.try_send(first);
-            shared.acks.notify_one();
-        }
+    let first_bytes = first.filter(|f| !f.is_empty());
+    let primed = first_bytes.is_some();
+    if let Some(first) = first_bytes {
+        shared.delivery.observe(now_instant(), first.len());
+        let _ = tx.try_send(first);
     }
-    if let Err(e) = tasks.spawn(slot_reader_run(Arc::clone(&shared), tasks.clone(), tx)) {
-        LOG.warn(format!("xdrive slots: reader run loop spawn rejected: {e}"));
-        set_err_msg(&shared, format!("reader loop spawn rejected: {e}"));
+    {
+        let mut credit = shared.writer.local_credit.lock();
+        let mut v = *credit;
+        v.seq = if primed { 0 } else { -1 };
+        *credit = v;
+        shared.frontier.store(v.seq, Ordering::SeqCst);
     }
-    if let Err(e) = tasks.spawn(slot_reader_ack_loop(Arc::clone(&shared), tasks.token.clone())) {
-        LOG.warn(format!("xdrive slots: reader ack loop spawn rejected: {e}"));
+    if primed {
+        shared.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
+    }
+    let run_shared = Arc::clone(&shared);
+    let run_tasks = tasks.clone();
+    if let Err(e) = tasks.spawn(async move {
+        slot_reader_run(run_shared, run_tasks, tx).await;
+    }) {
+        shared.set_err(io::Error::other(format!("slot reader run spawn rejected: {e}")));
+        shared.done.send_replace(true);
+    }
+    let watch_shared = Arc::clone(&shared);
+    let conn_token = tasks.token.clone();
+    if tasks
+        .spawn(async move {
+            conn_token.cancelled().await;
+            if !watch_shared.peer_end.load(Ordering::SeqCst) && watch_shared.error.lock().is_none()
+            {
+                let msg = watch_shared
+                    .writer
+                    .error_text()
+                    .unwrap_or_else(|| "context canceled".to_string());
+                watch_shared.fail(io::Error::other(msg));
+            }
+        })
+        .is_err()
+    {
+        // 关闭路径的取消桥接失败不影响读循环自身的取消面。
     }
     SlotReader { shared, receiver }
 }
 
 impl SlotReader {
-    /// 取下一段（poll 原语，供 `Conn` 的 `AsyncRead` 集成）。
     pub(crate) fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
         self.receiver.poll_recv(cx)
     }
 
-    /// 消费者侧错误快照（Go `Err()`：EOF 不在此——通道闭且无错误即 EOF）。
     pub(crate) fn take_err(&self) -> Option<io::Error> {
-        self.shared.state.lock().err.take()
+        self.shared.error.lock().take()
     }
 
-    /// 头段即刻起询（Go `Wake`）：有段很可能要来。
     pub(crate) fn wake(&self) {
-        {
-            let clock = xray_frame::compat::clock();
-            let mut st = self.shared.state.lock();
-            touch(&self.shared, &mut st, clock.now_instant());
-        }
-        self.shared.wake.notify_one();
+        self.shared.wake();
     }
 
-    /// 共享核句柄（announce 失败等外部错误面注入用；Go `reader.setErr` 的
-    /// 所有权转移形态——外部持有人经 [`ReaderShared::set_err`] 注入）。
     pub(crate) fn shared_handle(&self) -> Arc<ReaderShared> {
         Arc::clone(&self.shared)
     }
 }
 
-/// 记错误 + 停读侧任务族（Go `setErr`）：typed 错误入账（`io::ErrorKind` 可分）。
-fn set_err(shared: &ReaderShared, err: io::Error) {
-    {
-        let mut st = shared.state.lock();
-        if st.err.is_none() {
-            st.err = Some(err);
-        }
-    }
-    shared.stop.cancel();
-}
-
-/// 记错误（字符串面；普通失败走 `io::ErrorKind::Other`）。
-fn set_err_msg(shared: &ReaderShared, msg: String) {
-    set_err(shared, io::Error::other(msg));
-}
-
 impl ReaderShared {
-    /// 外部错误注入面（Go `reader.setErr`；announce 失败等共享核持有人调用）。
+    pub(crate) async fn wait(&self) {
+        wait_watch_true_sender(&self.done).await;
+    }
+
+    pub(crate) fn take_err(&self) -> Option<io::Error> {
+        self.error.lock().take()
+    }
+
     pub(crate) fn set_err(&self, err: io::Error) {
-        set_err(self, err);
-    }
-}
-
-/// idle→active 转换记录（Go `touch`）：跨过 eager 窗即广播新一代次唤醒等在
-/// active 上的取件任务。调用方须已持 state 锁。
-fn touch(shared: &ReaderShared, st: &mut ReaderState, now: Instant) {
-    if now.duration_since(st.active_at) > shared.eager_window {
-        let next = *shared.active_gen.borrow() + 1;
-        // `send_replace`：订阅者只在 idle 分支临时出现，`send` 在无订阅者时
-        // 回 Err 且不落值 → 代次永远停在 0，空闲 fetch 的 active 等待永不唤醒。
-        shared.active_gen.send_replace(next);
-    }
-    st.active_at = now;
-}
-
-/// 段到达记账（Go `hit`）：段间间隔指数平滑 + touch。
-fn hit(shared: &ReaderShared, st: &mut ReaderState, now: Instant) {
-    let gap = now.duration_since(st.hit_at);
-    st.gap = if st.gap.is_zero() { gap } else { (st.gap + gap) / 2 };
-    st.hit_at = now;
-    touch(shared, st, now);
-}
-
-/// 段间节奏（Go `pace`）：平滑间隔钳到 [300ms, 3s]。
-fn pace(shared: &ReaderShared) -> Duration {
-    let st = shared.state.lock();
-    if st.gap < shared.tuning.pace_floor {
-        shared.tuning.pace_floor
-    } else if st.gap > shared.tuning.pace_ceiling {
-        shared.tuning.pace_ceiling
-    } else {
-        st.gap
-    }
-}
-
-/// 突发窗判定（Go `bursting`）：距上段到达 ≤ 500ms。
-fn bursting(shared: &ReaderShared) -> bool {
-    let clock = xray_frame::compat::clock();
-    let st = shared.state.lock();
-    clock.now_instant().duration_since(st.hit_at) <= shared.tuning.read_ahead_burst
-}
-
-/// frontier 前移 + 唤醒 run 扩窗（Go `reach`）。
-fn reach(shared: &ReaderShared, seq: i64) {
-    let grown = {
-        let mut st = shared.state.lock();
-        if seq > st.frontier {
-            st.frontier = seq;
-            true
-        } else {
-            false
+        {
+            let mut slot = self.error.lock();
+            if slot.is_none() {
+                *slot = Some(err);
+            }
         }
-    };
-    if grown {
-        shared.grow.notify_one();
+        self.run_cancel.cancel();
+        self.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn fail(&self, err: io::Error) {
+        self.set_err(err);
+    }
+
+    fn head(&self) -> i64 {
+        self.writer.local_credit.lock().seq + 1
+    }
+
+    fn wake(&self) {
+        *self.active_at.lock() = now_instant();
+        self.wake_gen.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn touch_active(&self) {
+        *self.active_at.lock() = now_instant();
+    }
+
+    fn active(&self) -> bool {
+        now_instant().saturating_duration_since(*self.active_at.lock()) < self.params.eager_window
+    }
+
+    fn advance_frontier(&self, seq: i64) {
+        loop {
+            let old = self.frontier.load(Ordering::SeqCst);
+            if old >= seq {
+                return;
+            }
+            if self.frontier.compare_exchange(old, seq, Ordering::SeqCst, Ordering::SeqCst).is_err()
+            {
+                continue;
+            }
+            let depth = self.table.slots.len() as i64;
+            if depth == 0 {
+                return;
+            }
+            let through = seq.min(i64::MAX - SLOT_POLL_AHEAD) + SLOT_POLL_AHEAD;
+            let first = (old + 1).max(through - depth + 1);
+            if through < first {
+                return;
+            }
+            for offset in 0..=(through - first) {
+                let idx = (first + offset).rem_euclid(depth) as usize;
+                let mut entry = self.delayed_polls[idx].lock();
+                if let Some(poll) = entry.as_ref() {
+                    if poll.through <= seq {
+                        let poll = entry.take().expect("checked");
+                        poll.reached.send_replace(true);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    fn advance_verified(&self, seq: i64) {
+        loop {
+            let old = self.verified.load(Ordering::SeqCst);
+            if old >= seq {
+                return;
+            }
+            if self.verified.compare_exchange(old, seq, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    fn note_demand(&self, f: &SlotFrame) {
+        if f.request_w1 && f.seq < i64::MAX {
+            loop {
+                let old = self.request_through.load(Ordering::SeqCst);
+                if old > f.seq {
+                    break;
+                }
+                if self
+                    .request_through
+                    .compare_exchange(old, f.seq + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            self.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    fn confirm_read(&self, n: i64) {
+        let depth = self.table.slots.len() as i64;
+        let mut credit = self.writer.local_credit.lock();
+        let delta = n - credit.seq;
+        if delta <= 1 || delta > depth {
+            return;
+        }
+        let mut v = *credit;
+        v.mask.set(delta);
+        if v.mask == credit.mask {
+            return;
+        }
+        *credit = v;
+        drop(credit);
+        self.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
-fn is_head(shared: &ReaderShared, seq: i64) -> bool {
-    shared.state.lock().head == seq
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
-/// 段取件结果（Go `slotFetch` 的 ready 载荷）。
+async fn wait_watch_true_sender(tx: &watch::Sender<bool>) {
+    let mut rx = tx.subscribe();
+    wait_watch_true(&mut rx).await;
+}
+
+async fn wait_credit_change(rx: &mut watch::Receiver<u64>) {
+    let _ = rx.changed().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeKind {
+    Head,
+    Ahead,
+}
+
+async fn fetch_wait(
+    run_token: &CancelToken,
+    ahead_token: &CancelToken,
+    delay: Duration,
+    kind: WakeKind,
+    wake_rx: &mut watch::Receiver<u64>,
+    reached_rx: Option<&mut watch::Receiver<bool>>,
+) {
+    if delay.is_zero() {
+        return;
+    }
+    let mut sleep = Box::pin(tokio::time::sleep(delay));
+    match kind {
+        WakeKind::Head => {
+            tokio::select! {
+                _ = run_token.cancelled() => {},
+                _ = wake_rx.changed() => {},
+                _ = sleep.as_mut() => {},
+                _ = async {
+                    if let Some(rx) = reached_rx { wait_watch_true(rx).await } else { std::future::pending::<()>().await }
+                } => {},
+            }
+        },
+        WakeKind::Ahead => {
+            tokio::select! {
+                _ = run_token.cancelled() => {},
+                _ = ahead_token.cancelled() => {},
+                _ = sleep.as_mut() => {},
+                _ = async {
+                    if let Some(rx) = reached_rx { wait_watch_true(rx).await } else { std::future::pending::<()>().await }
+                } => {},
+            }
+        },
+    }
+}
+
 async fn slot_fetch(
     shared: Arc<ReaderShared>,
-    tasks: CancelToken,
+    run_token: CancelToken,
+    ahead_token: CancelToken,
     seq: i64,
-    offset: usize,
-    signal: Arc<FetchSignal>,
+    events_tx: mpsc::Sender<Vec<u8>>,
+    result_tx: oneshot::Sender<io::Result<FrameOutcome>>,
 ) {
-    let Some(outcome) = fetch_inner(&shared, &tasks, seq, offset, &signal).await else {
-        return; // 取消（Go 经 defer 关 ready 由 run 的退出分支吸收）
-    };
-    signal.complete(outcome); // Go `close(f.ready)`：结果已存槽，run 专候
+    let result = slot_fetch_inner(&shared, &run_token, &ahead_token, seq, &events_tx).await;
+    let _ = result_tx.send(result);
 }
 
-/// hold 的 b 侧（Go hold(ctx, d, a, b) 的 b 通道）。
-enum HoldB<'a> {
-    None,
-    Near(&'a Notify),
-    /// (代次接收端, 捕获代次)：代次前进即唤醒（Go 持有 active chan 等 close）。
-    Active(watch::Receiver<u64>, u64),
-}
-
-/// 等 d（0 = 不限时）/ a / b / 取消（Go `hold`）。`false` = 已取消。
-async fn hold(
-    tasks: &CancelToken,
-    stop: &CancelToken,
-    d: Option<Duration>,
-    a: Option<&Notify>,
-    b: HoldB<'_>,
-) -> bool {
-    let timer = async {
-        match d {
-            Some(d) => tokio::time::sleep(d).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    let a_fut = async {
-        match a {
-            Some(n) => n.notified().await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    let b_fut = async {
-        match b {
-            HoldB::None => std::future::pending::<()>().await,
-            HoldB::Near(n) => n.notified().await,
-            HoldB::Active(mut rx, seen_gen) => {
-                if *rx.borrow_and_update() != seen_gen {
-                    return;
-                }
-                let _ = rx.changed().await;
-            },
-        }
-    };
-    tokio::select! {
-        _ = tasks.cancelled() => false,
-        _ = stop.cancelled() => false,
-        _ = a_fut => true,
-        _ = b_fut => true,
-        _ = timer => true,
-    }
-}
-
-/// 取件循环（Go `fetch`）：头段勤询、尾随段按节拍、空闲期只询头段，直到槽位
-/// 持有本段。返回 `None` = 取消。
-async fn fetch_inner(
+async fn slot_fetch_inner(
     shared: &Arc<ReaderShared>,
-    tasks: &CancelToken,
+    run_token: &CancelToken,
+    ahead_token: &CancelToken,
     seq: i64,
-    offset: usize,
-    signal: &FetchSignal,
-) -> Option<FetchOutcome> {
-    let clock = xray_frame::compat::clock();
-    if offset > 0
-        && !hold(
-            tasks,
-            &shared.stop_token,
-            Some(shared.tuning.tail_min),
-            Some(&signal.promoted_notify),
-            HoldB::Near(&signal.near_notify),
-        )
-        .await
-    {
-        return None;
+    events_tx: &mpsc::Sender<Vec<u8>>,
+) -> io::Result<FrameOutcome> {
+    let depth = shared.table.slots.len() as i64;
+    if depth == 0 {
+        return Err(io::Error::other("slot table is empty"));
     }
+    let start = now_instant();
+    let mut probe_at = start + SLOT_STALL_TIMEOUT;
+    let mut offset: i64 = 0;
+    let initial_probe_interval = shared.params.max_poll_interval.max(Duration::from_millis(250));
+    let mut initial_probe_at = start + initial_probe_interval;
+    let mut initial_offset: i64 = 0;
+    let mut gap_since: Option<Instant> = None;
+    let mut misses: i64 = 0;
+    let mut delayed_poll: Option<Arc<DelayedPoll>> = None;
+    let mut wake_rx = shared.wake_gen.subscribe();
 
-    let mut backoff = shared.tuning.hunt_floor;
-    let mut gone_since: Option<Instant> = None;
-    let mut warned_at: Option<Instant> = None;
-    let mut visible_since: Option<Instant> = None;
     loop {
-        let now = clock.now_instant();
-        // 热度判定（active 代次在节拍段的同锁窗口再捕——Go `r.mu` 同窗）。
-        let hot = {
-            let st = shared.state.lock();
-            !shared.idle(&st, now)
-        };
-        let id = slot_id_of(&shared.table, seq);
-        let (description, read_err) = if hot && is_head(shared, seq) {
-            let (d, e) = read_head(shared, tasks, &id, seq).await;
-            (d, e)
-        } else {
-            match shared.store.read_description(&id, false).await {
-                Ok(d) => (d, None),
-                Err(e) => (String::new(), Some(e)),
-            }
-        };
-        // description 长度闸（对端可控的输入）：合法帧的 base64 上限 = 头 + 内联
-        // 载荷（Go `slotInlineLimit`）；超限即拒，免解码期放大分配。
-        if description.len() > MAX_DESCRIPTION_LEN {
-            let msg = format!(
-                "the peer description of segment {seq} is {}B over the limit of \
-                 {MAX_DESCRIPTION_LEN}B",
-                description.len()
-            );
-            LOG.warn(format!("xdrive slots: {msg}"));
-            return Some(FetchOutcome::Err(io::Error::new(io::ErrorKind::InvalidData, msg)));
+        if run_token.is_cancelled() {
+            return Ok(FrameOutcome::Done);
         }
-        let frame = decode_slot(&description);
-        // 对端声明的段大小超本端上限 ⇒ 读入前拒（typed 错误 + 留痕）：不读 body、
-        // 不缓存毒对象（GH #729 评审 B2）。
-        if let Some(f) = frame.as_ref() {
-            if f.size > shared.max_segment_bytes {
-                let msg = format!(
-                    "the peer frame of segment {seq} declares {}B over the local limit of \
-                     {}B",
-                    f.size, shared.max_segment_bytes
-                );
-                LOG.warn(format!("xdrive slots: {msg}"));
-                return Some(FetchOutcome::Err(io::Error::new(io::ErrorKind::InvalidData, msg)));
+        let head = shared.head();
+        let frontier = shared.frontier.load(Ordering::SeqCst);
+        if seq - head >= SLOT_READ_AHEAD && seq - SLOT_POLL_AHEAD > frontier {
+            let poll = Arc::new(DelayedPoll {
+                through: seq - SLOT_POLL_AHEAD,
+                reached: watch::channel(false).0,
+            });
+            let slot = seq.rem_euclid(depth) as usize;
+            *shared.delayed_polls[slot].lock() = Some(Arc::clone(&poll));
+            if shared.frontier.load(Ordering::SeqCst) < poll.through {
+                let mut rx = poll.reached.subscribe();
+                tokio::select! {
+                    _ = run_token.cancelled() => return Ok(FrameOutcome::Done),
+                    _ = wait_watch_true(&mut rx) => {},
+                }
             }
+            {
+                let mut entry = shared.delayed_polls[slot].lock();
+                if entry.as_ref().is_some_and(|p| Arc::ptr_eq(p, &poll)) {
+                    *entry = None;
+                }
+            }
+            continue;
         }
-        let absent = read_err.as_ref().map(is_not_found).unwrap_or(false)
-            || (read_err.is_none() && description.is_empty());
-        if absent {
-            // 空槽/缺失是空闲，不是失败（Go：visibleSince 清零）。
-            visible_since = None;
+        let active = shared.active();
+        let mut target = seq;
+        let mut kind = WakeKind::Ahead;
+        let mut delay = if active { SLOT_POLL_INTERVAL } else { shared.params.max_poll_interval };
+        let mut reached: Option<watch::Receiver<bool>> = None;
+        let mut speculative = false;
+        if seq == head {
+            kind = WakeKind::Head;
+            if active {
+                delay = Duration::from_millis(25);
+            }
+        } else if seq == head + 1
+            && frontier < head
+            && now_instant() > probe_at
+            && !shared.store.cooling()
+            && depth > 1
+        {
+            target = seq + offset.rem_euclid(depth - 1);
+            offset += 1;
+            probe_at = now_instant() + SLOT_STALL_TIMEOUT / 12;
+        } else if active
+            && seq == head + 1
+            && frontier < 0
+            && now_instant() >= initial_probe_at
+            && !shared.store.cooling()
+            && depth > 1
+        {
+            let span = (depth - 1).clamp(1, SLOT_POLL_AHEAD);
+            target = seq + initial_offset.rem_euclid(span);
+            initial_offset += 1;
+            initial_probe_at = now_instant() + initial_probe_interval;
+        } else if !active || frontier < 0 || seq > frontier.max(head) + SLOT_POLL_AHEAD {
+            misses = 0;
+            fetch_wait(
+                run_token,
+                ahead_token,
+                shared.params.max_poll_interval,
+                WakeKind::Ahead,
+                &mut wake_rx,
+                None,
+            )
+            .await;
+            continue;
+        } else if seq > frontier {
+            speculative = true;
         }
 
-        let mut finish: Option<FetchOutcome> = None;
-        let matched = match (&read_err, frame.as_ref()) {
-            (None, Some(f)) if f.seq == seq => Some(f),
-            _ => None,
+        let id = shared.table.slots[(target.rem_euclid(depth)) as usize].clone();
+        let file_res = shared.store.read_file(&id, "description,properties(xdrivePrev)").await;
+        if run_token.is_cancelled() {
+            return Ok(FrameOutcome::Done);
+        }
+        let (err, file) = match file_res {
+            Ok(file) => (None, Some(file)),
+            Err(e) => (Some(e), None),
         };
-        if let Some(f) = matched {
-            {
-                let mut st = shared.state.lock();
-                touch(shared, &mut st, clock.now_instant());
-            }
-            reach(shared, seq);
-            match f.mode {
-                SLOT_END => finish = Some(FetchOutcome::End),
-                SLOT_ERR => {
-                    finish = Some(FetchOutcome::Err(io::Error::other(format!(
-                        "the peer could not store segment {seq}"
-                    ))));
-                },
-                SLOT_INLINE => {
-                    finish = Some(FetchOutcome::Body(f.data.clone()));
-                    let mut st = shared.state.lock();
-                    hit(shared, &mut st, clock.now_instant());
-                },
-                SLOT_MEDIA => match read_body_hedged(shared, tasks, &id, f.size).await {
-                    // 段体超本端上限 ⇒ typed 错误 + 留痕（丢弃毒对象，不入通道）。
-                    Ok(body) if body.len() > shared.max_segment_bytes => {
-                        let msg = format!(
-                            "the peer body of segment {seq} is {}B over the local limit of \
-                             {}B",
-                            body.len(),
-                            shared.max_segment_bytes
-                        );
-                        LOG.warn(format!("xdrive slots: {msg}"));
-                        finish = Some(FetchOutcome::Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            msg,
-                        )));
-                    },
-                    Ok(body) if f.holds(&body) => {
-                        finish = Some(FetchOutcome::Body(body));
-                        let mut st = shared.state.lock();
-                        hit(shared, &mut st, clock.now_instant());
-                    },
-                    res => {
-                        let body_err = res.err();
-                        if !tasks.is_cancelled()
-                            && !shared.stop_token.is_cancelled()
-                            && warned_at.is_none_or_stale(clock.now_instant())
-                        {
-                            warned_at = Some(clock.now_instant());
-                            match &body_err {
-                                Some(e) => LOG.warn(format!(
-                                    "xdrive slots: failed to read body of slot {id}: {e}"
-                                )),
-                                None => LOG.warn(format!(
-                                    "xdrive slots: body of slot {id} does not match segment {seq}"
-                                )),
+        let desc = file.as_ref().map(|f| f.description.as_str()).unwrap_or("");
+        let f_opt = file.as_ref().and_then(|f| decode_slot(&f.description));
+        let ok = f_opt.is_some();
+        if err.is_none() {
+            if let Some(f) = f_opt.as_ref() {
+                if f.seq >= target && f.seq.rem_euclid(depth) == target.rem_euclid(depth) {
+                    if f.seq == target {
+                        shared.writer.offer_frame_credit(f.ack);
+                        shared.note_demand(f);
+                    }
+                    if let Some(prev_prop) =
+                        file.as_ref().and_then(|file| file.properties.get("xdrivePrev"))
+                    {
+                        if let Some(p) = previous_hint(prev_prop, f.seq) {
+                            if p.seq >= shared.head() {
+                                let idx = p.seq.rem_euclid(depth) as usize;
+                                *shared.hints[idx].lock() = Some(p.clone());
+                                shared.note_demand(&p);
+                                if p.seq == shared.head() {
+                                    shared.wake();
+                                }
                             }
                         }
-                        if visible_since.is_none() {
-                            visible_since = Some(clock.now_instant());
-                        }
-                        let since = visible_since.unwrap_or_else(|| clock.now_instant());
-                        if clock.now_instant().duration_since(since) > shared.tuning.stall_timeout {
-                            let base = body_err.map(|e| format!(": {e}")).unwrap_or_default();
-                            finish = Some(FetchOutcome::Err(io::Error::other(format!(
-                                "segment {seq} has no usable body after {:?}{base}",
-                                shared.tuning.stall_timeout
-                            ))));
-                        }
-                    },
-                },
-                _ => {}, // 未知 mode：视为持有但不可识别，按节拍重询（Go 同款 fallthrough）
-            }
-        } else if read_err.is_none() && frame.is_none() && !description.is_empty() {
-            // 在场但不可解码的 description 不是空闲：越过判停即失败。
-            let since = visible_since.get_or_insert(clock.now_instant());
-            if clock.now_instant().duration_since(*since) > shared.tuning.stall_timeout {
-                finish = Some(FetchOutcome::Err(io::Error::other(format!(
-                    "slot {id} of segment {seq} holds an invalid frame"
-                ))));
-            }
-        } else if read_err.as_ref().map(is_not_found).unwrap_or(false) {
-            match gone_since {
-                None => gone_since = Some(clock.now_instant()),
-                Some(since) => {
-                    if clock.now_instant().duration_since(since) > shared.tuning.gone_timeout
-                        && is_head(shared, seq)
-                    {
-                        let why = read_err.as_ref().map(|e| e.to_string()).unwrap_or_default();
-                        finish = Some(FetchOutcome::Err(io::Error::other(format!(
-                            "slot {id} of segment {seq} is gone: {why}"
-                        ))));
                     }
-                },
-            }
-        } else if let Some(err) = &read_err {
-            if is_auth_error(err) {
-                finish = Some(FetchOutcome::Err(io::Error::other(err.to_string())));
-            } else {
-                gone_since = None;
-                if !tasks.is_cancelled()
-                    && !shared.stop_token.is_cancelled()
-                    && warned_at.is_none_or_stale(clock.now_instant())
-                {
-                    warned_at = Some(clock.now_instant());
-                    LOG.warn(format!("xdrive slots: failed to read slot {id}: {err}"));
+                    if f.mode == SLOT_INLINE {
+                        shared.advance_verified(f.seq);
+                    }
+                    shared.advance_frontier(f.seq);
+                    shared.touch_active();
                 }
             }
         }
-        if let Some(o) = finish {
-            return Some(o);
-        }
-
-        // 节拍决策（Go 同款：wait 取更新前的 backoff；idle 只询头段）。
-        let (head_here, idle, active_gen) = {
-            let st = shared.state.lock();
-            let idle = shared.idle(&st, clock.now_instant());
-            (st.head == seq, idle, *shared.active_gen.borrow())
-        };
-        let mut wait: Option<Duration>;
-        let a: Option<&Notify>;
-        let b: HoldB;
-        if head_here {
-            wait = Some(backoff);
-            let ceiling = if idle {
-                shared.tuning.hunt_ceiling.max(shared.max_poll_interval)
-            } else {
-                shared.tuning.hunt_ceiling
-            };
-            backoff = (backoff * 2).min(ceiling);
-            a = Some(&shared.wake);
-            b = HoldB::None;
-        } else if idle {
-            wait = None;
-            a = Some(&signal.promoted_notify);
-            b = HoldB::Active(shared.active_gen.subscribe(), active_gen);
-            backoff = shared.tuning.hunt_floor;
+        let idle = err.as_ref().is_some_and(is_not_found) && seq < depth;
+        let stale = ok
+            && f_opt
+                .as_ref()
+                .is_some_and(|f| f.seq < seq && f.seq.rem_euclid(depth) == seq.rem_euclid(depth));
+        if speculative
+            && shared.frontier.load(Ordering::SeqCst) < seq
+            && (idle || (err.is_none() && (desc.is_empty() || stale)))
+        {
+            misses = (misses + 1).min(3);
+            delay *= u32::try_from(misses).unwrap_or(3);
+            if misses > 1 {
+                if delayed_poll.is_none() {
+                    let poll =
+                        Arc::new(DelayedPoll { through: seq, reached: watch::channel(false).0 });
+                    let slot = seq.rem_euclid(depth) as usize;
+                    *shared.delayed_polls[slot].lock() = Some(Arc::clone(&poll));
+                    delayed_poll = Some(poll);
+                }
+                let poll = delayed_poll.as_ref().expect("set above");
+                reached = Some(poll.reached.subscribe());
+                if shared.frontier.load(Ordering::SeqCst) >= seq {
+                    delay = Duration::ZERO;
+                }
+            }
         } else {
-            wait = Some(pace(shared).max(shared.tuning.tail_min).min(shared.tuning.tail_max));
-            a = Some(&signal.promoted_notify);
-            backoff = shared.tuning.hunt_floor;
-            if signal.is_near() {
-                b = HoldB::None;
-                if bursting(shared) {
-                    wait = Some(shared.tuning.read_ahead_poll);
+            misses = 0;
+        }
+
+        if target != seq {
+            fetch_wait(run_token, ahead_token, delay, kind, &mut wake_rx, reached.as_mut()).await;
+            continue;
+        }
+        if let Some(e) = err.as_ref() {
+            if is_drive_scope(e) || is_auth_error(e) {
+                return Err(io::Error::new(e.kind(), e.to_string()));
+            }
+        } else if let Some(f) = f_opt.as_ref() {
+            if f.seq > seq {
+                return Err(io::Error::other(format!(
+                    "Drive slot {seq} was overwritten by sequence {}",
+                    f.seq
+                )));
+            }
+            if f.seq == seq {
+                let outcome = reader_read_frame(shared, f.clone(), events_tx.clone()).await;
+                if let Some(ep) = delayed_poll.as_ref() {
+                    let slot = seq.rem_euclid(depth) as usize;
+                    let mut entry = shared.delayed_polls[slot].lock();
+                    if entry.as_ref().is_some_and(|p| Arc::ptr_eq(p, ep)) {
+                        *entry = None;
+                    }
                 }
-            } else {
-                b = HoldB::Near(&signal.near_notify);
+                return outcome;
             }
         }
-        if !hold(tasks, &shared.stop_token, wait, a, b).await {
-            return None;
+        // 空洞跟踪（Go gapSince 逻辑）
+        let head_now = shared.head();
+        let settled = head_now != seq
+            || ((err_some_or(&err, idle))
+                && (desc.is_empty() || ok)
+                && shared.frontier.load(Ordering::SeqCst) <= seq);
+        let _ = (frontier,);
+        let e_opt = err.as_ref();
+        if settled {
+            gap_since = None;
+        } else if gap_since.is_none() {
+            gap_since = Some(now_instant());
+        } else if gap_since.expect("set").elapsed() >= SLOT_STALL_TIMEOUT {
+            return Err(io::Error::other(format!(
+                "Drive slot {seq} did not become readable: {}",
+                e_opt.map(|e| e.to_string()).unwrap_or_default()
+            )));
         }
+        fetch_wait(run_token, ahead_token, delay, kind, &mut wake_rx, reached.as_mut()).await;
     }
 }
 
-/// 告警限频（Go `time.Since(warnedAt) > 10*time.Second`；None = 从未告警）。
-trait WarnClock {
-    fn is_none_or_stale(&self, now: Instant) -> bool;
-}
-impl WarnClock for Option<Instant> {
-    fn is_none_or_stale(&self, now: Instant) -> bool {
-        match self {
-            None => true,
-            Some(at) => now.duration_since(*at) > Duration::from_secs(10),
-        }
-    }
+fn err_some_or(err: &Option<io::Error>, idle: bool) -> bool {
+    err.is_none() || idle
 }
 
-/// 头段对冲读（Go `readHead`）：至多 3 路在飞抢答，返回首个持有本段的描述；
-/// 空闲且见过旧答案则交旧答案；JoinSet drop 即撤在途（Go child ctx cancel）。
-async fn read_head(
+async fn reader_read_frame(
     shared: &Arc<ReaderShared>,
-    tasks: &CancelToken,
-    id: &str,
-    seq: i64,
-) -> (String, Option<io::Error>) {
-    let clock = xray_frame::compat::clock();
-    let mut set = tokio::task::JoinSet::new();
-    let mut outstanding = 0usize;
-    {
-        let store = Arc::clone(&shared.store);
-        let id = id.to_string();
-        set.spawn(async move { store.read_description(&id, true).await });
-        outstanding += 1;
+    f: SlotFrame,
+    events_tx: mpsc::Sender<Vec<u8>>,
+) -> io::Result<FrameOutcome> {
+    match f.mode {
+        SLOT_END => return Ok(FrameOutcome::End),
+        SLOT_ERR => {
+            return Err(io::Error::other(format!("peer could not store segment {}", f.seq)));
+        },
+        _ if f.size > SLOT_MAX_FRAME => return Err(drive_size_error()),
+        _ => {},
     }
-    let mut ticker = tokio::time::interval(shared.tuning.hunt_ceiling);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await; // 丢首拍（对齐 Go NewTicker）
-    let mut last = String::new();
-    let mut seen = false;
+    if f.mode == SLOT_INLINE {
+        let len = f.data.len();
+        events_tx
+            .send(f.data)
+            .await
+            .map_err(|_| io::Error::other("slot reader body channel closed"))?;
+        shared.delivery.observe(now_instant(), len);
+        shared.confirm_read(f.seq);
+        return Ok(FrameOutcome::Done);
+    }
+    // stream 模式：媒体体经 store.read_frame_stream（block tag + Range）。
+    let depth = shared.table.slots.len() as i64;
+    let id = shared.table.slots[(f.seq.rem_euclid(depth)) as usize].clone();
+    let charge = u32::try_from(f.size).unwrap_or(u32::MAX);
+    let permit = shared.budget.clone().try_acquire_many_owned(charge).ok();
+    let res =
+        shared.store.read_frame_stream(&id, &f, events_tx, Arc::clone(&shared.verified)).await;
+    drop(permit);
+    res?;
+    shared.delivery.observe(now_instant(), f.size);
+    shared.confirm_read(f.seq);
+    shared.advance_verified(f.seq);
+    Ok(FrameOutcome::Done)
+}
+
+async fn slot_reader_ack_loop(shared: Arc<ReaderShared>) {
+    let mut sent = SlotCredit { mask: SlotMask::default(), seq: -1, rate: 0 };
+    let mut name = format!("{}/w", shared.table.name);
+    let mut ack_rx = shared.ack_gen.subscribe();
     loop {
-        let next = async {
-            if outstanding == 0 {
-                std::future::pending::<
-                    Option<std::result::Result<io::Result<String>, tokio::task::JoinError>>,
-                >()
-                .await
-            } else {
-                set.join_next().await
+        if shared.run_token.is_cancelled() || shared.peer_end.load(Ordering::SeqCst) {
+            return;
+        }
+        let current = *shared.writer.local_credit.lock();
+        if advances(&current, sent.seq, sent.mask) {
+            let demand = shared.request_through.load(Ordering::SeqCst) - 1;
+            let skip =
+                demand <= sent.seq && current.seq - sent.seq < shared.table.slots.len() as i64;
+            if !skip && !shared.writer.credit_carried(current) {
+                let file =
+                    DriveFile { description: encode_watermark(&current), ..DriveFile::default() };
+                match shared
+                    .store
+                    .write_file(&shared.table.watermark, &name, file, None, &[], None)
+                    .await
+                {
+                    Ok(()) => {},
+                    Err(e) => {
+                        if shared.peer_end.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        shared
+                            .fail(io::Error::other(format!("cannot publish Drive watermark: {e}")));
+                        return;
+                    },
+                }
+                sent = current;
+                name = String::new();
+                continue;
             }
-        };
+        }
         tokio::select! {
-            res = next => {
-                match res {
-                    Some(Ok(Ok(description))) => {
-                        outstanding -= 1;
-                        if decode_slot(&description).is_some_and(|f| f.seq == seq) {
-                            return (description, None);
-                        }
-                        last = description;
-                        seen = true;
-                    },
-                    Some(Ok(Err(e))) => return (String::new(), Some(e)),
-                    Some(Err(e)) => {
-                        return (String::new(), Some(io::Error::other(format!("hedged head read failed: {e}"))));
-                    },
-                    None => {},
-                }
-            },
-            _ = ticker.tick() => {
-                let idle = {
-                    let st = shared.state.lock();
-                    shared.idle(&st, clock.now_instant())
-                };
-                if idle && seen {
-                    return (last, None);
-                } else if !idle && outstanding < 3 {
-                    let store = Arc::clone(&shared.store);
-                    let id = id.to_string();
-                    set.spawn(async move { store.read_description(&id, true).await });
-                    outstanding += 1;
-                }
-            },
-            _ = shared.wake.notified() => {
-                if outstanding < 3 {
-                    let store = Arc::clone(&shared.store);
-                    let id = id.to_string();
-                    set.spawn(async move { store.read_description(&id, true).await });
-                    outstanding += 1;
-                }
-            },
-            _ = tasks.cancelled() => return (String::new(), Some(io::Error::other("context canceled"))),
-            _ = shared.stop_token.cancelled() => return (String::new(), Some(io::Error::other("context canceled"))),
+            _ = ack_rx.changed() => {},
+            _ = shared.run_token.cancelled() => return,
         }
     }
 }
 
-/// body 对冲读（Go `readBodyHedged`）：首路超 `bodyHedge`（按已学速率放行更大段）
-/// 未归即起第二路；成功读回即更新速率的指数平滑。
-async fn read_body_hedged(
-    shared: &Arc<ReaderShared>,
-    tasks: &CancelToken,
-    id: &str,
-    size: usize,
-) -> io::Result<Vec<u8>> {
-    if shared.tuning.body_hedge.is_zero() {
-        return shared.store.read_body(id).await;
-    }
-    let mut delay = shared.tuning.body_hedge;
-    let rate = shared.state.lock().body_rate;
-    if rate > 0.0 && size > 0 {
-        let scaled = Duration::from_secs_f64(
-            2.0 * f64::from(u32::try_from(size).unwrap_or(u32::MAX)) / rate,
-        );
-        if scaled > delay {
-            delay = scaled;
-        }
-    }
-    let clock = xray_frame::compat::clock();
-    let began = clock.now_instant();
-    let mut set = tokio::task::JoinSet::new();
-    let launch = |set: &mut tokio::task::JoinSet<io::Result<Vec<u8>>>| {
-        let store = Arc::clone(&shared.store);
-        let id = id.to_string();
-        set.spawn(async move { store.read_body(&id).await });
-    };
-    launch(&mut set);
-    let mut outstanding = 1usize;
-    let timer = tokio::time::sleep(delay);
-    tokio::pin!(timer);
-    loop {
-        tokio::select! {
-            res = set.join_next() => {
-                match res {
-                    Some(Ok(Ok(body))) => {
-                        let elapsed = began.elapsed();
-                        if !elapsed.is_zero() && !body.is_empty() {
-                            let instant = body.len() as f64 / elapsed.as_secs_f64();
-                            let mut st = shared.state.lock();
-                            st.body_rate = if st.body_rate == 0.0 { instant } else { (st.body_rate + instant) / 2.0 };
-                        }
-                        return Ok(body);
-                    },
-                    Some(Ok(Err(e))) => {
-                        outstanding -= 1;
-                        if outstanding == 0 {
-                            return Err(e);
-                        }
-                    },
-                    Some(Err(e)) => {
-                        outstanding -= 1;
-                        let err = io::Error::other(format!("hedged body read failed: {e}"));
-                        if outstanding == 0 {
-                            return Err(err);
-                        }
-                    },
-                    None => return Err(io::Error::other("hedged body read lost its tasks")),
-                }
-            },
-            _ = &mut timer => {
-                if outstanding == 1 {
-                    launch(&mut set);
-                    outstanding += 1;
-                }
-            },
-            _ = tasks.cancelled() => return Err(io::Error::other("context canceled")),
-            _ = shared.stop_token.cancelled() => return Err(io::Error::other("context canceled")),
-        }
-    }
-}
-
-/// run 主循环（Go `run`）：按窗口起取件任务、按序交付段体、推进水位线信号；
-/// 结束（end/err/取消）即撤全部取件任务并闭消费通道。
 async fn slot_reader_run(
     shared: Arc<ReaderShared>,
     tasks: SessionTasks,
     tx: mpsc::Sender<Vec<u8>>,
 ) {
-    let token = tasks.token.clone();
-    let mut signals: HashMap<i64, Arc<FetchSignal>> = HashMap::new();
-    loop {
-        // 窗口 spawn（Go：window = clamp(frontier-head+fetchAhead, ≥fetchAhead, ≤depth)）。
-        let head = {
-            // 快照后即放锁（Go `r.mu.Unlock()` 同位）：下方 spawn 被闸关拒发时调
-            // `set_err_msg` 会再锁 `state`——持 guard 调它即 parking_lot 自锁。
-            let (head, started, frontier) = {
-                let st = shared.state.lock();
-                (st.head, st.started, st.frontier)
-            };
-            // 窗口上界 = min(环深, 本端并发)（构造期算好）：对端声明的环深不得
-            // 放大本端读侧驻留（GH #729 评审 B1）。
-            let window = if started {
-                (((frontier - head + shared.tuning.fetch_ahead).max(shared.tuning.fetch_ahead))
-                    as usize)
-                    .min(shared.window_bound)
-            } else {
-                1
-            };
-            for i in 0..window {
-                let seq = head + i as i64;
-                if signals.contains_key(&seq) {
-                    continue;
-                }
-                let signal = Arc::new(FetchSignal::new());
-                if (i as i64) <= shared.tuning.read_ahead {
-                    signal.enter();
-                }
-                let fut =
-                    slot_fetch(Arc::clone(&shared), token.clone(), seq, i, Arc::clone(&signal));
-                if tasks.spawn(fut).is_err() {
-                    // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；此处只按
-                    // 「取件任务无法入账」终止读侧（容量拒绝不是停机/拆除）。
-                    set_err_msg(
-                        &shared,
-                        "reader loop stopped: fetch task admission rejected".to_string(),
-                    );
-                    return;
-                }
-                signals.insert(seq, signal);
-            }
-            head
-        };
-        // 只候头段结果（Go `f := fetches[head]; select f.ready`）；非头结果存槽
-        // 不打扰（Go 同构）——无中转通道、无容量、无丢弃。
-        let head_sig = signals.get(&head).cloned();
-        tokio::select! {
-            _ = async {
-                match head_sig {
-                    Some(sig) => sig.ready_notify.notified().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {},
-            _ = shared.grow.notified() => continue,
-            _ = token.cancelled() => break,
-            _ = shared.stop_token.cancelled() => break,
-        };
-        // 按序消化连续头段（Go 每轮消化一个再扩窗；此处连吃后统一扩窗，序不变）。
-        let mut head_now = head;
-        while let Some(outcome) = signals.get(&head_now).and_then(|sig| sig.take()) {
-            signals.remove(&head_now); // 已消费（Go delete(fetches, head)）
-            match outcome {
-                FetchOutcome::Err(err) => {
-                    set_err(&shared, err);
-                    return;
-                },
-                FetchOutcome::End => {
-                    return;
-                },
-                FetchOutcome::Body(body) => {
-                    head_now += 1;
-                    {
-                        let mut st = shared.state.lock();
-                        st.head = head_now;
-                        st.started = true;
-                    }
-                    signals.remove(&(head_now - 1)); // 已消费（Go delete(fetches, head)）
-                    // 段体到位即释放槽位，后一段即刻起询（Go promote + enter）。
-                    if let Some(sig) = signals.get(&head_now) {
-                        sig.promote();
-                    }
-                    if let Some(sig) = signals.get(&(head_now + shared.tuning.read_ahead)) {
-                        sig.enter();
-                    }
-                    shared.acks.notify_one();
-                    // 段体一旦到手槽位即空：交付不过闸（Go `ch <- f.body` 同款）。
-                    let send = tx.send(body);
-                    let sent = token.run_until_cancelled(send).await;
-                    let lost = sent.is_none_or(|r| r.is_err());
-                    if lost {
-                        return; // 消费者取消/已亡
-                    }
-                },
-            }
-        }
+    let ack_shared = Arc::clone(&shared);
+    if let Err(e) = tasks.spawn(async move { slot_reader_ack_loop(ack_shared).await }) {
+        shared.fail(io::Error::other(format!("slot reader ack loop spawn rejected: {e}")));
     }
-    shared.stop.cancel(); // Go defer cancel：连带停掉 fetch/ack 任务族
-}
-
-/// 水位线写循环（Go `ackLoop`）：头部推进即写，期间头部只写最新值。
-async fn slot_reader_ack_loop(shared: Arc<ReaderShared>, token: CancelToken) {
-    let mut acked: i64 = -1;
-    let mut wait = shared.tuning.ack_retry;
-    loop {
-        tokio::select! {
-            _ = token.cancelled() => return,
-            _ = shared.stop_token.cancelled() => return,
-            _ = shared.acks.notified() => {},
+    struct Job {
+        events_rx: mpsc::Receiver<Vec<u8>>,
+        result_rx: oneshot::Receiver<io::Result<FrameOutcome>>,
+        ahead_cancel: CancelSource,
+    }
+    let width = shared.table.slots.len();
+    let mut jobs: std::collections::VecDeque<Job> =
+        std::collections::VecDeque::with_capacity(width);
+    while !shared.run_token.is_cancelled() && !shared.peer_end.load(Ordering::SeqCst) {
+        while jobs.len() < width {
+            let seq = shared.head() + jobs.len() as i64;
+            let (events_tx, events_rx) = mpsc::channel::<Vec<u8>>(2);
+            let (result_tx, result_rx) = oneshot::channel();
+            let (ahead_cancel, ahead_token) = cancel_pair();
+            let fetch_shared = Arc::clone(&shared);
+            let run_token = shared.run_token.clone();
+            let spawn_res = tasks.spawn(async move {
+                slot_fetch(fetch_shared, run_token, ahead_token, seq, events_tx, result_tx).await;
+            });
+            let result_rx = match spawn_res {
+                Ok(_) => result_rx,
+                Err(e) => {
+                    let (tx2, rx2) = oneshot::channel();
+                    let _ =
+                        tx2.send(Err(io::Error::other(format!("slot fetch spawn rejected: {e}"))));
+                    rx2
+                },
+            };
+            jobs.push_back(Job { events_rx, result_rx, ahead_cancel });
         }
+        let Some(mut job) = jobs.pop_front() else { break };
+        job.ahead_cancel.cancel();
         loop {
-            let want = shared.state.lock().head - 1;
-            if want <= acked {
+            let chunk = tokio::select! {
+                c = job.events_rx.recv() => c,
+                _ = shared.run_token.cancelled() => None,
+            };
+            let Some(chunk) = chunk else { break };
+            if shared.run_token.is_cancelled() {
                 break;
             }
-            let id = shared.table.watermark.clone();
-            match shared.store.set_slot(&id, &want.to_string(), None, true).await {
-                Ok(()) => {
-                    acked = want;
-                    wait = shared.tuning.ack_retry;
-                    continue;
-                },
-                Err(_) => {
-                    wait = (wait * 2).min(Duration::from_secs(5));
-                },
+            if !shared.writer.is_closing() && tx.send(chunk).await.is_err() {
+                // 消费端已丢弃：继续验证与信用推进（Go 同款）。
             }
-            let slept = tokio::time::sleep(wait);
-            tokio::pin!(slept);
-            tokio::select! {
-                _ = token.cancelled() => return,
-                _ = shared.stop_token.cancelled() => return,
-                _ = &mut slept => {},
-            }
+            shared.touch_active();
+        }
+        if shared.run_token.is_cancelled() {
+            break;
+        }
+        let result = tokio::select! {
+            r = &mut job.result_rx => match r {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::other("slot fetch task vanished")),
+            },
+            _ = shared.run_token.cancelled() => Err(io::Error::other("context canceled")),
+        };
+        match result {
+            Ok(FrameOutcome::End) => {
+                shared.peer_end.store(true, Ordering::SeqCst);
+                shared.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
+                break;
+            },
+            Ok(FrameOutcome::Done) => {},
+            Err(e) => {
+                if !shared.run_token.is_cancelled() {
+                    shared.fail(e);
+                }
+                break;
+            },
+        }
+        if shared.run_token.is_cancelled() {
+            break;
+        }
+        let rate = shared.delivery.observe(now_instant(), 0);
+        {
+            let mut credit = shared.writer.local_credit.lock();
+            let mut v = *credit;
+            v.mask = v.mask.shifted(1);
+            v.seq += 1;
+            v.rate = rate;
+            *credit = v;
+        }
+        shared.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
+    }
+    // 退出：确保错误面可见（非正常 END 的取消）。
+    if !shared.peer_end.load(Ordering::SeqCst) && shared.error.lock().is_none() {
+        if let Some(writer_err) = shared.writer.error_text() {
+            shared.set_err(io::Error::other(writer_err));
+        } else if shared.run_token.is_cancelled() {
+            shared.set_err(io::Error::other("context canceled"));
         }
     }
+    shared.run_cancel.cancel();
+    shared.ack_gen.send_modify(|v| *v = v.wrapping_add(1));
+    shared.done.send_replace(true);
 }
-
-// ── 测试（Go slots_test.go / slots_stall_test.go 的行为锚直译）─────────────
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, pin::Pin};
-
-    use async_trait::async_trait;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use xray_transport::connection::Connection;
-
     use super::*;
-    use crate::{
-        config::Config,
-        conn::Conn,
-        drive::DRIVE_INLINE_LIMIT,
-        storage::{Entry, Storage},
-    };
-
-    /// Windows 默认计时器分辨率 ~15.6ms：Go runtime 在 Windows 主动
-    /// timeBeginPeriod(1)，tokio 不做——快节拍单测（1ms flush tick / 2ms hunt）
-    /// 须显式提分辨率，否则节拍全部量化到 15ms（语义正确、节拍塌方）。
-    /// 仅本测试进程内生效；timeBeginPeriod 幂等。
-    #[cfg(windows)]
-    fn boost_timer_resolution() {
-        // SAFETY: winmm 时器分辨率提升，进程级全局副作用，测试进程内可接受。
-        #[link(name = "winmm")]
-        unsafe extern "system" {
-            fn timeBeginPeriod(period: u32) -> u32;
-        }
-        unsafe { timeBeginPeriod(1) };
-    }
-    #[cfg(not(windows))]
-    fn boost_timer_resolution() {}
-
-    /// Go slots_test.go init()：全部测试走快节拍。
-    fn fast_tuning() -> SlotTuning {
-        boost_timer_resolution();
-        SlotTuning {
-            hunt_floor: Duration::from_millis(2),
-            hunt_ceiling: Duration::from_millis(10),
-            tail_min: Duration::from_millis(5),
-            tail_max: Duration::from_millis(20),
-            ack_retry: Duration::from_millis(2),
-            watermark_ttl: Duration::from_millis(2),
-            ..DEFAULT_TUNING
-        }
-    }
-
-    /// 内存槽位后端（Go memSlots 及其测试变形的并集：旋钮按需置位）。
-    struct MemSlots {
-        state: Mutex<MemState>,
-        /// 段帧写恒败（Go failingSlots）。
-        fail_segment_writes: bool,
-        /// readBody 首次按 id 给旧值（Go staleSlots）。
-        stale_body_once: bool,
-        /// readDescription 恒定延迟（Go lagSlots）。
-        desc_lag: Option<Duration>,
-        /// 段帧写恒定延迟（Go lagSlots）。
-        write_lag: Option<Duration>,
-        /// 写该 id 的 set_slot 挂起直至放行（Go holdSlots）。
-        hold_target: Mutex<Option<String>>,
-        hold_gate: Notify,
-        /// 段帧写的并发峰值记账（Go countSlots）。
-        frame_write_delay: Duration,
-        write_inflight: AtomicUsize,
-        write_peak: AtomicUsize,
-        /// 首次 readDescription/readBody 挂起（Go stuckHeadSlots/stuckBodySlots）。
-        desc_hang_first: AtomicBool,
-        body_hang_first: AtomicBool,
-        desc_calls: AtomicUsize,
-        body_calls: AtomicUsize,
-        /// readBody 恒定延迟并回 1000B（Go timedBodySlots）。
-        body_delay: Mutex<Option<Duration>>,
-        /// 扣住该段号的段帧写直至放行（与 `hold_target` 共用 `hold_gate`）。
-        hold_seq: Mutex<Option<i64>>,
-        /// 段帧写进入序 (id, seq, mode)：进 set_slot 即记，先于 hold 判定。
-        frame_writes: Mutex<Vec<(String, i64, u8)>>,
-    }
-
-    #[derive(Default)]
-    struct MemState {
-        next: usize,
-        descs: HashMap<String, String>,
-        bodies: HashMap<String, Vec<u8>>,
-        reads: usize,
-        served_stale: HashSet<String>,
-        polled: HashSet<String>,
-    }
-
-    impl MemSlots {
-        fn new() -> Self {
-            Self {
-                state: Mutex::new(MemState::default()),
-                fail_segment_writes: false,
-                stale_body_once: false,
-                desc_lag: None,
-                write_lag: None,
-                hold_target: Mutex::new(None),
-                hold_gate: Notify::new(),
-                frame_write_delay: Duration::ZERO,
-                write_inflight: AtomicUsize::new(0),
-                write_peak: AtomicUsize::new(0),
-                desc_hang_first: AtomicBool::new(false),
-                body_hang_first: AtomicBool::new(false),
-                desc_calls: AtomicUsize::new(0),
-                body_calls: AtomicUsize::new(0),
-                body_delay: Mutex::new(None),
-                hold_seq: Mutex::new(None),
-                frame_writes: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn release_frame(&self) {
-            self.write_inflight.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    #[async_trait]
-    impl SlotStore for MemSlots {
-        async fn make_slot(&self, _name: &str, _lane: bool) -> io::Result<String> {
-            let mut st = self.state.lock();
-            st.next += 1;
-            let id = format!("slot-{}", st.next);
-            st.descs.insert(id.clone(), String::new());
-            Ok(id)
-        }
-
-        async fn set_slot(
-            &self,
-            id: &str,
-            description: &str,
-            body: Option<&[u8]>,
-            _lane: bool,
-        ) -> io::Result<()> {
-            let frame = decode_slot(description);
-            if let Some(f) = &frame {
-                self.frame_writes.lock().push((id.to_string(), f.seq, f.mode));
-            }
-            let held = self.hold_target.lock().as_deref() == Some(id)
-                || frame.as_ref().is_some_and(|f| {
-                    matches!(f.mode, SLOT_INLINE | SLOT_MEDIA)
-                        && *self.hold_seq.lock() == Some(f.seq)
-                });
-            let notified = self.hold_gate.notified();
-            if held {
-                notified.await;
-            }
-            let is_frame = frame.is_some();
-            if is_frame {
-                let n = self.write_inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                loop {
-                    let peak = self.write_peak.load(Ordering::SeqCst);
-                    if n <= peak
-                        || self
-                            .write_peak
-                            .compare_exchange(peak, n, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        break;
-                    }
-                }
-                if !self.frame_write_delay.is_zero() {
-                    tokio::time::sleep(self.frame_write_delay).await;
-                }
-                if let Some(lag) = self.write_lag.filter(|lag| !lag.is_zero()) {
-                    tokio::time::sleep(lag).await;
-                }
-            }
-            if self.fail_segment_writes
-                && decode_slot(description)
-                    .is_some_and(|f| f.mode == SLOT_INLINE || f.mode == SLOT_MEDIA)
-            {
-                self.release_frame();
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "io.ErrUnexpectedEOF"));
-            }
-            let outcome = {
-                let mut st = self.state.lock();
-                match st.descs.get_mut(id) {
-                    Some(desc) => {
-                        *desc = description.to_string();
-                        if let Some(body) = body {
-                            st.bodies.insert(id.to_string(), body.to_vec());
-                        }
-                        Ok(())
-                    },
-                    None => Err(crate::storage::not_found()),
-                }
-            };
-            if is_frame {
-                self.release_frame();
-            }
-            outcome
-        }
-
-        async fn read_description(&self, id: &str, _lane: bool) -> io::Result<String> {
-            if self.desc_calls.fetch_add(1, Ordering::SeqCst) == 0
-                && self.desc_hang_first.load(Ordering::SeqCst)
-            {
-                std::future::pending::<()>().await;
-            }
-            if let Some(lag) = self.desc_lag {
-                tokio::time::sleep(lag).await;
-            }
-            let mut st = self.state.lock();
-            st.reads += 1;
-            st.polled.insert(id.to_string());
-            st.descs.get(id).cloned().ok_or_else(crate::storage::not_found)
-        }
-
-        async fn read_body(&self, id: &str) -> io::Result<Vec<u8>> {
-            if self.body_calls.fetch_add(1, Ordering::SeqCst) == 0
-                && self.body_hang_first.load(Ordering::SeqCst)
-            {
-                std::future::pending::<()>().await;
-            }
-            if self.stale_body_once {
-                let mut st = self.state.lock();
-                if st.served_stale.insert(id.to_string()) {
-                    return Ok(b"stale".to_vec());
-                }
-            }
-            let delay = *self.body_delay.lock();
-            if let Some(delay) = delay.filter(|d| !d.is_zero()) {
-                tokio::time::sleep(delay).await;
-                return Ok(vec![0u8; 1000]);
-            }
-            let st = self.state.lock();
-            Ok(st.bodies.get(id).cloned().unwrap_or_default())
-        }
-    }
-
-    /// Storage 收尾面（环槽单测里 Conn 只用 close）。
-    #[async_trait]
-    impl Storage for MemSlots {
-        async fn put(&self, _name: &str, _data: &[u8]) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn get(&self, _name: &str) -> io::Result<Vec<u8>> {
-            Ok(Vec::new())
-        }
-
-        async fn delete(&self, _name: &str) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn list(&self, _prefix: &str) -> io::Result<Vec<Entry>> {
-            Ok(Vec::new())
-        }
-
-        async fn close(&self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// 恒给 media 帧但 body 校验和不匹配（Go badBodySlots）。
-    struct BadBodySlots;
-
-    #[async_trait]
-    impl SlotStore for BadBodySlots {
-        async fn make_slot(&self, name: &str, _lane: bool) -> io::Result<String> {
-            Ok(name.to_string())
-        }
-
-        async fn set_slot(
-            &self,
-            _id: &str,
-            _d: &str,
-            _b: Option<&[u8]>,
-            _l: bool,
-        ) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn read_description(&self, _id: &str, _lane: bool) -> io::Result<String> {
-            Ok(SlotFrame::new(0, SLOT_MEDIA, &[0u8; 64]).encode())
-        }
-
-        async fn read_body(&self, _id: &str) -> io::Result<Vec<u8>> {
-            Ok(vec![1u8; 64])
-        }
-    }
-
-    /// 恒空 description（Go emptySlots）：空闲槽，不是失败。
-    struct EmptySlots;
-
-    #[async_trait]
-    impl SlotStore for EmptySlots {
-        async fn make_slot(&self, name: &str, _lane: bool) -> io::Result<String> {
-            Ok(name.to_string())
-        }
-
-        async fn set_slot(
-            &self,
-            _id: &str,
-            _d: &str,
-            _b: Option<&[u8]>,
-            _l: bool,
-        ) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn read_description(&self, _id: &str, _lane: bool) -> io::Result<String> {
-            Ok(String::new())
-        }
-
-        async fn read_body(&self, _id: &str) -> io::Result<Vec<u8>> {
-            Ok(Vec::new())
-        }
-    }
-
-    /// 恒 NotFound（过槽消失判停用）。
-    struct GoneSlots;
-
-    #[async_trait]
-    impl SlotStore for GoneSlots {
-        async fn make_slot(&self, name: &str, _lane: bool) -> io::Result<String> {
-            Ok(name.to_string())
-        }
-
-        async fn set_slot(
-            &self,
-            _id: &str,
-            _d: &str,
-            _b: Option<&[u8]>,
-            _l: bool,
-        ) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn read_description(&self, _id: &str, _lane: bool) -> io::Result<String> {
-            Err(crate::storage::not_found())
-        }
-
-        async fn read_body(&self, _id: &str) -> io::Result<Vec<u8>> {
-            Err(crate::storage::not_found())
-        }
-    }
-
-    fn slot_params(concurrency: u32, segment_bytes: u32) -> Params {
-        Params::from_config(&Config {
-            segment_bytes,
-            flush_interval_ms: 1,
-            poll_interval_ms: 1,
-            max_poll_interval_ms: 20,
-            eager_window_ms: 50,
-            concurrency,
-            session_ttl_seconds: 60,
-            ..Config::default()
-        })
-    }
-
-    async fn slot_pair(
-        store: Arc<MemSlots>,
-        concurrency: u32,
-        segment_bytes: u32,
-    ) -> (Box<dyn Connection>, Box<dyn Connection>) {
-        slot_pair_with(store, concurrency, segment_bytes, fast_tuning()).await
-    }
-
-    async fn slot_pair_with(
-        store: Arc<MemSlots>,
-        concurrency: u32,
-        segment_bytes: u32,
-        tuning: SlotTuning,
-    ) -> (Box<dyn Connection>, Box<dyn Connection>) {
-        let p = slot_params(concurrency, segment_bytes);
-        let ring =
-            make_ring(Arc::clone(&store) as Arc<dyn SlotStore>, "session", &p).await.unwrap();
-        let store_storage = Arc::clone(&store) as Arc<dyn Storage>;
-        let client = Conn::new_slots(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            store_storage,
-            ring.up.clone(),
-            ring.down.clone(),
-            &p,
-            tuning,
-            None,
-            "slots-test-client",
-            None,
-        );
-        let server_store = Arc::clone(&store) as Arc<dyn Storage>;
-        let server = Conn::new_slots(
-            store,
-            server_store,
-            ring.down,
-            ring.up,
-            &p,
-            tuning,
-            None,
-            "slots-test-server",
-            None,
-        );
-        (Box::new(client), Box::new(server))
-    }
-
-    fn random_payload(n: usize) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(n);
-        let mut x: u64 = (n as u64) | 1;
-        for _ in 0..n {
-            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            payload.push((x >> 33) as u8);
-        }
-        payload
-    }
-
-    /// 随机分片写（Go writeAll 的写半边）。
-    async fn write_pieces(conn: &mut Box<dyn Connection>, mut payload: &[u8]) -> io::Result<()> {
-        let mut seed: u64 = 1;
-        while !payload.is_empty() {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let n = ((seed >> 33) as usize % (40 << 10)).max(1).min(payload.len());
-            conn.write_all(&payload[..n]).await?;
-            payload = &payload[n..];
-        }
-        Ok(())
-    }
-
-    async fn read_exact_timed(conn: &mut Box<dyn Connection>, out: &mut [u8]) -> io::Result<()> {
-        let read = conn.read_exact(out);
-        tokio::time::timeout(Duration::from_secs(30), read).await.expect("read timed out")?;
-        Ok(())
-    }
-
-    async fn read_to_end_timed(conn: &mut Box<dyn Connection>) -> io::Result<Vec<u8>> {
-        let mut got = Vec::new();
-        let read = conn.read_to_end(&mut got);
-        tokio::time::timeout(Duration::from_secs(30), read).await.expect("read timed out")?;
-        Ok(got)
-    }
-
-    /// 计数 waker：唤醒只累加计数（时序由测试逐拍决定，不交给调度器）。
-    struct WakeCounter(AtomicUsize);
-
-    impl std::task::Wake for WakeCounter {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// `(计数句柄, waker)`；不读计数的一侧丢弃句柄即可。
-    fn counting_waker() -> (Arc<WakeCounter>, Waker) {
-        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
-        (Arc::clone(&counter), Waker::from(counter))
-    }
-
-    type ManualUpload = Pin<Box<dyn Future<Output = ()>>>;
-
-    /// 直驱一段上传（不经 `flush_locked`）：在飞记账同源，permit 取 writer 的闸。
-    fn launch_upload(shared: &Arc<WriterShared>, seq: i64, chunk: Vec<u8>) -> ManualUpload {
-        shared.inflight.0.fetch_add(1, Ordering::SeqCst);
-        let permit = shared.sem.clone().try_acquire_owned().unwrap();
-        Box::pin(slot_writer_upload(Arc::clone(shared), seq, chunk, permit))
-    }
-
-    /// 当即 poll 一拍（`Pending` = 这一拍没跑完）。
-    fn poll_once(upload: &mut ManualUpload, waker: &Waker) -> Poll<()> {
-        upload.as_mut().poll(&mut Context::from_waker(waker))
-    }
-
-    /// 段内容：逐段可辨（每字节 = 段号 + 1）。
-    fn segment_bytes(seq: i64) -> Vec<u8> {
-        vec![seq as u8 + 1; 64]
-    }
-
-    /// depth 2、段 4096 的环槽写侧；水位线置 0 = seq 2 已获复用槽 0 的授权
-    /// （读端 `first` 预置即落水位线 0 的等价面）。
-    async fn lap_writer(
-        store: &Arc<MemSlots>,
-        session: &str,
-        tasks: &SessionTasks,
-    ) -> (Arc<WriterShared>, SlotTable) {
-        let p = slot_params(2, 4096);
-        let ring = make_ring(Arc::clone(store) as Arc<dyn SlotStore>, session, &p).await.unwrap();
-        let writer = new_slot_writer(
-            Arc::clone(store) as Arc<dyn SlotStore>,
-            ring.up.clone(),
-            &p,
-            fast_tuning(),
-            tasks.clone(),
-            None,
-        );
-        writer.shared.ack.lock().acked = 0;
-        (Arc::clone(&writer.shared), ring.up)
-    }
-
-    /// 该槽位已进入 set_slot 的段帧（按进入序）。
-    fn written_frames(store: &MemSlots, id: &str) -> Vec<(i64, u8)> {
-        store
-            .frame_writes
-            .lock()
-            .iter()
-            .filter(|(written, _, _)| written == id)
-            .map(|(_, seq, mode)| (*seq, *mode))
-            .collect()
-    }
 
     #[test]
-    fn slot_frame_roundtrip_and_corruption() {
-        let data = b"hello".to_vec();
-        let f = decode_slot(&SlotFrame::new(7, SLOT_INLINE, &data).encode()).unwrap();
-        assert_eq!(f.seq, 7);
-        assert_eq!(f.mode, SLOT_INLINE);
-        assert_eq!(f.data, data);
+    fn wire_format_matches_go_constants_and_vectors() {
+        assert_eq!(SLOT_DESCRIPTOR_LEN, 13);
+        assert_eq!(SLOT_ACK_OFFSET, 21);
+        assert_eq!(SLOT_HEADER_LEN, 41);
+        assert_eq!(SLOT_INLINE_LIMIT, 16 << 10);
+        assert_eq!(SLOT_MAX_MEDIA_BODY, 1_258_291);
+        assert_eq!(SLOT_MAX_UPLOAD_FRAME, 1_258_251);
+        assert_eq!(SLOT_MAX_UPLOAD_FRAME, 1_258_291 - 5 * 8);
+        assert_eq!(slot_blocks(0), 0);
+        assert_eq!(slot_blocks(1), 1);
+        assert_eq!(slot_blocks(SLOT_TAG_BLOCK), 1);
+        assert_eq!(slot_blocks(SLOT_TAG_BLOCK + 1), 2);
 
-        let body = random_payload(100);
-        let f = decode_slot(&SlotFrame::new(8, SLOT_MEDIA, &body).encode()).unwrap();
-        assert_eq!(f.seq, 8);
-        assert_eq!(f.mode, SLOT_MEDIA);
-        assert!(f.data.is_empty());
-        assert!(f.holds(&body));
-        assert!(!f.holds(&body[1..]));
+        // 内联帧 seq=7, 载荷 "hello", ack = {seq:-1, rate:0, mask 0}。
+        let f = SlotFrame::inline(7, b"hello".to_vec());
+        let wire = f.wire_bytes();
+        assert_eq!(&wire[..8], b"XDRVSL07");
+        assert_eq!(&wire[8..16], &7i64.to_be_bytes());
+        assert_eq!(wire[16], SLOT_INLINE);
+        assert_eq!(&wire[17..21], &5u32.to_be_bytes());
+        assert_eq!(&wire[21..29], &(-1i64).to_be_bytes());
+        assert_eq!(&wire[29..37], &0i64.to_be_bytes());
+        assert_eq!(&wire[37..41], &0u32.to_be_bytes());
+        assert_eq!(&wire[41..], b"hello");
+        assert_eq!(wire.len(), 46);
+        // 固定 base64 向量（golden）：与 Go base64.StdEncoding 一致。
+        let desc = base64_encode(&wire, Base64Alphabet::Std, true);
+        assert_eq!(desc, "WERSVlNMMDcAAAAAAAAABwEAAAAF//////////8AAAAAAAAAAAAAAABoZWxsbw==");
+        let decoded = decode_slot(&desc).expect("decode");
+        assert_eq!(decoded.seq, 7);
+        assert_eq!(decoded.mode, SLOT_INLINE);
+        assert_eq!(decoded.size, 5);
+        assert_eq!(decoded.data, b"hello");
+        assert_eq!(decoded.ack.seq, -1);
+        assert_eq!(decoded.ack.rate, 0);
+        assert!(!decoded.request_w1);
 
-        let mut corrupt =
-            base64_decode(&SlotFrame::new(1, SLOT_INLINE, &data).encode(), Base64Alphabet::Std)
+        // 宽帧（mask 高字）：words = 1，header = 41 + 1 + 4 = 46。
+        let mut wide = SlotFrame::stream(300, vec![0; 0]);
+        wide.size = 512;
+        wide.ack = SlotCredit {
+            mask: SlotMask { words: [0, 0x8000_0001, 0, 0, 0, 0, 0, 0] },
+            seq: 299,
+            rate: 1234,
+        };
+        wide.request_w1 = true;
+        let wire = wide.wire_bytes();
+        assert_eq!(&wire[..8], b"XDRVSL08");
+        assert_eq!(wire[41], 1u8, "wide word count");
+        assert_eq!(&wire[42..46], &0x8000_0001u32.to_be_bytes());
+        assert_eq!(wire.len(), 46);
+        assert_eq!(&wire[37..41], &1u32.to_be_bytes(), "requestW1 shares mask bit 0");
+        let decoded = decode_slot(&base64_encode(&wire, Base64Alphabet::Std, true)).unwrap();
+        assert_eq!(decoded.ack.seq, 299);
+        assert_eq!(decoded.ack.rate, 1234);
+        assert_eq!(decoded.ack.mask.words[0], 0);
+        assert!(decoded.ack.mask.words[0] & 1 == 0);
+        assert_eq!(decoded.ack.mask.words[1], 0x8000_0001);
+        assert!(decoded.request_w1);
+        assert_eq!(decoded.mode, SLOT_STREAM);
+        assert_eq!(decoded.size, 512);
+
+        // 终止帧。
+        for (mode, frame) in [(SLOT_END, SlotFrame::end(9)), (SLOT_ERR, SlotFrame::err(10))] {
+            let d = decode_slot(&base64_encode(&frame.wire_bytes(), Base64Alphabet::Std, true))
                 .unwrap();
-        let last = corrupt.len() - 1;
-        corrupt[last] += 1;
-        let broken = [
-            String::new(),
-            "not base64".to_string(),
-            SlotFrame::new(1, SLOT_INLINE, &data).encode()[..20].to_string(),
-            "WERSVlNMMDE=".to_string(),
-            base64_encode(&corrupt, Base64Alphabet::Std, true),
-        ];
-        for b in broken {
+            assert_eq!(d.mode, mode);
+            assert_eq!(d.size, 0);
+            assert!(d.data.is_empty());
+        }
+        // 非法形态（Go decodeSlot 拒绝面）。
+        let mut bad = Vec::new();
+        bad.push(String::new());
+        bad.push("not-base64".to_string());
+        // 旧魔数 XDRVSL01 必须拒。
+        let mut old = SlotFrame::inline(1, b"x".to_vec()).wire_bytes();
+        old[..8].copy_from_slice(b"XDRVSL01");
+        bad.push(base64_encode(&old, Base64Alphabet::Std, true));
+        // inline 帧 size 与载荷不符。
+        let mut mismatch = SlotFrame::inline(1, b"abc".to_vec()).wire_bytes();
+        mismatch[17..21].copy_from_slice(&4u32.to_be_bytes());
+        bad.push(base64_encode(&mismatch, Base64Alphabet::Std, true));
+        // stream 帧却带内联数据。
+        let mut stream_bad = SlotFrame::stream(2, b"x".to_vec()).wire_bytes();
+        stream_bad[16] = SLOT_STREAM;
+        bad.push(base64_encode(&stream_bad, Base64Alphabet::Std, true));
+        for b in bad {
             assert!(decode_slot(&b).is_none(), "{b:?} decoded");
         }
+        // 拒绝 seq<0 / size>16MiB。
+        let mut neg = SlotFrame::inline(0, b"a".to_vec()).wire_bytes();
+        neg[8..16].copy_from_slice(&(-1i64).to_be_bytes());
+        assert!(decode_slot(&base64_encode(&neg, Base64Alphabet::Std, true)).is_none());
+        let mut huge = SlotFrame::stream(1, b"".to_vec()).wire_bytes();
+        huge[17..21].copy_from_slice(&((16usize << 20) as u32 + 1).to_be_bytes());
+        assert!(decode_slot(&base64_encode(&huge, Base64Alphabet::Std, true)).is_none());
     }
 
     #[test]
-    fn ring_roundtrip_validation_and_first_compat() {
-        let r = Ring {
-            up: SlotTable {
-                slots: vec!["u1".to_string(), "u2".to_string()],
-                watermark: "uw".to_string(),
-            },
-            down: SlotTable { slots: vec!["d1".to_string()], watermark: "dw".to_string() },
-            first: b"hello".to_vec(),
-        };
-        let decoded = decode_ring(&encode_ring(&r)).unwrap();
-        assert_eq!(decoded.up.slots, r.up.slots);
-        assert_eq!(decoded.up.watermark, "uw");
-        assert_eq!(decoded.down.slots, r.down.slots);
-        assert_eq!(decoded.first, b"hello");
+    fn hint_roundtrip_and_binding() {
+        let mut f = SlotFrame::inline(5, b"abc".to_vec());
+        f.request_w1 = true;
+        let hint = f.hint();
+        assert_eq!(hint.len(), 20);
+        let p = previous_hint(&hint, 6).expect("hint");
 
-        // 旧端 announce（无 first 键）干净解码（Go TestSlotRingFirstCompatibility）。
-        let decoded = decode_ring(&encode_ring(&Ring { first: Vec::new(), ..r.clone() })).unwrap();
-        assert!(decoded.first.is_empty());
-
-        // 非法形态：空水位线 / 超长 id / 空 id / first 非法 base64。
-        let missing = serde_json::json!({
-            "u": {"s": ["a"], "w": ""},
-            "d": {"s": ["b"], "w": "w"},
-        });
-        assert!(decode_ring(missing.to_string().as_bytes()).is_none());
-        let long_id = "x".repeat(MAX_SLOT_ID_LEN + 1);
-        let over = serde_json::json!({
-            "u": {"s": [long_id], "w": "w"},
-            "d": {"s": ["b"], "w": "w"},
-        });
-        assert!(decode_ring(over.to_string().as_bytes()).is_none());
-        let empty_id = serde_json::json!({
-            "u": {"s": [""], "w": "w"},
-            "d": {"s": ["b"], "w": "w"},
-        });
-        assert!(decode_ring(empty_id.to_string().as_bytes()).is_none());
-        let bad_first = "{\"u\":{\"s\":[\"a\"],\"w\":\"w\"},\"d\":{\"s\":[\"b\"],\"w\":\"w\"},\"first\":\"!!\"}".to_string();
-        assert!(decode_ring(bad_first.as_bytes()).is_none());
+        assert_eq!(p.seq, 5);
+        assert_eq!(p.mode, SLOT_INLINE);
+        assert_eq!(p.size, 3);
+        assert!(p.request_w1);
+        assert_eq!(p.ack.seq, -1);
+        assert!(previous_hint(&hint, 5).is_none(), "seq must bind seq-1");
+        assert!(previous_hint(&hint, 7).is_none());
+        assert!(previous_hint("AAAA", 6).is_none());
+        // 非法 mode / size 拒绝。
+        let mut bad = f.clone();
+        bad.mode = SLOT_END;
+        assert!(previous_hint(&bad.hint(), 6).is_none());
+        let mut zero = SlotFrame::inline(5, Vec::new());
+        zero.size = 0;
+        assert!(previous_hint(&zero.hint(), 6).is_none());
+        let mut big = SlotFrame::stream(5, b"".to_vec());
+        big.size = SLOT_MAX_FRAME + 1;
+        assert!(previous_hint(&big.hint(), 6).is_none());
+        let mut over = SlotFrame::inline(5, b"".to_vec());
+        over.size = SLOT_INLINE_LIMIT + 1;
+        assert!(previous_hint(&over.hint(), 6).is_none());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn make_ring_depth_follows_concurrency() {
-        for (set, want) in [(100u32, 100usize), (256, 256), (300, 256)] {
-            let p = Params::from_config(&Config { concurrency: set, ..Config::default() });
-            let ring = make_ring(Arc::new(MemSlots::new()), "session", &p).await.unwrap();
-            assert_eq!(ring.up.slots.len(), want, "concurrency {set} made the wrong depth");
-            assert_eq!(ring.down.slots.len(), want);
-        }
-        // concurrency 0 → 缺省 8；concurrency 1 → 下限 2（Go max(p.concurrency, 2)）。
-        let p = Params::from_config(&Config::default());
-        let ring = make_ring(Arc::new(MemSlots::new()), "s", &p).await.unwrap();
-        assert_eq!(ring.up.slots.len(), 8);
-        let p = Params::from_config(&Config { concurrency: 1, ..Config::default() });
-        let ring = make_ring(Arc::new(MemSlots::new()), "s", &p).await.unwrap();
-        assert_eq!(ring.up.slots.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn watermark_empty_is_negative_one_and_roundtrips() {
-        let store = Arc::new(MemSlots::new());
-        let id = store.make_slot("w", true).await.unwrap();
-        assert_eq!(read_watermark(store.as_ref(), &id).await.unwrap(), -1);
-        store.set_slot(&id, "42", None, true).await.unwrap();
-        assert_eq!(read_watermark(store.as_ref(), &id).await.unwrap(), 42);
-    }
-
-    /// 双向超圈往返 + 一侧关闭 → 另一侧 EOF（Go TestSlotConnRoundTrip）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_conn_roundtrip_both_directions_and_eof() {
-        let (mut client, mut server) = slot_pair(Arc::new(MemSlots::new()), 4, 64 << 10).await;
-        let up = random_payload(1 << 20);
-        let down = random_payload(300 << 10);
-        let (up_len, down_len) = (up.len(), down.len());
-        let up_for_main = up.clone();
-        let down_for_main = down.clone();
-
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &up).await.unwrap();
-            let mut got = vec![0u8; down_len];
-            read_exact_timed(&mut client, &mut got).await.unwrap();
-            assert_eq!(got, down, "downlink bytes changed");
-            client
-        });
-
-        let mut got_up = vec![0u8; up_len];
-        read_exact_timed(&mut server, &mut got_up).await.unwrap();
-        assert_eq!(got_up, up_for_main, "uplink bytes changed");
-
-        // 下行回写（上行写已在子任务先行）。
-        write_pieces(&mut server, &down_for_main).await.unwrap();
-        let mut client = writer.await.unwrap();
-        client.shutdown().await.unwrap();
-        let rest = read_to_end_timed(&mut server).await.unwrap();
-        assert!(rest.is_empty(), "closed writer must surface EOF, got {} bytes", rest.len());
-        server.shutdown().await.unwrap();
-    }
-
-    /// 不读的读者握住写侧而不是丢掉会被覆写的圈（Go TestSlotConnSlowReader）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_conn_slow_reader_holds_writer() {
-        let (mut client, mut server) = slot_pair(Arc::new(MemSlots::new()), 2, 16 << 10).await;
-        let payload = random_payload(400 << 10);
-        let expected = payload.clone();
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let got = read_to_end_timed(&mut server).await.unwrap();
-        assert_eq!(got, expected);
-        writer.await.unwrap();
-    }
-
-    /// 10 轮 ping-pong < 2s（Go TestSlotLatency）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_latency_ping_pong() {
-        let (mut client, mut server) = slot_pair(Arc::new(MemSlots::new()), 8, 64 << 10).await;
-        let began = Instant::now();
-        for _ in 0..10 {
-            for round in 0..2 {
-                let (writer, reader) = if round == 0 {
-                    (&mut client, &mut server)
-                } else {
-                    (&mut server, &mut client)
-                };
-                writer.write_all(b"ping").await.unwrap();
-                let mut buf = [0u8; 4];
-                read_exact_timed(reader, &mut buf).await.unwrap();
-            }
-        }
-        assert!(
-            began.elapsed() < Duration::from_secs(2),
-            "10 round trips took {:?}",
-            began.elapsed()
-        );
-    }
-
-    /// 写侧失败经 slotErr 即刻浮给读侧，随后的写也失败（Go TestSlotWriterFailure）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_writer_failure_surfaces_to_reader_and_writer() {
-        let mut store = MemSlots::new();
-        store.fail_segment_writes = true;
-        let store = Arc::new(store);
-        let (mut client, mut server) = slot_pair(store, 2, 16 << 10).await;
-        client.write_all(b"lost").await.unwrap();
-
-        let mut buf = [0u8; 10];
-        let read = server.read(&mut buf);
-        let err = tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("could not store segment"),
-            "the reader got {msg}, not the failure of the writer"
-        );
-
-        let mut failed = false;
-        for _ in 0..5000 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            if client.write_all(b"more").await.is_err() {
-                failed = true;
-                break;
-            }
-        }
-        assert!(failed, "Write did not fail");
-    }
-
-    /// 旧 body 读回一次后读者按校验和重取（Go TestSlotStaleBody）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_stale_body_recovery() {
-        let mut store = MemSlots::new();
-        store.stale_body_once = true;
-        let store = Arc::new(store);
-        let (mut client, mut server) = slot_pair(store, 2, 64 << 10).await;
-        let payload = random_payload(200 << 10);
-        let expected = payload.clone();
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
-        let got = read_to_end_timed(&mut server).await.unwrap();
-        assert_eq!(got, expected);
-        writer.await.unwrap();
-    }
-
-    /// 90KiB 突发全走内联零 body（Go TestSlotBurstSplitsInline）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_burst_splits_inline() {
-        let store = Arc::new(MemSlots::new());
-        let (mut client, mut server) = slot_pair(Arc::clone(&store), 8, 512 << 10).await;
-        let payload = random_payload(90 << 10);
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
-        let got = read_to_end_timed(&mut server).await.unwrap();
-        assert_eq!(got.len(), 90 << 10);
-        writer.await.unwrap();
-        let bodies = store.state.lock().bodies.len();
-        assert_eq!(bodies, 0, "a burst of 90 KiB went in {bodies} bodies, want none");
-    }
-
-    /// 卡死的 body 读被对冲救回（Go TestSlotBodyHedge）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_body_hedge_rescues_stuck_read() {
-        let store = MemSlots::new();
-        store.body_hang_first.store(true, Ordering::SeqCst);
-        let store = Arc::new(store);
-        let tuning = SlotTuning { body_hedge: Duration::from_millis(50), ..fast_tuning() };
-        let (mut client, mut server) = slot_pair_with(store.clone(), 2, 64 << 10, tuning).await;
-        let payload = random_payload(200 << 10);
-        let payload_len = payload.len();
-        let writer = tokio::spawn(async move {
-            // 单次全量写：close drain 的 burst 路径（buf > 4×inline）确定性产出
-            // >14KiB 的 media 段（随机分片在该参数组合下会全 inline、永不触 body 读）。
-            client.write_all(&payload).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
-        let got = read_to_end_timed(&mut server).await.unwrap();
-        assert_eq!(got.len(), payload_len);
-        writer.await.unwrap();
-        assert!(store.body_calls.load(Ordering::SeqCst) >= 2, "the stuck body read was not hedged");
-    }
-
-    /// body 读速率学习：慢读不浪发对冲、粘滞读按速对冲（Go TestSlotBodyHedgeRate）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slot_body_hedge_rate_learning() {
-        let store = Arc::new(MemSlots::new());
-        *store.body_delay.lock() = Some(Duration::from_millis(60));
-        let tuning = SlotTuning { body_hedge: Duration::from_millis(20), ..fast_tuning() };
-        let p = slot_params(1, 64 << 10);
-        let tasks = SessionTasks::new("hedge-rate-test");
-        let reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            SlotTable { slots: vec!["id".to_string()], watermark: "w".to_string() },
-            &p,
-            tuning,
-            tasks,
-            None,
-        );
-        let (_cancel, token) = cancel_pair();
-
-        // 首读建立速率。
-        read_body_hedged(&reader.shared, &token, "id", 1000).await.unwrap();
-        store.body_calls.store(0, Ordering::SeqCst);
-        let began = Instant::now();
-        read_body_hedged(&reader.shared, &token, "id", 1000).await.unwrap();
-        assert!(
-            began.elapsed() >= Duration::from_millis(60),
-            "the progressing read returned in {:?}, before its body was ready",
-            began.elapsed()
-        );
-        assert_eq!(store.body_calls.load(Ordering::SeqCst), 1, "a slow-rate read hedged");
-
-        let rate = reader.shared.state.lock().body_rate;
-        assert!(rate > 0.0, "no body read rate was learned");
-
-        // 粘滞读按已学速率对冲。
-        store.body_hang_first.store(true, Ordering::SeqCst);
-        store.body_calls.store(0, Ordering::SeqCst);
-        let began = Instant::now();
-        read_body_hedged(&reader.shared, &token, "id", 1000).await.unwrap();
-        assert!(store.body_calls.load(Ordering::SeqCst) >= 2, "a stuck read was not hedged");
-        assert!(began.elapsed() >= Duration::from_millis(60), "the hedge came too late");
-
-        // 全新 reader（无速率）：对冲至少等满 bodyHedge。
-        let fresh = Arc::new(MemSlots::new());
-        fresh.body_hang_first.store(true, Ordering::SeqCst);
-        let fresh_reader = new_slot_reader(
-            fresh,
-            SlotTable { slots: vec!["id".to_string()], watermark: "w".to_string() },
-            &p,
-            tuning,
-            SessionTasks::new("hedge-fresh-test"),
-            None,
-        );
-        let began = Instant::now();
-        read_body_hedged(&fresh_reader.shared, &token, "id", 1000).await.unwrap();
-        assert!(
-            began.elapsed() >= Duration::from_millis(20),
-            "with no learned rate the hedge came after {:?}",
-            began.elapsed()
-        );
-    }
-
-    /// 读侧窗口按本端并发裁剪（GH #729 评审 B1）：对端声明的环深更大 ⇒ 取本端并发；
-    /// 更小 ⇒ 不放大（环深即协议约束，抬不得）。
     #[test]
-    fn slot_reader_window_is_clamped_to_local_concurrency() {
-        let p = slot_params(8, 64 << 10);
-        let store = Arc::new(MemSlots::new());
-        let deep = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            SlotTable {
-                slots: (0..256).map(|i| format!("slot-{i}")).collect(),
-                watermark: "w".to_string(),
-            },
-            &p,
-            fast_tuning(),
-            SessionTasks::new("window-clamp-test"),
-            None,
-        );
-        assert_eq!(
-            deep.shared.window_bound, 8,
-            "a 256-slot peer ring must not raise the read window above the local concurrency"
-        );
-        let shallow = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            SlotTable { slots: vec!["a".to_string(), "b".to_string()], watermark: "w".to_string() },
-            &p,
-            fast_tuning(),
-            SessionTasks::new("window-shallow-test"),
-            None,
-        );
-        assert_eq!(
-            shallow.shared.window_bound, 2,
-            "a shallower peer ring must not be enlarged up to the local concurrency"
-        );
+    fn mask_operations_match_go() {
+        let mut m = SlotMask::default();
+        assert!(!m.has(0));
+        assert!(!m.has(1), "head bit reserved");
+        m.set(2);
+        assert!(m.has(2));
+        assert!(!m.has(1));
+        // bounded width 1 清掉所有（bit0 也清）。
+        let b = m.bounded(1);
+        assert!(b.is_zero());
+        assert!(m.bounded(2).has(2));
+        assert!(!m.bounded(1).has(2));
+        // shifted 1：bit2 → bit1（has(1) 恒 false 因保留位）。
+        let s = m.shifted(1);
+        assert!(!s.has(1));
+        m.set(3);
+        let s = m.shifted(1);
+        assert!(s.has(2));
+        // 跨字位移：word1 bit1（offset 34）右移 32 → word0 bit1（offset 2）。
+        let m2 = SlotMask { words: [0, 1 << 1, 0, 0, 0, 0, 0, 0] };
+        let s2 = m2.shifted(32);
+        assert!(s2.has(2));
+        assert_eq!(m2.extra(), 1);
+        let merged = m2.with(SlotMask { words: [1 << 1, 0, 0, 0, 0, 0, 0, 0] });
+        assert!(merged.has(2) && merged.has(34));
+        assert!(m2.bounded(2).is_zero());
+        // 偏移 >= 256 全清。
+        assert!(m2.shifted(256).is_zero());
     }
 
-    /// 对端帧声明的段大小超本端上限 ⇒ typed 拒（读入前拦；不读 body、不缓存毒对象）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slot_reader_rejects_oversize_peer_frame() {
-        let store = Arc::new(MemSlots::new());
-        let p = slot_params(8, 4096); // 本端段上限 4KiB
-        let id = store.make_slot("s", false).await.unwrap();
-        let description = raw_media_description(0, 16 << 20);
-        store.set_slot(&id, &description, None, true).await.unwrap();
-        let tasks = SessionTasks::new("oversize-frame-test");
-        let reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            SlotTable { slots: vec![id], watermark: "w".to_string() },
-            &p,
-            fast_tuning(),
-            tasks.clone(),
-            None,
-        );
-        let err = wait_reader_err(&reader).await;
-        assert_eq!(
-            err.kind(),
-            io::ErrorKind::InvalidData,
-            "an oversize peer frame must be a typed error: {err}"
-        );
-        assert!(
-            err.to_string().contains("over the local limit"),
-            "the error must name the limit: {err}"
-        );
-        assert_eq!(
-            store.body_calls.load(Ordering::SeqCst),
-            0,
-            "an oversize frame must be rejected before the body read"
-        );
-    }
+    #[test]
+    fn credit_bounds_validation_and_watermark_json() {
+        let depth = 8usize;
+        let last = 10i64;
+        // seq=-1 要求 rate==0 且 mask 非空。
+        let mut a = SlotCredit { mask: SlotMask::default(), seq: -1, rate: 0 };
+        assert!(bound_and_validate(a, last, depth).is_none());
+        a.mask.set(2);
+        let v = bound_and_validate(a, last, depth).unwrap();
+        assert_eq!(v.mask, a.mask);
+        // seq 超 last → 拒。
+        let mut b = SlotCredit { mask: SlotMask::default(), seq: 11, rate: 0 };
+        b.mask.set(2);
+        assert!(bound_and_validate(b, last, depth).is_none());
+        // rate 上限。
+        let max = (SLOT_MAX_FRAME * MAX_CONCURRENCY) as i64;
+        let c = SlotCredit { mask: SlotMask::default(), seq: 1, rate: max + 1 };
+        assert!(bound_and_validate(c, last, depth).is_none());
+        let c = SlotCredit { mask: SlotMask::default(), seq: 1, rate: max };
+        assert!(bound_and_validate(c, last, depth).is_some());
 
-    /// 构造声明给定大小的 media 帧 description（畸形帧面：size 与实际载荷无关）。
-    fn raw_media_description(seq: i64, size: u32) -> String {
-        let mut b = Vec::with_capacity(SLOT_HEADER_LEN);
-        b.extend_from_slice(SLOT_MAGIC);
-        b.extend_from_slice(&seq.to_be_bytes());
-        b.push(SLOT_MEDIA);
-        b.extend_from_slice(&size.to_be_bytes());
-        b.extend_from_slice(&0u32.to_be_bytes());
-        base64_encode(&b, Base64Alphabet::Std, true)
-    }
-
-    /// 等读侧报错（读侧把错误放进共享核；消费者面 `take_err` 取走）。
-    async fn wait_reader_err(reader: &SlotReader) -> io::Error {
-        for _ in 0..300 {
-            let err = reader.shared.state.lock().err.take();
-            if let Some(err) = err {
-                return err;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the slot reader reported no error");
-    }
-
-    /// 首次头读挂死被对冲救回（Go TestSlotHeadReadOverlaps）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_head_read_overlaps() {
-        let store = Arc::new(MemSlots::new());
-        store.desc_hang_first.store(true, Ordering::SeqCst);
-        let (mut client, mut server) = slot_pair(store, 4, 64 << 10).await;
-        for round in 0..2 {
-            if round == 0 {
-                client.write_all(b"ping").await.unwrap();
-                let mut buf = [0u8; 4];
-                read_exact_timed(&mut server, &mut buf).await.unwrap();
-            } else {
-                server.write_all(b"ping").await.unwrap();
-                let mut buf = [0u8; 4];
-                read_exact_timed(&mut client, &mut buf).await.unwrap();
-            }
-        }
-    }
-
-    /// 读写双迟滞下 8 段突发仍按窗并发（Go TestSlotReadAheadBurst）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_read_ahead_burst_beats_the_lag() {
-        let mut store = MemSlots::new();
-        store.desc_lag = Some(Duration::from_millis(200));
-        store.write_lag = Some(Duration::from_millis(600));
-        let store = Arc::new(store);
-        let tuning = SlotTuning {
-            tail_min: Duration::from_millis(150),
-            tail_max: Duration::from_millis(800),
-            ..fast_tuning()
-        };
-        let (mut client, mut server) = slot_pair_with(store, 16, 512 << 10, tuning).await;
-        let payload = random_payload(8 * SLOT_INLINE_LIMIT);
-        let began = Instant::now();
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-        });
-        let mut got = vec![0u8; 8 * SLOT_INLINE_LIMIT];
-        read_exact_timed(&mut server, &mut got).await.unwrap();
-        writer.await.unwrap();
-        assert!(
-            began.elapsed() < Duration::from_millis(1700),
-            "a burst of 8 segments took {:?} to read",
-            began.elapsed()
-        );
-    }
-
-    /// 140KiB 突发零 body（Go TestSlotLargeBurstInline）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_large_burst_inline() {
-        let store = Arc::new(MemSlots::new());
-        let (mut client, mut server) = slot_pair(Arc::clone(&store), 16, 512 << 10).await;
-        let payload = random_payload(10 * SLOT_INLINE_LIMIT);
-        let expected = payload.clone();
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-        });
-        let mut got = vec![0u8; 10 * SLOT_INLINE_LIMIT];
-        read_exact_timed(&mut server, &mut got).await.unwrap();
-        writer.await.unwrap();
-        assert_eq!(got, expected);
-        let bodies = store.state.lock().bodies.len();
-        assert_eq!(bodies, 0, "a burst of 140 KiB went in {bodies} bodies, want none");
-    }
-
-    /// 深环（32 槽）768KiB 往返（Go TestSlotDeepRingRoundTrip 参数降载版）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_deep_ring_roundtrip() {
-        let (mut client, mut server) = slot_pair(Arc::new(MemSlots::new()), 32, 64 << 10).await;
-        let payload = random_payload(768 << 10);
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
-        let got = read_to_end_timed(&mut server).await.unwrap();
-        assert_eq!(got.len(), 768 << 10);
-        writer.await.unwrap();
-    }
-
-    /// 缺 1 时窗口仍够到 40（Go TestSlotReaderReachesPastWindow）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slot_reader_reaches_past_window() {
-        let store = Arc::new(MemSlots::new());
-        let p = slot_params(64, 512 << 10);
-        let ring =
-            make_ring(Arc::clone(&store) as Arc<dyn SlotStore>, "session", &p).await.unwrap();
-        let mut reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            ring.down.clone(),
-            &p,
-            fast_tuning(),
-            SessionTasks::new("reach-test"),
-            None,
-        );
-        async fn next_chunk(reader: &mut SlotReader) -> Vec<u8> {
-            let recv = reader.receiver.recv();
-            tokio::time::timeout(Duration::from_secs(10), recv)
-                .await
-                .expect("no segment came")
-                .expect("reader channel closed")
-        }
-        let put = |store: Arc<MemSlots>, seq: i64| {
-            let slot = ring.down.slots[(seq as usize) % ring.down.slots.len()].clone();
-            async move {
-                store
-                    .set_slot(
-                        &slot,
-                        &SlotFrame::new(seq, SLOT_INLINE, &[seq as u8]).encode(),
-                        None,
-                        false,
-                    )
-                    .await
-                    .unwrap();
-            }
-        };
-        put(Arc::clone(&store), 0).await;
-        assert_eq!(next_chunk(&mut reader).await, vec![0]);
-        for seq in 2..=40i64 {
-            put(Arc::clone(&store), seq).await;
-        }
-        let last = ring.down.slots[40 % ring.down.slots.len()].clone();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            reader.wake();
-            if store.state.lock().polled.contains(&last) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "segment 40 was never asked for while segment 1 was missing"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        put(store, 1).await;
-        for seq in 1..=40i64 {
-            assert_eq!(
-                next_chunk(&mut reader).await,
-                vec![seq as u8],
-                "segment {seq} came out of order"
-            );
-        }
-    }
-
-    /// 在飞段写峰值 ≤ slotWriteInflight（Go TestSlotWriteInflightCap）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_write_inflight_cap() {
-        let mut store = MemSlots::new();
-        store.frame_write_delay = Duration::from_millis(20);
-        let store = Arc::new(store);
-        let (mut client, mut server) = slot_pair(store.clone(), 48, 512 << 10).await;
-        let payload = random_payload(60 * SLOT_INLINE_LIMIT);
-        let writer = tokio::spawn(async move {
-            write_pieces(&mut client, &payload).await.unwrap();
-        });
-        let mut got = vec![0u8; 60 * SLOT_INLINE_LIMIT];
-        read_exact_timed(&mut server, &mut got).await.unwrap();
-        writer.await.unwrap();
-        let peak = store.write_peak.load(Ordering::SeqCst);
-        assert!(
-            peak <= DEFAULT_TUNING.write_inflight,
-            "{peak} segments were written at once, want at most {}",
-            DEFAULT_TUNING.write_inflight
-        );
-    }
-
-    /// 首段经 announce 内嵌先行，圈写放行后余量按序续（Go TestSlotFirstAnnouncement）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_first_announcement_primes_the_stream() {
-        let store = Arc::new(MemSlots::new());
-        let p = Params::from_config(&Config {
-            concurrency: 2,
-            segment_bytes: 4096,
-            flush_interval_ms: 1,
-            poll_interval_ms: 1,
-            max_poll_interval_ms: 5,
-            session_ttl_seconds: 60,
-            ..Config::default()
-        });
-        let ring = make_ring(Arc::clone(&store) as Arc<dyn SlotStore>, "first", &p).await.unwrap();
-        *store.hold_target.lock() = Some(ring.up.slots[0].clone());
-
-        let (first_tx, mut first_rx) = tokio::sync::mpsc::channel(1);
-        let client_tasks = SessionTasks::new("first-ann-client");
-        let writer = new_slot_writer(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            ring.up.clone(),
-            &p,
-            fast_tuning(),
-            client_tasks.clone(),
-            Some(first_tx),
-        );
-        let client_reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            ring.down.clone(),
-            &p,
-            fast_tuning(),
-            client_tasks.clone(),
-            None,
-        );
-        let mut client = Conn::new_slot_parts(
-            writer,
-            client_reader,
-            Arc::clone(&store) as Arc<dyn Storage>,
-            client_tasks,
-            None,
-        );
-
-        let payload = random_payload(10_000);
-        let payload_expected = payload.clone();
-        let write_task = tokio::spawn(async move {
-            client.write_all(&payload).await.unwrap();
-            client.shutdown().await.unwrap();
-        });
-        let first = tokio::time::timeout(Duration::from_secs(5), first_rx.recv())
-            .await
-            .expect("the writer never flushed seq 0")
-            .expect("first channel closed");
-        assert_eq!(first.len(), 4096);
-
-        let mut announced = ring.clone();
-        announced.first = first.clone();
-        let encoded = encode_ring(&announced);
-        assert!(
-            encoded.len() <= DRIVE_INLINE_LIMIT,
-            "the test announcement is {} bytes, want the inline path",
-            encoded.len()
-        );
-        let decoded = decode_ring(&encoded).unwrap();
-
-        // 服务端写 decoded.Down、读 decoded.Up（Go newSlotConn(decoded.Down, decoded.Up)）。
-        let server_tasks = SessionTasks::new("first-ann-server");
-        let server_reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            decoded.up.clone(),
-            &p,
-            fast_tuning(),
-            server_tasks.clone(),
-            Some(decoded.first.clone()),
-        );
-        let server_writer = new_slot_writer(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            decoded.down.clone(),
-            &p,
-            fast_tuning(),
-            server_tasks.clone(),
-            None,
-        );
-        let mut server: Box<dyn Connection> = Box::new(Conn::new_slot_parts(
-            server_writer,
-            server_reader,
-            Arc::clone(&store) as Arc<dyn Storage>,
-            server_tasks,
-            None,
+        // 选择性确认：delta=2 mask bit2。
+        let mut d = SlotCredit { seq: 0, ..Default::default() };
+        d.mask.set(2);
+        assert!(!selectively_confirms(&d, 0));
+        assert!(!selectively_confirms(&d, 1));
+        assert!(selectively_confirms(&d, 2));
+        assert!(!selectively_confirms(&d, 3));
+        // advances。
+        assert!(advances(
+            &SlotCredit { mask: SlotMask::default(), seq: 2, rate: 0 },
+            1,
+            SlotMask::default()
         ));
+        assert!(advances(&d, 0, SlotMask::default()));
+        let zero = SlotMask::default();
+        assert!(advances(&d, 0, SlotMask::default()));
+        assert!(!advances(&SlotCredit { seq: 0, ..Default::default() }, 0, zero));
 
-        let mut got_first = vec![0u8; first.len()];
-        read_exact_timed(&mut server, &mut got_first).await.unwrap();
-        assert_eq!(got_first, first, "the primed first bytes changed");
-
-        // 放行槽 0 写，圈写续齐余量。
-        *store.hold_target.lock() = None;
-        store.hold_gate.notify_waiters();
-        let mut rest = vec![0u8; payload_expected.len() - first.len()];
-        read_exact_timed(&mut server, &mut rest).await.unwrap();
-        let mut whole = got_first;
-        whole.extend_from_slice(&rest);
-        assert_eq!(whole, payload_expected, "the stream was duplicated or changed");
-        write_task.await.unwrap();
-    }
-
-    /// 回压唤醒契约（bd lsp01）：「关窗重查」以 waker=None 抢到 permit 时，不得把
-    /// 应用登记的 waker 吞掉——被吞 = 应用永久 Pending（现场 buf=0 / permits 满 /
-    /// 无人再唤醒）。会合门把「上传出口放回 permit」钉在两次试探之间。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn flush_recheck_hands_the_write_waker_back() {
-        let store = Arc::new(MemSlots::new());
-        // 后台 flush 循环与本用例共用闸与会合门：1ms 节拍会抢走用例放回的 permit
-        // （评审 I1）——把它的 flush 拍拉到用例寿命之外，闸只归用例操作。
-        let mut p = slot_params(2, 4096);
-        p.flush_interval = Duration::from_secs(60);
-        let ring =
-            make_ring(Arc::clone(&store) as Arc<dyn SlotStore>, "wake-hand", &p).await.unwrap();
-        let tasks = SessionTasks::new("wake-hand");
-        let writer = new_slot_writer(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            ring.up.clone(),
-            &p,
-            fast_tuning(),
-            tasks,
-            None,
-        );
-        let shared = Arc::clone(&writer.shared);
-        shared.ack.lock().acked = 0; // 水位线放行：上传不会卡在 drained
-
-        // 1) permit 全在飞（两个上传占满闸）。
-        let held0 = shared.sem.clone().try_acquire_owned().unwrap();
-        let held1 = shared.sem.clone().try_acquire_owned().unwrap();
-        assert_eq!(shared.sem.available_permits(), 0, "闸必须先占满");
-
-        // 2) 应用侧：灌满一段后再写一次 → flush 回压 Pending，waker 登记。
-        let (wakes, waker) = counting_waker();
-        let mut cx = Context::from_waker(&waker);
-        let full = vec![7u8; 4096];
-        assert!(writer.poll_write(&mut cx, &full).is_ready(), "首写只入缓冲");
-        assert!(writer.poll_write(&mut cx, b"x").is_pending(), "闸满时必须回压");
-        assert!(shared.write_wake.lock().is_some(), "Pending 必须登记 waker");
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
-
-        // 3) 另一线程（flush 循环形态，waker=None）停在会合点；该线程放回 permit 后
-        //    重查成功，随后上传出口的 take 才发生（= 偷窃时序）。
-        shared.recheck_gate.store(1, Ordering::SeqCst);
-        let flush = {
-            let writer = Arc::clone(&writer);
-            tokio::spawn(async move {
-                let mut state = writer.shared.state.lock();
-                writer.flush_locked(&mut state, None)
-            })
+        // 水位线 JSON（Go 字段序 m,s,r,x）。
+        let credit = SlotCredit {
+            mask: SlotMask { words: [0x0000_0004, 0x0000_0001, 0, 0, 0, 0, 0, 0] },
+            seq: 42,
+            rate: 777,
         };
-        let mut spins = 0u32;
-        while shared.recheck_gate.load(Ordering::SeqCst) != 3 {
-            std::hint::spin_loop();
-            spins += 1;
-            assert!(spins < 200_000_000, "关窗重查没有走到会合点");
-        }
-        drop(held0); // 「上传出口」先放 permit
-        shared.recheck_gate.store(2, Ordering::SeqCst);
-        let progressed = tokio::time::timeout(Duration::from_secs(5), flush)
-            .await
-            .expect("关窗重查卡死")
-            .unwrap();
-        assert!(progressed.unwrap(), "放回 permit 后重查必须拿得到");
-        shared.inflight.0.fetch_add(1, Ordering::SeqCst);
-        shared.finish_upload(); // 「上传出口」的 take 排在重查之后
-        drop(held1);
-
-        // 4) 契约：登记的 waker 必须被唤醒（被吞 = 计数停在 0）。
-        assert!(
-            wakes.0.load(Ordering::SeqCst) >= 1,
-            "关窗重查把已登记的 waker 吞掉了：写侧永久 Pending"
-        );
-        assert!(shared.write_wake.lock().is_none(), "取走的 waker 必须已唤醒");
+        let json = encode_watermark(&credit);
+        assert_eq!(json, "{\"m\":4,\"s\":42,\"r\":777,\"x\":[1]}");
+        let parsed = decode_watermark(&json).unwrap();
+        assert_eq!(parsed, credit);
+        let plain = decode_watermark("{\"m\":2,\"s\":5,\"r\":9}").unwrap();
+        assert_eq!(plain.mask.words, [2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(plain.seq, 5);
+        assert_eq!(plain.rate, 9);
+        // 空对象保持 Seq/Rate=-1（Go 预置）。
+        let empty = decode_watermark("{}").unwrap();
+        assert_eq!((empty.seq, empty.rate), (-1, -1));
+        assert!(decode_watermark("not json").is_none());
+        assert!(decode_watermark("{\"m\":0,\"s\":1,\"r\":0,\"x\":[1,2,3,4,5,6,7,8]}").is_none());
     }
 
-    /// 同槽上一圈的上传未结束时本圈不得写槽（偏差③）。depth 2 ⇒ seq 0 与 seq 2
-    /// 同槽：夹具扣住 seq 0 的写，而水位线已放行 seq 2。seq 2 的上传必须停在槽外，
-    /// 直到 seq 0 的写结束并把它唤醒；读端最终读到 seq 2。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_upload_waits_for_the_previous_lap() {
-        let store = Arc::new(MemSlots::new());
-        *store.hold_seq.lock() = Some(0);
-        let tasks = SessionTasks::new("lap-order");
-        let (shared, up) = lap_writer(&store, "lap-order", &tasks).await;
-        let (slot0, slot1) = (up.slots[0].clone(), up.slots[1].clone());
-        let plain = counting_waker().1;
-
-        let mut up0 = launch_upload(&shared, 0, segment_bytes(0));
-        let mut up1 = launch_upload(&shared, 1, segment_bytes(1));
-        assert!(poll_once(&mut up0, &plain).is_pending(), "segment 0 must stay held");
-        assert!(poll_once(&mut up1, &plain).is_ready(), "segment 1 has a free slot");
-        let mut up2 = launch_upload(&shared, 2, segment_bytes(2));
-        let (wakes, waker) = counting_waker();
-        let second = poll_once(&mut up2, &waker);
-        assert_eq!(
-            written_frames(&store, &slot0),
-            [(0, SLOT_INLINE)],
-            "segment 2 was written into slot 0 while segment 0 was still being written"
-        );
-        assert!(second.is_pending(), "segment 2 must wait for the previous lap of its slot");
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
-
-        *store.hold_seq.lock() = None;
-        store.hold_gate.notify_waiters();
-        assert!(poll_once(&mut up0, &plain).is_ready(), "segment 0 never landed");
-        assert!(
-            wakes.0.load(Ordering::SeqCst) > 0,
-            "finishing segment 0 must wake the upload waiting for slot 0"
-        );
-        assert!(poll_once(&mut up2, &waker).is_ready(), "segment 2 never landed");
-        assert_eq!(
-            written_frames(&store, &slot0),
-            [(0, SLOT_INLINE), (2, SLOT_INLINE)],
-            "slot 0 must receive segment 2 only after segment 0"
-        );
-        assert_eq!(written_frames(&store, &slot1), [(1, SLOT_INLINE)]);
-
-        // 读端（first 预置 seq 0）按序取到 seq 1、seq 2。
-        let mut reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            up,
-            &slot_params(2, 4096),
-            fast_tuning(),
-            tasks,
-            Some(segment_bytes(0)),
-        );
-        let mut got = Vec::new();
-        for _ in 0..3 {
-            let chunk = tokio::time::timeout(Duration::from_secs(5), reader.receiver.recv())
-                .await
-                .expect("the reader stalled: a segment never arrived")
-                .expect("the reader closed early");
-            got.extend(chunk);
-        }
-        assert_eq!(
-            got,
-            [segment_bytes(0), segment_bytes(1), segment_bytes(2)].concat(),
-            "the reader did not receive segments 0, 1, 2 in order"
-        );
-    }
-
-    /// 上一圈以失败收场同样算结束（写失败落 ERR 帧 / `await_drained` 判停、取消）：
-    /// 它必须唤醒并放行下一圈，且下一圈的写不抢在它前面。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_upload_failure_frees_the_slot_for_the_next_lap() {
-        let mut raw = MemSlots::new();
-        raw.fail_segment_writes = true;
-        let store = Arc::new(raw);
-        let tasks = SessionTasks::new("lap-failure");
-        let (shared, up) = lap_writer(&store, "lap-failure", &tasks).await;
-        let (slot0, slot1) = (up.slots[0].clone(), up.slots[1].clone());
-        let plain = counting_waker().1;
-
-        // 写失败 → 落 ERR 帧。
-        let mut up0 = launch_upload(&shared, 0, segment_bytes(0));
-        let mut up2 = launch_upload(&shared, 2, segment_bytes(2));
-        let (wakes, waker) = counting_waker();
-        assert!(poll_once(&mut up2, &waker).is_pending());
-        assert!(poll_once(&mut up0, &plain).is_ready());
-        assert!(wakes.0.load(Ordering::SeqCst) > 0, "a failed upload must still wake the next lap");
-        assert!(
-            poll_once(&mut up2, &waker).is_ready(),
-            "segment 2 stayed blocked behind segment 0"
-        );
-        assert_eq!(
-            written_frames(&store, &slot0),
-            [(0, SLOT_INLINE), (0, SLOT_ERR), (2, SLOT_INLINE), (2, SLOT_ERR)]
-        );
-
-        // await_drained 以 Err 返回（判停 / 取消同臂）：seq 3 卡在水位线重试里，
-        // 此时水位线前进放行了 seq 5；seq 3 被取消收场后必须放行 seq 5。
-        let mut up3 = launch_upload(&shared, 3, segment_bytes(3));
-        assert!(poll_once(&mut up3, &plain).is_pending());
-        shared.ack.lock().acked = 3;
-        let mut up5 = launch_upload(&shared, 5, segment_bytes(5));
-        let (wakes, waker) = counting_waker();
-        assert!(poll_once(&mut up5, &waker).is_pending());
-        tasks.cancel_pending();
-        assert!(poll_once(&mut up3, &plain).is_ready());
-        assert!(
-            wakes.0.load(Ordering::SeqCst) > 0,
-            "a cancelled upload must still wake the next lap"
-        );
-        assert!(
-            poll_once(&mut up5, &waker).is_ready(),
-            "segment 5 stayed blocked behind segment 3"
-        );
-        assert_eq!(written_frames(&store, &slot1), [(5, SLOT_INLINE), (5, SLOT_ERR)]);
-    }
-
-    /// 读端窗口 spawn 被会话闸拒发时不得自锁：拒发分支调 `set_err_msg` 会再锁
-    /// `state`，此前快照用的 guard 必须已离开作用域（否则 worker 永久卡死、
-    /// runtime 收不回）。读端循环放独立线程单拍驱动：卡死即超时判红，不挂测试进程。
     #[test]
-    fn slot_reader_run_ends_when_fetch_spawn_is_rejected() {
-        let (stop, stop_token) = cancel_pair();
-        let (active_gen, _) = watch::channel(0_u64);
-        let now = xray_frame::compat::clock().now_instant();
-        let tasks = SessionTasks::new("rejected-fetch");
-        let shared = Arc::new(ReaderShared {
-            store: Arc::new(MemSlots::new()) as Arc<dyn SlotStore>,
-            table: SlotTable {
-                slots: vec!["up-0".to_string(), "up-1".to_string()],
-                watermark: "up-w".to_string(),
-            },
-            tuning: fast_tuning(),
-            eager_window: Duration::from_millis(50),
-            max_poll_interval: Duration::from_millis(20),
-            max_segment_bytes: 64 << 10,
-            window_bound: 2,
-            state: Mutex::new(ReaderState {
-                head: 0,
-                started: false,
-                frontier: 0,
-                hit_at: now,
-                gap: Duration::ZERO,
-                active_at: now,
-                err: None,
-                body_rate: 0.0,
-            }),
-            wake: Notify::new(),
-            grow: Notify::new(),
-            acks: Notify::new(),
-            active_gen,
-            stop,
-            stop_token: stop_token.clone(),
-        });
-        tasks.close(); // 会话闸已关：此后的取件任务一律拒发。
+    fn ring_json_lazy_decode_binding() {
+        let ids: Vec<String> = (0..2 * (3 + 1) + 1).map(|i| format!("id-{i}")).collect();
+        let r = lazy_ring("sess", 3, &ids);
+        assert!(r.lazy);
+        assert_eq!(r.up.slots, vec!["id-0", "id-1", "id-2"]);
+        assert_eq!(r.up.watermark, "id-3");
+        assert_eq!(r.down.slots, vec!["id-4", "id-5", "id-6"]);
+        assert_eq!(r.down.watermark, "id-7");
+        assert_eq!(r.up.name, "streams/sess/c2s");
+        let mut ring = r.clone();
+        ring.first = b"hi".to_vec();
+        let encoded = encode_ring(&ring);
+        let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(json["lazy"], true);
+        assert_eq!(json["u"]["s"][0], "id-0");
+        assert_eq!(json["first"], "aGk=");
+        let mut unchecked = HashMap::new();
+        let decoded = decode_ring(&encoded, "sess", &mut unchecked).expect("decode");
+        assert_eq!(decoded.up.slots, ring.up.slots);
+        assert_eq!(decoded.down.watermark, "id-7");
+        assert_eq!(decoded.first, b"hi");
+        assert_eq!(unchecked.get("id-0").map(String::as_str), Some("streams~sess~c2s~s0"));
+        assert_eq!(unchecked.get("id-7").map(String::as_str), Some("streams~sess~s2c~w"));
 
-        let (tx, _rx) = mpsc::channel(1);
-        let mut run = Box::pin(slot_reader_run(Arc::clone(&shared), tasks, tx));
-        let (done, finished) = std::sync::mpsc::channel();
-        let waker = counting_waker().1;
-        std::thread::spawn(move || {
-            let polled = run.as_mut().poll(&mut Context::from_waker(&waker));
-            let _ = done.send(polled);
-        });
-        let polled = finished
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader run loop deadlocked on a rejected fetch spawn");
-        assert!(polled.is_ready(), "reader run loop kept waiting after a rejected fetch spawn");
-        assert_eq!(
-            shared.state.lock().err.as_ref().map(io::Error::to_string),
-            Some("reader loop stopped: fetch task admission rejected".to_string())
-        );
+        // lazy 缺失/false 拒绝。
+        let mut no_lazy = ring.clone();
+        no_lazy.lazy = false;
+        let mut u = HashMap::new();
+        assert!(decode_ring(&encode_ring(&no_lazy), "sess", &mut u).is_none());
+        // first 超 16KiB 拒绝。
+        let mut big_first = ring.clone();
+        big_first.first = vec![1; SLOT_INLINE_LIMIT + 1];
+        let mut u = HashMap::new();
+        assert!(decode_ring(&encode_ring(&big_first), "sess", &mut u).is_none());
+        // 重复 ID 拒绝。
+        let mut dup = ring.clone();
+        dup.first.clear();
+        dup.down.slots[0] = dup.up.slots[0].clone();
+        let mut u = HashMap::new();
+        assert!(decode_ring(&encode_ring(&dup), "sess", &mut u).is_none());
+        // 非法 ID 字符拒绝。
+        let mut bad = ring.clone();
+        bad.first.clear();
+        let mut bad_ids = ids.clone();
+        bad_ids[0] = "bad/id".to_string();
+        bad.lazy = true;
+        let br = lazy_ring("sess", 3, &bad_ids);
+        assert!(decode_ring(&encode_ring(&br), "sess", &mut u).is_none());
+        // 空槽位表拒绝。
+        let mut zero = ring.clone();
+        zero.up.slots.clear();
+        let mut u = HashMap::new();
+        assert!(decode_ring(&encode_ring(&zero), "sess", &mut u).is_none());
+        // 超 256 槽拒绝。
+        let deep_ids: Vec<String> = (0..2 * (257 + 1) + 1).map(|i| format!("d{i}")).collect();
+        let deep = lazy_ring("sess", 257, &deep_ids);
+        let mut u = HashMap::new();
+        assert!(decode_ring(&encode_ring(&deep), "sess", &mut u).is_none());
     }
 
-    /// 过大的首段塞不进 announce（Go TestSlotFirstAnnouncementTooLarge）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slot_first_announcement_too_large_falls_back() {
-        let store = Arc::new(MemSlots::new());
-        let p = Params::from_config(&Config {
-            concurrency: 2,
-            segment_bytes: 256 << 10,
-            flush_interval_ms: 1,
-            session_ttl_seconds: 60,
-            ..Config::default()
-        });
-        let ring =
-            make_ring(Arc::clone(&store) as Arc<dyn SlotStore>, "large-first", &p).await.unwrap();
-        let (first_tx, mut first_rx) = tokio::sync::mpsc::channel(1);
-        let tasks = SessionTasks::new("large-first-client");
-        let writer = new_slot_writer(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            ring.up.clone(),
-            &p,
-            fast_tuning(),
-            tasks.clone(),
-            Some(first_tx),
-        );
-        let reader = new_slot_reader(
-            Arc::clone(&store) as Arc<dyn SlotStore>,
-            ring.down.clone(),
-            &p,
-            fast_tuning(),
-            tasks.clone(),
-            None,
-        );
-        let mut client = Conn::new_slot_parts(
-            writer,
-            reader,
-            Arc::clone(&store) as Arc<dyn Storage>,
-            tasks,
-            None,
-        );
-        let payload = random_payload(300 << 10);
-        let write_task = tokio::spawn(async move {
-            client.write_all(&payload).await.unwrap();
-        });
-        write_task.await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), first_rx.recv())
-            .await
-            .expect("the writer never flushed seq 0")
-            .expect("first channel closed");
-        assert!(
-            first.len() > SLOT_INLINE_LIMIT,
-            "the first segment is {} bytes, want a media segment",
-            first.len()
-        );
-        let mut with_first = ring.clone();
-        with_first.first = first;
-        assert!(encode_ring(&with_first).len() > DRIVE_INLINE_LIMIT);
-        // Go TestSlotFirstAnnouncementTooLarge 不 close（无读端的 close 会等满
-        // close_grace）；测试目标只有 first 捕获与编码体积，conn 随 task 结束丢弃。
-    }
-
-    /// 持续的 body 校验和不匹配在判停内判死（Go TestHeadBodyChecksumMismatchFails）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn head_body_checksum_mismatch_fails() {
-        let tuning = SlotTuning {
-            stall_timeout: Duration::from_millis(100),
-            body_hedge: Duration::from_millis(50),
-            ..fast_tuning()
-        };
-        let p = Params::from_config(&Config {
-            concurrency: 1,
-            eager_window_ms: 50,
-            max_poll_interval_ms: 5,
-            ..Config::default()
-        });
-        let mut reader = new_slot_reader(
-            Arc::new(BadBodySlots),
-            SlotTable { slots: vec!["id".to_string()], watermark: "w".to_string() },
-            &p,
-            tuning,
-            SessionTasks::new("mismatch-test"),
-            None,
-        );
-        let began = Instant::now();
-        let recv = reader.receiver.recv();
-        match tokio::time::timeout(Duration::from_secs(3), recv).await {
-            Err(_) => panic!("a persistent checksum mismatch retried forever"),
-            Ok(None) => {},
-            Ok(Some(_)) => panic!("a mismatched body was delivered"),
-        }
-        assert!(began.elapsed() < Duration::from_secs(3));
-        let err = reader.take_err().expect("reader ended without an error").to_string();
-        assert!(err.contains("no usable body"), "reader ended with {err}");
-    }
-
-    /// 空槽持续空闲而非失败（Go TestEmptySlotStaysIdle）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn empty_slot_stays_idle() {
-        let tuning = SlotTuning { stall_timeout: Duration::from_millis(100), ..fast_tuning() };
-        let p = Params::from_config(&Config {
-            concurrency: 1,
-            eager_window_ms: 50,
-            max_poll_interval_ms: 5,
-            ..Config::default()
-        });
-        let mut reader = new_slot_reader(
-            Arc::new(EmptySlots),
-            SlotTable { slots: vec!["id".to_string()], watermark: "w".to_string() },
-            &p,
-            tuning,
-            SessionTasks::new("idle-test"),
-            None,
-        );
-        let recv = reader.receiver.recv();
-        let outcome = tokio::time::timeout(Duration::from_millis(300), recv).await;
-        assert!(outcome.is_err(), "an empty slot failed the reader instead of staying idle");
-    }
-
-    /// 槽位持续消失越过判停 → 读侧报 is gone（B5 验收「过期槽」锚）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gone_slot_fails_reader() {
-        let tuning = SlotTuning { gone_timeout: Duration::from_millis(200), ..fast_tuning() };
-        let p = Params::from_config(&Config {
-            concurrency: 1,
-            eager_window_ms: 50,
-            max_poll_interval_ms: 5,
-            ..Config::default()
-        });
-        let mut reader = new_slot_reader(
-            Arc::new(GoneSlots),
-            SlotTable { slots: vec!["id".to_string()], watermark: "w".to_string() },
-            &p,
-            tuning,
-            SessionTasks::new("gone-test"),
-            None,
-        );
-        let began = Instant::now();
-        let recv = reader.receiver.recv();
-        match tokio::time::timeout(Duration::from_secs(3), recv).await {
-            Err(_) => panic!("a gone slot kept the reader alive forever"),
-            Ok(None) => {},
-            Ok(Some(_)) => panic!("a gone slot delivered data"),
-        }
-        assert!(began.elapsed() >= Duration::from_millis(200));
-        let err = reader.take_err().expect("reader ended without an error").to_string();
-        assert!(err.contains("is gone"), "reader ended with {err}");
+    #[test]
+    fn need_credit_matches_go_thresholds() {
+        assert!(!need_credit(0, 8, 0, 4 << 20));
+        assert!(need_credit(5, 8, 0, 4 << 20), "5/8 of depth 8 = 5");
+        assert!(!need_credit(4, 8, 0, 4 << 20));
+        assert!(need_credit(0, 8, 2 << 20, 4 << 20), "half window");
+        assert!(!need_credit(0, 8, (2 << 20) - 1, 4 << 20));
     }
 }
