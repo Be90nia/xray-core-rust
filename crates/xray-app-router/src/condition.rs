@@ -1408,6 +1408,7 @@ mod proc_parse {
     /// 回落候选按 Go 语义**后者覆盖前者**（Go 每次命中即覆写 `onlyMatchedPort`）。
     ///
     /// 纯函数（表文本由调用方注入）⇒ 跨平台可单测，不依赖真 `/proc`。
+    #[cfg(test)]
     pub(super) fn find_inode_in_tables(
         tables: &[&str],
         target_ip: IpAddr,
