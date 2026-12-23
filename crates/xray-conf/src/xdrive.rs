@@ -143,7 +143,7 @@ fn validate_outbound(
     }
     // ② encryption 无 ENC 拒（Go `:289-292`；空串/畸形一并拒，见模块文档语义差异注）。
     let encryption = user.get("encryption").and_then(|v| v.as_str()).unwrap_or("");
-    if parse_client_encryption(encryption).is_none() {
+    if !matches!(parse_client_encryption(encryption), Ok(Some(_))) {
         return Err(lint_err(
             kind,
             tag,
@@ -189,7 +189,7 @@ fn validate_inbound(
     // ⑤ decryption 无 ENC 拒（Go `:301-303`）。
     let decryption =
         settings.and_then(|s| s.get("decryption")).and_then(|v| v.as_str()).unwrap_or("");
-    if parse_server_decryption(decryption).is_none() {
+    if !matches!(parse_server_decryption(decryption), Ok(Some(_))) {
         return Err(lint_err(
             kind,
             tag,

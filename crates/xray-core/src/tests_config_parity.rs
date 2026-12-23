@@ -344,6 +344,7 @@ fn vless_parity_outbound_vnext_fields() {
         "address": "server.example.com",
         "port": 443,
         "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "encryption": "none",
         "flow": "xtls-rprx-vision",
         "level": 1,
         "email": "cli@x",
@@ -379,6 +380,7 @@ fn vless_parity_outbound_level_email() {
         "address": "server.example.com",
         "port": 443,
         "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "encryption": "none",
         "level": 1,
         "email": "cli@x",
     });

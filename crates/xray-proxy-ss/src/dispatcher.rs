@@ -238,14 +238,12 @@ pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
             r#"flat "settings" ("address", "port", ... directly in "settings")"#,
         ));
     }
-    if v.get("address").is_none() {
-        return Err("missing address".to_string());
-    }
     let first = &v;
+    // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错（Go 同文）。
     let address = first
         .get("address")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing address".to_string())?;
+        .ok_or_else(|| "Shadowsocks server address is not set.".to_string())?;
     let port =
         first.get("port").and_then(|v| v.as_u64()).ok_or_else(|| "missing port".to_string())?;
     let method =
@@ -1112,8 +1110,12 @@ mod tests {
 
     #[test]
     fn parse_ss_config_missing_address_fails() {
-        let err = parse_ss_config(b"{}").unwrap_err();
-        assert!(err.contains("address"), "unexpected error: {err}");
+        // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错（Go 同文）。
+        assert_eq!(parse_ss_config(b"{}").unwrap_err(), "Shadowsocks server address is not set.");
+        assert_eq!(
+            parse_ss_config(br#"{"address":null,"port":8388}"#).unwrap_err(),
+            "Shadowsocks server address is not set."
+        );
     }
 
     /// GH #11：UoT 未实现 → `uot`（非 false）/`uotVersion` 任一出现即配置拒绝，

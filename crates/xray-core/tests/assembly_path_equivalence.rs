@@ -230,7 +230,8 @@ fn vless_out_section() -> serde_json::Value {
     serde_json::json!({
         "address": "example.com",
         "port": 443,
-        "id": "f2b3c1d4-1234-4abc-9def-0123456789ab"
+        "id": "f2b3c1d4-1234-4abc-9def-0123456789ab",
+        "encryption": "none"
     })
 }
 

@@ -332,6 +332,24 @@ fn check_stream_strictness(kind: &str, tag: &str, ss: &serde_json::Value) -> Res
         _ => {},
     }
 
+    // 1c) Go transport_internet.go:280-283（5d3b40fc）：XHTTP（网络名 splithttp 归一
+    //     为 xhttp）配 quicParams.congestion == "brutal" → 配置期硬错（brutal 是
+    //     Hysteria 服务端的控制器）。Go 在 QuicParamsConfig.Build 里先 ToLower。
+    if matches!(net.to_ascii_lowercase().as_str(), "xhttp" | "splithttp") {
+        let congestion = ss
+            .get("finalmask")
+            .and_then(|fm| fm.get("quicParams"))
+            .and_then(|q| q.get("congestion"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if congestion == "brutal" {
+            return Err(LintError::new(format!(
+                "{kind} '{tag}': XHTTP: \"brutal\" is for Hysteria, use \"force-brutal\", \"bbr\" or \"reno\""
+            )));
+        }
+    }
+
     // 2) allowInsecure：tls security 下硬错。pinnedPeerCertSha256 / verifyPeerCertByName
     //    不受影响（运行时继续支持，Go transport_security.go:364-389）。
     let is_tls =
@@ -905,6 +923,41 @@ mod tests {
         // 常规配置不受影响。
         post_process(&mut mk(json!({"network": "tcp", "security": "tls"})))
             .expect("plain tcp/tls must pass");
+    }
+
+    /// Go transport_internet.go:280-283（5d3b40fc）：XHTTP 配 quicParams congestion
+    /// "brutal" 配置期硬错（Go 同文）；bbr / force-brutal / 无 quicParams 放行。
+    #[test]
+    fn strictness_rejects_xhttp_brutal_quic_params() {
+        let _g = TEST_LOCK.lock();
+        clear_stages();
+        register_builtin_stages();
+        let mk = |ss: serde_json::Value| Config {
+            outbound_configs: vec![crate::config::OutboundDetourConfig {
+                protocol: "vless".into(),
+                tag: "ob".into(),
+                stream_settings: Some(ss),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for net in ["xhttp", "splithttp", "XHTTP"] {
+            let mut cfg =
+                mk(json!({"network": net, "finalmask": {"quicParams": {"congestion": "BRUTAL"}}}));
+            let err = post_process(&mut cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{net} + brutal 必须在配置装载期拒"));
+            assert!(err.to_string().contains("XHTTP: \"brutal\" is for Hysteria"), "{err}");
+        }
+        for ss in [
+            json!({"network": "xhttp", "finalmask": {"quicParams": {"congestion": "bbr"}}}),
+            json!({"network": "xhttp", "finalmask": {"quicParams": {"congestion": "force-brutal"}}}),
+            json!({"network": "xhttp"}),
+            json!({"network": "tcp", "finalmask": {"quicParams": {"congestion": "brutal"}}}),
+        ] {
+            let mut cfg = mk(ss.clone());
+            post_process(&mut cfg).unwrap_or_else(|e| panic!("必须放行 {ss}: {e}"));
+        }
     }
 
     /// bd yc54c G3/G4 端到端：两类 Go 配置期硬错必须**在配置装载期**（`post_process`

@@ -1763,8 +1763,15 @@ mod tests {
 
     #[test]
     fn parse_vmess_config_missing_address_fails() {
-        let err = parse_vmess_config(b"{}").unwrap_err();
-        assert!(err.contains("address"), "unexpected error: {err}");
+        // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错（Go 同文）。
+        assert_eq!(parse_vmess_config(b"{}").unwrap_err(), r#"VMess: "address" is not set"#);
+        assert_eq!(
+            parse_vmess_config(
+                br#"{"address":null,"port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}"#
+            )
+            .unwrap_err(),
+            r#"VMess: "address" is not set"#
+        );
     }
 
     /// Go 5780f0df + 4bcc8d55：嵌套 `vnext` 形态已移除 → 明确硬错。

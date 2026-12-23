@@ -6953,8 +6953,8 @@ pub(crate) fn build_trojan_validator_shared(
 ///
 /// `"none"` → `None`（无 ENC 层）；`"mlkem768x25519plus.<mode>.<seconds>s.<keys>"` →
 /// 初始化 [`xray_proxy_vless::encryption::ServerInstance`]（私钥 32B=X25519 /
-/// 64B=ML-KEM-768 seed）。缺省/空串/非法非 none 值拒启（Go vless.go:152-159
-/// conf 层 Build 同为 error）；ENC 启用时 fallbacks 在场互斥拒启。
+/// 64B=ML-KEM-768 seed）。缺省/空串/非法非 none 值拒启，文案走 Go
+/// `parseVLESSEncryption` 同文（5d3b40fc）；ENC 启用时 fallbacks 在场互斥拒启。
 pub(crate) fn build_vless_decryption(
     data: &[u8],
     plugin_ctx: std::sync::Arc<xray_frame::PluginContext>,
@@ -6965,19 +6965,9 @@ pub(crate) fn build_vless_decryption(
     let v: serde_json::Value = serde_json::from_slice(data)
         .map_err(|e| std::io::Error::other(format!("vless inbound settings JSON: {e}")))?;
     let raw = v.get("decryption").and_then(|d| d.as_str()).unwrap_or("");
-    let Some(p) = parse_server_decryption(raw) else {
-        if raw.is_empty() {
-            // Go vless.go:155-157：decryption 缺省/空串拒启——必须显式 "none"，
-            // 不再 unwrap_or("none") 静默兜底。
-            return Err(std::io::Error::other(
-                "VLESS settings: please add/set \"decryption\":\"none\" to every settings",
-            ));
-        }
-        if raw != "none" {
-            return Err(std::io::Error::other(format!(
-                "VLESS settings: unsupported \"decryption\": {raw}"
-            )));
-        }
+    // Go parseVLESSEncryption(.., false)：decryption 缺省/空串拒启（必须显式 "none"），
+    // 畸形串按 mode/seconds/key 段报 Go 同文错误（5d3b40fc）。
+    let Some(p) = parse_server_decryption(raw).map_err(std::io::Error::other)? else {
         return Ok(None);
     };
     // Go vless.go:161-163：ENC 解密启用时 fallbacks 互斥（字段在场即拒，

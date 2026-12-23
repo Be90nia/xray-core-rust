@@ -133,7 +133,7 @@ async fn vless_outbound_assembles_bring_up_and_shuts_down_clean() {
     let mut framework = Framework::builder(framework_options())
         .expect("registry cap")
         .with_config(vless_outbound_config(json!({
-            "address": "example.com", "port": 443,
+            "address": "example.com", "port": 443, "encryption": "none",
             "id": UUID_A, "flow": "xtls-rprx-vision", "level": 1
         })))
         .register(Arc::clone(&plugin) as Arc<dyn Plugin>)
