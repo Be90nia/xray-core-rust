@@ -23,7 +23,7 @@ pub fn udp443_drop_window() -> Duration {
 /// 排水 `reader` 直到不活动超过 `window`（每次读到数据重置窗口）或读端结束，
 /// 随后中断 `reader` 并关闭 `writer`（Go `DropUDP` + handler 收口）。
 ///
-/// 取消安全：future 被丢弃时 [`LinkCloser::drop`] 仍中断 reader、关闭 writer
+/// 取消安全：future 被丢弃时 `LinkCloser` 的 `Drop` 实现仍中断 reader、关闭 writer
 /// （对应 Go `context.AfterFunc(ctx, common.Interrupt(reader))`）。
 pub async fn drop_udp(reader: Box<dyn Reader>, writer: Box<dyn Writer>, window: Duration) {
     let mut closer = LinkCloser { reader: Some(reader), writer: Some(writer) };
