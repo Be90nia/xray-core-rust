@@ -4,10 +4,10 @@
 //!
 //! - [`Config`] / [`Server`]：Go `turn.Config` proto 的镜像配置（JSON 键 `servers[]` /
 //!   `timeout`(ms) / `lifetime`(s) / `idle`(s) / `noChannelBind`）。
-//! - [`protocol`]：STUN/TURN wire 原语 + `ParseServer`。
-//! - [`allocation`]：共享 allocation（Allocate/Refresh/CreatePermission/ChannelBind、 401/438
+//! - `protocol`：STUN/TURN wire 原语 + `ParseServer`。
+//! - `allocation`：共享 allocation（Allocate/Refresh/CreatePermission/ChannelBind、 401/438
 //!   鉴权重试、权限与 channel 维护、空闲回收）。
-//! - [`conn`]：每连接 `UdpIo` 包装。
+//! - `conn`：每连接 `UdpIo` 包装。
 //!
 //! 仅 client（`wrap_packet_conn_server` 同 Go 报 `turn: client only`）；Go 的
 //! `WrapPacketConnClient(ctx, _, dest, dialer)` 忽略传入 raw conn 且通过 dialer 新拨
