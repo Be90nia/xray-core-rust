@@ -22,7 +22,7 @@ use std::{future::Future, io, pin::Pin, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::protocol;
+use super::{channels::DEFAULT_PADDING_CHANNEL, protocol, protocol_table::ConfigurationPacketIds};
 
 /// Sleeper 类型别名：`Fn(Duration) -> Pin<Box<dyn Future<Output=io::Result<()>> + Send>>`。
 /// 等待可以被取消（未来被 drop）或返回错误（连接关闭），调用链逐层上抛。
@@ -34,19 +34,111 @@ pub const PADDING_BUFFER_LENGTH: usize = 16 * 1024;
 pub const MAX_PADDING_CHUNK_LENGTH: i32 = 48 * 1024;
 pub const MAX_PADDING_TURN_LENGTH: i32 = 8 * 1024 * 1024;
 
-/// Native frame padding 的 custom payload channel（与数据面 `xmc:data` 不同，
-/// 两端都会丢弃未知 payload）。
-const PADDING_FRAME_CHANNEL: &str = "xmc:pad";
 /// ServerboundCustomPayloadPacket 的 data 上限 32767 字节（双向同用）。
 const MAX_PADDING_FRAME_DATA_LENGTH: usize = 32767;
-/// Packet length varint、packet id、channel 长度 varint 与 channel 本身。
-const PADDING_FRAME_OVERHEAD: usize = 1 + 1 + 1 + PADDING_FRAME_CHANNEL.len();
 
-fn padding_frame_packet_id(is_client: bool) -> i32 {
+/// 某个 padding 通道的 custom payload 帧格式常量（对应 Go `paddingFraming`）。
+/// channel 名决定帧开销，因此 exact frame length 随配置通道变化。
+#[derive(Debug, Clone)]
+pub struct PaddingFraming {
+    pub channel: String,
+}
+
+impl PaddingFraming {
+    #[must_use]
+    pub fn new(channel: impl Into<String>) -> Self {
+        Self { channel: channel.into() }
+    }
+
+    /// 长度 varint、packet id、channel 长度 varint 与 channel 本身（最小长度 varint）。
+    #[must_use]
+    pub fn overhead(&self) -> usize {
+        1 + 1 + 1 + self.channel.len()
+    }
+
+    #[must_use]
+    pub fn max_frame_length(&self) -> usize {
+        self.frame_length(MAX_PADDING_FRAME_DATA_LENGTH)
+    }
+
+    /// payload body 为 `data_length` 字节的帧 wire 长度。
+    #[must_use]
+    pub fn frame_length(&self, data_length: usize) -> usize {
+        let body_length = 1 + 1 + self.channel.len() + data_length;
+        protocol::varint_size(body_length as i32) + body_length
+    }
+
+    /// 使帧长恰为 `frame_length` 的 payload body 字节数；length varint 跳档造成
+    /// 不可达长度。
+    #[must_use]
+    pub fn frame_data_length(&self, frame_length: usize) -> Option<usize> {
+        let overhead = self.overhead();
+        for candidate_overhead in overhead..=overhead + 2 {
+            if frame_length < candidate_overhead {
+                continue;
+            }
+            let data_length = frame_length - candidate_overhead;
+            if data_length > MAX_PADDING_FRAME_DATA_LENGTH {
+                continue;
+            }
+            if self.frame_length(data_length) == frame_length {
+                return Some(data_length);
+            }
+        }
+        None
+    }
+
+    /// 把 `length` 字节切成可达帧长；短于最小帧（2 字节回合）向上取整到最小帧
+    /// （对应 Go `paddingFraming.plan`）。
+    pub fn plan(&self, length: i32) -> Result<Vec<i32>, io::Error> {
+        if length <= 0 {
+            return Ok(Vec::new());
+        }
+        let overhead = self.overhead() as i32;
+        if length < overhead {
+            return Ok(vec![overhead]);
+        }
+        let max_frame = self.max_frame_length() as i32;
+        let mut frame_lengths = Vec::new();
+        let mut remaining = length;
+        while remaining > 0 {
+            let mut candidate = remaining.min(max_frame);
+            let mut picked = 0;
+            while candidate >= overhead {
+                if self.frame_data_length(candidate as usize).is_none() {
+                    candidate -= 1;
+                    continue;
+                }
+                let rest = remaining - candidate;
+                if rest > 0 && rest < overhead {
+                    candidate -= 1;
+                    continue;
+                }
+                picked = candidate;
+                break;
+            }
+            if picked == 0 {
+                return Err(io_err(format!("cannot frame {length} padding bytes")));
+            }
+            frame_lengths.push(picked);
+            remaining -= picked;
+        }
+        Ok(frame_lengths)
+    }
+}
+
+/// 缺省通道（`xmc:pad`）的帧格式。
+#[must_use]
+pub fn default_padding_framing() -> PaddingFraming {
+    PaddingFraming::new(DEFAULT_PADDING_CHANNEL)
+}
+
+/// padding 帧的 configuration-state custom payload packet id（随协商版本）。
+fn padding_frame_packet_id(packet_ids: ConfigurationPacketIds, is_client: bool) -> i32 {
     if is_client {
-        super::conn::CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD
+        packet_ids.serverbound_custom_payload
     } else {
-        super::conn::CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD
+        packet_ids.clientbound_custom_payload
     }
 }
 
@@ -481,72 +573,6 @@ where
     sleep_duration(rand_delay(range), sleeper).await
 }
 
-/// 一个 custom payload frame（payload body = `data_length` 字节）的 wire 长度。
-fn padding_frame_length(data_length: usize) -> usize {
-    let body_length = 1 + 1 + PADDING_FRAME_CHANNEL.len() + data_length;
-    protocol::varint_size(body_length as i32) + body_length
-}
-
-fn max_padding_frame_length() -> usize {
-    padding_frame_length(MAX_PADDING_FRAME_DATA_LENGTH)
-}
-
-/// 使 frame 长度恰为 `frame_length` 的 payload body 字节数；length varint
-/// 跳档会造成不可达长度。
-fn padding_frame_data_length(frame_length: usize) -> Option<usize> {
-    for overhead in PADDING_FRAME_OVERHEAD..=PADDING_FRAME_OVERHEAD + 2 {
-        if frame_length < overhead {
-            continue;
-        }
-        let data_length = frame_length - overhead;
-        if data_length > MAX_PADDING_FRAME_DATA_LENGTH {
-            continue;
-        }
-        if padding_frame_length(data_length) == frame_length {
-            return Some(data_length);
-        }
-    }
-    None
-}
-
-/// 把 `length` 字节切成可达的 frame 长度；短于最小 frame（2 字节回合）时向上
-/// 取整到最小 frame（对应 Go `paddingFramePlan`）。
-fn padding_frame_plan(length: i32) -> Result<Vec<i32>, io::Error> {
-    if length <= 0 {
-        return Ok(Vec::new());
-    }
-    let overhead = PADDING_FRAME_OVERHEAD as i32;
-    if length < overhead {
-        return Ok(vec![overhead]);
-    }
-    let max_frame = max_padding_frame_length() as i32;
-    let mut frame_lengths = Vec::new();
-    let mut remaining = length;
-    while remaining > 0 {
-        let mut candidate = remaining.min(max_frame);
-        let mut picked = 0;
-        while candidate >= overhead {
-            if padding_frame_data_length(candidate as usize).is_none() {
-                candidate -= 1;
-                continue;
-            }
-            let rest = remaining - candidate;
-            if rest > 0 && rest < overhead {
-                candidate -= 1;
-                continue;
-            }
-            picked = candidate;
-            break;
-        }
-        if picked == 0 {
-            return Err(io_err(format!("cannot frame {length} padding bytes")));
-        }
-        frame_lengths.push(picked);
-        remaining -= picked;
-    }
-    Ok(frame_lengths)
-}
-
 /// 写一个 padding turn：拆成若干合法 Minecraft custom payload frame，body 全零
 /// 保留抓包形状（对应 Go `writePaddingTurnFrames`）。
 async fn write_padding_turn_frames<W, F>(
@@ -554,6 +580,7 @@ async fn write_padding_turn_frames<W, F>(
     turn: &PaddingTurn,
     prefix_length: i32,
     packet_id: i32,
+    framing: &PaddingFraming,
     sleeper: &F,
 ) -> Result<i32, io::Error>
 where
@@ -588,11 +615,12 @@ where
         if i < delays.len() {
             sleep_range(delays[i], sleeper).await?;
         }
-        for frame_length in padding_frame_plan(*chunk_length)? {
-            let data_length = padding_frame_data_length(frame_length as usize)
+        for frame_length in framing.plan(*chunk_length)? {
+            let data_length = framing
+                .frame_data_length(frame_length as usize)
                 .ok_or_else(|| io_err(format!("unframed padding length {frame_length}")))?;
-            let mut payload = Vec::with_capacity(1 + PADDING_FRAME_CHANNEL.len() + data_length);
-            protocol::write_string(&mut payload, PADDING_FRAME_CHANNEL)?;
+            let mut payload = Vec::with_capacity(1 + framing.channel.len() + data_length);
+            protocol::write_string(&mut payload, &framing.channel)?;
             payload.extend_from_slice(&zeros[..data_length]);
             let mut frame = Vec::with_capacity(frame_length as usize);
             protocol::write_packet(&mut frame, packet_id, &payload)?;
@@ -630,7 +658,11 @@ fn decode_varint_slice(buf: &[u8]) -> io::Result<Option<(i32, usize)>> {
 
 /// 检查缓冲头部的一个完整 MC 包：对端 padding frame（peer 的 custom payload id +
 /// channel `xmc:pad`）返回其字节数，其它完整包返回 `Other`，不足一包返回 `Incomplete`。
-fn inspect_front(buf: &[u8], expected_padding_id: i32) -> io::Result<FrontFrame> {
+fn inspect_front(
+    buf: &[u8],
+    expected_padding_id: i32,
+    padding_channel: &str,
+) -> io::Result<FrontFrame> {
     let Some((packet_length, length_varint_len)) = decode_varint_slice(buf)? else {
         return Ok(FrontFrame::Incomplete);
     };
@@ -653,7 +685,7 @@ fn inspect_front(buf: &[u8], expected_padding_id: i32) -> io::Result<FrontFrame>
     if packet_id == expected_padding_id {
         let mut cursor = io::Cursor::new(data);
         if let Ok(channel) = protocol::read_string(&mut cursor) {
-            if channel == PADDING_FRAME_CHANNEL {
+            if channel == padding_channel {
                 return Ok(FrontFrame::Padding(total));
             }
         }
@@ -682,6 +714,8 @@ pub async fn run_padding_schedule<R, W>(
     is_client: bool,
     first_turn_prefix_length: i32,
     schedule: &[PaddingTurn],
+    padding_channel: &str,
+    packet_ids: ConfigurationPacketIds,
 ) -> io::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
@@ -699,17 +733,22 @@ where
         is_client,
         first_turn_prefix_length,
         schedule,
+        padding_channel,
+        packet_ids,
         &sleeper,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_padding_schedule_with_sleeper<R, W, F>(
     reader: &mut R,
     writer: &mut W,
     is_client: bool,
     first_turn_prefix_length: i32,
     schedule: &[PaddingTurn],
+    padding_channel: &str,
+    packet_ids: ConfigurationPacketIds,
     sleeper: &F,
 ) -> io::Result<Vec<u8>>
 where
@@ -722,13 +761,21 @@ where
     }
     validate_padding_schedule(schedule, first_turn_prefix_length)?;
 
-    let expected_padding_id = padding_frame_packet_id(!is_client);
+    let expected_padding_id = padding_frame_packet_id(packet_ids, !is_client);
     let mut buffered = Vec::new();
     let mut scratch = vec![0u8; PADDING_BUFFER_LENGTH];
-    let write = write_local_padding(writer, is_client, first_turn_prefix_length, schedule, sleeper);
+    let write = write_local_padding(
+        writer,
+        is_client,
+        first_turn_prefix_length,
+        schedule,
+        padding_channel,
+        packet_ids,
+        sleeper,
+    );
     tokio::pin!(write);
     loop {
-        match inspect_front(&buffered, expected_padding_id)? {
+        match inspect_front(&buffered, expected_padding_id, padding_channel)? {
             FrontFrame::Padding(total) => {
                 buffered.drain(..total);
                 continue;
@@ -759,17 +806,21 @@ where
 }
 
 /// 按 schedule 写本地 padding turn 并施加停顿（对应 Go `runPaddingSchedule`）。
+#[allow(clippy::too_many_arguments)]
 async fn write_local_padding<W, F>(
     writer: &mut W,
     is_client: bool,
     first_turn_prefix_length: i32,
     schedule: &[PaddingTurn],
+    padding_channel: &str,
+    packet_ids: ConfigurationPacketIds,
     sleeper: &F,
 ) -> Result<(), io::Error>
 where
     W: AsyncWrite + Unpin,
     F: Fn(Duration) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync,
 {
+    let framing = PaddingFraming::new(padding_channel);
     for (i, turn) in schedule.iter().enumerate() {
         let local_sends = is_client == (turn.direction == PaddingDirection::ClientToServer);
         if !local_sends {
@@ -785,7 +836,8 @@ where
             writer,
             turn,
             prefix_length,
-            padding_frame_packet_id(is_client),
+            padding_frame_packet_id(packet_ids, is_client),
+            &framing,
             sleeper,
         )
         .await?;
@@ -802,7 +854,9 @@ pub fn no_op_sleeper(_: Duration) -> Pin<Box<dyn Future<Output = io::Result<()>>
 mod tests {
     use std::task::{Context, Poll};
 
-    use super::*;
+    use super::{super::protocol_table::CONFIGURATION_PACKET_IDS_121, *};
+
+    const IDS: ConfigurationPacketIds = CONFIGURATION_PACKET_IDS_121;
 
     struct YieldingWriter {
         yielded: bool,
@@ -935,14 +989,32 @@ mod tests {
         let (mut sr, mut sw) = tokio::io::split(server_raw);
 
         let client_fut = async {
-            run_padding_schedule_with_sleeper(&mut cr, &mut cw, true, 0, &turns, &no_op_sleeper)
-                .await
-                .unwrap();
+            run_padding_schedule_with_sleeper(
+                &mut cr,
+                &mut cw,
+                true,
+                0,
+                &turns,
+                DEFAULT_PADDING_CHANNEL,
+                IDS,
+                &no_op_sleeper,
+            )
+            .await
+            .unwrap();
         };
         let server_fut = async {
-            run_padding_schedule_with_sleeper(&mut sr, &mut sw, false, 0, &turns, &no_op_sleeper)
-                .await
-                .unwrap();
+            run_padding_schedule_with_sleeper(
+                &mut sr,
+                &mut sw,
+                false,
+                0,
+                &turns,
+                DEFAULT_PADDING_CHANNEL,
+                IDS,
+                &no_op_sleeper,
+            )
+            .await
+            .unwrap();
         };
         let _ = tokio::join!(client_fut, server_fut);
     }
@@ -951,9 +1023,18 @@ mod tests {
     async fn empty_schedule_is_disabled_noop() {
         let mut reader: &[u8] = b"";
         let mut sink = Vec::new();
-        run_padding_schedule_with_sleeper(&mut reader, &mut sink, true, 0, &[], &no_op_sleeper)
-            .await
-            .unwrap();
+        run_padding_schedule_with_sleeper(
+            &mut reader,
+            &mut sink,
+            true,
+            0,
+            &[],
+            DEFAULT_PADDING_CHANNEL,
+            IDS,
+            &no_op_sleeper,
+        )
+        .await
+        .unwrap();
         assert!(sink.is_empty(), "empty schedule must not write or wait");
     }
 
@@ -992,7 +1073,17 @@ mod tests {
             Box::pin(async { Ok(()) })
         };
         let mut writer = EventWriter { events: events.clone() };
-        write_local_padding(&mut writer, is_client, 2, schedule, &sleeper).await.unwrap();
+        write_local_padding(
+            &mut writer,
+            is_client,
+            2,
+            schedule,
+            DEFAULT_PADDING_CHANNEL,
+            IDS,
+            &sleeper,
+        )
+        .await
+        .unwrap();
         events.lock().unwrap().clone()
     }
 
@@ -1100,7 +1191,17 @@ mod tests {
             Box::pin(async { Ok(()) })
         };
         let mut sink = Vec::new();
-        let err = write_local_padding(&mut sink, true, 0, &schedule, &sleeper).await.unwrap_err();
+        let err = write_local_padding(
+            &mut sink,
+            true,
+            0,
+            &schedule,
+            DEFAULT_PADDING_CHANNEL,
+            IDS,
+            &sleeper,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(pauses.load(Ordering::SeqCst), 1);
         assert!(sink.is_empty(), "a cancelled pause must precede any padding bytes");
@@ -1115,11 +1216,13 @@ mod tests {
             ..PaddingTurn::default()
         };
         let mut sink = Vec::new();
+        let framing = default_padding_framing();
         let written = write_padding_turn_frames(
             &mut sink,
             &turn,
             2,
-            padding_frame_packet_id(true),
+            padding_frame_packet_id(IDS, true),
+            &framing,
             &no_op_sleeper,
         )
         .await
@@ -1148,13 +1251,15 @@ mod tests {
             max_length: 10,
             ..PaddingTurn::default()
         };
+        let framing = default_padding_framing();
         for is_client in [true, false] {
             let mut sink = Vec::new();
             write_padding_turn_frames(
                 &mut sink,
                 &turn,
                 0,
-                padding_frame_packet_id(is_client),
+                padding_frame_packet_id(IDS, is_client),
+                &framing,
                 &no_op_sleeper,
             )
             .await
@@ -1168,19 +1273,22 @@ mod tests {
 
     #[test]
     fn padding_frame_length_round_trips_every_data_length() {
+        let framing = default_padding_framing();
         for data_length in 0..=MAX_PADDING_FRAME_DATA_LENGTH {
-            let frame_length = padding_frame_length(data_length);
-            assert_eq!(padding_frame_data_length(frame_length), Some(data_length));
+            let frame_length = framing.frame_length(data_length);
+            assert_eq!(framing.frame_data_length(frame_length), Some(data_length));
         }
-        assert_eq!(max_padding_frame_length(), 32779);
+        assert_eq!(framing.max_frame_length(), 32779);
     }
 
     #[test]
     fn padding_frame_plan_totals_match_requested_length() {
-        let max_frame = max_padding_frame_length() as i32;
+        let framing = default_padding_framing();
+        let max_frame = framing.max_frame_length() as i32;
+        let overhead = framing.overhead() as i32;
         let lengths = [
-            PADDING_FRAME_OVERHEAD as i32,
-            PADDING_FRAME_OVERHEAD as i32 + 1,
+            overhead,
+            overhead + 1,
             128,
             129,
             130,
@@ -1195,11 +1303,11 @@ mod tests {
             1024 * 1024,
         ];
         for length in lengths {
-            let plan = padding_frame_plan(length).unwrap();
+            let plan = framing.plan(length).unwrap();
             let mut total = 0;
             for frame_length in plan {
                 assert!(
-                    padding_frame_data_length(frame_length as usize).is_some(),
+                    framing.frame_data_length(frame_length as usize).is_some(),
                     "unreachable frame {frame_length}"
                 );
                 assert!(frame_length <= max_frame, "oversized frame {frame_length}");
@@ -1211,12 +1319,14 @@ mod tests {
 
     #[test]
     fn padding_frame_plan_rounds_up_short_turn() {
-        assert_eq!(padding_frame_plan(2).unwrap(), vec![PADDING_FRAME_OVERHEAD as i32]);
+        let framing = default_padding_framing();
+        assert_eq!(framing.plan(2).unwrap(), vec![framing.overhead() as i32]);
     }
 
     #[tokio::test]
     async fn write_padding_turn_frames_is_minecraft_traffic() {
-        let max_frame = max_padding_frame_length() as i32;
+        let framing = default_padding_framing();
+        let max_frame = framing.max_frame_length() as i32;
         let turns = [
             PaddingTurn {
                 direction: PaddingDirection::ClientToServer,
@@ -1249,7 +1359,8 @@ mod tests {
                 &mut buffer,
                 turn,
                 0,
-                padding_frame_packet_id(true),
+                padding_frame_packet_id(IDS, true),
+                &framing,
                 &no_op_sleeper,
             )
             .await
@@ -1262,7 +1373,7 @@ mod tests {
                 let (id, data) = protocol::read_packet(&mut cursor).unwrap();
                 assert_eq!(id, 0x02, "turn {i} frame {frames}");
                 let (channel, _) = parse_channel(&data);
-                assert_eq!(channel, PADDING_FRAME_CHANNEL, "turn {i} frame {frames}");
+                assert_eq!(channel, framing.channel, "turn {i} frame {frames}");
                 frames += 1;
             }
             assert!(frames > 0);
@@ -1301,6 +1412,8 @@ mod tests {
             true,
             2,
             &schedule,
+            DEFAULT_PADDING_CHANNEL,
+            IDS,
             &no_op_sleeper,
         )
         .await
@@ -1311,8 +1424,8 @@ mod tests {
             let (id, data) = protocol::read_packet(&mut cursor).unwrap();
             assert_eq!(id, 0x02);
             let (channel, _) = parse_channel(&data);
-            assert_eq!(channel, PADDING_FRAME_CHANNEL);
-            total += data.len() - (1 + 1 + PADDING_FRAME_CHANNEL.len());
+            assert_eq!(channel, DEFAULT_PADDING_CHANNEL);
+            total += data.len() - (1 + 1 + DEFAULT_PADDING_CHANNEL.len());
         }
         assert_eq!(out.len(), 44 - 2 + 25);
         assert!(total > 0);
@@ -1334,6 +1447,8 @@ mod tests {
             true,
             2,
             &schedule,
+            DEFAULT_PADDING_CHANNEL,
+            IDS,
             &no_op_sleeper,
         )
         .await
@@ -1345,6 +1460,7 @@ mod tests {
     #[tokio::test]
     async fn padding_reader_preserves_trailing_packet() {
         for is_client in [true, false] {
+            let framing = default_padding_framing();
             let schedule = vec![
                 PaddingTurn {
                     direction: PaddingDirection::ClientToServer,
@@ -1370,7 +1486,8 @@ mod tests {
                     &mut wire,
                     turn,
                     prefix,
-                    padding_frame_packet_id(!is_client),
+                    padding_frame_packet_id(IDS, !is_client),
+                    &framing,
                     &no_op_sleeper,
                 )
                 .await
@@ -1388,6 +1505,8 @@ mod tests {
                 is_client,
                 2,
                 &schedule,
+                DEFAULT_PADDING_CHANNEL,
+                IDS,
                 &no_op_sleeper,
             )
             .await
@@ -1509,10 +1628,77 @@ mod tests {
             true,
             0,
             &[turn],
+            DEFAULT_PADDING_CHANNEL,
+            IDS,
             &no_op_sleeper,
         )
         .await
         .unwrap_err();
         assert!(err.to_string().contains("bad length"), "got {err}");
+    }
+
+    /// Go `TestPaddingFramingDependsOnChannelLength`：配置通道名改变帧开销。
+    #[test]
+    fn padding_framing_depends_on_channel_length() {
+        let channel = "my-long-namespace:padding-channel";
+        let framing = PaddingFraming::new(channel);
+        assert_eq!(
+            framing.overhead(),
+            default_padding_framing().overhead() + channel.len() - DEFAULT_PADDING_CHANNEL.len()
+        );
+        for length in [1024, 48 * 1024, 1024 * 1024] {
+            let plan = framing.plan(length).unwrap();
+            let total: i32 = plan.iter().sum();
+            for frame_length in plan {
+                assert!(
+                    framing.frame_data_length(frame_length as usize).is_some(),
+                    "unreachable frame {frame_length}"
+                );
+            }
+            assert_eq!(total, length);
+        }
+    }
+
+    /// Go `TestPaddingChannelIsConfigurable`：padding reader 只排空配置通道，其它
+    /// 通道的 payload 原样留给后续读取。
+    #[test]
+    fn padding_channel_is_configurable() {
+        use super::super::channels::DEFAULT_DATA_CHANNEL;
+
+        let padding_channel = "myxmc:noise";
+        let packet_id = padding_frame_packet_id(IDS, false);
+        let mut padding_frame = Vec::new();
+        let mut frame_body = Vec::new();
+        protocol::write_string(&mut frame_body, padding_channel).unwrap();
+        frame_body.extend_from_slice(&[0u8; 64]);
+        protocol::write_packet(&mut padding_frame, packet_id, &frame_body).unwrap();
+        let mut data_frame = Vec::new();
+        let mut data_body = Vec::new();
+        protocol::write_string(&mut data_body, DEFAULT_DATA_CHANNEL).unwrap();
+        data_body.extend_from_slice(b"tunnel bytes");
+        protocol::write_packet(&mut data_frame, packet_id, &data_body).unwrap();
+
+        // 配置通道的 padding 帧被识别并排空，其它通道的帧保持 Other。
+        assert!(matches!(
+            inspect_front(&padding_frame, packet_id, padding_channel).unwrap(),
+            FrontFrame::Padding(n) if n == padding_frame.len()
+        ));
+        assert!(matches!(
+            inspect_front(&padding_frame, packet_id, "other:pad").unwrap(),
+            FrontFrame::Other
+        ));
+        assert!(matches!(
+            inspect_front(&data_frame, packet_id, padding_channel).unwrap(),
+            FrontFrame::Other
+        ));
+        // 前缀缓冲含 padding + data 时，先排空 padding 再停在 data。
+        let mut wire = padding_frame.clone();
+        wire.extend_from_slice(&data_frame);
+        match inspect_front(&wire, packet_id, padding_channel).unwrap() {
+            FrontFrame::Padding(n) => {
+                assert_eq!(&wire[n..], data_frame.as_slice());
+            },
+            _ => panic!("first frame must be recognized as padding"),
+        }
     }
 }

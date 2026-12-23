@@ -2061,10 +2061,11 @@ fn yggdrasil_str<'a>(
 /// 每进程随机生成 RSA-1024 密钥、`password` 置空且不再派发；登录与玩家校验走
 /// Yggdrasil API（client /join，server /hasJoined）。
 ///
-/// `paddings` / `noPadding` / `yggdrasil` 仅在 JSON 配置面实现：`protos/` 为红线，
-/// 本地 `xmc/config.proto` 尚未同步 Go 的 field 12/13/14，TypedMessage 解码路径
-/// 缺口见报告（恢复点：同步 proto + 重新生成 xray-proto 后在
-/// `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传三字段）。
+/// `paddings` / `noPadding` / `yggdrasil` / `dataChannel` / `paddingChannel` /
+/// `protocolVersion` 仅在 JSON 配置面实现：`protos/` 为红线，本地
+/// `xmc/config.proto` 尚未同步 Go 的 field 12..=17，TypedMessage 解码路径缺口见
+/// 报告（恢复点：同步 proto + 重新生成 xray-proto 后在
+/// `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传六字段）。
 fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
     // 与 Go encoding/json 同语义：缺席与 null 都按未配置处理（nil slice）。
     let paddings_value = match settings.get("paddings") {
@@ -2125,6 +2126,36 @@ fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
     if no_padding && !paddings_out.is_empty() {
         return Err(mask_err("xmc: minecraft padding: noPadding and paddings are exclusive"));
     }
+
+    // Go XMC.Build：先校验 protocolVersion 与通道对，再把解析后的默认通道写回 config。
+    let protocol_version = match settings.get("protocolVersion") {
+        None | Some(serde_json::Value::Null) => 0u32,
+        Some(value) => match value.as_u64() {
+            Some(n) => u32::try_from(n).map_err(|_| {
+                mask_err(format!("xmc: minecraft protocolVersion {n} does not fit uint32"))
+            })?,
+            None => {
+                return Err(mask_err(
+                    "xmc: minecraft protocolVersion must be a non-negative integer",
+                ));
+            },
+        },
+    };
+    xmc::protocol_table::validate_protocol_version(protocol_version)
+        .map_err(|e| mask_err(format!("xmc: minecraft protocolVersion: {e}")))?;
+    let data_channel_input = match settings.get("dataChannel") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err(mask_err("xmc: minecraft dataChannel must be a string")),
+    };
+    let padding_channel_input = match settings.get("paddingChannel") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err(mask_err("xmc: minecraft paddingChannel must be a string")),
+    };
+    let (data_channel, padding_channel) =
+        xmc::channels::resolve_channel_ids(&data_channel_input, &padding_channel_input)
+            .map_err(|e| mask_err(format!("xmc: minecraft channels: {e}")))?;
 
     let yggdrasil_value = match settings.get("yggdrasil") {
         None | Some(serde_json::Value::Null) => None,
@@ -2259,6 +2290,9 @@ fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
         paddings: paddings_out,
         no_padding,
         yggdrasil: yggdrasil_out,
+        data_channel,
+        padding_channel,
+        protocol_version,
     };
     config.validate_padding().map_err(|e| mask_err(format!("xmc: minecraft padding: {e}")))?;
     Ok(config)
@@ -3351,6 +3385,64 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn parse_json_xmc_channels_and_protocol() {
+        let with = |extra: &str| -> serde_json::Value {
+            let mut base: serde_json::Value = serde_json::from_str(
+                r#"{"password":"mc-pass","hostname":"mc.example.com","profiles":[{"username":"steve_1","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","texturesValue":"v","texturesSignature":"s"}]}"#,
+            )
+            .unwrap();
+            let extra: serde_json::Value = serde_json::from_str(extra).unwrap();
+            let base_obj = base.as_object_mut().unwrap();
+            for (k, v) in extra.as_object().unwrap() {
+                base_obj.insert(k.clone(), v.clone());
+            }
+            base
+        };
+
+        let cfg = build_xmc_config(&with(
+            r#"{"dataChannel":"myxmc:stream","paddingChannel":"myxmc:noise","protocolVersion":777}"#,
+        ))
+        .unwrap();
+        assert_eq!(cfg.data_channel, "myxmc:stream");
+        assert_eq!(cfg.padding_channel, "myxmc:noise");
+        assert_eq!(cfg.protocol_version, 777);
+
+        // 缺席/null：协议号 0（探测/回退最新），通道解析为默认值并写回配置。
+        let defaults = build_xmc_config(&with(
+            r#"{"dataChannel":null,"paddingChannel":null,"protocolVersion":null}"#,
+        ))
+        .unwrap();
+        assert_eq!(defaults.data_channel, xmc::channels::DEFAULT_DATA_CHANNEL);
+        assert_eq!(defaults.padding_channel, xmc::channels::DEFAULT_PADDING_CHANNEL);
+        assert_eq!(defaults.protocol_version, 0);
+
+        // 0 合法（探测）；表内各行合法。
+        for version in [0, 767, 775, 776, 777] {
+            let cfg =
+                build_xmc_config(&with(&format!(r#"{{"protocolVersion":{version}}}"#))).unwrap();
+            assert_eq!(cfg.protocol_version, u32::try_from(version).unwrap());
+        }
+
+        // 非法通道 / 相同通道 / 未知版本 / 类型错误均在 Build 期拒启（Go XMC.Build）。
+        for bad in [
+            r#"{"dataChannel":"minecraft:brand"}"#,
+            r#"{"paddingChannel":"minecraft:data"}"#,
+            r#"{"dataChannel":"Xmc:Data"}"#,
+            r#"{"dataChannel":"xmc:same","paddingChannel":"xmc:same"}"#,
+            r#"{"dataChannel":5}"#,
+            r#"{"paddingChannel":[]}"#,
+            r#"{"protocolVersion":778}"#,
+            r#"{"protocolVersion":766}"#,
+            r#"{"protocolVersion":-1}"#,
+            r#"{"protocolVersion":4294967296}"#,
+            r#"{"protocolVersion":"777"}"#,
+            r#"{"protocolVersion":1.5}"#,
+        ] {
+            assert!(build_xmc_config(&with(bad)).is_err(), "should reject {bad}");
+        }
     }
 
     #[test]

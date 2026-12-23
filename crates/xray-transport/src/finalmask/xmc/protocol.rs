@@ -89,10 +89,10 @@ pub fn write_string<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
     w.write_all(bytes)
 }
 
-/// 读 MC Bytes（VarInt 长度前缀）。
+/// 读 MC Bytes（VarInt 长度前缀；对齐 Go `Bytes.readFrom` 拒绝 length >= 1024）。
 pub fn read_bytes<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let len = read_varint(r)?;
-    if !(0..=BYTES_MAX).contains(&len) {
+    if !(0..BYTES_MAX).contains(&len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("xmc bytes bad length: {len}"),
@@ -121,13 +121,23 @@ pub fn write_u16_be<W: Write>(w: &mut W, v: u16) -> io::Result<()> {
     w.write_all(&v.to_be_bytes())
 }
 
-/// 读 MC Long（8 字节大端 i64）。
-// MC 协议 codec 完整面（对齐 Go mcpack readLong）：当前包解析未触达 Long 字段，
-// 保留供后续协议字段接线（与 write_i64 族对称）
+/// 读 MC Long（8 字节大端 i64；Keep Alive id / Status Ping payload）。
 pub fn read_i64_be<R: Read>(r: &mut R) -> io::Result<i64> {
     let mut buf = [0u8; 8];
     r.read_exact(&mut buf)?;
     Ok(i64::from_be_bytes(buf))
+}
+
+/// 读 MC Int（4 字节大端 i32；Configuration Ping/Pong id，不是 VarInt）。
+pub fn read_i32_be<R: Read>(r: &mut R) -> io::Result<i32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(i32::from_be_bytes(buf))
+}
+
+/// 写 MC Int（4 字节大端 i32）。
+pub fn write_i32_be<W: Write>(w: &mut W, v: i32) -> io::Result<()> {
+    w.write_all(&v.to_be_bytes())
 }
 
 /// 写 MC Long。
@@ -135,9 +145,16 @@ pub fn write_i64_be<W: Write>(w: &mut W, v: i64) -> io::Result<()> {
     w.write_all(&v.to_be_bytes())
 }
 
-/// 读 MC Boolean（1 字节，非零为 true，对应 Go `Boolean`）。
+/// 读 MC Boolean（1 字节，仅 0/1；对应 Go `Boolean.readFrom` 拒绝 >1）。
 pub fn read_bool<R: Read>(r: &mut R) -> io::Result<bool> {
-    Ok(read_byte(r)? != 0)
+    let b = read_byte(r)?;
+    if b > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("xmc boolean invalid value: {b}"),
+        ));
+    }
+    Ok(b == 1)
 }
 
 /// 写 MC Boolean（1 字节）。
@@ -262,5 +279,30 @@ mod tests {
         write_i64_be(&mut buf, v).unwrap();
         let mut reader = &buf[..];
         assert_eq!(read_i64_be(&mut reader).unwrap(), v);
+    }
+
+    #[test]
+    fn i32_be_roundtrip_matches_ping_pong_wire() {
+        // Go TestPingPongEncoding：Ping id 0x01020304 逐字节 01 02 03 04。
+        let v = 0x0102_0304i32;
+        let mut buf = Vec::new();
+        write_i32_be(&mut buf, v).unwrap();
+        assert_eq!(buf, vec![1, 2, 3, 4]);
+        assert_eq!(read_i32_be(&mut &buf[..]).unwrap(), v);
+    }
+
+    #[test]
+    fn bytes_limit_and_boolean_validation_follow_go() {
+        for len in [0, 1, 16, 1023] {
+            let mut buf = Vec::new();
+            write_bytes(&mut buf, &vec![7u8; len]).unwrap();
+            assert_eq!(read_bytes(&mut &buf[..]).unwrap(), vec![7u8; len]);
+        }
+        let mut buf = Vec::new();
+        write_bytes(&mut buf, &vec![0u8; 1024]).unwrap();
+        assert!(read_bytes(&mut &buf[..]).is_err(), "Bytes length >= 1024 must be rejected");
+        assert!(read_bool(&mut &[2u8][..]).is_err(), "boolean >1 must be rejected");
+        assert!(!read_bool(&mut &[0u8][..]).unwrap());
+        assert!(read_bool(&mut &[1u8][..]).unwrap());
     }
 }

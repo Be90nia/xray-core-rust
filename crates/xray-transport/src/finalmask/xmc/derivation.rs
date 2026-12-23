@@ -182,6 +182,29 @@ mod tests {
         assert_eq!(bits, 1024, "expected 1024-bit modulus, got {bits}");
     }
 
+    /// Go 919d0ae8 已知答案：`sha256(N)[..8]` 的十六进制。36/115 字节是旧 seed
+    /// 别名缺陷（append 共享底层数组）会改掉密钥的长度，8/18/32 字节必须保持
+    /// 字节兼容（wire 互操作承诺）。
+    #[test]
+    fn known_answers_match_go_post_fix() {
+        use rsa::traits::PublicKeyParts;
+        let long_m = "m".repeat(113);
+        let cases: [(&str, &str); 5] = [
+            ("password", "cf683eb5c302ca70"),
+            ("padding-regression", "b9e1f7f9b936fb8d"),
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "6692488374c0e7aa"),
+            ("00000000-0000-0000-0000-000000000000", "6d971fd64a5c0981"),
+            (long_m.as_str(), "45b0e2f0dd483585"),
+        ];
+        for (password, want) in cases {
+            let key = derive_rsa_key(password).expect("derive");
+            assert_eq!(key.n().bits(), 1024, "len {} bits", password.len());
+            let digest = ring::digest::digest(&ring::digest::SHA256, &key.n().to_bytes_be());
+            let got = hex::encode(&digest.as_ref()[..8]);
+            assert_eq!(got, want, "{} bytes password", password.len());
+        }
+    }
+
     /// 派生出的私钥应能解密自己公钥加密的数据（PKCS1v15 round-trip）。
     #[test]
     fn rsa_encrypt_decrypt_roundtrip() {

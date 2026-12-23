@@ -733,6 +733,9 @@ async fn handshake_with_yggdrasil_roundtrips_data() {
         hostname: "localhost".into(),
         paddings: vec![],
         no_padding: true,
+        data_channel: String::new(),
+        padding_channel: String::new(),
+        protocol_version: 0,
         yggdrasil: Some(Yggdrasil {
             api: api.clone(),
             username: String::new(),
@@ -748,6 +751,9 @@ async fn handshake_with_yggdrasil_roundtrips_data() {
         hostname: "localhost".into(),
         paddings: vec![],
         no_padding: true,
+        data_channel: String::new(),
+        padding_channel: String::new(),
+        protocol_version: 0,
         yggdrasil: Some(Yggdrasil {
             api: api.clone(),
             username: "user@example.com".into(),
@@ -798,6 +804,9 @@ async fn handshake_fails_when_yggdrasil_login_fails() {
         hostname: "localhost".into(),
         paddings: vec![],
         no_padding: true,
+        data_channel: String::new(),
+        padding_channel: String::new(),
+        protocol_version: 0,
         yggdrasil: Some(Yggdrasil {
             api: "http://127.0.0.1:1/api/yggdrasil".into(),
             username: "user@example.com".into(),
@@ -806,10 +815,17 @@ async fn handshake_fails_when_yggdrasil_login_fails() {
         }),
     };
     let (_keep, raw) = tokio::io::duplex(1024);
-    let err = crate::finalmask::xmc::conn::handshake_phase(Box::new(raw), true, &config, &[])
-        .await
-        .err()
-        .expect("login should fail");
+    let err = crate::finalmask::xmc::conn::handshake_phase(
+        Box::new(raw),
+        true,
+        &config,
+        &[],
+        "xmc:pad",
+        None,
+    )
+    .await
+    .err()
+    .expect("login should fail");
     assert!(err.to_string().contains("yggdrasil login:"), "{err}");
 }
 

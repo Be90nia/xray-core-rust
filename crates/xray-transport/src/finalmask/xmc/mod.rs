@@ -16,18 +16,28 @@
 //! - [`conn`]：客户端/服务端握手流程 + TCP bridge
 //! - [`padding`]：握手后的方向性 padding 调度（对应 Go `padding.go`）
 //! - [`padding_preset`]：MC 26.1.2 startup + play_join padding 模板
+//! - [`protocol_table`]：Minecraft 协议版本表（767 1.21.1 … 777 26.3）
+//! - [`channels`]：数据/填充 custom payload 通道校验
+//! - `probe`：未配置版本时的 status 探测与缓存
+//! - `handshake_secret`：共享密钥 RFC 3218 反制与 challenge 恒时比较
+//! - `tick_stream`：20 Hz tick 数据整形（每 tick 数据帧 + padding 帧）
 
 pub mod cfb8;
+pub mod channels;
 pub mod conn;
 pub mod derivation;
+pub(crate) mod handshake_secret;
 pub mod padding;
 pub mod padding_preset;
+pub(crate) mod probe;
 pub mod protocol;
+pub mod protocol_table;
+pub(crate) mod tick_stream;
 pub mod yggdrasil;
 
 use std::io;
 
-use super::{AsyncIo, Tcpmask, UDP_SIZE};
+use super::{AsyncIo, ConnAddrs, Tcpmask, UDP_SIZE};
 
 /// 最长预共享密码（verify token 4B 与 password 同进一块 RSA-1024 PKCS#1 v1.5）。
 pub const MAX_LEGACY_PASSWORD_LENGTH: usize = 128 - 11 - 4;
@@ -105,6 +115,13 @@ pub struct Config {
     /// 可选 Yggdrasil 登录（对应 Go `Config.Yggdrasil`）；Yggdrasil 模式下
     /// `password` 不再用于派生密钥或认证传输。
     pub yggdrasil: Option<Yggdrasil>,
+    /// 数据面 custom payload 通道（对应 Go `Config.DataChannel`）；空 = `xmc:data`。
+    pub data_channel: String,
+    /// 启动 padding custom payload 通道（对应 Go `Config.PaddingChannel`）；空 = `xmc:pad`。
+    pub padding_channel: String,
+    /// 客户端登录广告的 Minecraft 协议号（对应 Go `Config.ProtocolVersion`）；
+    /// 0 = 对端 status 探测/回退最新（26.3/777），已知值需在版本表内（767..=777）。
+    pub protocol_version: u32,
 }
 
 fn io_err(msg: impl Into<String>) -> io::Error {
@@ -159,13 +176,30 @@ impl std::fmt::Debug for Config {
             .field("paddings", &self.paddings)
             .field("no_padding", &self.no_padding)
             .field("yggdrasil", &self.yggdrasil)
+            .field("data_channel", &self.data_channel)
+            .field("padding_channel", &self.padding_channel)
+            .field("protocol_version", &self.protocol_version)
             .finish()
     }
 }
 
 impl Tcpmask for Config {
     fn wrap_conn_client(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
+        self.wrap_conn_client_with_addrs(raw, ConnAddrs::default())
+    }
+
+    fn wrap_conn_client_with_addrs(
+        &self,
+        raw: Box<dyn AsyncIo>,
+        addrs: ConnAddrs,
+    ) -> io::Result<Box<dyn AsyncIo>> {
         let padding_schedule = self.padding_schedule(true)?;
+        let (data_channel, padding_channel) = self.channel_ids().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}"))
+        })?;
+        protocol_table::validate_protocol_version(self.protocol_version).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}"))
+        })?;
         if let Some(yggdrasil) = &self.yggdrasil {
             yggdrasil::yggdrasil_auth_for(
                 &yggdrasil.api,
@@ -183,12 +217,24 @@ impl Tcpmask for Config {
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——xmc client bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
         )]
-        tokio::spawn(conn::tcp_bridge(raw, server, true, config, padding_schedule));
+        tokio::spawn(conn::tcp_bridge(
+            raw,
+            server,
+            true,
+            config,
+            padding_schedule,
+            data_channel,
+            padding_channel,
+            addrs.remote,
+        ));
         Ok(Box::new(client))
     }
 
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let padding_schedule = self.padding_schedule(false)?;
+        let (data_channel, padding_channel) = self.channel_ids().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}"))
+        })?;
         if let Some(yggdrasil) = &self.yggdrasil {
             yggdrasil::yggdrasil_verifier_for(&yggdrasil.api)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -201,7 +247,16 @@ impl Tcpmask for Config {
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——xmc server bridge；寿命随所属连接（raw 端 EOF 即双向桥自终），停机不拆在途泵，不迁托管口"
         )]
-        tokio::spawn(conn::tcp_bridge(raw, server, false, config, padding_schedule));
+        tokio::spawn(conn::tcp_bridge(
+            raw,
+            server,
+            false,
+            config,
+            padding_schedule,
+            data_channel,
+            padding_channel,
+            None,
+        ));
         Ok(Box::new(client))
     }
 }
@@ -228,6 +283,9 @@ mod tests {
             paddings: Vec::new(),
             no_padding: false,
             yggdrasil: None,
+            data_channel: String::new(),
+            padding_channel: String::new(),
+            protocol_version: 0,
         }
     }
 
@@ -443,5 +501,22 @@ mod tests {
         assert!(bad.wrap_conn_client(Box::new(raw)).is_err());
         let (_keep, raw) = tokio::io::duplex(64);
         assert!(bad.wrap_conn_server(Box::new(raw)).is_err());
+    }
+
+    #[tokio::test]
+    async fn wrap_conn_rejects_invalid_channels_and_protocol() {
+        let bad_channel = Config { data_channel: "minecraft:data".into(), ..Config::default() };
+        let (_keep, raw) = tokio::io::duplex(64);
+        assert!(bad_channel.wrap_conn_client(Box::new(raw)).is_err());
+        let (_keep, raw) = tokio::io::duplex(64);
+        assert!(bad_channel.wrap_conn_server(Box::new(raw)).is_err());
+
+        let bad_version = Config { protocol_version: 778, ..Config::default() };
+        let (_keep, raw) = tokio::io::duplex(64);
+        let err = match bad_version.wrap_conn_client(Box::new(raw)) {
+            Ok(_) => panic!("invalid protocol version must fail at wrap"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("unsupported protocol version 778"), "{err}");
     }
 }

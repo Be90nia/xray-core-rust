@@ -1,8 +1,8 @@
 //! # XMC Yggdrasil 第三方登录与材质校验（对应 Go `xmc/yggdrasil.go`）
 //!
 //! 对标 Go `5225121a`：客户端 `authserver/authenticate`（多角色时 `refresh` 绑定）
-//! + `sessionserver/session/minecraft/join`；服务端 `hasJoined` 轮询校验；登录
-//! 成功 `textures` 属性用 API `signaturePublickey` 验签（含密钥轮换重取）。
+//! 与 `sessionserver/session/minecraft/join`；服务端 `hasJoined` 轮询校验；
+//! 登录成功 `textures` 属性用 API `signaturePublickey` 验签（含密钥轮换重取）。
 
 use std::{
     collections::HashMap,
@@ -590,6 +590,10 @@ pub(crate) struct YggdrasilAuth {
     client: reqwest::Client,
     token: tokio::sync::Mutex<YggdrasilToken>,
     signature_key: tokio::sync::Mutex<Option<RsaPublicKey>>,
+    /// 同账号登录窗口串行化（Login Start → 对端 Login Finished）：session server
+    /// 每角色只保留最近一次 /join 的 server id，并发登录会在 hasJoined 轮询期间
+    /// 互相覆盖（对应 Go `yggdrasilAuth.loginMu`）。
+    login_mu: tokio::sync::Mutex<()>,
 }
 
 impl YggdrasilAuth {
@@ -599,7 +603,13 @@ impl YggdrasilAuth {
             client: new_http_client()?,
             token: tokio::sync::Mutex::new(YggdrasilToken::default()),
             signature_key: tokio::sync::Mutex::new(None),
+            login_mu: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// 取得本账号登录窗口的独占锁；持锁直到收到并校验 Login Finished。
+    pub(crate) async fn lock_login(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.login_mu.lock().await
     }
 
     async fn login_locked(
