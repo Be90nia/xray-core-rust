@@ -59,6 +59,7 @@ impl FakeTurn {
             peer_chan: HashMap::new(),
             stats: Arc::clone(&stats),
         };
+        #[allow(clippy::disallowed_methods, reason = "测试：TURN 假服务器运行任务")]
         let task = tokio::spawn(server.run());
         Self { addr, stats, task }
     }
