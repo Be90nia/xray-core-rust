@@ -78,7 +78,7 @@ use xray_proxy_socks::{
     ServerConfig,
     protocol::{Host, SocksAddr, decode_udp_packet, encode_udp_packet},
     relay::TempUdpRelay,
-    server::{SocksRequest, socks_handshake},
+    server::{SocksRequest, socks_handshake_with_identity},
 };
 use xray_proxy_ss::config::MemoryAccount as SsConfigMemoryAccount;
 // 补全协议 inbound 注册
@@ -593,6 +593,8 @@ async fn handle_udp_associate(
     relay: TempUdpRelay,
     handler: Arc<dyn DispatchHandler>,
     idle: std::time::Duration,
+    email: String,
+    level: u32,
 ) -> std::io::Result<()> {
     // bd kol4a：UDP relay 携带入站源 + 协议名（Go `session.Inbound`：Source +
     // Name）→ 出站 `MuxBridge` 按 `xudp.GetGlobalID` 语义派生 GlobalID，mux
@@ -639,6 +641,8 @@ async fn handle_udp_associate(
                     session.set_access(xray_app_dispatcher::AccessContext {
                         from: relay.expected_addr().to_string(),
                         inbound_name: "socks".to_string(),
+                        email: email.clone(),
+                        level,
                         ..xray_app_dispatcher::AccessContext::default()
                     });
                 }
@@ -832,7 +836,7 @@ pub(crate) async fn serve_mixed_conn_with_xudp<S>(
         // 完成（Go `handshake4`/`handshake5` 同款），此处只做入口分流。
         // bd hzjgv D-9：CONNECT 回复的 BND 回本端地址（Go `inbound.Gateway`）
         let gateway = stream.inbound_local();
-        let hs_fut = socks_handshake(&mut stream, &socks_cfg, gateway);
+        let hs_fut = socks_handshake_with_identity(&mut stream, &socks_cfg, gateway);
         let hs = match handshake_timeout {
             Some(d) => match tokio::time::timeout(d, hs_fut).await {
                 Ok(r) => r,
@@ -841,10 +845,12 @@ pub(crate) async fn serve_mixed_conn_with_xudp<S>(
             None => hs_fut.await,
         };
         match hs {
-            Ok(SocksRequest::TcpConnect(addr)) => {
+            Ok((SocksRequest::TcpConnect(addr), email)) => {
                 let dest = socks_addr_to_destination(&addr, Network::TCP);
-                // bd 2b1c：access 带 from（process/source 规则 + access log 来源）
-                let access = http_inbound_access(&stream, peer);
+                // bd 2b1c：access 带 from（process/source 规则 + access log 来源）；
+                // 认证用户名 → email（Go server.go:131-132 写入 AccessMessage.Email）。
+                let access =
+                    socks_access_identity(http_inbound_access(&stream, peer), &socks_cfg, &email);
                 // 拆流按连接类型分发（裸 TCP → readv 聚合读；mask 生效 →
                 // 顺序读，见 InboundConnMeta）
                 let (reader, writer) = stream.into_link_io();
@@ -857,15 +863,17 @@ pub(crate) async fn serve_mixed_conn_with_xudp<S>(
                     let _ = handler.dispatch_with_access(&dest, link, access).await;
                 }
             },
-            Ok(SocksRequest::UdpAssociate { request, socket, .. }) => {
+            Ok((SocksRequest::UdpAssociate { request, socket, .. }, email)) => {
                 // UDP relay：spawn pump + 保持 TCP 控制连接（对齐 Go server.go
                 // UDP 语义——此前丢弃 relay socket = 假成功，bd csya）
                 let udp_handler = Arc::clone(&handler);
                 // 来源过滤（bd wq16g）：只接受客户端地址，其余来源丢弃
                 let temp_udp = temp_udp_relay(socket, &request, peer);
+                let level = socks_cfg.user_level;
                 let relay = ctx
                     .spawn(async move {
-                        let _ = handle_udp_associate(temp_udp, udp_handler, udp_idle).await;
+                        let _ = handle_udp_associate(temp_udp, udp_handler, udp_idle, email, level)
+                            .await;
                     })
                     .at_shutdown_handle("mixed udp associate relay");
                 // 控制连接持续排空直到真实 EOF/错误（Go `handleUDP` 的
@@ -1100,6 +1108,20 @@ fn http_access_identity(
     access.inbound_name = "http".to_string();
     access.level = config.user_level;
     access.email = hs.user.clone().unwrap_or_default();
+    access
+}
+
+/// SOCKS 认证身份挂进 access（Go `server.go:66-67,131-132`：`Name="socks"`、
+/// `User.Level = config.UserLevel`、认证成功 `User.Email = username`）。
+/// 无认证（NoAuth/SOCKS4）email 为空串。
+fn socks_access_identity(
+    mut access: xray_app_dispatcher::AccessContext,
+    config: &ServerConfig,
+    email: &str,
+) -> xray_app_dispatcher::AccessContext {
+    access.inbound_name = "socks".to_string();
+    access.level = config.user_level;
+    access.email = email.to_string();
     access
 }
 
@@ -13247,6 +13269,134 @@ mod tests {
         assert_eq!(access.inbound_name, "http");
     }
 
+    /// SOCKS5 密码认证握手 + 方法协商（返回仍打开的 TCP 连接）。
+    async fn socks5_password_authenticate(
+        proxy_addr: std::net::SocketAddr,
+        user: &str,
+        pass: &str,
+    ) -> tokio::net::TcpStream {
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x05, 0x02]);
+        let mut auth = vec![0x01, user.len() as u8];
+        auth.extend_from_slice(user.as_bytes());
+        auth.push(pass.len() as u8);
+        auth.extend_from_slice(pass.as_bytes());
+        client.write_all(&auth).await.unwrap();
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x01, 0x00]);
+        client
+    }
+
+    /// Go `proxy/socks/server.go:66-67,131-132`：密码认证成功 username 进
+    /// `access.email`、level 取 `config.UserLevel`、inbound name = "socks"；
+    /// 两个账号各自生效（身份非共享态）。
+    #[tokio::test]
+    async fn mixed_socks_branch_attaches_authenticated_email_and_user_level() {
+        let seen: CapturedAccess = Arc::new(std::sync::Mutex::new(None));
+        let handler = Arc::new(CaptureAccessDispatch(Arc::clone(&seen)));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(handler as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let socks_cfg = ServerConfig {
+            auth_type: xray_proxy_socks::AuthType::Password,
+            accounts: HashMap::from([
+                ("alice".to_string(), "a".to_string()),
+                ("bob".to_string(), "b".to_string()),
+            ]),
+            udp_enabled: true,
+            user_level: 7,
+            ..ServerConfig::default()
+        };
+        tokio::spawn(serve_mixed(
+            listener,
+            ohm,
+            Arc::new(socks_cfg),
+            Arc::new(HttpServerConfig::default()),
+            Some(std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(5),
+            test_plugin_ctx("mixed"),
+        ));
+
+        for (user, pass) in [("alice", "a"), ("bob", "b")] {
+            let mut client = socks5_password_authenticate(proxy_addr, user, pass).await;
+            client.write_all(&[0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0, 80]).await.unwrap();
+            let mut reply = [0u8; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], 0x00, "socks CONNECT must succeed for {user}");
+
+            let access = wait_access_captured(&seen).await;
+            assert_eq!(access.email, user);
+            assert_eq!(access.level, 7);
+            assert_eq!(access.inbound_name, "socks");
+            *seen.lock().unwrap() = None;
+        }
+    }
+
+    /// Go `server.go:270-271`：UDP ASSOCIATE 路径同样把认证 email 带进
+    /// `AccessContext.email`（首包 establish → dispatch_with_access）。
+    #[tokio::test]
+    async fn mixed_socks_udp_associate_carries_authenticated_email() {
+        let seen: CapturedAccess = Arc::new(std::sync::Mutex::new(None));
+        let handler = Arc::new(CaptureAccessDispatch(Arc::clone(&seen)));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(handler as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let socks_cfg = ServerConfig {
+            auth_type: xray_proxy_socks::AuthType::Password,
+            accounts: HashMap::from([("alice".to_string(), "a".to_string())]),
+            udp_enabled: true,
+            user_level: 7,
+            ..ServerConfig::default()
+        };
+        tokio::spawn(serve_mixed(
+            listener,
+            ohm,
+            Arc::new(socks_cfg),
+            Arc::new(HttpServerConfig::default()),
+            Some(std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(5),
+            test_plugin_ctx("mixed"),
+        ));
+
+        let mut control = socks5_password_authenticate(proxy_addr, "alice", "a").await;
+        // UDP ASSOCIATE，目标 0.0.0.0:0（来源 IP 锁 TCP 对端、端口首包锁定）
+        control.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut reply = [0u8; 10];
+        control.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00, "UDP ASSOCIATE must succeed");
+        assert_eq!(reply[3], 0x01, "relay BND.ADDR expected IPv4, reply={reply:?}");
+        let relay_addr = std::net::SocketAddr::from((
+            [reply[4], reply[5], reply[6], reply[7]],
+            u16::from_be_bytes([reply[8], reply[9]]),
+        ));
+
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = SocksAddr { host: Host::Ipv4(Ipv4Addr::new(1, 2, 3, 4)), port: 53 };
+        let packet = encode_udp_packet(&dest, b"ping").unwrap();
+        client_udp.send_to(&packet, relay_addr).await.unwrap();
+
+        let access = wait_access_captured(&seen).await;
+        assert_eq!(access.email, "alice");
+        assert_eq!(access.level, 7);
+        assert_eq!(access.inbound_name, "socks");
+        assert_eq!(access.from, client_udp.local_addr().unwrap().to_string());
+    }
+
     /// GH #617：仅 level 7 开 per-user 流量统计门的 policy manager（等价配置
     /// `policy.levels."7".statsUserUplink` / `statsUserDownlink`，Go
     /// infra/conf/policy.go:12-13）。
@@ -14174,7 +14324,14 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay = TempUdpRelay::new(relay, client.local_addr().unwrap());
         tokio::spawn(async move {
-            let _ = handle_udp_associate(relay, handler, std::time::Duration::from_secs(300)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_secs(300),
+                String::new(),
+                0,
+            )
+            .await;
         });
 
         // 客户端 → relay socket：SOCKS5 UDP 请求帧（目标仅作路由地址，不打真实包）
@@ -14274,7 +14431,14 @@ mod tests {
         let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = Arc::new(EchoUdpDispatch);
         let relay = TempUdpRelay::new(relay_sock, client.local_addr().unwrap());
         tokio::spawn(async move {
-            let _ = handle_udp_associate(relay, handler, std::time::Duration::from_secs(300)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_secs(300),
+                String::new(),
+                0,
+            )
+            .await;
         });
 
         // 1. 合法来源：转发 + 回显
@@ -14307,7 +14471,14 @@ mod tests {
         let request = SocksAddr { host: Host::Ipv4(std::net::Ipv4Addr::UNSPECIFIED), port: 0 };
         let relay = temp_udp_relay(relay_sock, &request, "127.0.0.2:9".parse().unwrap());
         tokio::spawn(async move {
-            let _ = handle_udp_associate(relay, handler, std::time::Duration::from_secs(300)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_secs(300),
+                String::new(),
+                0,
+            )
+            .await;
         });
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -14333,7 +14504,14 @@ mod tests {
         // TCP 对端与请求地址不同端口：第二分支忽略 peer，回响只给请求 IP:port
         let relay = temp_udp_relay(relay_sock, &request, "127.0.0.1:9".parse().unwrap());
         tokio::spawn(async move {
-            let _ = handle_udp_associate(relay, handler, std::time::Duration::from_secs(300)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_secs(300),
+                String::new(),
+                0,
+            )
+            .await;
         });
 
         // 1. 冒充包（同 IP、别的端口）先发：必须丢弃，不得锁定 expected
@@ -14359,7 +14537,14 @@ mod tests {
         let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = Arc::new(EchoUdpDispatch);
         let relay = temp_udp_relay(relay_sock, &request, "127.0.0.1:9".parse().unwrap());
         tokio::spawn(async move {
-            let _ = handle_udp_associate(relay, handler, std::time::Duration::from_secs(300)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_secs(300),
+                String::new(),
+                0,
+            )
+            .await;
         });
 
         client.send_to(&udp_test_frame(b"first"), relay_addr).await.unwrap();
@@ -14376,8 +14561,14 @@ mod tests {
             Arc::new(MarkerUdpDispatch { marker: b"idle" });
         let task = tokio::spawn(async move {
             let relay = TempUdpRelay::new(relay, "127.0.0.1:0".parse().unwrap());
-            let _ =
-                handle_udp_associate(relay, handler, std::time::Duration::from_millis(150)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_millis(150),
+                String::new(),
+                0,
+            )
+            .await;
         });
         // 不发任何包：150ms 空闲后 relay 必须退出
         tokio::time::timeout(std::time::Duration::from_secs(3), task)
@@ -14423,8 +14614,14 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay = TempUdpRelay::new(relay, client.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            let _ =
-                handle_udp_associate(relay, handler, std::time::Duration::from_millis(150)).await;
+            let _ = handle_udp_associate(
+                relay,
+                handler,
+                std::time::Duration::from_millis(150),
+                String::new(),
+                0,
+            )
+            .await;
         });
         let target = SocksAddr { host: Host::Ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), port: 53 };
         let t0 = std::time::Instant::now();

@@ -13,7 +13,7 @@
 use std::{future::Future, io, net::IpAddr, sync::Arc, task::Waker};
 
 use rand::Rng as _;
-use skeleton_infra::fx::Spawned;
+use skeleton_infra::fx::{CancelToken, Spawned};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
@@ -234,9 +234,24 @@ pub fn make_masque_dial_fn(
         let server_dest = server_dest.clone();
         Box::pin(async move {
             // 1. 拨隧道（transport 层 finalmask/TLS/h2/establish 全链）。
-            let mut session = xray_transport_masque::dialer::dial(&server_dest, &so, &ts, &cfg)
+            // Go `client.go:241-272 establish`：`retry.ExponentialBackoff(5, 100)`
+            // 重试瞬时拨号失败；ctx 取消立即停；5 次全败透传末错。
+            let token = ctx.token();
+            let dial_dest = &server_dest;
+            let dial_sockopt = &so;
+            let dial_settings = &ts;
+            let dial_cfg = &cfg;
+            let mut session = dial_tunnel_with_retry(&token, || async move {
+                xray_transport_masque::dialer::dial(
+                    dial_dest,
+                    dial_sockopt,
+                    dial_settings,
+                    dial_cfg,
+                )
                 .await
-                .map_err(|e| format!("masque tunnel dial: {e}"))?;
+                .map_err(|e| format!("masque tunnel dial: {e}"))
+            })
+            .await?;
             let local = session.local_addrs().to_vec();
             if local.is_empty() {
                 session.close();
@@ -479,6 +494,30 @@ pub fn make_masque_dial_fn(
 
 // ===== 局部工具面 =====
 
+/// Go `establish()` 拨隧道重试：`ExponentialBackoff(5, 100)`（共 5 次、Go 线性退避
+/// 0/100/200/300ms，复用 `xray_transport::retry`）；取消令牌触发立即中止；全部失败
+/// 透传末次错误原文。
+async fn dial_tunnel_with_retry<T, F, Fut>(token: &CancelToken, dial: F) -> Result<T, String>
+where
+    T: Send,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    // 取消后不再排下一次尝试（截平首败 0ms 延迟仍会立即起第 2 次的窗口，对齐
+    // Go 回调内 `if c.ctx.Err() != nil { dialErr = err; return nil }` 立即退出）。
+    let retry = xray_transport::retry::exponential_backoff_if(
+        5,
+        100,
+        std::time::Duration::MAX,
+        dial,
+        |_: &String| !token.is_cancelled(),
+    );
+    let Some(outcome) = token.run_until_cancelled(retry).await else {
+        return Err("masque tunnel dial canceled".to_string());
+    };
+    outcome.map_err(|e| e.errors.last().cloned().unwrap_or_else(|| e.to_string()))
+}
+
 /// `ips` 随机取一（Go `dice.Roll` 语义）。
 fn thread_rng_choice(len: usize) -> usize {
     #[allow(deprecated)] // 存量清零批次
@@ -595,4 +634,113 @@ async fn pump_udp_to_client(
     let deadline = relay::next_protocol_deadline(&mut s);
     drop(s);
     (frames, deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_tunnel_retries_transient_errors_then_succeeds() {
+        let ctx = Arc::new(PluginContext::for_plugin("masque-retry-test"));
+        let token = ctx.token();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let result = dial_tunnel_with_retry(&token, move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 { Err("publicKey mismatch".to_string()) } else { Ok(7u32) }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(7));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "transient failures must be retried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_tunnel_gives_up_after_five_attempts_with_last_error() {
+        let ctx = Arc::new(PluginContext::for_plugin("masque-retry-exhaust-test"));
+        let token = ctx.token();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let err = dial_tunnel_with_retry::<(), _, _>(&token, move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 5 { Err("transient".to_string()) } else { Err("final boom".to_string()) }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 5, "must attempt exactly 5 times");
+        assert_eq!(err, "final boom", "final dial error must be propagated verbatim");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_tunnel_stops_immediately_when_already_cancelled() {
+        let ctx = Arc::new(PluginContext::for_plugin("masque-retry-cancel-before-test"));
+        ctx.arm_scope().cancel();
+        let token = ctx.token();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let err = dial_tunnel_with_retry::<(), _, _>(&token, move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 0, "cancelled ctx must not dial");
+        assert!(err.contains("cancel"), "got: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_tunnel_stops_on_cancel_during_dial_attempt() {
+        let ctx = Arc::new(PluginContext::for_plugin("masque-retry-cancel-inflight-test"));
+        let token = ctx.token();
+        let cancel_ctx = Arc::clone(&ctx);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let err = dial_tunnel_with_retry::<(), _, _>(&token, move || {
+            let counter = Arc::clone(&counter);
+            let cancel_ctx = Arc::clone(&cancel_ctx);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                cancel_ctx.arm_scope().cancel();
+                Err("dial aborted by cancel".to_string())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "cancel must stop further retries");
+        assert!(err.contains("cancel"), "got: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_tunnel_stops_on_cancel_during_backoff() {
+        let ctx = Arc::new(PluginContext::for_plugin("masque-retry-cancel-backoff-test"));
+        let token = ctx.token();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let dial = dial_tunnel_with_retry::<(), _, _>(&token, move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err("transient".to_string())
+            }
+        });
+        let cancel = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            ctx.arm_scope().cancel();
+        };
+        let (err, ()) = tokio::join!(dial, cancel);
+        let err = err.unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "cancel during backoff stops retries");
+        assert!(err.contains("cancel"), "got: {err}");
+    }
 }

@@ -209,7 +209,9 @@ where
             header[0]
         )));
     }
-    socks5_handshake_from_methods(stream, header[1] as usize, config, None).await
+    socks5_handshake_from_methods(stream, header[1] as usize, config, None)
+        .await
+        .map(|(request, _email)| request)
 }
 
 /// SOCKS 版本路由：读首字节区分 SOCKS4/4a 与 SOCKS5，转交对应握手。
@@ -228,6 +230,19 @@ pub async fn socks_handshake<RW>(
 where
     RW: AsyncReadExt + AsyncWriteExt + Unpin,
 {
+    socks_handshake_with_identity(stream, config, gateway).await.map(|(request, _email)| request)
+}
+
+/// 同 [`socks_handshake`]，额外返回认证身份（Go `request.User.Email` = RFC 1929
+/// 认证成功的用户名；NoAuth / SOCKS4 为空串）。供 inbound 写入 access log / policy。
+pub async fn socks_handshake_with_identity<RW>(
+    stream: &mut RW,
+    config: &ServerConfig,
+    gateway: Option<SocketAddr>,
+) -> Result<(SocksRequest, String)>
+where
+    RW: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     let mut ver = [0u8; 1];
     stream.read_exact(&mut ver).await?;
     match ver[0] {
@@ -236,7 +251,7 @@ where
             stream.read_exact(&mut nm).await?;
             socks5_handshake_from_methods(stream, nm[0] as usize, config, gateway).await
         },
-        SOCKS4_VERSION => socks4_handshake(stream, config).await,
+        SOCKS4_VERSION => Ok((socks4_handshake(stream, config).await?, String::new())),
         v => Err(SocksError::HandshakeFailed(format!("unsupported SOCKS version: {v}"))),
     }
 }
@@ -247,7 +262,7 @@ async fn socks5_handshake_from_methods<RW>(
     nmethods: usize,
     config: &ServerConfig,
     gateway: Option<SocketAddr>,
-) -> Result<SocksRequest>
+) -> Result<(SocksRequest, String)>
 where
     RW: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -270,10 +285,9 @@ where
         return Err(SocksError::AuthFailed("no matching auth method".into()));
     }
 
-    // 密码认证（如需）
-    if needs_auth {
-        authenticate_password(stream, config).await?;
-    }
+    // 密码认证（如需）：成功返回认证用户名（Go `auth5` username → `request.User.Email`）
+    let email =
+        if needs_auth { authenticate_password(stream, config).await? } else { String::new() };
 
     // 读请求帧
     let mut req_header = [0u8; 4]; // VER, CMD, RSV, ATYP
@@ -313,18 +327,21 @@ where
         let relay_addr = relay_socket.local_addr().map_err(SocksError::Io)?;
         stream.write_all(&encode_socks5_reply(STATUS_SUCCESS, Some(relay_addr))).await?;
 
-        return Ok(SocksRequest::UdpAssociate {
-            relay: SocksAddr::from_socket_addr(relay_addr),
-            request: addr,
-            socket: relay_socket,
-        });
+        return Ok((
+            SocksRequest::UdpAssociate {
+                relay: SocksAddr::from_socket_addr(relay_addr),
+                request: addr,
+                socket: relay_socket,
+            },
+            email,
+        ));
     }
 
     // TCP CONNECT: BND = 本端网关（Go `writeSocks5Response(..., responseAddress, responsePort)`，
     // protocol.go:221；responseAddress/Port = `inbound.Gateway`，server.go:108-113）
     stream.write_all(&encode_socks5_reply(STATUS_SUCCESS, gateway)).await?;
 
-    Ok(SocksRequest::TcpConnect(addr))
+    Ok((SocksRequest::TcpConnect(addr), email))
 }
 
 /// 编码 SOCKS5 回复 `[VER][REP][RSV=0][ATYP][BND.ADDR][BND.PORT]`
@@ -497,7 +514,7 @@ fn select_method(client_methods: &[u8], config: &ServerConfig) -> (u8, bool) {
 }
 
 /// RFC 1929 用户名/密码认证。
-async fn authenticate_password<RW>(stream: &mut RW, config: &ServerConfig) -> Result<()>
+async fn authenticate_password<RW>(stream: &mut RW, config: &ServerConfig) -> Result<String>
 where
     RW: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -528,7 +545,8 @@ where
         // 上层 `error = %e` 落盘时伪造整行日志。Go protocol.go:130 同款不回显。
         return Err(SocksError::AuthFailed("invalid username or password".into()));
     }
-    Ok(())
+    // 命中 accounts 的原始字节必为合法 UTF-8（accounts 键来自 JSON 配置）。
+    Ok(String::from_utf8_lossy(&username).into_owned())
 }
 
 /// 从流中按 ATYP 读取剩余地址 + 端口字节，然后用 parse_address_port 解析。
@@ -1132,6 +1150,64 @@ mod tests {
 
         let result = server.await.unwrap();
         assert!(matches!(result.unwrap(), SocksRequest::TcpConnect(_)));
+    }
+
+    /// Go `auth5` → `request.User.Email`：密码认证成功返回用户名；NoAuth 空串。
+    #[tokio::test]
+    async fn handshake_with_identity_returns_authenticated_username() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = ServerConfig { auth_type: AuthType::Password, ..Default::default() };
+        config.accounts.insert("alice@example.com".into(), "secret".into());
+
+        let server = xray_common::testing::spawn(
+            "handshake-with-identity-returns-authenticated-username-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks_handshake_with_identity(&mut sock, &config, None).await
+            },
+        );
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[SOCKS5_VERSION, 1, AUTH_PASSWORD]).await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[1], AUTH_PASSWORD);
+        let user = b"alice@example.com";
+        let pass = b"secret";
+        let mut auth = vec![0x01, user.len() as u8];
+        auth.extend_from_slice(user);
+        auth.push(pass.len() as u8);
+        auth.extend_from_slice(pass);
+        client.write_all(&auth).await.unwrap();
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x01, 0x00]);
+        client
+            .write_all(&[SOCKS5_VERSION, CMD_TCP_CONNECT, 0x00, ATYP_IPV4, 1, 2, 3, 4, 0, 80])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], STATUS_SUCCESS);
+
+        let (request, email) = server.await.unwrap().unwrap();
+        assert!(matches!(request, SocksRequest::TcpConnect(_)));
+        assert_eq!(email, "alice@example.com");
+
+        // NoAuth 路径身份为空串（Go auth5 返回 ""）。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServerConfig::default();
+        let server =
+            xray_common::testing::spawn("socks-identity-noauth-empty-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                socks_handshake_with_identity(&mut sock, &config, None).await
+            });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        socks5_client_noauth_connect(&mut client, "127.0.0.1:80").await.unwrap();
+        let (request, email) = server.await.unwrap().unwrap();
+        assert!(matches!(request, SocksRequest::TcpConnect(_)));
+        assert!(email.is_empty(), "noauth must not invent an identity");
     }
 
     /// b6tt6：认证失败不得回显攻击者可控用户名——上层 `error = %e` 落盘时，
