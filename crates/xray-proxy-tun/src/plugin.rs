@@ -222,6 +222,7 @@ fn options_for_handler(src: &StackOptions) -> StackOptions {
         idle_timeout: src.idle_timeout,
         name: src.name.clone(),
         desc: src.desc.clone(),
+        guid: src.guid.clone(),
         mtu: src.mtu,
         gateway: src.gateway.clone(),
         dns: src.dns.clone(),
@@ -317,5 +318,13 @@ mod tests {
         assert_eq!(rebuilt.name, "tun0");
         assert_eq!(rebuilt.mtu, 1400);
         assert!(rebuilt.tun.is_some());
+
+        let with_guid = parse_tun_section(&json!({ "settings": {
+            "name": "tun0",
+            "guid": "6BA7B810-9DAD-11D1-80B4-00C04FD430C8"
+        } }))
+        .expect("parse guid");
+        assert_eq!(with_guid.guid, "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+        assert_eq!(options_for_handler(&with_guid).guid, with_guid.guid);
     }
 }

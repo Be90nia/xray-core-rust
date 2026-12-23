@@ -783,6 +783,7 @@ pub(crate) mod tests {
             1500,
             &[],
             "Wintun",
+            "",
         )
         .err()
         .expect("env 给了 fd 而平台不支持 → 必须显式报错");

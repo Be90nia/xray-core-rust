@@ -460,13 +460,14 @@ impl InboundListener for TunInboundHandler {
                 )));
             },
         };
-        let device = match TunDevice::create(&cfg.name, &v4_addrs, mtu, &ipv6_addrs, &cfg.desc) {
-            Ok(device) => Arc::new(device),
-            Err(e) => {
-                self.fail_start(None);
-                return Err(InboundError::ListenError(format!("tun device create: {e}")));
-            },
-        };
+        let device =
+            match TunDevice::create(&cfg.name, &v4_addrs, mtu, &ipv6_addrs, &cfg.desc, &cfg.guid) {
+                Ok(device) => Arc::new(device),
+                Err(e) => {
+                    self.fail_start(None);
+                    return Err(InboundError::ListenError(format!("tun device create: {e}")));
+                },
+            };
 
         // 启动设备（失败即整台设备拆掉——半启动的设备同样是「半装状态」）
         if let Err(e) = device.start() {
