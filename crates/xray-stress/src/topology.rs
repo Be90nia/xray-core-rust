@@ -185,7 +185,7 @@ fn vless_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutboun
     built_outbound(
         "vless",
         format!(
-            r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"{TEST_UUID}","encryption":"none"}}]}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"{TEST_UUID}","encryption":"none"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -329,7 +329,7 @@ fn vmess_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutboun
     built_outbound(
         "vmess",
         format!(
-            r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"{TEST_UUID}","security":"aes-128-gcm"}}]}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"{TEST_UUID}","security":"aes-128-gcm"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -350,7 +350,7 @@ fn trojan_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutbou
     built_outbound(
         "trojan",
         format!(
-            r#"{{"servers":[{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_TROJAN_PASSWORD}"}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_TROJAN_PASSWORD}"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -372,7 +372,7 @@ fn ss_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutbound {
     built_outbound(
         "shadowsocks",
         format!(
-            r#"{{"servers":[{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_SS_PASSWORD}","method":"aes-256-gcm"}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_SS_PASSWORD}","method":"aes-256-gcm"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -423,7 +423,7 @@ fn http_inbound(port: u16, tag: &str) -> BuiltInbound {
 fn http_outbound(upstream_port: u16) -> BuiltOutbound {
     built_outbound(
         "http",
-        format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{upstream_port}}}]}}"#).into_bytes(),
+        format!(r#"{{"address":"127.0.0.1","port":{upstream_port}}}"#).into_bytes(),
         "proxy",
         serde_json::json!({"network":"tcp","security":"none"}),
     )
@@ -953,10 +953,9 @@ mod tests {
         let out = vmess_outbound(12345, vmess_ws_stream());
         assert_eq!(out.entry.kind, "vmess");
         let v: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        let user = &v["vnext"][0];
-        assert_eq!(user["port"], 12345);
-        assert_eq!(user["users"][0]["security"], "aes-128-gcm");
-        assert_eq!(user["users"][0]["id"], TEST_UUID);
+        assert_eq!(v["port"], 12345);
+        assert_eq!(v["security"], "aes-128-gcm");
+        assert_eq!(v["id"], TEST_UUID);
         assert_eq!(out.stream_settings_json.as_ref().unwrap()["network"], "ws");
         assert_eq!(
             out.stream_settings_json.as_ref().unwrap()["wsSettings"]["path"],

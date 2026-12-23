@@ -211,15 +211,11 @@ async fn run_rust_server_go_client(security: SecurityType) {
         outbounds: vec![Outbound {
             protocol: "vmess".into(),
             settings: Some(serde_json::json!({
-                "vnext": [{
-                    "address": "127.0.0.1",
-                    "port": rust_vmess_port,
-                    "users": [{
-                        "id": SAMPLE_UUID,
-                        "alterId": 0,
-                        "security": go_security
-                    }]
-                }]
+                "address": "127.0.0.1",
+                "port": rust_vmess_port,
+                "id": SAMPLE_UUID,
+                "alterId": 0,
+                "security": go_security
             })),
             stream_settings: None,
             tag: Some("vmess-out".into()),

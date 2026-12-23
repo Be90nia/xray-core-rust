@@ -8,6 +8,6 @@
   ],
   "outbounds": [
     { "protocol": "blackhole", "tag": "block", "settings": { "response": { "type": "none" } } },
-    { "protocol": "socks", "tag": "socks-new", "settings": { "servers": [ { "address": "127.0.0.1", "port": 9050 } ] } }
+    { "protocol": "socks", "tag": "socks-new", "settings": { "address": "127.0.0.1", "port": 9050 } }
   ]
 }

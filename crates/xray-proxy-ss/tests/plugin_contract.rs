@@ -208,30 +208,9 @@ fn inbound_face_rejects_unknown_2022_like_method() {
     );
 }
 
-/// 出站面：`servers` 数组（parse_ss_config 形 1）→ Outbound，产物逐字段核对
-/// + dial_fn 产出（既有构造，wire 不变）。
+/// 出站面：扁平 `address` 形态 → Outbound，产物逐字段核对 + dial_fn 产出。
 #[tokio::test]
-async fn outbound_face_parses_servers_and_produces_dial_fn() {
-    let plugin = Arc::new(SsPlugin::default());
-    let framework = build_framework(
-        &plugin,
-        ss_outbound_section_config(json!({
-            "servers": [{ "address": "127.0.0.1", "port": 8388,
-                           "method": "aes-256-gcm", "password": "test-pass" }]
-        })),
-    );
-    let SsFace::Outbound(config) = plugin.face().expect("built") else {
-        panic!("servers 数组 → Outbound 面");
-    };
-    assert_eq!(config.account.password, "test-pass", "账户随 parse_ss_config 构造");
-    assert_eq!(config.server_port, 8388);
-    plugin.dial_fn().expect("dial_fn 由既有 make_ss_dial_fn 构造");
-    framework.shutdown().await;
-}
-
-/// 出站面判定之二：扁平 `address` 形态（parse_ss_config 形 2）同样 → Outbound。
-#[tokio::test]
-async fn outbound_face_parses_flat_address_form() {
+async fn outbound_face_parses_flat_form_and_produces_dial_fn() {
     let plugin = Arc::new(SsPlugin::default());
     let framework = build_framework(
         &plugin,
@@ -240,8 +219,30 @@ async fn outbound_face_parses_flat_address_form() {
             "method": "aes-256-gcm", "password": "test-pass"
         })),
     );
-    assert!(matches!(plugin.face().expect("built"), SsFace::Outbound(_)));
+    let SsFace::Outbound(config) = plugin.face().expect("built") else {
+        panic!("扁平 address → Outbound 面");
+    };
+    assert_eq!(config.account.password, "test-pass", "账户随 parse_ss_config 构造");
+    assert_eq!(config.server_port, 8388);
+    plugin.dial_fn().expect("dial_fn 由既有 make_ss_dial_fn 构造");
     framework.shutdown().await;
+}
+
+/// Go 5780f0df + 4bcc8d55：嵌套 `servers` 形态已移除 → 插件 build 期硬错。
+#[tokio::test]
+async fn outbound_face_rejects_nested_servers() {
+    let plugin = Arc::new(SsPlugin::default());
+    let err = Framework::builder(framework_options())
+        .expect("registry cap")
+        .with_config(ss_outbound_section_config(json!({
+            "servers": [{ "address": "127.0.0.1", "port": 8388,
+                           "method": "aes-256-gcm", "password": "test-pass" }]
+        })))
+        .register(Arc::clone(&plugin) as Arc<dyn Plugin>)
+        .expect("register")
+        .build()
+        .expect_err("嵌套 servers 必须 fail-fast");
+    assert!(err.to_string().contains("has been removed"), "实际: {err}");
 }
 
 // ── L5 装配门负向（fail-visible，无半启动态）──

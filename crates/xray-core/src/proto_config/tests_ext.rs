@@ -131,11 +131,11 @@ fn shadowsocks_legacy_inbound_and_outbound_roundtrip() {
     .expect("ss client config");
     assert_eq!(ib_out.entry.kind, "shadowsocks");
     let v = outbound_json(&ib_out);
-    assert_eq!(v["servers"][0]["address"], "ss.example.com");
-    assert_eq!(v["servers"][0]["port"], 8388);
-    assert_eq!(v["servers"][0]["method"], "chacha20-poly1305");
-    assert_eq!(v["servers"][0]["password"], "secret");
-    assert_eq!(v["servers"][0]["level"], 1);
+    assert_eq!(v["address"], "ss.example.com");
+    assert_eq!(v["port"], 8388);
+    assert_eq!(v["method"], "chacha20-poly1305");
+    assert_eq!(v["password"], "secret");
+    assert_eq!(v["level"], 1);
     let parsed = xray_proxy_ss::parse_ss_config(&ib_out.entry.data).expect("ss outbound parses");
     assert_eq!(parsed.server_port, 8388);
 }
@@ -273,10 +273,10 @@ fn shadowsocks_2022_variants_roundtrip() {
     ))
     .expect("ss2022 client");
     let v = outbound_json(&ob);
-    assert_eq!(v["servers"][0]["address"], "ss.example.com");
-    assert_eq!(v["servers"][0]["port"], 8388);
-    assert_eq!(v["servers"][0]["method"], "2022-blake3-aes-256-gcm");
-    assert_eq!(v["servers"][0]["password"], "clientkey");
+    assert_eq!(v["address"], "ss.example.com");
+    assert_eq!(v["port"], 8388);
+    assert_eq!(v["method"], "2022-blake3-aes-256-gcm");
+    assert_eq!(v["password"], "clientkey");
     let parsed = xray_proxy_ss::parse_ss_config(&ob.entry.data).expect("ss2022 outbound parses");
     assert_eq!(parsed.server_port, 8388);
 }

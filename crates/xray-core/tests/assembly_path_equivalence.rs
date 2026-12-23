@@ -224,15 +224,13 @@ fn section(protocol: &str, settings: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "protocol": protocol, "settings": settings })
 }
 
-/// vless 出站面段（vnext 单端点单用户，Go infra/conf/vless.go 同形）——vless
+/// vless 出站面段（扁平形态，Go infra/conf/vless.go 当前唯一合法形态）——vless
 /// 插件 build 解析出站配置存 `built_outbound`，dial_fn 族转换与干净对照消费。
 fn vless_out_section() -> serde_json::Value {
     serde_json::json!({
-        "vnext": [{
-            "address": "example.com",
-            "port": 443,
-            "users": [{ "id": "f2b3c1d4-1234-4abc-9def-0123456789ab" }]
-        }]
+        "address": "example.com",
+        "port": 443,
+        "id": "f2b3c1d4-1234-4abc-9def-0123456789ab"
     })
 }
 
@@ -465,11 +463,11 @@ fn crate_ib(kind: &str, tag: &str) -> BuiltInbound {
 async fn same_protocol_multiple_outbounds_are_isolated_per_family() {
     // ── per-entry 族（trojan = core 单出站构建族）：两个条目都达桥。 ──
     // 条目数据须是**可解析的** trojan 客户端配置（core 族转换缝读条目自身的
-    // `servers[0]` ⇒ 两个条目各自一份 ⇒ 各走各的上游）。
+    // 扁平字段 ⇒ 两个条目各自一份 ⇒ 各走各的上游）。
     let trojan_entry = |tag: &str, port: u16| {
         let mut e = ob("trojan", tag);
         e.entry.data = serde_json::to_vec(&serde_json::json!({
-            "servers": [{ "address": "example.com", "port": port, "password": "pw" }]
+            "address": "example.com", "port": port, "password": "pw"
         }))
         .expect("json");
         e
@@ -503,7 +501,7 @@ async fn same_protocol_multiple_outbounds_are_isolated_per_family() {
     cfg2.outbounds.push(ob("vless", "vless-a"));
     cfg2.outbounds.push(ob("vless", "vless-b"));
     let mut section_b = vless_out_section();
-    section_b["vnext"][0]["port"] = serde_json::json!(8443);
+    section_b["port"] = serde_json::json!(8443);
     let root2 = serde_json::json!({
         "outbounds": [
             section("vless", vless_out_section()),

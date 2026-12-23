@@ -103,15 +103,11 @@ fn freedom_outbound(tag: &str) -> BuiltOutbound {
 /// VMess outbound 指向 server 端 `server_addr:server_port`，使用 AEAD + AES-128-GCM。
 fn vmess_outbound(server_addr: &str, server_port: u16, uuid: &str) -> BuiltOutbound {
     let v: serde_json::Value = serde_json::json!({
-        "vnext": [{
-            "address": server_addr,
-            "port": server_port,
-            "users": [{
-                "id": uuid,
-                "alterId": 0,
-                "security": "aes-128-gcm"
-            }]
-        }]
+        "address": server_addr,
+        "port": server_port,
+        "id": uuid,
+        "alterId": 0,
+        "security": "aes-128-gcm"
     });
     BuiltOutbound {
         entry: BuiltEntry { kind: "vmess".into(), data: serde_json::to_vec(&v).unwrap() },

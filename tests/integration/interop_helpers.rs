@@ -465,11 +465,11 @@ pub fn vmess_outbound(server_port: u16, uuid: &str) -> Outbound {
     Outbound {
         protocol: "vmess".into(),
         settings: Some(serde_json::json!({
-            "vnext": [{
-                "address": "127.0.0.1",
-                "port": server_port,
-                "users": [{ "id": uuid, "alterId": 0, "security": "auto" }]
-            }]
+            "address": "127.0.0.1",
+            "port": server_port,
+            "id": uuid,
+            "alterId": 0,
+            "security": "auto"
         })),
         stream_settings: None,
         tag: Some("vmess-out".into()),
@@ -498,11 +498,11 @@ pub fn vless_outbound(server_port: u16, uuid: &str) -> Outbound {
     Outbound {
         protocol: "vless".into(),
         settings: Some(serde_json::json!({
-            "vnext": [{
-                "address": "127.0.0.1",
-                "port": server_port,
-                "users": [{ "id": uuid, "flow": "", "encryption": "none" }]
-            }]
+            "address": "127.0.0.1",
+            "port": server_port,
+            "id": uuid,
+            "flow": "",
+            "encryption": "none"
         })),
         stream_settings: None,
         tag: Some("vless-out".into()),
@@ -533,11 +533,9 @@ pub fn trojan_outbound(server_port: u16, password: &str) -> Outbound {
     Outbound {
         protocol: "trojan".into(),
         settings: Some(serde_json::json!({
-            "servers": [{
-                "address": "127.0.0.1",
-                "port": server_port,
-                "password": password
-            }]
+            "address": "127.0.0.1",
+            "port": server_port,
+            "password": password
         })),
         stream_settings: Some(serde_json::json!({
             "network": "tcp",
@@ -588,12 +586,10 @@ pub fn ss_outbound(server_port: u16, password: &str, method: &str) -> Outbound {
     Outbound {
         protocol: "shadowsocks".into(),
         settings: Some(serde_json::json!({
-            "servers": [{
-                "address": "127.0.0.1",
-                "port": server_port,
-                "method": method,
-                "password": password
-            }]
+            "address": "127.0.0.1",
+            "port": server_port,
+            "method": method,
+            "password": password
         })),
         stream_settings: None,
         tag: Some("ss-out".into()),

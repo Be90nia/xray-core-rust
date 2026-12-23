@@ -291,7 +291,7 @@ mod tests {
             {
                 "protocol": "vless",
                 "tag": "proxy",
-                "settings": { "vnext": [] },
+                "settings": { "address": "127.0.0.1", "port": 443 },
                 "mux": { "enabled": true, "concurrency": 8 }
             }
         ],

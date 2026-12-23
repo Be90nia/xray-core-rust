@@ -69,12 +69,10 @@ async fn spawn_multi_user_udp_server(sock: UdpSocket) {
 
 fn outbound_config_json(server_port: u16) -> serde_json::Value {
     serde_json::json!({
-        "servers": [{
-            "address": "127.0.0.1",
-            "port": server_port,
-            "method": "2022-blake3-aes-256-gcm",
-            "password": format!("{}:{}", b64(IPSK), b64(UPSK)),
-        }]
+        "address": "127.0.0.1",
+        "port": server_port,
+        "method": "2022-blake3-aes-256-gcm",
+        "password": format!("{}:{}", b64(IPSK), b64(UPSK)),
     })
 }
 

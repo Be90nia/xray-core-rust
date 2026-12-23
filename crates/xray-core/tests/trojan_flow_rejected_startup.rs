@@ -37,7 +37,7 @@ fn outbound_config_json(server: serde_json::Value) -> String {
             "protocol": "socks",
             "settings": {}
         }],
-        "outbounds": [{"protocol": "trojan", "tag": "proxy", "settings": {"servers": [server]}}]
+        "outbounds": [{"protocol": "trojan", "tag": "proxy", "settings": server}]
     })
     .to_string()
 }
