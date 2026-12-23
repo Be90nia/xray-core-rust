@@ -6978,6 +6978,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "md-5",
  "num-integer",
  "num-traits",
  "parking_lot",

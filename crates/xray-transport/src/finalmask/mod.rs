@@ -44,6 +44,7 @@ pub mod realm;
 pub mod salamander;
 pub mod salamander_gecko;
 pub mod sudoku;
+pub mod turn;
 pub mod udphop;
 pub mod xdns;
 pub mod xicmp;
@@ -899,6 +900,8 @@ pub fn build_udpmask_manager(config: &FinalmaskConfig) -> io::Result<UdpmaskMana
 /// - `udphop` —— `udphop::UdphopConfig`（UDP 端口跳跃，client-only；Go 三模式
 ///   intervallocal/intervalremote/perconnremote + remoteIPs 前缀随机 + remotePorts
 ///   轮换，interval>=5s 双层校验）
+/// - `turn` —— `turn::Config`（TURN UDP relay，client-only；servers/timeout/lifetime/idle/
+///   noChannelBind；Go d936ae39）
 /// - `header-custom` —— `custom::Config`（自定义 UDP 头，`mode`=prefix/standalone）
 /// - `filter` —— `filter::FilterConfig`（源 IP 准入，服务端 `recv_from` 丢包）
 ///
@@ -983,6 +986,9 @@ fn build_udpmask_entry(entry: &serde_json::Value) -> io::Result<Box<dyn Udpmask>
         // 票 4kq9：client-only 连接级包装（Go udphop/config.go WrapPacketConnServer
         // 报 client only，server 侧同构拒绝；interval>=5 双层校验在模块内）。
         "udphop" => build_udphop_config(&settings).map(|c| Box::new(c) as Box<dyn Udpmask>),
+        // Go `Turn.Build`（infra/conf/transport_finalmask.go d936ae39）：servers 非空、
+        // 每项 ParseServer 规范化、username/password 必填；timeout(ms)/lifetime(s)/idle(s)。
+        "turn" => build_turn_config(&settings).map(|c| Box::new(c) as Box<dyn Udpmask>),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("finalmask: unsupported udp mask type {other:?}"),
@@ -1889,6 +1895,89 @@ fn build_udphop_config(settings: &serde_json::Value) -> io::Result<udphop::Udpho
         remote_ips,
         remote_ports,
     })
+}
+
+// ===== turn（Go d936ae39 `Turn.Build`）=====
+
+/// `turn` settings → [`turn::Config`]（对齐 Go `Turn.Build`）：
+///
+/// - `servers[]` 非空；元素为对象（`null` → `empty entry in "servers"`）；
+/// - 每项 `server` 经 [`turn::parse_server`] 规范化，失败报 `invalid "servers" entry:
+///   <raw>`；`username`/`password` 均非空；
+/// - `timeout`(ms)/`lifetime`(s)/`idle`(s) 为整数，`noChannelBind` 为布尔；类型不符硬错。
+fn build_turn_config(settings: &serde_json::Value) -> io::Result<turn::Config> {
+    if settings.is_null() {
+        // Go `json.Unmarshal("null", &Turn{})` 得零值结构 → Build 报 servers 为空。
+        return Err(mask_err(r#""servers" cannot be empty"#));
+    }
+    let Some(obj) = settings.as_object() else {
+        return Err(mask_err("turn: settings must be an object"));
+    };
+    let servers_value = match obj.get("servers") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(mask_err(r#""servers" cannot be empty"#));
+        },
+        Some(v) => v,
+    };
+    let Some(entries) = servers_value.as_array() else {
+        return Err(mask_err(r#"turn: "servers" must be an array"#));
+    };
+    if entries.is_empty() {
+        return Err(mask_err(r#""servers" cannot be empty"#));
+    }
+    let mut servers = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(item) = entry.as_object() else {
+            if entry.is_null() {
+                return Err(mask_err(r#"empty entry in "servers""#));
+            }
+            return Err(mask_err(r#"turn: "servers" entries must be objects"#));
+        };
+        let string_field = |key: &str| -> io::Result<String> {
+            match item.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(String::new()),
+                Some(serde_json::Value::String(s)) => Ok(s.clone()),
+                Some(other) => Err(mask_err(format!(
+                    r#"turn: "servers[].{key}" must be a string, got {other}"#
+                ))),
+            }
+        };
+        let raw_server = string_field("server")?;
+        let username = string_field("username")?;
+        let password = string_field("password")?;
+        let server = turn::parse_server(&raw_server)
+            .map_err(|e| mask_err(format!(r#"invalid "servers" entry: {raw_server}: {e}"#)))?;
+        if username.is_empty() || password.is_empty() {
+            return Err(mask_err(format!(
+                r#""username" and "password" are required for {raw_server}"#
+            )));
+        }
+        servers.push(turn::Server { server, username, password });
+    }
+    let int_field = |key: &str| -> io::Result<i64> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(0),
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .ok_or_else(|| mask_err(format!(r#"turn: "{key}" must be an integer, got {n}"#))),
+            Some(other) => {
+                Err(mask_err(format!(r#"turn: "{key}" must be an integer, got {other}"#)))
+            },
+        }
+    };
+    let timeout = int_field("timeout")?;
+    let lifetime = int_field("lifetime")?;
+    let idle = int_field("idle")?;
+    let disable_channel_bind = match obj.get("noChannelBind") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(other) => {
+            return Err(mask_err(format!(
+                r#"turn: "noChannelBind" must be a boolean, got {other}"#
+            )));
+        },
+    };
+    Ok(turn::Config::new(servers, timeout, lifetime, idle, disable_channel_bind))
 }
 
 /// `"10.0.0.0/24"` → `(10.0.0.0, 24)`；裸 IP → 全长前缀 `/32`、`/128`（对齐 Go

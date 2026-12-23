@@ -64,6 +64,34 @@ struct ProxyProtocolConfig {
     version: u32,
 }
 
+/// `xray.transport.internet.finalmask.turn.Config`（Go d936ae39）：`protos/` 红线
+/// 未同步 `finalmask.turn` 命名空间，按同 tag 的本地 prost 类型严格解码（wire 与
+/// Go config.proto 一一对应：Server{server=1,username=2,password=3}、Config{servers=1,
+/// timeout=2,lifetime=3,idle=4,disable_channel_bind=5}）。
+#[derive(Clone, PartialEq, prost::Message)]
+struct TurnServerConfig {
+    #[prost(string, tag = "1")]
+    server: String,
+    #[prost(string, tag = "2")]
+    username: String,
+    #[prost(string, tag = "3")]
+    password: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TurnConfig {
+    #[prost(message, repeated, tag = "1")]
+    servers: Vec<TurnServerConfig>,
+    #[prost(int64, tag = "2")]
+    timeout: i64,
+    #[prost(int64, tag = "3")]
+    lifetime: i64,
+    #[prost(int64, tag = "4")]
+    idle: i64,
+    #[prost(bool, tag = "5")]
+    disable_channel_bind: bool,
+}
+
 fn tcp_mask_to_json(tm: &TypedMessage) -> Result<Value, TypedMessageError> {
     const FIELD: &str = "transport_settings.tcpmasks";
     match tm.r#type.as_str() {
@@ -165,6 +193,10 @@ fn udp_mask_to_json(tm: &TypedMessage) -> Result<Value, TypedMessageError> {
         "xray.transport.internet.finalmask.udphop.Config" => {
             let cfg = decode_typed::<udphop::Config>(tm, &tm.r#type, FIELD)?;
             Ok(mask_entry("udphop", udphop_settings(&cfg)?))
+        },
+        "xray.transport.internet.finalmask.turn.Config" => {
+            let cfg = decode_typed::<TurnConfig>(tm, &tm.r#type, FIELD)?;
+            Ok(mask_entry("turn", turn_settings(&cfg)?))
         },
         other => Err(unsupported_type(FIELD, other)),
     }
@@ -615,6 +647,30 @@ fn realm_settings(cfg: &realm::Config) -> Result<Value, TypedMessageError> {
     Ok(Value::Object(obj))
 }
 
+fn turn_settings(cfg: &TurnConfig) -> Result<Value, TypedMessageError> {
+    if cfg.servers.is_empty() {
+        return Err(invalid("finalmask", r#"turn config: "servers" cannot be empty"#));
+    }
+    let servers: Vec<Value> = cfg
+        .servers
+        .iter()
+        .map(|s| {
+            json!({
+                "server": s.server,
+                "username": s.username,
+                "password": s.password,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "servers": servers,
+        "timeout": cfg.timeout,
+        "lifetime": cfg.lifetime,
+        "idle": cfg.idle,
+        "noChannelBind": cfg.disable_channel_bind,
+    }))
+}
+
 fn udphop_settings(cfg: &udphop::Config) -> Result<Value, TypedMessageError> {
     let mut modes = Vec::new();
     if cfg.local {
@@ -635,4 +691,62 @@ fn udphop_settings(cfg: &udphop::Config) -> Result<Value, TypedMessageError> {
         "remoteIPs": cfg.remote_i_ps,
         "remotePorts": cfg.remote_ports,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use xray_proto::xray::common::serial::TypedMessage;
+
+    use super::*;
+
+    fn typed(type_url: &str, msg: &impl prost::Message) -> TypedMessage {
+        TypedMessage { r#type: type_url.to_string(), value: msg.encode_to_vec() }
+    }
+
+    const TURN_TYPE: &str = "xray.transport.internet.finalmask.turn.Config";
+
+    #[test]
+    fn turn_typed_message_to_json_and_manager_roundtrip() {
+        let turn = TurnConfig {
+            servers: vec![TurnServerConfig {
+                server: "turn.example.com:3478".into(),
+                username: "u".into(),
+                password: "p".into(),
+            }],
+            timeout: 1500,
+            lifetime: 300,
+            idle: 60,
+            disable_channel_bind: true,
+        };
+        let turn_tm = typed(TURN_TYPE, &turn);
+        let fm = finalmask_masks_to_json(&[], &[turn_tm]).expect("turn json").expect("masks");
+        assert_eq!(fm["udp"][0]["type"], "turn");
+        assert_eq!(fm["udp"][0]["settings"]["servers"][0]["server"], "turn.example.com:3478");
+        assert_eq!(fm["udp"][0]["settings"]["servers"][0]["username"], "u");
+        assert_eq!(fm["udp"][0]["settings"]["servers"][0]["password"], "p");
+        assert_eq!(fm["udp"][0]["settings"]["timeout"], 1500);
+        assert_eq!(fm["udp"][0]["settings"]["lifetime"], 300);
+        assert_eq!(fm["udp"][0]["settings"]["idle"], 60);
+        assert_eq!(fm["udp"][0]["settings"]["noChannelBind"], true);
+
+        let mgr = xray_transport::finalmask::build_udpmask_manager_from_json(Some(&fm))
+            .expect("JSON 面可被 finalmask 解析器消费");
+        assert_eq!(mgr.udpmasks.len(), 1);
+
+        // 方向不匹配（turn 只属于 udpmasks）
+        let tcp_tm = typed(TURN_TYPE, &turn);
+        let err = finalmask_masks_to_json(&[tcp_tm], &[]).expect_err("turn in tcpmasks");
+        assert!(err.to_string().contains("unsupported TypedMessage type"), "got: {err}");
+
+        // 空 servers 硬错
+        let empty = TurnConfig { servers: Vec::new(), ..turn.clone() };
+        let empty_tm = typed(TURN_TYPE, &empty);
+        let err = finalmask_masks_to_json(&[], &[empty_tm]).expect_err("empty servers");
+        assert!(err.to_string().contains(r#""servers" cannot be empty"#), "got: {err}");
+
+        // 非法 wire 字节
+        let bad = TypedMessage { r#type: TURN_TYPE.into(), value: vec![0xff, 0xff] };
+        let err = finalmask_masks_to_json(&[], &[bad]).expect_err("bad wire");
+        assert!(err.to_string().contains("protobuf"), "got: {err}");
+    }
 }
