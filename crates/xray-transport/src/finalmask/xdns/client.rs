@@ -107,6 +107,7 @@ impl XdnsConnClient {
                 d.label_limit as usize,
                 types,
                 edns0,
+                &d.alphabet,
             )?);
         }
         let mut resolvers = Vec::with_capacity(config.resolvers.len());

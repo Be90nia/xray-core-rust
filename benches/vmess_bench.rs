@@ -1171,8 +1171,7 @@ async fn run_combo(
             Address::from_ipv4_bytes([127, 0, 0, 1]),
             Port::new(port),
         )
-        .with_security(cipher.security())
-        .with_cone(false),
+        .with_security(cipher.security()),
     );
     let dial = make_vmess_dial_fn(cfg, Arc::clone(&ctx));
     let dest = match transport {

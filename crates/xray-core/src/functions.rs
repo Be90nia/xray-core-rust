@@ -2724,10 +2724,8 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "socks".into(),
-                    data: format!(
-                        r#"{{"servers":[{{"address":"127.0.0.1","port":{server_socks_port}}}]}}"#
-                    )
-                    .into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{server_socks_port}}}"#)
+                        .into_bytes(),
                 },
                 tag: "relay".into(),
                 send_through: None,
@@ -3116,7 +3114,7 @@ mod tests {
                     entry: BuiltEntry {
                         kind: "shadowsocks".into(),
                         data: format!(
-                            r#"{{"servers":[{{"address":"127.0.0.1","port":{ss_port},"password":"test-pass","method":"aes-256-gcm"}}]}}"#
+                            r#"{{"address":"127.0.0.1","port":{ss_port},"password":"test-pass","method":"aes-256-gcm"}}"#
                         )
                         .into_bytes(),
                     },
@@ -3312,7 +3310,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vmess".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vmess_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vmess_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None, stream_settings_json: None,
             proxy_settings_json: None, mux_json: None, target_strategy: None,
         });
@@ -3422,7 +3420,7 @@ mod tests {
             entry: BuiltEntry {
                 kind: kind.into(),
                 data: format!(
-                    r#"{{"vnext":[{{"address":"127.0.0.1","port":{in_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","{outbound_user_field}":"{outbound_value}"}}]}}]}}"#
+                    r#"{{"address":"127.0.0.1","port":{in_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","{outbound_user_field}":"{outbound_value}"}}"#
                 )
                 .into_bytes(),
             },
@@ -3549,7 +3547,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vless_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vless_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None, stream_settings_json: None,
             proxy_settings_json: None, mux_json: None, target_strategy: None,
         });
@@ -3657,7 +3655,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "trojan".into(),
-                data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{trojan_port},"password":"test-pass-12345"}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{trojan_port},"password":"test-pass-12345"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None, stream_settings_json: None,
             proxy_settings_json: None, mux_json: None, target_strategy: None,
         });
@@ -3761,7 +3759,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vless_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vless_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(ws_settings.into()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -3887,7 +3885,7 @@ mod tests {
             entry: BuiltEntry {
                 kind: "shadowsocks".into(),
                 data: format!(
-                    r#"{{"servers":[{{"address":"127.0.0.1","port":{ss_port},"method":"2022-blake3-aes-256-gcm","password":"{psk_b64}"}}]}}"#
+                    r#"{{"address":"127.0.0.1","port":{ss_port},"method":"2022-blake3-aes-256-gcm","password":"{psk_b64}"}}"#
                 )
                 .into_bytes(),
             },
@@ -4134,7 +4132,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vless_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vless_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(serde_json::from_str(client_tls).unwrap()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -4248,7 +4246,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vless_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none","flow":"xtls-rprx-vision"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vless_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none","flow":"xtls-rprx-vision"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(serde_json::from_str(client_tls).unwrap()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -4392,7 +4390,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vless_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none","flow":"xtls-rprx-vision","testseed":[77,88,99,111]}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vless_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none","flow":"xtls-rprx-vision","testseed":[77,88,99,111]}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(serde_json::from_str(client_tls).unwrap()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -4849,7 +4847,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "trojan".into(),
-                data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{trojan_port},"password":"test-pass-12345"}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{trojan_port},"password":"test-pass-12345"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(serde_json::from_str(client_tls).unwrap()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -4962,7 +4960,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vmess".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vmess_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vmess_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(serde_json::from_str(client_tls).unwrap()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -5152,10 +5150,8 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "socks".into(),
-                    data: format!(
-                        r#"{{"servers":[{{"address":"127.0.0.1","port":{socks_server_port}}}]}}"#
-                    )
-                    .into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{socks_server_port}}}"#)
+                        .into_bytes(),
                 },
                 tag: "proxy".into(),
                 send_through: None,
@@ -5271,7 +5267,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "shadowsocks".into(),
-                data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{ss_port},"password":"test-pass","method":"aes-256-gcm"}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{ss_port},"password":"test-pass","method":"aes-256-gcm"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None, stream_settings_json: None,
             proxy_settings_json: None, mux_json: None, target_strategy: None,
         });
@@ -5396,7 +5392,7 @@ mod tests {
         });
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry { kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{vless_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}]}}]}}"#).into_bytes() },
+                data: format!(r#"{{"address":"127.0.0.1","port":{vless_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}"#).into_bytes() },
             tag: "proxy".into(), send_through: None,
             stream_settings_json: Some(serde_json::from_str(client_tls).unwrap()),
             proxy_settings_json: None, mux_json: None, target_strategy: None,
@@ -5597,7 +5593,7 @@ mod tests {
         cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry {
                 kind: "socks".into(),
-                data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{up_port}}}]}}"#)
+                data: format!(r#"{{"address":"127.0.0.1","port":{up_port}}}"#)
                     .into_bytes(),
             },
             tag: "via-sni".into(),
@@ -5726,8 +5722,7 @@ mod tests {
             cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "socks".into(),
-                    data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{up_port}}}]}}"#)
-                        .into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{up_port}}}"#).into_bytes(),
                 },
                 tag: "via-up".into(),
                 send_through: None,
@@ -6512,8 +6507,7 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "socks".into(),
-                    data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{fwd_port}}}]}}"#)
-                        .into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{fwd_port}}}"#).into_bytes(),
                 },
                 tag: "proxy".into(),
                 send_through: None,
@@ -6664,7 +6658,7 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "vmess".into(),
-                    data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{fwd_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}]}}]}}"#).into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{fwd_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}"#).into_bytes(),
                 },
                 tag: "proxy".into(),
                 send_through: None,
@@ -6794,7 +6788,7 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "vmess".into(),
-                    data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{server_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}]}}]}}"#).into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{server_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}"#).into_bytes(),
                 },
                 tag: "proxy".into(),
                 send_through: None,
@@ -6934,7 +6928,7 @@ mod tests {
         client_cfg.outbounds.push(BuiltOutbound {
             entry: BuiltEntry {
                 kind: "vless".into(),
-                data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{fwd_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}]}}]}}"#).into_bytes(),
+                data: format!(r#"{{"address":"127.0.0.1","port":{fwd_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}"#).into_bytes(),
             },
             tag: "proxy".into(),
             send_through: None, stream_settings_json: None,
@@ -7052,7 +7046,7 @@ mod tests {
             entry: BuiltEntry {
                 kind: "vless".into(),
                 data: format!(
-                    r#"{{"vnext":[{{"address":"127.0.0.1","port":{fwd_port},"users":[{{"id":"{user_id}","encryption":"none"}}]}}]}}"#
+                    r#"{{"address":"127.0.0.1","port":{fwd_port},"id":"{user_id}","encryption":"none"}}"#
                 )
                 .into_bytes(),
             },
@@ -7183,10 +7177,7 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "socks".into(),
-                    data: format!(
-                        r#"{{"servers":[{{"address":"127.0.0.1","port":{server_port}}}]}}"#
-                    )
-                    .into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{server_port}}}"#).into_bytes(),
                 },
                 tag: "proxy".into(),
                 send_through: None,
@@ -7349,7 +7340,7 @@ mod tests {
                 entry: BuiltEntry {
                     kind: "vless".into(),
                     data: format!(
-                        r#"{{"vnext":[{{"address":"127.0.0.1","port":{server_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none","flow":"xtls-rprx-vision"}}]}}]}}"#
+                        r#"{{"address":"127.0.0.1","port":{server_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none","flow":"xtls-rprx-vision"}}"#
                     )
                     .into_bytes(),
                 },
@@ -7507,10 +7498,7 @@ mod tests {
             client_cfg.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry {
                     kind: "socks".into(),
-                    data: format!(
-                        r#"{{"servers":[{{"address":"127.0.0.1","port":{server_port}}}]}}"#
-                    )
-                    .into_bytes(),
+                    data: format!(r#"{{"address":"127.0.0.1","port":{server_port}}}"#).into_bytes(),
                 },
                 tag: "proxy".into(),
                 send_through: None,

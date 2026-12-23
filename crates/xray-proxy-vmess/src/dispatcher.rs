@@ -92,10 +92,6 @@ pub struct VmessOutboundConfig {
     /// Go 用 `strings.Contains` 判两个子串：`AuthenticatedLength`（length 字段
     /// 单独 AEAD 加密）与 `NoTerminationSignal`（不写终止 chunk）。
     pub experiments: String,
-    /// cone 模式（Go `core/xray.go:195` `ctx.Value("cone")`）。启用时 UDP 非
-    /// 53/443 目标改发 Mux command（`v1.mux.cool:666`）+ XUDP 帧
-    /// （Go `outbound.go:151-155`）。进程缺省 = `!xray.cone.disabled`。
-    pub cone: bool,
 }
 
 impl VmessOutboundConfig {
@@ -111,7 +107,6 @@ impl VmessOutboundConfig {
             level: 0,
             email: String::new(),
             experiments: String::new(),
-            cone: !xray_common::platform::env::cone_disabled(),
         }
     }
 
@@ -150,13 +145,6 @@ impl VmessOutboundConfig {
     #[must_use]
     pub fn with_experiments(mut self, experiments: impl Into<String>) -> Self {
         self.experiments = experiments.into();
-        self
-    }
-
-    /// 设置 cone 模式（builder 风格）。测试用它固定模式，免读进程 env。
-    #[must_use]
-    pub fn with_cone(mut self, cone: bool) -> Self {
-        self.cone = cone;
         self
     }
 
@@ -206,88 +194,43 @@ where
 
 /// 解析 VMess outbound settings JSON → VmessOutboundConfig。
 ///
-/// JSON 格式：`{ "vnext": [{ "address": "...", "port": 443, "users": [{ "id": "uuid", "security":
-/// "aes-128-gcm" }] }] }`
+/// JSON 格式（Go 扁平形态）：`{ "address": "...", "port": 443, "id": "uuid", "security":
+/// "aes-128-gcm" }`。嵌套 `vnext` 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 pub fn parse_vmess_config(data: &[u8]) -> Result<VmessOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    // Go infra/conf/vmess.go:112-134 扁平形式：顶层 address 非空 → 以顶层
-    // id/security/level/email 构造 vnext[0]（覆盖显式 vnext；Go Build 里
-    // flat 时 user 只取顶层 Level/Email/ID/Security）。形态同 trojan flat。
-    let v = if v.get("address").and_then(|a| a.as_str()).is_some() {
-        let mut obj = v.as_object().cloned().unwrap_or_default();
-        obj.insert(
-            "vnext".into(),
-            serde_json::json!([{
-                "address": v.get("address"),
-                "port": v.get("port"),
-                "users": [{
-                    "id": v.get("id"),
-                    "security": v.get("security"),
-                    "level": v.get("level"),
-                    "email": v.get("email"),
-                }],
-            }]),
-        );
-        serde_json::Value::Object(obj)
-    } else {
-        v
-    };
-    let vnext = v
-        .get("vnext")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing vnext array".to_string())?;
-    // Go infra/conf/vmess.go：vnext/users 必须恰好 1 个，多端点应配多个 outbound + balancer。
-    if vnext.len() != 1 {
-        return Err(r#"vmess "vnext" should have one and only one member. Multiple endpoints should use multiple VMess outbounds and routing balancer instead"#.into());
+    if v.get("vnext").is_some() {
+        return Err(xray_common::errors::removed_feature_message(
+            r#"VMess outbound "settings.vnext""#,
+            r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+        ));
     }
-    let first = vnext.first().ok_or_else(|| "vnext array is empty".to_string())?;
-    let address = first
+    let address = v
         .get("address")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing vnext[0].address".to_string())?;
-    let port = first
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing vnext[0].port".to_string())?;
-    let users = first
-        .get("users")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing vnext[0].users".to_string())?;
-    if users.len() != 1 {
-        return Err(r#"vmess "users" should have one and only one member. Multiple members should use multiple VMess outbounds and routing balancer instead"#.into());
-    }
-    let user = users.first().expect("users.len() == 1 checked above");
-    let user_id = user
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing vnext[0].users[0].id".to_string())?;
+        .ok_or_else(|| r#"VMess: "address" is not set"#.to_string())?;
+    let port = v.get("port").and_then(|p| p.as_u64()).ok_or_else(|| "missing port".to_string())?;
+    let user_id = v.get("id").and_then(|v| v.as_str()).ok_or_else(|| "missing id".to_string())?;
     let uuid = UUID::from_str(user_id)?;
     // Go `VMessAccount.Security string`：`null` 视同缺省（encoding/json 不赋值），
     // 非字符串类型即 unmarshal 错（此前静默落 Auto）。
-    let security = match user.get("security") {
+    let security = match v.get("security") {
         None | Some(serde_json::Value::Null) => SecurityType::Auto,
         Some(serde_json::Value::String(s)) => parse_security(s),
         Some(other) => {
-            return Err(format!(r#"vmess "users[0].security" must be a string, got {other}"#));
+            return Err(format!(r#"vmess "security" must be a string, got {other}"#));
         },
     };
-    let level = json_uint::<u32>(user.get("level"), "users[0].level")?.unwrap_or(0);
-    let email = user.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    // Go infra/conf/vmess.go:42/164：flat 形态取顶层 `experiments`，vnext 形态取
-    // `users[].experiments`（本函数扁平化时只搬 id/security/level/email，故回落顶层）。
-    let experiments = user
-        .get("experiments")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| v.get("experiments").and_then(serde_json::Value::as_str))
-        .unwrap_or_default()
-        .to_string();
+    let level = json_uint::<u32>(v.get("level"), "level")?.unwrap_or(0);
+    let email = v.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let experiments =
+        v.get("experiments").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
 
     // alterId≠0 = legacy VMess 配置残留。Go `infra/conf/vmess.go:20-24` 的
     // VMessAccount **没有 alterId 字段** ⇒ encoding/json 忽略未知键、配置照常启动
     // （出站 AEAD 握手本就不用 alterId）。这里同口径：只 warn 不拒启——旧 v2rayN
     // 配置普遍带 `"alterId": 64`，拒启等于整出站消失（bd hsrtv）。
     // 数字/字符串形式都认（老配置生成器输出过字符串 alterId）。
-    let alter_id = user
+    let alter_id = v
         .get("alterId")
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
         .unwrap_or(0);
@@ -390,18 +333,18 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
             account.authenticated_length_experiment = authenticated_length;
             account.no_termination_signal = no_termination_signal;
             let session = ClientSession::with_behavior_seed(behavior_seed(&config.user_uuid));
-            // 命令选择（Go outbound.go:91-93 + :151-155）：
+            // 命令选择（Go outbound.go:91-93 + :151-155；Go ce074ce5 后 cone 恒开）：
             // - TCP 目标 → TCP；
-            // - UDP 目标 → UDP（body 传裸载荷，仅 53/443 或 cone 关闭时保留）；
+            // - UDP 目标 → UDP（body 传裸载荷，仅 53/443 保留）；
             // - `v1.mux.cool` 目标 → Mux（mux carrier 9527，body 已是 mux 帧流）；
-            // - cone 下 UDP 非 53/443 → Mux + `v1.mux.cool:666`，body 是 XUDP 帧流。
+            // - UDP 非 53/443 → Mux + `v1.mux.cool:666`，body 是 XUDP 帧流。
             let network = if is_udp { Network::UDP } else { Network::TCP };
             let mut command = if is_udp { Command::Udp } else { Command::Tcp };
             let mut header_addr = target_addr;
             let mut header_port = target_port;
             if header_addr.as_domain() == Some(MUX_COOL_DOMAIN) {
                 command = Command::Mux;
-            } else if is_udp && config.cone && !matches!(header_port.value(), 53 | 443) {
+            } else if is_udp && !matches!(header_port.value(), 53 | 443) {
                 command = Command::Mux;
                 header_addr = Address::new_domain(MUX_COOL_DOMAIN);
                 header_port = Port::new(666);
@@ -1555,44 +1498,69 @@ mod tests {
         (port, rx, handle)
     }
 
-    fn capture_cfg(server_port: u16, cone: bool) -> Arc<VmessOutboundConfig> {
-        Arc::new(
-            VmessOutboundConfig::new(
-                UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid"),
-                Address::from_ipv4_bytes([127, 0, 0, 1]),
-                Port::new(server_port),
-            )
-            .with_cone(cone),
-        )
+    fn capture_cfg(server_port: u16) -> Arc<VmessOutboundConfig> {
+        Arc::new(VmessOutboundConfig::new(
+            UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid"),
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(server_port),
+        ))
     }
 
-    /// GH #539：出站命令选择对齐 Go `outbound.go:91-93/151-155`——UDP 非 53/443
-    /// （cone 开启）发 Mux + `v1.mux.cool:666`；53/443 与 cone 关闭保持直发 UDP；
-    /// `v1.mux.cool` 目标（mux carrier）发 Mux；普通 TCP 不变。
+    /// 在已移除的 `xray.cone.disabled` / `XRAY_CONE_DISABLED` 设为 `"true"` 的
+    /// 环境下执行 `f`（Go ce074ce5 后 cone 恒开）；返回前恢复原环境。
+    fn with_cone_env_set<T>(f: impl FnOnce() -> T) -> T {
+        const KEYS: [&str; 2] = ["xray.cone.disabled", "XRAY_CONE_DISABLED"];
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试同步窗口内恢复 env，不把测试态泄漏给同进程其它测试
+                unsafe {
+                    for (k, v) in &mut self.0 {
+                        match v.take() {
+                            Some(v) => std::env::set_var(k, v),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(KEYS.map(|k| (k, std::env::var_os(k))));
+        // SAFETY: 同上；写窗口仅覆盖同步的 f() 调用
+        unsafe {
+            for k in KEYS {
+                std::env::set_var(k, "true");
+            }
+        }
+        f()
+    }
+
+    /// GH #539 + Go ce074ce5：出站命令选择对齐 Go `outbound.go:91-93/151-155`——
+    /// 移除 `XRAY_CONE_DISABLED` 后 cone 恒开：UDP 非 53/443 发 Mux +
+    /// `v1.mux.cool:666`；53/443 保持直发 UDP；`v1.mux.cool` 目标（mux carrier）
+    /// 发 Mux；普通 TCP 不变。
+    ///
+    /// 判别力：构造配置时旧 env 两名均设 `"true"`，UDP 8080 仍须选 Mux
+    /// （旧实现 `cone_disabled()` 会翻成 `Command::Udp`）。
     #[tokio::test]
     async fn udp_mode_selection_matches_go() {
         let host = || Address::from_ipv4_bytes([8, 8, 8, 8]);
         let cases = [
-            (Destination::udp(host(), Port::new(8080)), true, Command::Mux),
-            (Destination::udp(host(), Port::new(53)), true, Command::Udp),
-            (Destination::udp(host(), Port::new(443)), true, Command::Udp),
-            (Destination::udp(host(), Port::new(8080)), false, Command::Udp),
-            (
-                Destination::tcp(Address::new_domain("v1.mux.cool"), Port::new(9527)),
-                true,
-                Command::Mux,
-            ),
-            (Destination::tcp(host(), Port::new(80)), true, Command::Tcp),
+            (Destination::udp(host(), Port::new(8080)), Command::Mux),
+            (Destination::udp(host(), Port::new(53)), Command::Udp),
+            (Destination::udp(host(), Port::new(443)), Command::Udp),
+            (Destination::tcp(Address::new_domain("v1.mux.cool"), Port::new(9527)), Command::Mux),
+            (Destination::tcp(host(), Port::new(80)), Command::Tcp),
         ];
-        for (dest, cone, want) in cases {
+        for (dest, want) in cases {
             let (port, rx, handle) = spawn_vmess_header_capture(false);
-            let dial = make_vmess_dial_fn(capture_cfg(port, cone), test_ctx());
+            let cfg = with_cone_env_set(|| capture_cfg(port));
+            let dial = make_vmess_dial_fn(cfg, test_ctx());
             let conn = dial(&dest).await.expect("dial");
             let (cmd, decoded, _) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
                 .await
                 .expect("header capture timeout")
                 .expect("header capture");
-            assert_eq!(cmd, want, "dest={dest:?} cone={cone}");
+            assert_eq!(cmd, want, "dest={dest:?}");
             match want {
                 Command::Mux => {
                     assert_eq!(
@@ -1618,7 +1586,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let (port, rx, handle) = spawn_vmess_header_capture(true);
-        let dial = make_vmess_dial_fn(capture_cfg(port, true), test_ctx());
+        let dial = make_vmess_dial_fn(capture_cfg(port), test_ctx());
         let dest = Destination::udp(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(8080));
         let mut conn = dial(&dest).await.expect("dial");
         let frame = xudp_frame(b"ping", true);
@@ -1690,11 +1658,10 @@ mod tests {
     fn parse_vmess_config_security_case_and_type() {
         let user = |security: serde_json::Value| {
             serde_json::json!({
-                "vnext": [{
-                    "address": "server.example.com",
-                    "port": 8443,
-                    "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": security }]
-                }]
+                "address": "server.example.com",
+                "port": 8443,
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "security": security
             })
         };
         for (value, want) in [
@@ -1715,11 +1682,10 @@ mod tests {
     fn parse_vmess_config_rejects_out_of_range_level() {
         let with_level = |level: serde_json::Value| {
             serde_json::json!({
-                "vnext": [{
-                    "address": "server.example.com",
-                    "port": 8443,
-                    "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "level": level }]
-                }]
+                "address": "server.example.com",
+                "port": 8443,
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "level": level
             })
         };
         assert_eq!(vmess_outbound(with_level(serde_json::json!(0))).unwrap().level, 0);
@@ -1781,11 +1747,10 @@ mod tests {
     #[test]
     fn parse_vmess_config_extracts_fields() {
         let data = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 8443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": "aes-128-gcm" }]
-            }]
+            "address": "server.example.com",
+            "port": 8443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "security": "aes-128-gcm"
         }"#;
         let config = parse_vmess_config(data.as_bytes()).unwrap();
         assert_eq!(config.server_port.value(), 8443);
@@ -1797,21 +1762,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_vmess_config_missing_vnext_fails() {
-        let result = parse_vmess_config(b"{}");
-        assert!(result.is_err());
+    fn parse_vmess_config_missing_address_fails() {
+        let err = parse_vmess_config(b"{}").unwrap_err();
+        assert!(err.contains("address"), "unexpected error: {err}");
     }
 
-    /// Go infra/conf/vmess.go：vnext/users 恰好 1 个，多个直接拒绝。
+    /// Go 5780f0df + 4bcc8d55：嵌套 `vnext` 形态已移除 → 明确硬错。
     #[test]
-    fn parse_vmess_config_multiple_vnext_fails() {
+    fn parse_vmess_config_nested_vnext_rejected() {
         let data = r#"{
-            "vnext": [
-                { "address": "a.example.com", "port": 443, "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] },
-                { "address": "b.example.com", "port": 443, "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] }
-            ]
+            "vnext": [{ "address": "a.example.com", "port": 443,
+                        "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] }]
         }"#;
-        assert!(parse_vmess_config(data.as_bytes()).is_err());
+        let err = parse_vmess_config(data.as_bytes()).unwrap_err();
+        assert!(err.contains(r#"VMess outbound "settings.vnext""#), "got: {err}");
+        assert!(err.contains("has been removed and migrated to"), "got: {err}");
     }
 
     /// bd hsrtv：`alterId` 是 Go 侧根本不存在的键（`infra/conf/vmess.go:20-24` 的
@@ -1820,11 +1785,10 @@ mod tests {
     #[test]
     fn parse_vmess_config_alter_id_nonzero_ignored() {
         let data = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 8443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": 64 }]
-            }]
+            "address": "server.example.com",
+            "port": 8443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "alterId": 64
         }"#;
         let cfg = parse_vmess_config(data.as_bytes()).expect("alterId≠0 不得拒启（Go 忽略未知键）");
         assert_eq!(cfg.user_uuid.to_string(), "b831381d-6324-4d53-ad4f-8cda48b30811");
@@ -1834,11 +1798,10 @@ mod tests {
     #[test]
     fn parse_vmess_config_alter_id_string_ignored() {
         let data = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 8443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": "64" }]
-            }]
+            "address": "server.example.com",
+            "port": 8443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "alterId": "64"
         }"#;
         assert!(
             parse_vmess_config(data.as_bytes()).is_ok(),
@@ -1850,11 +1813,10 @@ mod tests {
     #[test]
     fn parse_vmess_config_alter_id_zero_ok() {
         let data = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 8443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": 0 }]
-            }]
+            "address": "server.example.com",
+            "port": 8443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "alterId": 0
         }"#;
         assert!(parse_vmess_config(data.as_bytes()).is_ok());
     }
@@ -2694,24 +2656,9 @@ mod tests {
         assert!(resolve_security(SecurityType::Unknown).is_err());
     }
 
-    /// y3t1z：`experiments` 从配置读入（vnext 形态的 `users[].experiments` 与
-    /// flat 形态的顶层 `experiments` 都认，Go vmess.go:42/164）。
+    /// y3t1z：`experiments` 从扁平配置顶层读入（Go vmess.go:42/164）。
     #[test]
     fn parse_vmess_config_reads_experiments() {
-        let vnext_form = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 443,
-                "users": [{
-                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                    "security": "aes-128-gcm",
-                    "experiments": "AuthenticatedLength|NoTerminationSignal"
-                }]
-            }]
-        }"#;
-        let cfg = parse_vmess_config(vnext_form.as_bytes()).expect("vnext form");
-        assert_eq!(cfg.experiments, "AuthenticatedLength|NoTerminationSignal");
-
         let flat_form = r#"{
             "address": "server.example.com",
             "port": 443,
@@ -2725,11 +2672,9 @@ mod tests {
         assert!(matches!(cfg.security, SecurityType::Aes128Gcm));
 
         let none = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
-            }]
+            "address": "server.example.com",
+            "port": 443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
         }"#;
         assert_eq!(parse_vmess_config(none.as_bytes()).expect("default").experiments, "");
     }

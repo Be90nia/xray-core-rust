@@ -114,8 +114,8 @@ async fn vmess_outbound_assembles_bring_up_and_shuts_down_clean() {
     let mut framework = Framework::builder(framework_options())
         .expect("registry cap")
         .with_config(vmess_outbound_config(json!({
-            "vnext": [{ "address": "example.com", "port": 443,
-                        "users": [{ "id": UUID_A, "security": "aes-128-gcm", "level": 1 }] }]
+            "address": "example.com", "port": 443,
+            "id": UUID_A, "security": "aes-128-gcm", "level": 1
         })))
         .register(Arc::clone(&plugin) as Arc<dyn Plugin>)
         .expect("register")
@@ -170,22 +170,19 @@ async fn legacy_alter_id_is_warned_and_ignored_at_build() {
     );
 }
 
-/// L5 装配门负向：vnext 多成员 → build `Err`（Go 同规：多端点须拆多出站 + balancer）。
+/// L5 装配门负向：嵌套 `vnext` 已移除（Go 5780f0df + 4bcc8d55）→ fail-fast。
 #[tokio::test]
-async fn multi_vnext_fails_fast_at_build() {
+async fn nested_vnext_fails_fast_at_build() {
     let err = Framework::builder(framework_options())
         .expect("registry cap")
         .with_config(vmess_outbound_config(json!({
-            "vnext": [
-                { "address": "a.com", "port": 443, "users": [{ "id": UUID_A }] },
-                { "address": "b.com", "port": 443, "users": [{ "id": UUID_A }] }
-            ]
+            "vnext": [{ "address": "a.com", "port": 443, "users": [{ "id": UUID_A }] }]
         })))
         .register(Arc::new(VmessPlugin::default()) as Arc<dyn Plugin>)
         .expect("register")
         .build()
-        .expect_err("vnext 多成员必须 fail-fast");
-    assert!(err.to_string().contains("one and only one"), "实际: {err}");
+        .expect_err("嵌套 vnext 必须 fail-fast");
+    assert!(err.to_string().contains("has been removed"), "实际: {err}");
 }
 
 /// build 前调用观察面 → `Err`（fail-visible，不 panic）。

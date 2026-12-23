@@ -818,6 +818,14 @@ fn fill_bridge(
             );
             continue;
         };
+        if let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&ob.entry.data) {
+            if let Err(err) =
+                xray_conf::validate_outbound_flat_format(&ob.entry.kind, Some(&settings))
+            {
+                record_failure(&mut fill, &ob.tag, err.to_string());
+                continue;
+            }
+        }
         if let Err(reason) = guard_outbound_entry(ob, family) {
             record_failure(&mut fill, &ob.tag, reason);
             continue;
@@ -1337,7 +1345,7 @@ mod tests {
     #[test]
     fn bridge_fill_allows_cross_layout_same_tag_but_rejects_same_layout_duplicate() {
         let dispatcher = Arc::new(DefaultDispatcher::new());
-        let trojan_data = br#"{"servers":[{"address":"example.com","port":443,"password":"pw"}]}"#;
+        let trojan_data = br#"{"address":"example.com","port":443,"password":"pw"}"#;
         let family = family_catalog("trojan", &HashMap::new()).expect("trojan family");
         let inbound = |tag: &str, port: u16| BuiltInbound {
             entry: BuiltEntry { kind: "socks".to_string(), data: b"{}".to_vec() },
@@ -1438,14 +1446,34 @@ mod tests {
         type CoreFamilyCase<'a> =
             (&'a str, &'a str, Option<&'a str>, std::result::Result<(), &'a str>);
         let cases: &[CoreFamilyCase<'_>] = &[
+            ("trojan", r#"{"address":"127.0.0.1","port":443,"password":"pw"}"#, None, Ok(())),
+            ("http", r#"{"address":"127.0.0.1","port":8080}"#, None, Ok(())),
+            ("socks", r#"{"address":"127.0.0.1","port":1080}"#, None, Ok(())),
+            // Go 5780f0df + 4bcc8d55：六族嵌套形态已移除 → 明确硬错（flat 仍 Ok）。
             (
                 "trojan",
                 r#"{"servers":[{"address":"127.0.0.1","port":443,"password":"pw"}]}"#,
                 None,
-                Ok(()),
+                Err("has been removed"),
             ),
-            ("http", r#"{"servers":[{"address":"127.0.0.1","port":8080}]}"#, None, Ok(())),
-            ("socks", r#"{"servers":[{"address":"127.0.0.1","port":1080}]}"#, None, Ok(())),
+            (
+                "shadowsocks",
+                r#"{"servers":[{"address":"127.0.0.1","port":8388,"method":"aes-256-gcm","password":"pw"}]}"#,
+                None,
+                Err("has been removed"),
+            ),
+            (
+                "http",
+                r#"{"servers":[{"address":"127.0.0.1","port":8080}]}"#,
+                None,
+                Err("has been removed"),
+            ),
+            (
+                "socks",
+                r#"{"servers":[{"address":"127.0.0.1","port":1080}]}"#,
+                None,
+                Err("has been removed"),
+            ),
             ("tuic", &tuic, None, Ok(())),
             (
                 "hysteria",
@@ -1582,8 +1610,8 @@ mod tests {
                 "protocol": "blackhole", "tag": "block", "settings": {}
             }, {
                 "protocol": "vmess", "tag": "vmess-out",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": 8443,
-                    "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": "auto"}]}]},
+                "settings": {"address": "127.0.0.1", "port": 8443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": "auto"},
                 "proxySettings": {"tag": "block"}
             }]
         }"#,
@@ -1733,15 +1761,15 @@ mod tests {
             "outbounds": [{
                 "protocol": "vless",
                 "tag": "vless-out",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
-                    "users": [{"id": "f2b3c1d4-1234-4abc-9def-0123456789ab", "encryption": "none"}]}]},
+                "settings": {"address": "127.0.0.1", "port": 443,
+                    "id": "f2b3c1d4-1234-4abc-9def-0123456789ab", "encryption": "none"},
                 "streamSettings": {"network": "ws", "security": "tls",
                     "wsSettings": {"path": "/ray"}, "tlsSettings": {"serverName": "example.com"}}
             }, {
                 "protocol": "vmess",
                 "tag": "vmess-out",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": 8443,
-                    "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": "auto"}]}]},
+                "settings": {"address": "127.0.0.1", "port": 8443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": "auto"},
                 "streamSettings": {"network": "grpc", "security": "tls",
                     "grpcSettings": {"serviceName": "svc"}, "tlsSettings": {"serverName": "example.com"}}
             }]

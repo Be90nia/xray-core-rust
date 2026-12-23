@@ -122,8 +122,10 @@ impl Default for TimedUserValidator {
 }
 
 impl Validator for TimedUserValidator {
-    fn add(&self, user: MemoryUser) -> Result<(), crate::error::VmessError> {
+    fn add(&self, mut user: MemoryUser) -> Result<(), crate::error::VmessError> {
         let mut inner = self.inner.write();
+        // Go validator.Add：每次 Add 新建用户取消上下文（重加不复用已取消句柄）。
+        user.account.cancel = xray_frame::CancelHandle::new();
         let cmd_key = user.account.cmd_key();
 
         // Go `proxy/vmess/inbound/inbound.go:171` AddUser：非空 email 重复即拒
@@ -164,9 +166,13 @@ impl Validator for TimedUserValidator {
             }
         }
         if let Some(key) = found_key {
-            inner.users.remove(&key);
+            let removed = inner.users.remove(&key);
             inner.emails.remove(&target_email);
             self.holder.remove_user(&key);
+            // 用户被删除：关闭该用户在途连接（Go validator.Remove → account.Cancel()）。
+            if let Some(user) = removed {
+                user.account.cancel.cancel();
+            }
             true
         } else {
             false
@@ -277,6 +283,27 @@ mod tests {
         v.add(sample_user("alice@example.com", 0x7)).expect("add");
         assert!(v.remove("ALICE@example.com"));
         assert_eq!(v.count(), 0);
+    }
+
+    /// Go 760df396：Remove 取消该用户在途连接令牌；重加同一用户换新句柄。
+    #[test]
+    fn remove_cancels_in_flight_token_and_readd_gets_fresh_handle() {
+        let v = TimedUserValidator::new();
+        v.add(sample_user("alice@example.com", 0x7)).expect("add");
+        let stale = {
+            let inner = v.inner.read();
+            inner.users.values().next().expect("user stored").account.cancel.token()
+        };
+        assert!(!stale.is_cancelled());
+        assert!(v.remove("alice@example.com"), "remove must find user");
+        assert!(stale.is_cancelled(), "remove must cancel removed user's in-flight token");
+        v.add(sample_user("alice@example.com", 0x7)).expect("re-add");
+        let fresh = {
+            let inner = v.inner.read();
+            inner.users.values().next().expect("user stored").account.cancel.token()
+        };
+        assert!(!fresh.is_cancelled(), "re-added user must get a fresh token");
+        assert!(stale.is_cancelled());
     }
 
     #[test]

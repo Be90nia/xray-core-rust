@@ -473,7 +473,7 @@ mod tests {
         let p2 = write_temp(
             "merge_override.json",
             r#"{ "log": { "loglevel": "warning" },
-                "outbounds": [{ "protocol": "socks", "tag": "proxy", "settings": { "servers": [] } }] }"#,
+                "outbounds": [{ "protocol": "socks", "tag": "proxy", "settings": { "address": "127.0.0.1", "port": 1080 } }] }"#,
         );
 
         let merged = merge_configs(&[p1.clone(), p2.clone()]).unwrap();

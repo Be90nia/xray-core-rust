@@ -68,9 +68,8 @@ def build(idx, mode, server_bin, client_bin):
     si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
           "settings": {"clients": [{"id": UUID}], "decryption": "none"},
           "streamSettings": split_srv(mode)}
-    co = {"protocol": "vless", "settings": {"vnext": [
-        {"address": "127.0.0.1", "port": P,
-         "users": [{"id": UUID, "encryption": "none"}]}]},
+    co = {"protocol": "vless", "settings": {
+        "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
           "streamSettings": split_cli(mode)}
     return P, S, si, co
 

@@ -5,13 +5,11 @@
       "tag": "proxy",
       "sendThrough": "0.0.0.0",
       "settings": {
-        "vnext": [
-          {
-            "address": "edge.example.com",
-            "port": 443,
-            "users": [ { "id": "f0d35ff0-6ec6-4a3a-9f3e-71b3c933f9a9", "encryption": "none", "flow": "xtls-rprx-vision" } ]
-          }
-        ]
+        "address": "edge.example.com",
+        "port": 443,
+        "id": "f0d35ff0-6ec6-4a3a-9f3e-71b3c933f9a9",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "raw",
@@ -30,7 +28,7 @@
     {
       "protocol": "socks",
       "tag": "socks-out",
-      "settings": { "servers": [ { "address": "127.0.0.1", "port": 9050 } ] }
+      "settings": { "address": "127.0.0.1", "port": 9050 }
     },
     {
       "protocol": "blackhole",

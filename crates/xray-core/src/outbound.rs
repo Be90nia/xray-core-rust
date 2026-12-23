@@ -6,22 +6,22 @@
 //! ## 当前支持
 //!
 //! - **freedom**：完整支持（无 settings）
-//! - **vless**：JSON 解析 `vnext` → [`VlessOutboundConfig`] → `make_dial_fn`（raw TCP，不含
+//! - **vless**：JSON 解析扁平 settings → [`VlessOutboundConfig`] → `make_dial_fn`（raw TCP，不含
 //!   streamSettings）
-//! - **trojan**：JSON 解析 `servers` → [`TrojanOutboundConfig`] → `make_dial_fn`（raw TCP，不含
+//! - **trojan**：JSON 解析扁平 settings → [`TrojanOutboundConfig`] → `make_dial_fn`（raw TCP，不含
 //!   streamSettings）
 //! - **blackhole**：JSON 解析 `response.type` → `BlackholeHandler`（DispatchHandler，不拨号）
-//! - **socks**：JSON 解析 `servers[0]` → `SocksClient` + `make_socks_dial_fn`（SOCKS5 outbound）
-//! - **vmess**：JSON 解析 `vnext[0]` → `VmessOutboundConfig` → `make_vmess_dial_fn`
-//! - **shadowsocks**：JSON 解析 `servers[0]` → `SsOutboundConfig` → `make_ss_dial_fn`
-//! - **shadowsocks**：JSON 解析 `servers[0]` → SsOutbound → OutboundHandlerBridge（stub dial）
+//! - **socks**：JSON 解析扁平 settings → `SocksClient` + `make_socks_dial_fn`（SOCKS5 outbound）
+//! - **vmess**：JSON 解析扁平 settings → `VmessOutboundConfig` → `make_vmess_dial_fn`
+//! - **shadowsocks**：JSON 解析扁平 settings → `SsOutboundConfig` → `make_ss_dial_fn`
+//! - **shadowsocks**：JSON 解析扁平 settings → SsOutbound → OutboundHandlerBridge（stub dial）
 //! - **hysteria**：JSON 解析 → HysteriaOutboundHandler → OutboundHandlerBridge（stub dial）
 //! - **anytls**：JSON 解析 → `AnytlsClient` → `make_anytls_dial_fn`
 //! - **tuic**：JSON 解析 → TuicClient → `make_tuic_dial_fn`
 //! - **wireguard**：JSON 解析 → `make_wireguard_dial_fn`（DialBridge；隧道内 TCP/UDP）
 //! - **dns**：JSON 解析 → `DnsDispatchBridge`（拦截 DNS 查询并转发）
 //! - **loopback**：JSON 解析 → LoopbackHandler（直接 impl DispatchHandler）
-//! - **http**：JSON 解析 `servers[0]` → `HttpOutboundConfig` → `make_http_dial_fn`
+//! - **http**：JSON 解析扁平 settings → `HttpOutboundConfig` → `make_http_dial_fn`
 //! - **dokodemo**：JSON 解析 → `DokodemoOutboundConfig` → `make_dokodemo_dial_fn`（拨号到配置的
 //!   rewrite_address:rewrite_port）
 //! - **tun**：`make_tun_dial_fn`（系统拨号，TUN 路由由 OS 处理）
@@ -1319,7 +1319,7 @@ impl DispatchHandler for MuxBridge {
     }
 
     /// bd 4jyhm：带源调度（Go client.go:271 `xudp.GetGlobalID(ctx)`）——
-    /// UDP 目标 + cone 启用（`xray.cone.disabled` 未设）时按入站源
+    /// UDP 目标 + cone 恒开（Go ce074ce5 移除 `XRAY_CONE_DISABLED`）时按入站源
     /// （`access.from`）计算 XUDP GlobalID 随 New 帧下发，服务端按 GlobalID
     /// 复用 cone 会话。TCP/无源/非白名单入站走普通 dispatch。
     /// 入站白名单逐字对齐 Go（`xudp.go:69-70`，单一事实源
@@ -1364,7 +1364,7 @@ impl DispatchHandler for MuxBridge {
         let input = xray_xudp::GlobalIdInput {
             source: format!("udp:{}", access.from),
             source_network: xray_common::net::network::Network::UDP,
-            cone: !xray_common::platform::env::cone_disabled(),
+            cone: true,
             inbound: access.inbound_name,
         };
         Box::pin(async move {
@@ -1382,71 +1382,37 @@ pub(crate) fn parse_mux_config(data: &[u8]) -> std::result::Result<(u32, Option<
 }
 /// 解析 vless outbound settings JSON → VlessOutboundConfig。
 ///
-/// JSON 格式：`{ "vnext": [{ "address": "...", "port": 443, "users": [{ "id": "uuid" }] }] }`
+/// JSON 格式（Go 扁平形态）：`{ "address": "...", "port": 443, "id": "uuid", ... }`。
+/// 嵌套 `vnext` 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 /// `pub(crate)`：P3-2 对拍测试（tests_config_parity）跨模块消费，语义零变化。
 pub(crate) fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    // Go infra/conf/vless.go:263-271 扁平形式：顶层 address 非空 → 以顶层
-    // id/flow/encryption/level/email 构造 vnext[0]（覆盖显式 vnext 数组）。
-    let simplified = v.get("address").and_then(|a| a.as_str()).is_some();
-    let v = if simplified {
-        let mut obj = v.as_object().cloned().unwrap_or_default();
-        obj.insert(
-            "vnext".into(),
-            serde_json::json!([{
-                "address": v.get("address"),
-                "port": v.get("port"),
-                "users": [{
-                    "id": v.get("id"),
-                    "flow": v.get("flow"),
-                    "encryption": v.get("encryption"),
-                    "level": v.get("level"),
-                    "email": v.get("email"),
-                    "reverse": v.get("reverse"),
-                }],
-            }]),
-        );
-        serde_json::Value::Object(obj)
-    } else {
-        v
-    };
-    let vnext = v
-        .get("vnext")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing vnext array".to_string())?;
-    // Go infra/conf/vless.go：vnext/users 必须恰好 1 个，多端点应配多个 outbound + balancer。
-    if vnext.len() != 1 {
-        return Err(r#"vless "vnext" should have one and only one member. Multiple endpoints should use multiple VLESS outbounds and routing balancer instead"#.into());
+    if v.get("vnext").is_some() {
+        return Err(xray_common::errors::removed_feature_message(
+            r#"VLESS outbound "settings.vnext""#,
+            r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+        ));
     }
-    let first = vnext.first().ok_or_else(|| "vnext array is empty".to_string())?;
-    let address = first
+    let address = v
         .get("address")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing vnext[0].address".to_string())?;
-    let port = first
+        .and_then(|a| a.as_str())
+        .ok_or_else(|| r#"VLESS: "address" is not set"#.to_string())?;
+    let port = v
         .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing vnext[0].port".to_string())?;
-    let users = first
-        .get("users")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing vnext[0].users".to_string())?;
-    if users.len() != 1 {
-        return Err(r#"vless "users" should have one and only one member. Multiple members should use multiple VLESS outbounds and routing balancer instead"#.into());
-    }
-    let user = users.first().expect("users.len() == 1 checked above");
-    let user_id = user
+        .and_then(|p| p.as_u64())
+        .ok_or_else(|| r#"VLESS: "port" is not set"#.to_string())?;
+    let user_id = v
         .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing vnext[0].users[0].id".to_string())?;
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| r#"VLESS: "id" is not set"#.to_string())?;
     let uuid = UUID::from_str(user_id)?;
     // 可选 user 字段：flow / encryption / level / email（对应 Go infra/conf outbound user）。
-    let raw_flow = user.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_flow = v.get("flow").and_then(|v| v.as_str()).unwrap_or("");
     // Go infra/conf/vless.go:329-334：白名单仅 "" / XRV / XRV+"-udp443"，其余拒启；
     // -udp443 上 wire 前截成 XRV（outbound.go:250）并把 allowUDP443 记进配置
     // （归一化在 `with_flow` 内走同一份 `normalize_outbound_flow`）。
     xray_proxy_vless::normalize_outbound_flow(raw_flow).map_err(|e| e.to_string())?;
-    let encryption = user.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+    let encryption = v.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
     // Go infra/conf/vless.go:355-360：非空且非 none 的 encryption 解析失败 =
     // 启动硬错（拼错 mlkem 串静默降级明文是机密性回退）。空串/none 走明文
     // 通过（Rust 缺字段 unwrap_or("none")，较 Go 的空串硬错宽松，存量配置兼容）。
@@ -1454,37 +1420,24 @@ pub(crate) fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutbou
     if enc_params.is_none() && !encryption.is_empty() && encryption != "none" {
         return Err(format!(r#"VLESS users: unsupported "encryption": {encryption}"#));
     }
-    let level = user.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let email = user.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let level = v.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let email = v.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308：`reverse.tag` 挂在 user 上；
     // 出站侧 `handler.reverse` 由它派生，见 outbound.go:104-125）。tag 指向 portal，
     // domain 取默认 `v1.rvs.cool`；空 tag（或未配置）→ 普通出站，反向域名拨号会显式报错。
-    let reverse_tag = user
+    let reverse_tag = v
         .get("reverse")
         .and_then(|r| r.get("tag"))
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
         .map(String::from);
-    // Go infra/conf/vless.go:318-322：`reverse` 只在 simplified（扁平）形态可用，
-    // vnext 形态显式拒启（本仓此前两形态都接受 ⇒ Go 拒的配置跑成 Bridge，k873k G-13）。
-    if reverse_tag.is_some() && !simplified {
-        return Err(
-            r#"VLESS users: please use simplified outbound's config style to use "reverse""#
-                .to_string(),
-        );
-    }
-    // testseed/testpre（Go infra/conf/vless.go:296-321）：simplified 顶层形式读
-    // settings 顶层字段；标准 vnext 形式读 user json。Rust 统一为 user 字段
-    // 优先、顶层回退（两分支各自语义等价覆盖）。
-    let testseed = user
+    // testseed/testpre（Go infra/conf/vless.go:296-321）：扁平形态读 settings 顶层字段。
+    let testseed = v
         .get("testseed")
-        .or_else(|| v.get("testseed"))
         .and_then(|s| s.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect::<Vec<u32>>())
         .unwrap_or_default();
-    let testpre =
-        user.get("testpre").or_else(|| v.get("testpre")).and_then(|x| x.as_u64()).unwrap_or(0)
-            as u32;
+    let testpre = v.get("testpre").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let config = VlessOutboundConfig::new(
         uuid,
         Address::Domain(address.to_string()),
@@ -1511,66 +1464,32 @@ pub(crate) fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutbou
 
 /// 解析 trojan outbound settings JSON → TrojanOutboundConfig。
 ///
-/// JSON 格式：`{ "servers": [{ "address": "...", "port": 443, "password": "..." }] }`
+/// JSON 格式（Go 扁平形态）：`{ "address": "...", "port": 443, "password": "..." }`。
+/// 嵌套 `servers` 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 pub(crate) fn parse_trojan_config(
     data: &[u8],
 ) -> std::result::Result<TrojanOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    // Go infra/conf/trojan.go:45-56 扁平形式：顶层 address 非空 → 以顶层
-    // password/level/email/flow 构造 servers[0]（覆盖显式 servers 数组）。
-    let v = if v.get("address").and_then(|a| a.as_str()).is_some() {
-        let mut obj = v.as_object().cloned().unwrap_or_default();
-        obj.insert(
-            "servers".into(),
-            serde_json::json!([{
-                "address": v.get("address"),
-                "port": v.get("port"),
-                "password": v.get("password"),
-                "level": v.get("level"),
-                "email": v.get("email"),
-                "flow": v.get("flow"),
-            }]),
-        );
-        serde_json::Value::Object(obj)
-    } else {
-        v
-    };
-    let servers = v
-        .get("servers")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing servers array".to_string())?;
-    // Go infra/conf/trojan.go:57-58：servers 必须恰有一个成员，多端点用 routing balancer。
-    if servers.len() != 1 {
-        #[allow(clippy::useless_format)] // 存量清零批次
-        return Err(format!(
-            "Trojan settings: \"servers\" should have one and only one member. \
-             Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead"
+    if v.get("servers").is_some() {
+        return Err(xray_common::errors::removed_feature_message(
+            r#"Trojan outbound "settings.servers""#,
+            r#"flat "settings" ("address", "port", ... directly in "settings")"#,
         ));
     }
-    // Trojan Flow 已移除（Go infra/conf/trojan.go:73-75 遍历全部 servers 硬错，
-    // `PrintRemovedFeatureError` 无迁移目标）。bd jwg8y：warn+忽略 = 已删功能
-    // 在 Rust 侧只"半复活"，此处与 Go 对齐拒启。
-    for server in servers {
-        if let Some(w) = trojan_flow_removed_warning(server) {
-            return Err(w);
-        }
+    // Trojan Flow 已移除（Go infra/conf/trojan.go:73-75，`PrintRemovedFeatureError`
+    // 无迁移目标）。bd jwg8y：warn+忽略 = 已删功能在 Rust 侧只"半复活"，此处与
+    // Go 对齐拒启。
+    if let Some(w) = trojan_flow_removed_warning(&v) {
+        return Err(w);
     }
-    let first = servers.first().ok_or_else(|| "servers array is empty".to_string())?;
-    let address = first
-        .get("address")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].address".to_string())?;
-    let port = first
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing servers[0].port".to_string())?;
-    let password = first
-        .get("password")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].password".to_string())?;
+    let address =
+        v.get("address").and_then(|v| v.as_str()).ok_or_else(|| "missing address".to_string())?;
+    let port = v.get("port").and_then(|v| v.as_u64()).ok_or_else(|| "missing port".to_string())?;
+    let password =
+        v.get("password").and_then(|v| v.as_str()).ok_or_else(|| "missing password".to_string())?;
     // 可选字段：level / email（对应 Go infra/conf outbound server）。
-    let level = first.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let email = first.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let level = v.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let email = v.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
     Ok(TrojanOutboundConfig::new(
         MemoryAccount::new(password),
         Address::Domain(address.to_string()),
@@ -1945,45 +1864,39 @@ pub(crate) fn parse_blackhole_response(
 
 /// 解析 socks outbound settings JSON → (server_addr, optional (user, pass)).
 ///
-/// JSON 格式（Go `proxy/socks/config.go`）：
-/// `{ "servers": [{ "address": "...", "port": 1080, "users": [{ "user": "u", "pass": "p" }] }] }`
+/// JSON 格式（Go 扁平形态）：`{ "address": "...", "port": 1080, "user": "u", "pass": "p" }`。
+/// 嵌套 `servers` 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 pub(crate) fn parse_socks_outbound_config(
     data: &[u8],
 ) -> std::result::Result<(String, Option<(String, String)>), String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    let servers = v
-        .get("servers")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing servers array".to_string())?;
-    let first = servers.first().ok_or_else(|| "servers array is empty".to_string())?;
-    let address = first
-        .get("address")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].address".to_string())?;
-    let port = first
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing servers[0].port".to_string())?;
+    if v.get("servers").is_some() {
+        return Err(xray_common::errors::removed_feature_message(
+            r#"SOCKS outbound "settings.servers""#,
+            r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+        ));
+    }
+    let address =
+        v.get("address").and_then(|v| v.as_str()).ok_or_else(|| "missing address".to_string())?;
+    let port = v.get("port").and_then(|v| v.as_u64()).ok_or_else(|| "missing port".to_string())?;
     let server_addr =
         format!("{address}:{}", u16::try_from(port).map_err(|_| "port out of range")?);
     // Go `infra/conf/socks.go:79-80`：`level`/`email` 落 `ServerEndpoint.User`
     // （出站 policy 档位 + stats 归属）。本仓 socks 出站不消费（client.rs 的
     // `SOCKS_HANDSHAKE_TIMEOUT` 仍是 shortcut：policyManager 未接线）⇒ 接受配置
     // 但 warn 点名（k873k G-10：此前完全静默）。
-    if first.get("level").and_then(|v| v.as_u64()).unwrap_or(0) != 0
-        || first.get("email").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
+    if v.get("level").and_then(|v| v.as_u64()).unwrap_or(0) != 0
+        || v.get("email").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
     {
         tracing::warn!(
             "socks outbound: `level`/`email` accepted but not consumed yet \
              (Go maps them to ServerEndpoint.User; outbound policy/stats not wired)"
         );
     }
-    // users[0] 可选
+    // Go：`Username` 非空才生成账号（Password 缺省空串）。
     let auth =
-        first.get("users").and_then(|v| v.as_array()).and_then(|arr| arr.first()).and_then(|u| {
-            let user = u.get("user")?.as_str()?.to_string();
-            let pass = u.get("pass")?.as_str()?.to_string();
-            Some((user, pass))
+        v.get("user").and_then(|v| v.as_str()).filter(|u| !u.is_empty()).map(|u| {
+            (u.to_string(), v.get("pass").and_then(|p| p.as_str()).unwrap_or("").to_string())
         });
     Ok((server_addr, auth))
 }
@@ -5483,13 +5396,11 @@ mod tests {
         assert!(parse_send_through(&Some("10.0.0.0/33".into())).is_err());
     }
     #[test]
-    fn register_vless_parses_vnext() {
+    fn register_vless_parses_flat() {
         let settings = r#"{
-            "vnext": [{
-                "address": "example.com",
-                "port": 443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
-            }]
+            "address": "example.com",
+            "port": 443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
         }"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("vless", "vless-out", settings));
@@ -5503,47 +5414,27 @@ mod tests {
         assert!(ohm.get_handler("vless-out").is_some(), "vless should be registered");
     }
 
-    /// Go infra/conf/vless.go：vnext/users 恰好 1 个，多个直接拒绝（应配多 outbound + balancer）。
+    /// Go 5780f0df + 4bcc8d55：嵌套 `vnext` 形态移除 → 键在场即明确硬错。
     #[test]
-    fn register_vless_rejects_multiple_vnext() {
-        let settings = r#"{
-            "vnext": [
-                { "address": "a.example.com", "port": 443, "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] },
-                { "address": "b.example.com", "port": 443, "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] }
-            ]
-        }"#;
-        assert!(
-            parse_vless_config(settings.as_bytes()).is_err(),
-            "multiple vnext entries should be rejected like Go"
-        );
-    }
-
-    #[test]
-    fn register_vless_rejects_multiple_users() {
+    fn register_vless_rejects_nested_vnext() {
         let settings = r#"{
             "vnext": [{
                 "address": "example.com",
                 "port": 443,
-                "users": [
-                    { "id": "b831381d-6324-4d53-ad4f-8cda48b30811" },
-                    { "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57" }
-                ]
+                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
             }]
         }"#;
-        assert!(
-            parse_vless_config(settings.as_bytes()).is_err(),
-            "multiple users should be rejected like Go"
-        );
+        let err = parse_vless_config(settings.as_bytes()).unwrap_err();
+        assert!(err.contains(r#"VLESS outbound "settings.vnext""#), "got: {err}");
+        assert!(err.contains("has been removed and migrated to"), "got: {err}");
     }
 
     #[test]
-    fn register_trojan_parses_servers() {
+    fn register_trojan_parses_flat() {
         let settings = r#"{
-            "servers": [{
-                "address": "example.com",
-                "port": 443,
-                "password": "mypassword"
-            }]
+            "address": "example.com",
+            "port": 443,
+            "password": "mypassword"
         }"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("trojan", "trojan-out", settings));
@@ -5610,11 +5501,9 @@ mod tests {
     #[test]
     fn register_vless_invalid_uuid_rejected() {
         let settings = r#"{
-            "vnext": [{
-                "address": "example.com",
-                "port": 443,
-                "users": [{ "id": "this-id-is-longer-than-thirty-bytes!!" }]
-            }]
+            "address": "example.com",
+            "port": 443,
+            "id": "this-id-is-longer-than-thirty-bytes!!"
         }"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("vless", "bad-vless", settings));
@@ -5643,11 +5532,9 @@ mod tests {
     #[test]
     fn parse_vless_config_extracts_fields() {
         let data = r#"{
-            "vnext": [{
-                "address": "server.example.com",
-                "port": 8443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
-            }]
+            "address": "server.example.com",
+            "port": 8443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
         }"#;
         let config = parse_vless_config(data.as_bytes()).unwrap();
         assert_eq!(config.server_port.value(), 8443);
@@ -5665,12 +5552,10 @@ mod tests {
         let mk = |enc: &str| {
             format!(
                 r#"{{
-                    "vnext": [{{
-                        "address": "s.example.com",
-                        "port": 443,
-                        "users": [{{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                                    "encryption": "{enc}" }}]
-                    }}]
+                    "address": "s.example.com",
+                    "port": 443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                    "encryption": "{enc}"
                 }}"#
             )
         };
@@ -5704,20 +5589,7 @@ mod tests {
     /// settings 顶层（Go vless.go:296-321 两分支等价覆盖）。
     #[test]
     fn parse_vless_config_testseed_testpre() {
-        // 标准 vnext：user 级 testseed + user 级 testpre。
-        let vnext = r#"{
-            "vnext": [{
-                "address": "s.example.com",
-                "port": 443,
-                "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                            "testseed": [7,8,9,10], "testpre": 3 }]
-            }]
-        }"#;
-        let config = parse_vless_config(vnext.as_bytes()).unwrap();
-        assert_eq!(config.testseed, vec![7, 8, 9, 10]);
-        assert_eq!(config.testpre, 3);
-
-        // 扁平形式：顶层 testseed/testpre（simplified 分支）。
+        // 扁平形式：顶层 testseed/testpre。
         let flat = r#"{
             "address": "flat.example.com",
             "port": 443,
@@ -5731,8 +5603,8 @@ mod tests {
 
         // 缺省：空 seed + testpre=0（运行时兜底默认，对齐 Go len<4 分支）。
         let bare = r#"{
-            "vnext": [{ "address": "b.example.com", "port": 443,
-                        "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] }]
+            "address": "b.example.com", "port": 443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
         }"#;
         let config = parse_vless_config(bare.as_bytes()).unwrap();
         assert!(config.testseed.is_empty());
@@ -5746,7 +5618,7 @@ mod tests {
     /// style to use "reverse"」—— 此前正负两用例在同一 commit 里自相矛盾，已改判）。
     #[test]
     fn parse_vless_config_reverse_tag_wires_registry() {
-        // vnext 形式挂 user reverse ⇒ 必须拒启（Go 同判）。
+        // 嵌套 vnext 形态整体已移除（Go 5780f0df + 4bcc8d55）→ 拒启。
         let vnext = r#"{
             "vnext": [{
                 "address": "s.example.com",
@@ -5756,11 +5628,8 @@ mod tests {
             }]
         }"#;
         let err = parse_vless_config(vnext.as_bytes())
-            .expect_err("vnext 形式的 reverse 必须拒启（Go vless.go:318-320）");
-        assert!(
-            err.to_string().contains("simplified outbound"),
-            "文案须指向 simplified 形式: {err}"
-        );
+            .expect_err("嵌套 vnext 必须拒启（Go 5780f0df + 4bcc8d55）");
+        assert!(err.contains("has been removed"), "got: {err}");
 
         // 扁平形式（Go simplified settings）：reverse 同样注入出站注册表。
         let flat = r#"{
@@ -5777,8 +5646,8 @@ mod tests {
 
         // 未配置 reverse（或空 tag）→ 普通出站：反向域名拨号由 dispatcher 报错。
         let bare = r#"{
-            "vnext": [{ "address": "b.example.com", "port": 443,
-                        "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }] }]
+            "address": "b.example.com", "port": 443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
         }"#;
         assert!(parse_vless_config(bare.as_bytes()).unwrap().reverse.is_none());
         let empty_tag = r#"{
@@ -5793,11 +5662,9 @@ mod tests {
     #[test]
     fn parse_trojan_config_extracts_fields() {
         let data = r#"{
-            "servers": [{
-                "address": "trojan.example.com",
-                "port": 443,
-                "password": "secret"
-            }]
+            "address": "trojan.example.com",
+            "port": 443,
+            "password": "secret"
         }"#;
         let config = parse_trojan_config(data.as_bytes()).unwrap();
         assert_eq!(config.server_port.value(), 443);
@@ -5842,21 +5709,21 @@ mod tests {
         }
     }
 
-    /// Go Build()：扁平 address 非空时直接覆盖显式 Servers/Vnext 数组。
+    /// Go 4bcc8d55：`servers` 键在场即硬错（即使同时写了 flat 字段，不再覆盖）。
     #[test]
-    fn flat_form_overrides_explicit_array() {
+    fn nested_servers_rejected_even_with_flat_fields() {
         let trojan = r#"{
             "address": "flat.example.com",
             "port": 443,
             "password": "flat-pw",
             "servers": [{ "address": "array.example.com", "port": 9999, "password": "array-pw" }]
         }"#;
-        let config = parse_trojan_config(trojan.as_bytes()).unwrap();
-        assert_eq!(config.account.password, "flat-pw");
-        match &config.server_address {
-            Address::Domain(d) => assert_eq!(d, "flat.example.com"),
-            other => panic!("expected Domain, got {other:?}"),
-        }
+        let err = parse_trojan_config(trojan.as_bytes()).unwrap_err();
+        assert!(
+            err.contains(r#"Trojan outbound "settings.servers""#)
+                && err.contains("has been removed"),
+            "got: {err}"
+        );
     }
 
     // ===== wireguard 六键解析透传 =====
@@ -6311,42 +6178,34 @@ mod tests {
     fn parse_trojan_config_with_flow_rejected() {
         // bd jwg8y：Flow for Trojan 已移除（Go trojan.go:73-75）→ 拒启，不再忽略字段。
         let data = r#"{
-            "servers": [{
-                "address": "trojan.example.com",
-                "port": 443,
-                "password": "secret",
-                "flow": "xtls-rprx-vision"
-            }]
+            "address": "trojan.example.com",
+            "port": 443,
+            "password": "secret",
+            "flow": "xtls-rprx-vision"
         }"#;
         let err = parse_trojan_config(data.as_bytes()).expect_err("trojan flow must reject");
         assert!(err.contains("Flow for Trojan"), "unexpected error: {err}");
     }
 
-    /// Go infra/conf/trojan.go:57-58：servers 必须恰一个成员，多端点用 routing balancer。
+    /// Go 4bcc8d55：嵌套 `servers` 已移除 → 任何形态都报 `PrintRemovedFeatureError` 同文。
     #[test]
-    fn parse_trojan_config_rejects_multiple_servers() {
-        let data = r#"{
-            "servers": [
-                {"address": "a.example.com", "port": 443, "password": "pa"},
-                {"address": "b.example.com", "port": 443, "password": "pb"}
-            ]
-        }"#;
-        let err = parse_trojan_config(data.as_bytes()).unwrap_err();
-        assert!(
-            err.contains("should have one and only one member"),
-            "expected Go-equivalent error message, got: {err}"
-        );
-    }
-
-    /// Go infra/conf/trojan.go:57-58：servers 数组为空也报错（也属于 != 1）。
-    #[test]
-    fn parse_trojan_config_rejects_empty_servers() {
-        let data = r#"{ "servers": [] }"#;
-        let err = parse_trojan_config(data.as_bytes()).unwrap_err();
-        assert!(
-            err.contains("should have one and only one member"),
-            "expected Go-equivalent error message, got: {err}"
-        );
+    fn parse_trojan_config_rejects_servers_shape() {
+        for data in [
+            r#"{
+                "servers": [
+                    {"address": "a.example.com", "port": 443, "password": "pa"},
+                    {"address": "b.example.com", "port": 443, "password": "pb"}
+                ]
+            }"#,
+            r#"{ "servers": [] }"#,
+        ] {
+            let err = parse_trojan_config(data.as_bytes()).unwrap_err();
+            assert!(
+                err.contains(r#"Trojan outbound "settings.servers""#)
+                    && err.contains("has been removed and migrated to"),
+                "expected Go removed-feature error, got: {err}"
+            );
+        }
     }
     #[test]
     fn parse_stream_settings_none_returns_none() {
@@ -6434,7 +6293,7 @@ mod tests {
 
     #[test]
     fn register_socks_outbound_parses_noauth() {
-        let settings = r#"{"servers":[{"address":"1.2.3.4","port":1080}]}"#;
+        let settings = r#"{"address":"1.2.3.4","port":1080}"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-out", settings));
         let ohm = SimpleOhm::new();
@@ -6447,8 +6306,7 @@ mod tests {
 
     #[test]
     fn register_socks_outbound_parses_auth() {
-        let settings =
-            r#"{"servers":[{"address":"1.2.3.4","port":1080,"users":[{"user":"u","pass":"p"}]}]}"#;
+        let settings = r#"{"address":"1.2.3.4","port":1080,"user":"u","pass":"p"}"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-auth", settings));
         let ohm = SimpleOhm::new();
@@ -7615,8 +7473,7 @@ mod tests {
         let ob = BuiltOutbound {
             entry: BuiltEntry {
                 kind: "socks".into(),
-                data: format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{socks_port}}}]}}"#)
-                    .into_bytes(),
+                data: format!(r#"{{"address":"127.0.0.1","port":{socks_port}}}"#).into_bytes(),
             },
             tag: "socks-udp-out".into(),
             send_through: None,
@@ -7666,8 +7523,7 @@ mod tests {
         let ob = BuiltOutbound {
             entry: BuiltEntry {
                 kind: "socks".into(),
-                data: format!(r#"{{"servers":[{{"address":"{go_host}","port":{go_port}}}]}}"#)
-                    .into_bytes(),
+                data: format!(r#"{{"address":"{go_host}","port":{go_port}}}"#).into_bytes(),
             },
             tag: "socks-udp-out".into(),
             send_through: None,
@@ -7735,9 +7591,9 @@ mod tests {
             let json = format!(
                 r#"{{"outbounds": [
                     {{"protocol": "trojan", "tag": "trojan-out",
-                      "settings": {{"servers": [{{"address": "127.0.0.1", "port": {echo_port}, "password": "test-pass-12345"}}]}}{stream_json}{proxy_json}}},
+                      "settings": {{"address": "127.0.0.1", "port": {echo_port}, "password": "test-pass-12345"}}{stream_json}{proxy_json}}},
                     {{"protocol": "socks", "tag": "socks-out",
-                      "settings": {{"servers": [{{"address": "127.0.0.1", "port": {socks_port}}}]}}}}
+                      "settings": {{"address": "127.0.0.1", "port": {socks_port}}}}}
                 ]}}"#
             );
             let cfg = xray_conf::Config::from_json_str(&json).unwrap();
@@ -7848,7 +7704,7 @@ mod tests {
                     {{"protocol": "freedom", "tag": "freedom-out",
                       "settings": {{"finalRules": [{{"action": "block"}}]}}{proxy_json}{stream_json}}},
                     {{"protocol": "socks", "tag": "socks-out",
-                      "settings": {{"servers": [{{"address": "127.0.0.1", "port": {socks_port}}}]}}}}
+                      "settings": {{"address": "127.0.0.1", "port": {socks_port}}}}}
                 ]}}"#
             );
             let cfg = xray_conf::Config::from_json_str(&json).unwrap();
@@ -8610,7 +8466,33 @@ mod tests {
             ..Default::default()
         };
         // session done 永不等来（无回程），spawn 丢后半程——只关心 carrier 字节。
-        let fut = bridge.dispatch_with_access(&dest, link, access);
+        // Go ce074ce5：旧 `XRAY_CONE_DISABLED`/`xray.cone.disabled` 已移除，cone 恒开；
+        // 构造调用期间把两个旧 env 名都设 `"true"`，GlobalID 仍必须派生（旧实现会归零）。
+        let fut = {
+            let keys = ["xray.cone.disabled", "XRAY_CONE_DISABLED"];
+            struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    // SAFETY: 测试同步窗口内恢复 env，不把测试态泄漏给同进程其它测试
+                    unsafe {
+                        for (k, v) in &mut self.0 {
+                            match v.take() {
+                                Some(v) => std::env::set_var(k, v),
+                                None => std::env::remove_var(k),
+                            }
+                        }
+                    }
+                }
+            }
+            let _restore = Restore(keys.map(|k| (k, std::env::var_os(k))));
+            // SAFETY: 同上；写窗口仅覆盖同步的 dispatch_with_access 调用
+            unsafe {
+                for k in keys {
+                    std::env::set_var(k, "true");
+                }
+            }
+            bridge.dispatch_with_access(&dest, link, access)
+        };
         let task = tokio::spawn(fut);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

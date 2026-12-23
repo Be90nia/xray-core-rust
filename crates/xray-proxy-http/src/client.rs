@@ -87,96 +87,43 @@ impl HttpOutboundConfig {
     }
 }
 
-/// Go `HTTPClientConfig.Build` 的 servers 计数错误原文（infra/conf/http.go）。
-const GO_ERR_SERVERS_COUNT: &str = r#"HTTP settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple HTTP outbounds and routing balancer instead"#;
-/// Go `HTTPClientConfig.Build` 的 users 计数错误原文（infra/conf/http.go）。
-const GO_ERR_USERS_COUNT: &str = r#"HTTP servers: "users" should have one member at most. Multiple members in "users" should use multiple HTTP outbounds and routing balancer instead"#;
-
 /// 解析 HTTP outbound settings JSON → HttpOutboundConfig。
 ///
-/// 对齐 Go `infra/conf/http.go HTTPClientConfig.Build`（GH #622）：
-/// - legacy 顶层形态 `{ "address", "port", "user", "pass", "level", "email" }`： 构造一元素
-///   servers，`user`/`pass` 映进端点账号；`servers` 数组被覆写。
-/// - 现代形态 `{ "servers": [...] }`：**恰好一个** server（多端点应拆多个 HTTP outbound +
-///   路由/负载均衡，不是静默取第一个）；`users` **至多一个**。
-/// - `headers`：settings 顶层键（Go `HTTPClientConfig.Headers`）为权威来源； `servers[0].headers`
-///   是本仓旧解析口（Go 无此字段），保留兼容（bd xqf7v）。
+/// JSON 格式（Go 扁平形态）：`{ "address", "port", "user", "pass", "level", "email",
+/// "headers" }`。嵌套 `servers` 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
+/// `headers` 为 settings 顶层键（Go `HTTPClientConfig.Headers`）。
 pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    // Go：顶层 `address` 存在 → legacy 单服务器形态（v.Servers 被覆写，数组内容丢弃）。
-    let legacy_address = v.get("address").and_then(|a| a.as_str());
-    let (server_v, level_email_v) = match legacy_address {
-        Some(addr) => {
-            // Go：`Port` 缺省零值（uint16 0）；`user` 非空才生成账号条目，
-            // `pass` 缺失按空串（Go zero value）。
-            let mut server = serde_json::json!({ "address": addr });
-            if let Some(p) = v.get("port") {
-                server["port"] = p.clone();
-            }
-            if v.get("user").and_then(|u| u.as_str()).is_some_and(|u| !u.is_empty()) {
-                server["users"] =
-                    serde_json::json!([{ "user": v.get("user"), "pass": v.get("pass") }]);
-            }
-            (server, v.clone())
-        },
-        None => {
-            // Go：`len(v.Servers) != 1` 即错误（0 个 / ≥2 个同一句诊断）；
-            // 先 servers 计数、后 users 计数（Go Build 顺序）。
-            let server = match v.get("servers").and_then(|s| s.as_array()) {
-                Some(arr) if arr.len() == 1 => arr[0].clone(),
-                _ => return Err(GO_ERR_SERVERS_COUNT.to_string()),
-            };
-            if server.get("users").and_then(|u| u.as_array()).is_some_and(|u| u.len() > 1) {
-                return Err(GO_ERR_USERS_COUNT.to_string());
-            }
-            let level_email = server
-                .get("users")
-                .and_then(|u| u.as_array())
-                .and_then(|arr| arr.first())
-                .cloned()
-                .unwrap_or_default();
-            (server, level_email)
-        },
-    };
+    if v.get("servers").is_some() {
+        return Err(xray_common::errors::removed_feature_message(
+            r#"HTTP outbound "settings.servers""#,
+            r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+        ));
+    }
     // 地址：Go `Address.Build()` = ParseAddress（IP 字面量 → IP，否则域名）。
-    let addr_str = server_v
-        .get("address")
-        .and_then(|a| a.as_str())
-        .ok_or_else(|| "missing server address".to_string())?;
+    let addr_str =
+        v.get("address").and_then(|a| a.as_str()).ok_or_else(|| "missing address".to_string())?;
     let address: Address = addr_str.parse().map_err(|e| format!("invalid address: {e}"))?;
     // Go `Port uint16`：缺失/越界语义——缺失=0（Go zero value）；越界在
     // as_u64 后按 u16 上限校验（Go json 解码 uint16 对 65536+ 直接报错）。
-    let port = match server_v.get("port") {
+    let port = match v.get("port") {
         None => 0,
         Some(p) => {
             let raw = p.as_u64().ok_or_else(|| "invalid server port".to_string())?;
             u16::try_from(raw).map_err(|_| "port out of range")?
         },
     };
-    // 端点账号（Go：users 循环至多消费一个；`user`/`pass` 键缺失按空串）。
-    let auth = server_v
-        .get("users")
-        .and_then(|u| u.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|u| u.as_object())
-        .map(|u| {
-            Account::new(
-                u.get("user").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-                u.get("pass").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-            )
-        });
     let mut config = HttpOutboundConfig::new(address, Port::new(port));
+    // Go：`user` 非空才生成账号，`pass` 缺失按空串（Go zero value）。
+    if let Some(user) = v.get("user").and_then(|u| u.as_str()).filter(|u| !u.is_empty()) {
+        let pass = v.get("pass").and_then(|p| p.as_str()).unwrap_or_default();
+        config = config.with_auth(Account::new(user.to_string(), pass.to_string()));
+    }
     // Go：`level`/`email` 落 `ServerEndpoint.User`（出站 policy 档位 + stats 归属）。
     // 本仓出站链路不消费这两个字段（policy 只在入站面 ForLevel；出站握手超时
     // 仍取缺省），解析进来也无处可用 ⇒ 接受配置但 warn 点名（k873k G-10）。
-    // 检查 Go 真正读的三处：legacy 顶层、现代 users[0]、（兼容）servers[0]。
-    let level_set = |o: &serde_json::Value| {
-        o.get("level").and_then(|v| v.as_u64()).unwrap_or(0) != 0
-            || o.get("email").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
-    };
-    if level_set(&level_email_v)
-        || server_v.get("level").map(level_set).unwrap_or(false)
-        || server_v.get("email").map(level_set).unwrap_or(false)
+    if v.get("level").and_then(|x| x.as_u64()).unwrap_or(0) != 0
+        || v.get("email").and_then(|x| x.as_str()).is_some_and(|e| !e.is_empty())
     {
         PARSE_LOG.warn(
             "level/email accepted but not consumed yet (Go maps them to ServerEndpoint.User; \
@@ -184,29 +131,11 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
                 .to_string(),
         );
     }
-    if let Some(a) = auth {
-        config = config.with_auth(a);
-    }
-    // 6a5v：解析 header map 追加到 CONNECT 请求。
-    // Go `infra/conf/http.go` 的 `Headers` 是 **settings 顶层键**
-    //（`HTTPClientConfig.Headers` → `config.Header`）；`servers[0].headers` 是本仓
-    // 旧解析口（Go 无此字段），保留兼容不再作为唯一来源（bd xqf7v：只读
-    // servers[0] 时 Go 兼容配置的伪装头静默失效）。两层同 key 时顶层覆盖——
-    // Go 侧只有顶层一份来源，顶层即权威。
-    if let Some(headers_v) = server_v.get("headers").and_then(|v| v.as_object()) {
-        for (k, v) in headers_v {
-            if let Some(v_str) = v.as_str() {
-                config = config.with_header(k.clone(), v_str.to_string());
-            }
-        }
-    }
+    // 6a5v：解析 header map 追加到 CONNECT 请求（settings 顶层键 = Go 唯一来源）。
     if let Some(headers_v) = v.get("headers").and_then(|v| v.as_object()) {
         for (k, v) in headers_v {
             if let Some(v_str) = v.as_str() {
-                match config.headers.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(k)) {
-                    Some(slot) => slot.1 = v_str.to_string(),
-                    None => config = config.with_header(k.clone(), v_str.to_string()),
-                }
+                config = config.with_header(k.clone(), v_str.to_string());
             }
         }
     }
@@ -950,11 +879,10 @@ mod tests {
     #[test]
     fn parse_http_config_extracts_fields() {
         let data = r#"{
-            "servers": [{
-                "address": "proxy.example.com",
-                "port": 8080,
-                "users": [{ "user": "alice", "pass": "secret" }]
-            }]
+            "address": "proxy.example.com",
+            "port": 8080,
+            "user": "alice",
+            "pass": "secret"
         }"#;
         let config = parse_http_config(data.as_bytes()).unwrap();
         assert_eq!(config.server_port.value(), 8080);
@@ -968,19 +896,17 @@ mod tests {
     #[test]
     fn parse_http_config_no_auth() {
         let data = r#"{
-            "servers": [{
-                "address": "proxy.example.com",
-                "port": 3128
-            }]
+            "address": "proxy.example.com",
+            "port": 3128
         }"#;
         let config = parse_http_config(data.as_bytes()).unwrap();
         assert!(config.auth.is_none());
     }
 
     #[test]
-    fn parse_http_config_missing_servers_fails() {
-        let result = parse_http_config(b"{}");
-        assert!(result.is_err());
+    fn parse_http_config_missing_address_fails() {
+        let err = parse_http_config(b"{}").unwrap_err();
+        assert!(err.contains("address"), "unexpected error: {err}");
     }
 
     /// GH #622：Go legacy 顶层单服务器形态（address/port/user/pass/level/email），
@@ -1011,30 +937,15 @@ mod tests {
         );
     }
 
-    /// GH #622：Go `len(servers) != 1` 拒绝——0 个与多个同一句 Go 原文诊断。
+    /// Go 5780f0df + 4bcc8d55：嵌套 `servers` 形态已移除 → 明确硬错。
     #[test]
-    fn parse_http_config_rejects_wrong_server_count() {
-        let none = parse_http_config(b"{}").unwrap_err();
-        assert!(none.contains("one and only one member"), "{none}");
-
-        let multi = parse_http_config(
-            br#"{"servers": [
-                {"address": "a.example.com", "port": 1},
-                {"address": "b.example.com", "port": 2}
-            ]}"#,
-        )
-        .unwrap_err();
-        assert!(multi.contains("one and only one member"), "{multi}");
-    }
-
-    /// GH #622：Go `users` 至多一个（多余凭据不得静默取第一个）。
-    #[test]
-    fn parse_http_config_rejects_multiple_users() {
-        let data = br#"{"servers": [{"address": "p.example.com", "port": 8080, "users": [
-            {"user": "a", "pass": "x"}, {"user": "b", "pass": "y"}
-        ]}]}"#;
+    fn parse_http_config_rejects_nested_servers() {
+        let data = br#"{"servers": [
+            {"address": "a.example.com", "port": 8080}
+        ]}"#;
         let err = parse_http_config(data).unwrap_err();
-        assert!(err.contains("one member at most"), "{err}");
+        assert!(err.contains(r#"HTTP outbound "settings.servers""#), "got: {err}");
+        assert!(err.contains("has been removed and migrated to"), "got: {err}");
     }
 
     /// GH #629：Go schema 无 `h2` 键——JSON 里的 `h2` 不再是配置入口（未知键
@@ -1042,23 +953,19 @@ mod tests {
     #[test]
     fn h2_json_key_is_not_a_config_entry() {
         let data = r#"{
-            "servers": [{ "address": "proxy.example.com", "port": 443, "h2": true }]
+            "address": "proxy.example.com", "port": 443, "h2": true
         }"#;
         let config = parse_http_config(data.as_bytes()).unwrap();
         assert!(!config.h2, "h2 must not be settable from JSON (Go schema has no such flag)");
     }
 
-    /// bd xqf7v：Go 的 `headers` 是 settings 顶层键（`HTTPClientConfig.Headers`），
-    /// 只读 `servers[0].headers` 时 Go 兼容配置的伪装头静默失效。
+    /// bd xqf7v：Go 的 `headers` 是 settings 顶层键（`HTTPClientConfig.Headers`）。
     #[test]
-    fn parse_http_config_top_level_headers_override_server_headers() {
+    fn parse_http_config_top_level_headers() {
         let data = r#"{
             "headers": { "X-Top": "top-value", "X-Both": "top" },
-            "servers": [{
-                "address": "proxy.example.com",
-                "port": 8080,
-                "headers": { "X-Server": "server-value", "X-Both": "server" }
-            }]
+            "address": "proxy.example.com",
+            "port": 8080
         }"#;
         let config = parse_http_config(data.as_bytes()).unwrap();
         let get = |key: &str| {
@@ -1069,8 +976,7 @@ mod tests {
                 .map(|(_, v)| v.as_str())
         };
         assert_eq!(get("X-Top"), Some("top-value"), "顶层 headers 必须解析: {:?}", config.headers);
-        assert_eq!(get("X-Server"), Some("server-value"), "servers[0] 兼容口保留");
-        assert_eq!(get("X-Both"), Some("top"), "同 key 顶层（Go 唯一来源）覆盖");
+        assert_eq!(get("X-Both"), Some("top"), "top-level header value preserved");
     }
 
     /// GH #626：非法模板在配置解析期即拒（启动拒启），合法模板原样保留。
@@ -1078,7 +984,7 @@ mod tests {
     fn parse_http_config_validates_header_templates() {
         let bad = r#"{
             "headers": { "X-Camouflage": "{{.Typo}}" },
-            "servers": [{ "address": "proxy.example.com", "port": 8080 }]
+            "address": "proxy.example.com", "port": 8080
         }"#;
         let err = parse_http_config(bad.as_bytes()).unwrap_err();
         assert!(err.contains("'X-Camouflage'"), "{err}");
@@ -1086,14 +992,14 @@ mod tests {
 
         let unterminated = r#"{
             "headers": { "X-Camouflage": "{{.Target" },
-            "servers": [{ "address": "proxy.example.com", "port": 8080 }]
+            "address": "proxy.example.com", "port": 8080
         }"#;
         let err = parse_http_config(unterminated.as_bytes()).unwrap_err();
         assert!(err.contains("unterminated"), "{err}");
 
         let good = r#"{
             "headers": { "X-Target": "{{.Target}}", "X-Source": "{{ .Source }}" },
-            "servers": [{ "address": "proxy.example.com", "port": 8080 }]
+            "address": "proxy.example.com", "port": 8080
         }"#;
         let config = parse_http_config(good.as_bytes()).unwrap();
         assert_eq!(config.headers.len(), 2, "合法模板必须照常进配置");
@@ -1122,7 +1028,7 @@ mod tests {
 
         let data = format!(
             r#"{{ "headers": {{ "X-Camouflage": "yes" }},
-                  "servers": [{{ "address": "127.0.0.1", "port": {port} }}] }}"#
+                  "address": "127.0.0.1", "port": {port} }}"#
         );
         let cfg = Arc::new(parse_http_config(data.as_bytes()).unwrap());
         let dial_fn = make_http_dial_fn(cfg, test_ctx());
@@ -2087,8 +1993,8 @@ mod tests {
                     "proxy-connection": "will-be-replaced",
                     "Host": "should-not-duplicate"
                 }},
-                "servers": [{{ "address": "127.0.0.1", "port": {port},
-                              "users": [{{ "user": "u", "pass": "p" }}] }}] }}"#
+                "address": "127.0.0.1", "port": {port},
+                "user": "u", "pass": "p" }}"#
         );
         let cfg = Arc::new(parse_http_config(data.as_bytes()).unwrap());
         let dial_fn = make_http_dial_fn(cfg, test_ctx());

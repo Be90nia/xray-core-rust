@@ -35,8 +35,8 @@ def build(P, rust_client):
                              "tlsSettings": {"certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
                              "grpcSettings": dict(grpc)}}
     co = {"protocol": "vless",
-          "settings": {"vnext": [{"address": "127.0.0.1", "port": P,
-                                  "users": [{"id": UUID, "encryption": "none"}]}]},
+          "settings": {"address": "127.0.0.1", "port": P, "id": UUID,
+                       "encryption": "none"},
           "streamSettings": {"network": "grpc", "security": "tls",
                              "tlsSettings": {"serverName": "localhost", **tls_cli(rust_client)},
                              "grpcSettings": dict(grpc)}}

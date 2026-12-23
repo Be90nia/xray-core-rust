@@ -16,8 +16,8 @@
 //! 解析器判 `None`，同一批配置（none/空/畸形）统一以 xdrive 文案更早拒掉——净行为
 //! 等价（配置都无法启动），报错更点名。
 //!
-//! 出站 user 取址对齐 Go Build：vnext 形式取 `vnext[0].users[0]`（Go 只取第一个）；
-//! 扁平形式（顶层 address，Go vless.go:263-271）读 settings 顶层字段。
+//! 出站 user 取址对齐 Go Build：只用扁平形式（顶层 address + user 字段；嵌套
+//! `vnext` 已在 Go 5780f0df / 4bcc8d55 移除并在配置构建期硬错）。
 
 use skeleton::lint::LintError;
 use xray_proxy_vless::encryption::{parse_client_encryption, parse_server_decryption};
@@ -220,21 +220,10 @@ fn validate_inbound(
     Ok(())
 }
 
-/// 出站 VLESS user 取址：vnext 形式 `vnext[0].users[0]`（Go Build 只取第一个，vless.go:275+）；
-/// 扁平形式（顶层 address，Go vless.go:263-271）→ settings 顶层即 user 字段。
-/// 两者都取不到 → `None`（畸形配置由 parse_vless_config 硬错，lint 跳过）。
+/// 出站 VLESS user 取址：扁平形式（顶层 address）→ settings 顶层即 user 字段。
+/// 取不到 → `None`（畸形配置由 parse_vless_config 硬错，lint 跳过）。
 fn vless_outbound_user(settings: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
     let settings = settings?;
-    if let Some(user) = settings
-        .get("vnext")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|rec| rec.get("users"))
-        .and_then(|u| u.as_array())
-        .and_then(|u| u.first())
-    {
-        return Some(user);
-    }
     settings.get("address").and_then(|a| a.as_str()).is_some().then_some(settings)
 }
 
@@ -280,8 +269,15 @@ mod tests {
         json!({"network": "xdrive", "xdriveSettings": {"service": "local"}})
     }
 
-    fn vnext_user(user: serde_json::Value) -> serde_json::Value {
-        json!({"vnext": [{"address": "s.example.com", "port": 443, "users": [user]}]})
+    /// 扁平出站段（Go 当前唯一合法形态）：address/port + user 字段平铺。
+    fn flat_user(user: serde_json::Value) -> serde_json::Value {
+        let mut flat = json!({"address": "s.example.com", "port": 443});
+        if let (Some(obj), Some(user)) = (flat.as_object_mut(), user.as_object()) {
+            for (key, value) in user {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        flat
     }
 
     fn mux_ok() -> MuxConfig {
@@ -292,7 +288,7 @@ mod tests {
 
     #[test]
     fn service_shape_rejected_at_config_load() {
-        let user = vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
+        let user = flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
         let mux = mux_ok();
         // 未知 service。
         let ss = json!({"network": "xdrive", "xdriveSettings": {"service": "Dropbox"}});
@@ -319,7 +315,7 @@ mod tests {
 
     #[test]
     fn h3_drive_rejects_non_noise_udp_mask() {
-        let user = vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
+        let user = flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
         let mux = mux_ok();
         let ss = |alpn: serde_json::Value, service: &str, mask: serde_json::Value| {
             json!({
@@ -444,7 +440,7 @@ mod tests {
 
     #[test]
     fn h3_rejects_brutal_congestion() {
-        let user = vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
+        let user = flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
         let mux = mux_ok();
         let ss = |alpn: serde_json::Value, congestion: &str| {
             json!({
@@ -496,7 +492,7 @@ mod tests {
             "outbound",
             "ob",
             "vless",
-            Some(&vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
+            Some(&flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
             Some(&xdrive_ss()),
             None,
             None,
@@ -509,7 +505,7 @@ mod tests {
 
     #[test]
     fn outbound_mux_enabled_passes_and_negative_variants_rejected() {
-        let user = vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
+        let user = flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}));
         let ss = xdrive_ss();
         // 正例：enabled + concurrency 128（不触碰缺省 8——本仓 mux 缺省语义零改动）。
         assert!(
@@ -551,7 +547,7 @@ mod tests {
             "outbound",
             "ob",
             "vless",
-            Some(&vnext_user(json!({"id": UUID, "encryption": "none"}))),
+            Some(&flat_user(json!({"id": UUID, "encryption": "none"}))),
             Some(&xdrive_ss()),
             Some(&mux_ok()),
             None,
@@ -568,7 +564,7 @@ mod tests {
             "outbound",
             "ob",
             "vless",
-            Some(&vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC,
+            Some(&flat_user(json!({"id": UUID, "encryption": CLIENT_ENC,
                                      "flow": "xtls-rprx-vision"}))),
             Some(&ss),
             Some(&mux_ok()),
@@ -581,7 +577,7 @@ mod tests {
             "outbound",
             "ob",
             "vless",
-            Some(&vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC, "testpre": 1}))),
+            Some(&flat_user(json!({"id": UUID, "encryption": CLIENT_ENC, "testpre": 1}))),
             Some(&ss),
             Some(&mux_ok()),
             None,
@@ -593,7 +589,7 @@ mod tests {
     #[test]
     fn outbound_reverse_bypasses_mux() {
         // Go `:292`：`account.Reverse != nil` 即「已配 reverse，自开 mux」——mux 未启用 → 通过。
-        let user = vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC,
+        let user = flat_user(json!({"id": UUID, "encryption": CLIENT_ENC,
                                       "reverse": {"tag": "portal-tag"}}));
         assert!(
             validate_xdrive("outbound", "ob", "vless", Some(&user), Some(&xdrive_ss()), None, None)
@@ -601,7 +597,7 @@ mod tests {
         );
         // bd hjtlk D7：Go 判据是 `*Reverse` 指针 nil——`"reverse": {}`（空对象、无 tag）
         // 非 nil ⇒ 免 mux。旧判据按 tag 非空，会把这条 Go 合法配置误拒。
-        let empty_obj = vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC, "reverse": {}}));
+        let empty_obj = flat_user(json!({"id": UUID, "encryption": CLIENT_ENC, "reverse": {}}));
         assert!(
             validate_xdrive(
                 "outbound",
@@ -617,7 +613,7 @@ mod tests {
         );
         // `"reverse": null` = Go 的 nil ⇒ 回到强制 mux。
         let null_reverse =
-            vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC, "reverse": null}));
+            flat_user(json!({"id": UUID, "encryption": CLIENT_ENC, "reverse": null}));
         let err = validate_xdrive(
             "outbound",
             "ob",
@@ -673,7 +669,7 @@ mod tests {
                 "outbound",
                 "ob",
                 "vless",
-                Some(&vnext_user(json!({"id": UUID}))),
+                Some(&flat_user(json!({"id": UUID}))),
                 Some(&json!({"network": "tcp"})),
                 None,
                 None
@@ -700,7 +696,7 @@ mod tests {
             "outbound",
             "ob",
             "vless",
-            Some(&vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
+            Some(&flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
             Some(&json!({"network": "xdrive", "port": 70000})),
             Some(&mux_ok()),
             None,
@@ -713,7 +709,7 @@ mod tests {
                 "outbound",
                 "ob",
                 "vless",
-                Some(&vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
+                Some(&flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
                 Some(&json!({"network": "xdrive", "port": 8443})),
                 Some(&mux_ok()),
                 None,
@@ -813,7 +809,7 @@ mod tests {
             outbound_configs: vec![OutboundDetourConfig {
                 protocol: "vless".into(),
                 tag: "xd-out".into(),
-                settings: Some(vnext_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
+                settings: Some(flat_user(json!({"id": UUID, "encryption": CLIENT_ENC}))),
                 stream_settings: Some(xdrive_ss()),
                 mux: with_mux.then(mux_ok),
                 ..Default::default()

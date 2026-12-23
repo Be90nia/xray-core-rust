@@ -153,7 +153,7 @@ fn vless_outbound(
         entry: BuiltEntry {
             kind: "vless".into(),
             data: format!(
-                r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}]}}]}}"#
+                r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}}"#
             )
             .into_bytes(),
         },

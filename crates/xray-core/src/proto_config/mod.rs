@@ -656,9 +656,9 @@ mod tests {
         .expect("trojan client config");
         assert_eq!(ob.entry.kind, "trojan");
         let v: Value = serde_json::from_slice(&ob.entry.data).unwrap();
-        assert_eq!(v["servers"][0]["address"], "t.example.com");
-        assert_eq!(v["servers"][0]["port"], 443);
-        assert_eq!(v["servers"][0]["password"], "pw");
+        assert_eq!(v["address"], "t.example.com");
+        assert_eq!(v["port"], 443);
+        assert_eq!(v["password"], "pw");
     }
 
     #[test]

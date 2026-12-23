@@ -101,14 +101,12 @@ pub(super) fn shadowsocks_client_to_json(
         decode_account(user, SHADOWSOCKS_ACCOUNT, "proxy_settings")?;
     let method = legacy_account(&account)?;
     Ok(json!({
-        "servers": [{
-            "address": endpoint_address(endpoint, "proxy_settings")?,
-            "port": endpoint_port(endpoint, "proxy_settings")?,
-            "method": method,
-            "password": account.password,
-            "level": user.level,
-            "email": user.email,
-        }],
+        "address": endpoint_address(endpoint, "proxy_settings")?,
+        "port": endpoint_port(endpoint, "proxy_settings")?,
+        "method": method,
+        "password": account.password,
+        "level": user.level,
+        "email": user.email,
     }))
 }
 
@@ -203,12 +201,10 @@ pub(super) fn shadowsocks_2022_client_to_json(
         invalid("proxy_settings", format!("ss2022 client port {} out of u16 range", cfg.port))
     })?;
     Ok(json!({
-        "servers": [{
-            "address": super::ip_or_domain_to_string(address, "proxy_settings")?,
-            "port": port,
-            "method": cfg.method,
-            "password": cfg.key,
-        }],
+        "address": super::ip_or_domain_to_string(address, "proxy_settings")?,
+        "port": port,
+        "method": cfg.method,
+        "password": cfg.key,
     }))
 }
 

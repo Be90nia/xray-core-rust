@@ -7,7 +7,7 @@
 //!   fail-fast，坑约束 7 装配半边）。
 //! - **L3**：无裸能力（无 println/裸 spawn/裸 sleep/Instant）。
 //! - **L4**：`assert_plugin_contract!(VmessPlugin)`（tests/plugin_contract.rs）。
-//! - **L5**：装配门——缺段 / vnext 形态非法 → build `Err` → 整链 fail-visible。
+//! - **L5**：装配门——缺段 / 已移除的嵌套 `vnext` 形态 → build `Err` → 整链 fail-visible。
 //!
 //! wire 零改动：`aead/`（KDF + AuthID）、`encoding/`（body chunk / size parser）、
 //! `inbound/`、`outbound/` 一行不动。插件只做配置解析与构建接缝：
@@ -26,7 +26,7 @@
 use std::sync::{Arc, OnceLock};
 
 use xray_app_dispatcher::default::DialFn;
-use xray_common::uuid::UUID;
+use xray_common::{errors::removed_feature_message, uuid::UUID};
 use xray_frame::{
     ClauseId, Lifecycle, Plugin, PluginContext, PluginContract, PluginDep, PluginError,
 };
@@ -66,7 +66,7 @@ static VMESS_CONTRACT: PluginContract =
 static VMESS_LIFECYCLE: VmessLifecycle = VmessLifecycle;
 
 /// 段解析产物：一份 vmess 段只可能是入站（`clients`/`users`）或出站
-/// （`vnext` / 扁平 `address`）之一（Go `infra/conf/vmess.go` 两侧配置面互斥）。
+/// （扁平 `address`）之一（Go `infra/conf/vmess.go` 两侧配置面互斥；嵌套 `vnext` 已移除）。
 pub enum VmessFace {
     /// 入站用户表（`TimedUserValidator`，`serve_vmess` / transport 入站消费）。
     Inbound(Arc<TimedUserValidator>),
@@ -176,12 +176,22 @@ impl Lifecycle for VmessLifecycle {
 }
 
 /// per-plugin 段 → 面判定 + 解析。入站/出站互斥（Go `infra/conf/vmess.go`
-/// 两个 Build 分支消费不同键）：`vnext` 在场或扁平 `address` 非空 → 出站。
+/// 两个 Build 分支消费不同键）：扁平 `address` 非空 → 出站；嵌套 `vnext`
+/// 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 fn parse_section(section: &serde_json::Value) -> Result<VmessFace, PluginError> {
     let settings = section.get("settings").unwrap_or(section);
+    if settings.get("vnext").is_some() {
+        return Err(PluginError::Other(
+            removed_feature_message(
+                r#"VMess outbound "settings.vnext""#,
+                r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+            )
+            .into(),
+        ));
+    }
     let flat_outbound =
         settings.get("address").and_then(|a| a.as_str()).is_some_and(|a| !a.is_empty());
-    if settings.get("vnext").is_some() || flat_outbound {
+    if flat_outbound {
         parse_vmess_config(&serde_json::to_vec(settings).map_err(|e| {
             PluginError::Other(format!("vmess outbound settings re-encode: {e}").into())
         })?)
@@ -442,35 +452,23 @@ mod tests {
     }
 
     #[test]
-    fn outbound_vnext_and_flat_forms_parse() {
-        let VmessFace::Outbound(vnext) = parse_section(&json!({
-            "vnext": [{ "address": "example.com", "port": 443,
-                        "users": [{ "id": UUID_A, "security": "aes-128-gcm", "level": 1 }] }]
-        }))
-        .expect("vnext parse") else {
-            panic!("vnext 段必须解析为 Outbound")
-        };
-        assert_eq!(vnext.server_port.value(), 443);
-        assert_eq!(vnext.level, 1);
-
+    fn outbound_flat_form_parses_and_vnext_rejected() {
         let VmessFace::Outbound(flat) = parse_section(&json!({
-            "settings": { "address": "example.com", "port": 8443, "id": UUID_B }
+            "settings": { "address": "example.com", "port": 443,
+                          "id": UUID_A, "security": "aes-128-gcm", "level": 1 }
         }))
         .expect("flat parse") else {
             panic!("扁平 address 段必须解析为 Outbound")
         };
-        assert_eq!(flat.server_port.value(), 8443);
-    }
+        assert_eq!(flat.server_port.value(), 443);
+        assert_eq!(flat.level, 1);
 
-    #[test]
-    fn outbound_multi_vnext_is_rejected() {
         let err = parse_err(&json!({
-            "vnext": [
-                { "address": "a.com", "port": 443, "users": [{ "id": UUID_A }] },
-                { "address": "b.com", "port": 443, "users": [{ "id": UUID_A }] }
-            ]
+            "vnext": [{ "address": "example.com", "port": 443,
+                        "users": [{ "id": UUID_A }] }]
         }));
-        assert!(err.to_string().contains("one and only one"), "实际: {err}");
+        assert!(err.to_string().contains(r#"VMess outbound "settings.vnext""#), "实际: {err}");
+        assert!(err.to_string().contains("has been removed"), "实际: {err}");
     }
 
     // ── 安全 F1（bd 0rtm）：UUID 掩码 ──

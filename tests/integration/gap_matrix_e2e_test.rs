@@ -378,11 +378,9 @@ async fn g10_http_outbound_sends_proxy_authorization_basic() {
             entry: BuiltEntry {
                 kind: "http".into(),
                 data: json!({
-                    "servers": [{
-                        "address": "127.0.0.1",
-                        "port": proxy_port,
-                        "users": [{"user": "a", "pass": "b"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": proxy_port,
+                    "user": "a", "pass": "b"
                 })
                 .to_string()
                 .into_bytes(),
@@ -642,11 +640,9 @@ async fn g15_dialer_proxy_chains_trojan_outbound_dial_via_socks_outbound() {
             entry: BuiltEntry {
                 kind: "trojan".into(),
                 data: json!({
-                    "servers": [{
-                        "address": "127.0.0.1",
-                        "port": trojan_port,
-                        "password": "chain-pass-1"
-                    }]
+                    "address": "127.0.0.1",
+                    "port": trojan_port,
+                    "password": "chain-pass-1"
                 })
                 .to_string()
                 .into_bytes(),
@@ -661,7 +657,7 @@ async fn g15_dialer_proxy_chains_trojan_outbound_dial_via_socks_outbound() {
         client.outbounds.push(BuiltOutbound {
             entry: BuiltEntry {
                 kind: "socks".into(),
-                data: json!({"servers": [{"address": "127.0.0.1", "port": recorder_port}]})
+                data: json!({"address": "127.0.0.1", "port": recorder_port})
                     .to_string()
                     .into_bytes(),
             },
@@ -715,7 +711,7 @@ async fn g04_socks_udp_associate_full_chain_inbound_to_outbound() {
         built.outbounds.push(BuiltOutbound {
             entry: BuiltEntry {
                 kind: "socks".into(),
-                data: json!({"servers": [{"address": "127.0.0.1", "port": fake_socks_port}]})
+                data: json!({"address": "127.0.0.1", "port": fake_socks_port})
                     .to_string()
                     .into_bytes(),
             },

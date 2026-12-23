@@ -4,7 +4,7 @@
 矩阵：
   proto       ∈ {vless, vmess, trojan}
   direction   ∈ {Rust→Go, Go→Rust, Rust→Rust, Go→Go}
-  cone        ∈ {on（客户端 outbound 开 mux = Go 默认 cone 形态）, off}
+  cone        ∈ {on（客户端 outbound 开 mux）, off（不开 mux；cone 恒开，旧 XRAY_CONE_DISABLED 已移除）}
   dest port   ∈ {53, 443, other}
 附加：dokodemo-door UDP 经隧道、socks5 UDP ASSOCIATE 经隧道（= 主矩阵入口）、
       DNS over UDP 经隧道（真实 DNS 应答断言）。
@@ -276,13 +276,10 @@ def tunnel_outbound(proto: str, port: int, cone: bool) -> dict:
             "tag": "tun-out",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": port,
-                        "users": [{"id": UUID, "encryption": "none"}],
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": port,
+                "id": UUID,
+                "encryption": "none",
             },
         }
     elif proto == "vmess":
@@ -290,22 +287,18 @@ def tunnel_outbound(proto: str, port: int, cone: bool) -> dict:
             "tag": "tun-out",
             "protocol": "vmess",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": port,
-                        "users": [{"id": UUID, "alterId": 0, "security": "auto"}],
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": port,
+                "id": UUID,
+                "alterId": 0,
+                "security": "auto",
             },
         }
     elif proto == "trojan":
         ob = {
             "tag": "tun-out",
             "protocol": "trojan",
-            "settings": {
-                "servers": [{"address": "127.0.0.1", "port": port, "password": PASSWORD}]
-            },
+            "settings": {"address": "127.0.0.1", "port": port, "password": PASSWORD},
         }
     else:
         raise ValueError(proto)
@@ -392,7 +385,6 @@ def probe_tunnel(
     up.start()
     tun_port = PORT_TUNNEL[server_side]
     socks_port = PORT_SOCKS[client_side]
-    env = None if cone else {"xray.cone.disabled": "true"}
     srv = Instance(
         server_side, f"{label}_srv", server_cfg(tunnel_inbound(proto, tun_port))
     ).start()
@@ -401,7 +393,7 @@ def probe_tunnel(
         cli_cfg = dokodemo_client_cfg(socks_port, PORT_DOKODEMO_IN, ob)
     else:
         cli_cfg = client_cfg(socks_port, ob)
-    cli = Instance(client_side, f"{label}_cli", cli_cfg, env=env).start()
+    cli = Instance(client_side, f"{label}_cli", cli_cfg).start()
 
     obs: dict = {"proto": proto, "cone": cone, "dest_port": dest_port}
     try:

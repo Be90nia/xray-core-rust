@@ -81,21 +81,13 @@ fn collect_outbound(entry: &BuiltEntry, out: &mut Vec<String>) {
     match entry.kind.as_str() {
         "vmess" | "vless" => {
             push_key(&value, "id", out);
-            for_each(&value, "vnext", |target| {
-                for_each(target, "users", |user| push_id(user, out));
-            });
         },
         "trojan" => {
             push_key(&value, "password", out);
-            for_each(&value, "servers", |server| push_key(server, "password", out));
         },
         "shadowsocks" => {
             push_key(&value, "method", out);
             push_key(&value, "password", out);
-            for_each(&value, "servers", |server| {
-                push_key(server, "method", out);
-                push_key(server, "password", out);
-            });
         },
         _ => {},
     }
@@ -111,7 +103,7 @@ fn collect_outbound(entry: &BuiltEntry, out: &mut Vec<String>) {
 /// - wireguard：`secretKey`/`secret_key` + `peers[].preSharedKey`/`pre_shared_key`
 ///   （两侧公钥是公开材料，不进掩码）
 /// - hysteria：`auth` + `users[].auth`（`clients` 旧名）+ `servers[].auth|password`
-/// - socks/mixed/http：`user`/`pass`（顶层、`accounts[]`/`users[]`、`servers[].users[]`）
+/// - socks/mixed/http：`user`/`pass`（顶层、`accounts[]`/`users[]`）
 /// - masque：`users[].pass`（`clients` 别名；`email` 是日志面可记身份，不收）
 fn collect_generic(protocol: &str, v: &Value, out: &mut Vec<String>) {
     match protocol {
@@ -167,12 +159,6 @@ fn collect_generic(protocol: &str, v: &Value, out: &mut Vec<String>) {
                     push_key(account, "pass", out);
                 });
             }
-            for_each(v, "servers", |server| {
-                for_each(server, "users", |account| {
-                    push_key(account, "user", out);
-                    push_key(account, "pass", out);
-                });
-            });
         },
         _ => {},
     }
@@ -253,17 +239,17 @@ mod tests {
             ],
             "outbounds": [
                 { "protocol": "vmess", "tag": "vmess-out",
-                  "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443,
-                    "users": [{ "id": VMESS_ID, "security": "auto" }] }] } },
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "id": VMESS_ID, "security": "auto" } },
                 { "protocol": "vless", "tag": "vless-out",
-                  "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443,
-                    "users": [{ "id": VLESS_ID, "encryption": "none" }] }] } },
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "id": VLESS_ID, "encryption": "none" } },
                 { "protocol": "trojan", "tag": "trojan-out",
-                  "settings": { "servers": [{ "address": "127.0.0.1", "port": 443,
-                    "password": TROJAN_PASSWORD }] } },
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "password": TROJAN_PASSWORD } },
                 { "protocol": "shadowsocks", "tag": "ss-out",
-                  "settings": { "servers": [{ "address": "127.0.0.1", "port": 8388,
-                    "method": SS_METHOD, "password": SS_PASSWORD }] } },
+                  "settings": { "address": "127.0.0.1", "port": 8388,
+                    "method": SS_METHOD, "password": SS_PASSWORD } },
                 { "protocol": "freedom", "tag": "direct" },
             ],
         });
@@ -465,8 +451,8 @@ mod tests {
         assert_eq!(mixed, ["mixed-p", "mixed-u"]);
         let outbound = secrets_of(
             "socks",
-            serde_json::json!({ "servers": [{ "address": "127.0.0.1", "port": 1080,
-                "users": [{ "user": "socks-out-u", "pass": "socks-out-p" }] }] }),
+            serde_json::json!({ "address": "127.0.0.1", "port": 1080,
+                "user": "socks-out-u", "pass": "socks-out-p" }),
             false,
         );
         assert_eq!(outbound, ["socks-out-p", "socks-out-u"]);

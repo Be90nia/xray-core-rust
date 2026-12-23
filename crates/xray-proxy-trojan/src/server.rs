@@ -631,40 +631,54 @@ async fn handle_trojan_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
 ) {
     match trojan_server_handshake(&mut recorder, &validator, handshake_timeout).await {
         Ok((network, addr, port, user)) => {
-            if matches!(network, Network::Udp) {
-                SERVER_LOG.debug(format!("trojan UDP relay start peer={peer} user={}", user.email));
-                // GH #582：认证后的 access 上下文随 UDP relay 下传（此前只有 TCP
-                // 路径携带）——Go server.go:226-232：inbound.Name/Source/User 进
-                // ctx，access msg `From: inbound.Source / Email: user.Email`。
+            // 用户删除关在途连接（Go 760df396：ctx 派生自 account.Ctx）：令牌
+            // 随连接全程观察，取消即 drop 本连接处理 future（UDP/TCP 同口）。
+            let user_cancel = user.account.cancel.token();
+            if user_cancel.is_cancelled() {
+                return;
+            }
+            let fut = async {
+                if matches!(network, Network::Udp) {
+                    SERVER_LOG
+                        .debug(format!("trojan UDP relay start peer={peer} user={}", user.email));
+                    // GH #582：认证后的 access 上下文随 UDP relay 下传（此前只有 TCP
+                    // 路径携带）——Go server.go:226-232：inbound.Name/Source/User 进
+                    // ctx，access msg `From: inbound.Source / Email: user.Email`。
+                    let access = xray_app_dispatcher::AccessContext {
+                        from: peer.to_string(),
+                        email: user.email.clone(),
+                        level: user.level,
+                        inbound_name: "trojan".to_string(),
+                        user_cancel: Some(user_cancel.clone()),
+                        ..Default::default()
+                    };
+                    let idle = udp_idle_for_level(&policy, user.level);
+                    handle_trojan_udp_relay(recorder.inner, handler, access, idle).await;
+                    return;
+                }
+                let dest = Destination::new(addr, Port::new(port), CommonNetwork::TCP);
+                let (read_half, write_half) = tokio::io::split(recorder.inner);
+                let link = Link::new(
+                    // bd 2bw8f：按入站 TLS 报告容量建读器（0 = 池化 8KiB 不变）。
+                    new_reader_with_capacity(read_half, readbuf),
+                    new_writer(write_half),
+                );
+                SERVER_LOG.debug(format!(
+                    "trojan dispatching peer={peer} user={} dest={dest}",
+                    user.email
+                ));
+                // per-user stats（Go trojan/inbound 认证后 ctx 带 user 语义）：
+                // from=客户端源地址，email/level=认证用户。
                 let access = xray_app_dispatcher::AccessContext {
                     from: peer.to_string(),
                     email: user.email.clone(),
                     level: user.level,
-                    inbound_name: "trojan".to_string(),
+                    user_cancel: Some(user_cancel.clone()),
                     ..Default::default()
                 };
-                let idle = udp_idle_for_level(&policy, user.level);
-                handle_trojan_udp_relay(recorder.inner, handler, access, idle).await;
-                return;
-            }
-            let dest = Destination::new(addr, Port::new(port), CommonNetwork::TCP);
-            let (read_half, write_half) = tokio::io::split(recorder.inner);
-            let link = Link::new(
-                // bd 2bw8f：按入站 TLS 报告容量建读器（0 = 池化 8KiB 不变）。
-                new_reader_with_capacity(read_half, readbuf),
-                new_writer(write_half),
-            );
-            SERVER_LOG
-                .debug(format!("trojan dispatching peer={peer} user={} dest={dest}", user.email));
-            // per-user stats（Go trojan/inbound 认证后 ctx 带 user 语义）：
-            // from=客户端源地址，email/level=认证用户。
-            let access = xray_app_dispatcher::AccessContext {
-                from: peer.to_string(),
-                email: user.email.clone(),
-                level: user.level,
-                ..Default::default()
+                let _ = handler.dispatch_with_access(&dest, link, access).await;
             };
-            let _ = handler.dispatch_with_access(&dest, link, access).await;
+            let _ = user_cancel.run_until_cancelled(fut).await;
         },
         Err(e) => {
             SERVER_LOG.warn(format!("trojan handshake failed peer={peer} error={e}"));

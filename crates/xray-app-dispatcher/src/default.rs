@@ -476,6 +476,10 @@ pub struct AccessContext {
     /// 入站预置的 content attributes（Go `session.Content.Attributes`，如 PlainHTTP
     /// 已设置请求头属性）。非空时按 Go `ShouldSniffAttr` 抑制 HTTP 嗅探的合成属性。
     pub attributes: HashMap<String, String>,
+    /// 认证用户的在途连接取消令牌（Go 760df396：用户被删除时取消其 `Ctx`）。
+    /// `Some` 时 [`DefaultDispatcher::dispatch_link`] 把本次连接的 outbound
+    /// future 包进 `run_until_cancelled`——取消触发即 drop link/远端连接。
+    pub user_cancel: Option<xray_frame::CancelToken>,
 }
 
 impl std::fmt::Debug for AccessContext {
@@ -495,6 +499,7 @@ impl std::fmt::Debug for AccessContext {
             .field("splice_down_out", &self.splice_down_out.is_some())
             .field("splice_down_in", &self.splice_down_in.is_some())
             .field("attributes_len", &self.attributes.len())
+            .field("has_user_cancel", &self.user_cancel.is_some())
             .finish()
     }
 }
@@ -980,6 +985,32 @@ fn parse_from_ip(from: &str) -> Option<IpAddr> {
 /// 从 `from`（`ip:port`）解析源端口。
 fn parse_from_port(from: &str) -> Option<u16> {
     from.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
+}
+
+/// 从 `AccessContext` 投影出站拨号的入站会话信息（Go `session.InboundFromContext` 最小面）。
+///
+/// 仅 `inbound_name == "tun"` 且 dispatch 目的网络为 UDP、`from` 可解析出非 0 源端口时
+/// 产出（Go d0a99089 `avoidDarwinTunUDPPort` 的入站条件）；其余返回 None——不伪造缺失
+/// 端口/网络。`network` 取 dispatch 入口目的网络：TUN 入站流与目的同网络（UDP 流/计数
+/// 均如此），非 UDP 派发（如 TUN TCP）不产出（等价 Go `inbound.Source.Network != UDP`）。
+#[cfg(any(target_os = "macos", test))]
+fn dial_inbound_from_access(
+    access: Option<&AccessContext>,
+    network: Network,
+) -> Option<xray_transport::system_dialer::DialInbound> {
+    let access = access?;
+    if access.inbound_name != "tun" || network != Network::UDP {
+        return None;
+    }
+    let source_port = parse_from_port(&access.from)?;
+    if source_port == 0 {
+        return None;
+    }
+    Some(xray_transport::system_dialer::DialInbound {
+        name: access.inbound_name.clone(),
+        source_network: network,
+        source_port,
+    })
 }
 
 /// 懒注册并取 counter（对应 Go `stats.Manager.GetCounter` 的 create-if-missing 语义）。
@@ -1528,11 +1559,18 @@ impl DefaultDispatcher {
         // DNS 上游查询自身不再解析目标（Go `Content.SkipDNSResolve`）：`DialFn` 无
         // ctx 参数，与 `CONN_POLICY` 同款 task-local 是跨进 outbound 的唯一通道。
         let skip_dns_resolve = access.as_ref().is_some_and(|a| a.skip_dns_resolve);
+        // 用户删除关在途连接（Go 760df396）：令牌在 outbound future 外层等取消。
+        let user_cancel = access.as_ref().and_then(|a| a.user_cancel.clone());
         // 入站预置属性（Go content.Attributes）：空表不 clone，嗅探侧按 ShouldSniffAttr 抑制。
         let inbound_attributes =
             access.as_ref().map(|a| a.attributes.clone()).filter(|a| !a.is_empty());
         // GH #625：入站客户端源端点随 dispatch 作用域下发（HTTP 出站 {{.Source}} 消费）。
         let inbound_source = access.as_ref().map_or(String::new(), |a| a.from.clone());
+        // Darwin TUN 出站 UDP 源口避让（Go d0a99089）：入站会话最小投影随 dispatch
+        // 作用域下发（`DialFn` 签名只带 dest，同 `CONN_POLICY`/`INBOUND_SOURCE`）。
+        // 非 macOS 生产构建不编译（零开销）；测试构建保留以验证传导。
+        #[cfg(any(target_os = "macos", test))]
+        let dial_inbound = dial_inbound_from_access(access.as_ref(), destination.network());
         let outbound_reader = outbound.reader;
         let outbound_writer = outbound.writer;
         let fut = CONN_POLICY.scope(conn_policy, async move {
@@ -1814,12 +1852,26 @@ impl DefaultDispatcher {
         // bd q1p5z：dispatch scope 内 `dial_system` 读本实例钩子（Go
         // `outbound.ManagerFromContext(ctx)` 同构）——scope 外才退回进程级兼容槽。
         let fut = xray_transport::system_dialer::DIALER_PROXY.scope(dialer_proxy_hook, fut);
+        // Go 同款：入站会话信息随 dispatch future 进入出站 UDP 拨号（macOS 消费；
+        // Go d0a99089）。总是 scope（含 None）以防嵌套 dispatch 继承外层上下文。
+        #[cfg(any(target_os = "macos", test))]
+        let fut = xray_transport::system_dialer::DIAL_INBOUND.scope(dial_inbound, fut);
 
         // 停机窗内 scope 已关 / 容量触顶：拒发必须回错（否则连接静默挂住等对端
         // 超时）。分流留痕与计数归 ComponentScope::spawn（xray-frame R3 共享件），
         // 此处把 typed 原因交给调用方（F-6：容量拒绝不得改写成「shutting down」
         // ——那会让排障指向停机而非过载）。
-        self.scope.spawn(fut).map(|_| ()).map_err(|err| {
+        let spawned = match user_cancel {
+            // 取消 = drop 本连接 outbound future（link 与远端随 drop 关闭）。
+            Some(token) => self
+                .scope
+                .spawn(async move {
+                    let _ = token.run_until_cancelled(fut).await;
+                })
+                .map(|_| ()),
+            None => self.scope.spawn(fut).map(|_| ()),
+        };
+        spawned.map_err(|err| {
             DispatcherError::Other(match err {
                 skeleton_infra::fx::AdmissionError::Closed => "dispatcher shutting down".into(),
                 other => format!("dispatcher spawn admission rejected: {other}"),
@@ -7871,5 +7923,148 @@ mod tests {
         // 收尾：拆 pipe → 桥结束（up_w 已随 writer_task 结束而 drop）
         let _ = in_raw.shutdown().await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_task).await;
+    }
+
+    // ===== Darwin TUN UDP 源口避让（Go d0a99089）：AccessContext → DIAL_INBOUND =====
+
+    #[test]
+    fn dial_inbound_from_access_projects_only_tun_udp() {
+        let tun = AccessContext {
+            from: "169.254.10.1:31337".into(),
+            inbound_name: "tun".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            dial_inbound_from_access(Some(&tun), Network::UDP),
+            Some(xray_transport::system_dialer::DialInbound {
+                name: "tun".into(),
+                source_network: Network::UDP,
+                source_port: 31337,
+            })
+        );
+        // 非 tun / 非 UDP / 无 access / 无端口 / 端口 0 均不产出（Go 门控）。
+        assert_eq!(dial_inbound_from_access(None, Network::UDP), None);
+        assert_eq!(dial_inbound_from_access(Some(&tun), Network::TCP), None);
+        let socks = AccessContext { inbound_name: "socks".into(), ..tun.clone() };
+        assert_eq!(dial_inbound_from_access(Some(&socks), Network::UDP), None);
+        let no_port = AccessContext { from: "169.254.10.1".into(), ..tun.clone() };
+        assert_eq!(dial_inbound_from_access(Some(&no_port), Network::UDP), None);
+        let zero_port = AccessContext { from: "169.254.10.1:0".into(), ..tun.clone() };
+        assert_eq!(dial_inbound_from_access(Some(&zero_port), Network::UDP), None);
+        let v6 = AccessContext { from: "[fd00::1]:5353".into(), ..tun };
+        assert_eq!(
+            dial_inbound_from_access(Some(&v6), Network::UDP).map(|i| i.source_port),
+            Some(5353)
+        );
+    }
+
+    #[derive(Debug)]
+    struct InboundCaptureHandler {
+        tag: String,
+        tx: parking_lot::Mutex<
+            Option<
+                tokio::sync::oneshot::Sender<
+                    Option<Option<xray_transport::system_dialer::DialInbound>>,
+                >,
+            >,
+        >,
+    }
+
+    impl InboundCaptureHandler {
+        fn record(&self) {
+            let seen = xray_transport::system_dialer::DIAL_INBOUND.try_with(Clone::clone).ok();
+            if let Some(tx) = self.tx.lock().take() {
+                let _ = tx.send(seen);
+            }
+        }
+    }
+
+    impl DispatchHandler for InboundCaptureHandler {
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+        ) -> PinFuture<()> {
+            self.record();
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    async fn observed_dial_inbound(
+        access: AccessContext,
+        dest: &Destination,
+    ) -> Option<Option<xray_transport::system_dialer::DialInbound>> {
+        use xray_buf::pipe;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(InboundCaptureHandler {
+            tag: "capture-out".into(),
+            tx: parking_lot::Mutex::new(Some(tx)),
+        }));
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        d.dispatch_link(dest, link, &SniffingRequest::default(), Some(access), None)
+            .expect("dispatch_link ok");
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("handler must observe dial inbound within timeout")
+            .expect("capture channel")
+    }
+
+    #[tokio::test]
+    async fn dispatch_link_scopes_tun_udp_inbound_for_outbound_dial() {
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(53),
+            Network::UDP,
+        );
+        let tun = AccessContext {
+            from: "169.254.10.1:31337".into(),
+            inbound_name: "tun".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            observed_dial_inbound(tun, &dest).await,
+            Some(Some(xray_transport::system_dialer::DialInbound {
+                name: "tun".into(),
+                source_network: Network::UDP,
+                source_port: 31337,
+            }))
+        );
+        // 非 tun 入站：作用域显式为 None（不伪造、不继承外层）。
+        let socks = AccessContext {
+            from: "198.51.100.9:4567".into(),
+            inbound_name: "socks".into(),
+            ..Default::default()
+        };
+        assert_eq!(observed_dial_inbound(socks, &dest).await, Some(None));
+        // TUN TCP 派发：源网络非 UDP，不产出。
+        let tcp_dest = Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(80),
+            Network::TCP,
+        );
+        let tun_tcp = AccessContext {
+            from: "169.254.10.1:31337".into(),
+            inbound_name: "tun".into(),
+            ..Default::default()
+        };
+        assert_eq!(observed_dial_inbound(tun_tcp, &tcp_dest).await, Some(None));
     }
 }

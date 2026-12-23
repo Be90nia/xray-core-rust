@@ -185,7 +185,7 @@ fn vless_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutboun
     built_outbound(
         "vless",
         format!(
-            r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"{TEST_UUID}","encryption":"none"}}]}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"{TEST_UUID}","encryption":"none"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -329,7 +329,7 @@ fn vmess_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutboun
     built_outbound(
         "vmess",
         format!(
-            r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"{TEST_UUID}","security":"aes-128-gcm"}}]}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"{TEST_UUID}","security":"aes-128-gcm"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -350,7 +350,7 @@ fn trojan_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutbou
     built_outbound(
         "trojan",
         format!(
-            r#"{{"servers":[{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_TROJAN_PASSWORD}"}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_TROJAN_PASSWORD}"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -372,7 +372,7 @@ fn ss_outbound(upstream_port: u16, stream: serde_json::Value) -> BuiltOutbound {
     built_outbound(
         "shadowsocks",
         format!(
-            r#"{{"servers":[{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_SS_PASSWORD}","method":"aes-256-gcm"}}]}}"#
+            r#"{{"address":"127.0.0.1","port":{upstream_port},"password":"{STRESS_SS_PASSWORD}","method":"aes-256-gcm"}}"#
         )
         .into_bytes(),
         "proxy",
@@ -423,7 +423,7 @@ fn http_inbound(port: u16, tag: &str) -> BuiltInbound {
 fn http_outbound(upstream_port: u16) -> BuiltOutbound {
     built_outbound(
         "http",
-        format!(r#"{{"servers":[{{"address":"127.0.0.1","port":{upstream_port}}}]}}"#).into_bytes(),
+        format!(r#"{{"address":"127.0.0.1","port":{upstream_port}}}"#).into_bytes(),
         "proxy",
         serde_json::json!({"network":"tcp","security":"none"}),
     )
@@ -953,10 +953,9 @@ mod tests {
         let out = vmess_outbound(12345, vmess_ws_stream());
         assert_eq!(out.entry.kind, "vmess");
         let v: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        let user = &v["vnext"][0];
-        assert_eq!(user["port"], 12345);
-        assert_eq!(user["users"][0]["security"], "aes-128-gcm");
-        assert_eq!(user["users"][0]["id"], TEST_UUID);
+        assert_eq!(v["port"], 12345);
+        assert_eq!(v["security"], "aes-128-gcm");
+        assert_eq!(v["id"], TEST_UUID);
         assert_eq!(out.stream_settings_json.as_ref().unwrap()["network"], "ws");
         assert_eq!(
             out.stream_settings_json.as_ref().unwrap()["wsSettings"]["path"],
@@ -972,8 +971,8 @@ mod tests {
         assert_eq!(iv["clients"][0]["password"], STRESS_TROJAN_PASSWORD);
         let out = trojan_outbound(23456, trojan_grpc_stream());
         let ov: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        assert_eq!(ov["servers"][0]["port"], 23456);
-        assert_eq!(ov["servers"][0]["password"], STRESS_TROJAN_PASSWORD);
+        assert_eq!(ov["port"], 23456);
+        assert_eq!(ov["password"], STRESS_TROJAN_PASSWORD);
         let stream = out.stream_settings_json.unwrap();
         assert_eq!(stream["network"], "grpc");
         assert_eq!(stream["grpcSettings"]["serviceName"], "GunService");
@@ -986,8 +985,8 @@ mod tests {
         assert_eq!(iv["clients"][0]["method"], "aes-256-gcm");
         let out = ss_outbound(34567, serde_json::json!({"network":"tcp","security":"none"}));
         let ov: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        assert_eq!(ov["servers"][0]["method"], "aes-256-gcm");
-        assert_eq!(ov["servers"][0]["password"], iv["clients"][0]["password"]);
+        assert_eq!(ov["method"], "aes-256-gcm");
+        assert_eq!(ov["password"], iv["clients"][0]["password"]);
     }
 
     /// s8 模板：tuic uuid 两端一致（=TEST_UUID）+ insecure 放行自签 + 端口对齐。
@@ -1032,8 +1031,8 @@ mod tests {
         let out = http_outbound(34567);
         assert_eq!(out.entry.kind, "http");
         let ov: serde_json::Value = serde_json::from_slice(&out.entry.data).unwrap();
-        assert_eq!(ov["servers"][0]["address"], "127.0.0.1");
-        assert_eq!(ov["servers"][0]["port"], 34567);
+        assert_eq!(ov["address"], "127.0.0.1");
+        assert_eq!(ov["port"], 34567);
     }
 
     /// s12 模板：双端 security=tls + alpn=["h3"]（isH3/dial_h3 判定条件），

@@ -48,44 +48,44 @@ def build(proto, P, rust_client):
     if proto == 'vmess':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vmess",
               "settings": {"clients": [{"id": UUID, "alterId": 0}]}}
-        co = {"protocol": "vmess", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "alterId": 0, "security": "auto"}]}]}}
+        co = {"protocol": "vmess", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID,
+            "alterId": 0, "security": "auto"}}
     elif proto == 'vless_vision_tls':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"decryption": "none", "clients": [{"id": UUID, "flow": "xtls-rprx-vision"}]},
               "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID,
+            "encryption": "none", "flow": "xtls-rprx-vision"},
             "streamSettings": {"network": "tcp", "security": "tls",
                                "tlsSettings": {"serverName": "localhost", **tls_cli(rust_client)}}}
     elif proto == 'vless_ws':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "vless",
               "settings": {"decryption": "none", "clients": [{"id": UUID}]},
               "streamSettings": {"network": "ws", "wsSettings": {"path": "/ws"}}}
-        co = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": P,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        co = {"protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": P, "id": UUID, "encryption": "none"},
             "streamSettings": {"network": "ws", "wsSettings": {"path": "/ws"}}}
     elif proto == 'trojan_tls':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "trojan",
               "settings": {"clients": [{"password": TPW}]},
               "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls_srv()}}
-        co = {"protocol": "trojan", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": P, "password": TPW}]},
+        co = {"protocol": "trojan", "settings": {
+            "address": "127.0.0.1", "port": P, "password": TPW},
             "streamSettings": {"network": "tcp", "security": "tls",
                                "tlsSettings": {"serverName": "localhost", **tls_cli(rust_client)}}}
     elif proto == 'ss':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "shadowsocks",
               "settings": {"method": "aes-256-gcm", "password": TPW, "network": "tcp"}}
-        co = {"protocol": "shadowsocks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": P, "method": "aes-256-gcm", "password": TPW}]}}
+        co = {"protocol": "shadowsocks", "settings": {
+            "address": "127.0.0.1", "port": P, "method": "aes-256-gcm", "password": TPW}}
     elif proto == 'ss2022':
         si = {"port": P, "listen": "127.0.0.1", "protocol": "shadowsocks",
               "settings": {"method": "2022-blake3-aes-128-gcm", "password": SS22_KEY, "network": "tcp"}}
-        co = {"protocol": "shadowsocks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": P, "method": "2022-blake3-aes-128-gcm", "password": SS22_KEY}]}}
+        co = {"protocol": "shadowsocks", "settings": {
+            "address": "127.0.0.1", "port": P,
+            "method": "2022-blake3-aes-128-gcm", "password": SS22_KEY}}
     else:
         raise ValueError(proto)
     return si, co

@@ -32,6 +32,7 @@ impl Validator for AcceptAll {
             reverse: None,
             testpre: 0,
             testseed: Vec::new(),
+            cancel: Default::default(),
         };
         Some(MemoryUser::new("fuzz", 0, account))
     }

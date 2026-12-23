@@ -49,6 +49,7 @@ fn make_validator() -> (Arc<MemoryValidator>, UUID) {
         reverse: None,
         testpre: 0,
         testseed: Vec::new(),
+        cancel: Default::default(),
     };
     let user = MemoryUser::new("alice@example.com", 0, account);
     let v = MemoryValidator::new();
