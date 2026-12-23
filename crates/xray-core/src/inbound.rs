@@ -10349,9 +10349,9 @@ mod tests {
         // 3. SS-2022 outbound：parse_ss_config（2022 method 分流）+ make_ss_dial_fn
         let b64 = base64::engine::general_purpose::STANDARD;
         let cfg_json = format!(
-            r#"{{"servers":[{{"address":"127.0.0.1","port":{relay_port},
+            r#"{{"address":"127.0.0.1","port":{relay_port},
             "method":"2022-blake3-aes-256-gcm",
-            "password":"{}:{}"}}]}}"#,
+            "password":"{}:{}"}}"#,
             b64.encode(&ipsk),
             b64.encode(&upsk),
         );
@@ -10456,9 +10456,9 @@ mod tests {
         // 3. SS-2022 outbound（chacha 单 PSK 密码）
         let b64 = base64::engine::general_purpose::STANDARD;
         let cfg_json = format!(
-            r#"{{"servers":[{{"address":"127.0.0.1","port":{relay_port},
+            r#"{{"address":"127.0.0.1","port":{relay_port},
             "method":"2022-blake3-chacha20-poly1305",
-            "password":"{}"}}]}}"#,
+            "password":"{}"}}"#,
             b64.encode(&psk),
         );
         let cfg = std::sync::Arc::new(xray_proxy_ss::parse_ss_config(cfg_json.as_bytes()).unwrap());
