@@ -517,6 +517,17 @@ async fn drive_token_cached_across_requests() {
 }
 
 #[tokio::test]
+async fn drive_base_close_stops_client() {
+    let (state, base) = start_mock().await;
+    let storage = new_storage(&base);
+    storage.list("sessions").await.unwrap();
+    Storage::close(storage.as_ref()).await.unwrap();
+    let err = storage.list("sessions").await.unwrap_err();
+    assert!(err.to_string().contains("closed"), "{err}");
+    assert_eq!(state.lock().await.tokens, 1, "token fetch once; closed base sends no request");
+}
+
+#[tokio::test]
 async fn drive_take_ids_contract() {
     let (state, base) = start_mock().await;
     let storage = new_storage(&base);

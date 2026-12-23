@@ -29,9 +29,9 @@ use xray_transport::{dialer::StreamSettings, retry::exponential_backoff_if};
 
 use crate::{
     client::{
-        ClientCore, ConnPool, DRIVE_BACKOFF_BUDGET, DRIVE_INITIAL_BACKOFF_MS, DRIVE_MAX_ATTEMPTS,
-        DRIVE_MAX_INFLIGHT, DRIVE_TIMEOUT, MAX_TEMPLATE_CONCURRENCY, OutRequest, SessionTransport,
-        UnitClient,
+        BodyCap, BodyLimit, ClientCore, ConnPool, DRIVE_BACKOFF_BUDGET, DRIVE_INITIAL_BACKOFF_MS,
+        DRIVE_MAX_ATTEMPTS, DRIVE_MAX_INFLIGHT, DRIVE_TIMEOUT, MAX_TEMPLATE_CONCURRENCY,
+        OutRequest, SessionTransport, UnitClient, response_too_large,
     },
     config::Config,
     jsonpath::{json_number, json_string, json_walk},
@@ -418,9 +418,16 @@ async fn fetch_template_token(shared: &TemplateShared) -> io::Result<(String, Du
     if (scheme != "http" && scheme != "https") || uri.host().is_none_or(str::is_empty) {
         return Err(adapter_permanent_error("token URL must be an http(s) URL with an authority"));
     }
-    let (status, payload) = shared
+    let limit_for: BodyLimit = Arc::new(|status: StatusCode| {
+        BodyCap::error(if status == StatusCode::OK {
+            ADAPTER_MAX_METADATA_BODY
+        } else {
+            ADAPTER_MAX_ERROR_BODY
+        })
+    });
+    let (status, payload) = match shared
         .token_client
-        .round_trip(
+        .round_trip_limited(
             OutRequest {
                 method: Method::POST,
                 uri,
@@ -431,23 +438,29 @@ async fn fetch_template_token(shared: &TemplateShared) -> io::Result<(String, Du
                 body: Some(Bytes::from(form)),
             },
             DRIVE_TIMEOUT,
+            Some(limit_for),
         )
         .await
-        .map_err(|e| io::Error::other(format!("failed to fetch the token: {e}")))?;
+    {
+        Ok(result) => result,
+        Err(e) => {
+            if let Some((status, limit)) = response_too_large(&e) {
+                let code = status.as_u16();
+                let permanent = (400..500).contains(&code) && code != 408 && code != 429;
+                let msg = format!(
+                    "failed to read the token response: adapter response exceeds the {limit} byte cap"
+                );
+                return Err(if permanent {
+                    adapter_permanent_error(msg)
+                } else {
+                    io::Error::other(msg)
+                });
+            }
+            return Err(io::Error::other(format!("failed to fetch the token: {e}")));
+        },
+    };
     let code = status.as_u16();
     let permanent_status = (400..500).contains(&code) && code != 408 && code != 429;
-    let limit =
-        if status == StatusCode::OK { ADAPTER_MAX_METADATA_BODY } else { ADAPTER_MAX_ERROR_BODY };
-    if payload.len() > limit {
-        let msg = format!(
-            "failed to read the token response: adapter response exceeds the {limit} byte cap"
-        );
-        return Err(if permanent_status {
-            adapter_permanent_error(msg)
-        } else {
-            io::Error::other(msg)
-        });
-    }
     if status != StatusCode::OK {
         let msg = format!("the token endpoint answered {code}");
         return Err(if permanent_status {
@@ -707,10 +720,14 @@ impl TemplateStorage {
     }
 
     /// 发送面（Go `client.Do` 的两路：基座独立客户端 / 会话 XMUX 池）。
-    async fn send(&self, req: OutRequest) -> io::Result<(StatusCode, Bytes)> {
+    async fn send(
+        &self,
+        req: OutRequest,
+        limit: Option<BodyLimit>,
+    ) -> io::Result<(StatusCode, Bytes)> {
         match &self.sink {
-            Sink::Base(client) => client.round_trip(req, DRIVE_TIMEOUT).await,
-            Sink::Session(session) => session.round_trip(req, DRIVE_TIMEOUT).await,
+            Sink::Base(client) => client.round_trip_limited(req, DRIVE_TIMEOUT, limit).await,
+            Sink::Session(session) => session.round_trip_limited(req, DRIVE_TIMEOUT, limit).await,
         }
     }
 
@@ -753,23 +770,31 @@ impl TemplateStorage {
             .acquire_owned()
             .await
             .map_err(|e| OpError::Fatal(format!("inflight semaphore closed: {e}")))?;
-        let (status, payload) = self
-            .send(OutRequest { method, uri, headers, body })
-            .await
-            .map_err(|e| OpError::Retry(e.to_string()))?;
+        let href = !op.href_path.is_empty();
+        let limit: BodyLimit = Arc::new(move |status: StatusCode| {
+            let cap = if !(200..300).contains(&status.as_u16()) {
+                ADAPTER_MAX_ERROR_BODY
+            } else if href {
+                ADAPTER_MAX_METADATA_BODY
+            } else {
+                response_limit.unwrap_or(ADAPTER_MAX_METADATA_BODY)
+            };
+            BodyCap::error(cap)
+        });
+        let sent = self.send(OutRequest { method, uri, headers, body }, Some(limit)).await;
         drop(permit);
-
-        let status_u16 = status.as_u16();
-        let cap = if !(200..300).contains(&status_u16) {
-            ADAPTER_MAX_ERROR_BODY
-        } else if !op.href_path.is_empty() {
-            ADAPTER_MAX_METADATA_BODY
-        } else {
-            response_limit.unwrap_or(ADAPTER_MAX_METADATA_BODY)
+        let (status, payload) = match sent {
+            Ok(result) => result,
+            Err(e) => {
+                if let Some((_, cap)) = response_too_large(&e) {
+                    return Err(OpError::Permanent(format!(
+                        "adapter response exceeds the {cap} byte cap"
+                    )));
+                }
+                return Err(OpError::Retry(e.to_string()));
+            },
         };
-        if payload.len() > cap {
-            return Err(OpError::Permanent(format!("adapter response exceeds the {cap} byte cap")));
-        }
+        let status_u16 = status.as_u16();
         if status == StatusCode::UNAUTHORIZED
             && self.shared.tmpl.auth.kind == "oauth2"
             && !op.presigned

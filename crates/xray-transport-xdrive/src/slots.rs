@@ -1480,6 +1480,10 @@ impl SlotWriter {
         Arc::clone(&self.shared)
     }
 
+    pub(crate) fn last_progress(&self) -> Instant {
+        self.shared.last_progress()
+    }
+
     /// 写侧（Go `Write` → `writeUntil`）：无空闲输入位 → 登记 waker 回压。
     pub(crate) fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let shared = &self.shared;
@@ -1857,6 +1861,10 @@ impl SlotReader {
 
     pub(crate) fn shared_handle(&self) -> Arc<ReaderShared> {
         Arc::clone(&self.shared)
+    }
+
+    pub(crate) fn last_progress(&self) -> Instant {
+        *self.shared.active_at.lock()
     }
 }
 

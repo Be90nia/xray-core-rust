@@ -330,6 +330,11 @@ pub(crate) fn is_adapter_permanent(e: &io::Error) -> bool {
 }
 
 #[must_use]
+pub(crate) fn is_drive_size(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<DriveSizeError>())
+}
+
+#[must_use]
 pub(crate) fn is_drive_scope(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|r| r.is::<DriveScopeError>())
 }

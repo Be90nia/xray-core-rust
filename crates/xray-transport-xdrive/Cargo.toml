@@ -57,6 +57,9 @@ xray-transport-quic = { path = "../xray-transport-quic" }
 # template namesRegex（Go regexp 对应；1.12 已在依赖树内——tonic/tracing-subscriber
 # 传递引入，不新增 crate 入图）
 regex = "1"
+# S3 endpoint authority 的 IDNA/Punycode 归一（Go httpguts.PunycodeHostPort）；
+# `url` 已在 workspace 依赖树内（geodata/webhook 同版本），非新外部 crate。
+url = { workspace = true }
 
 [dev-dependencies]
 # xmux 复用锚的 TLS mock 服务端（tokio-rustls 已在 workspace 依赖树内）

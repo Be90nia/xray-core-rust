@@ -30,7 +30,8 @@ use xray_common::net::address::Address;
 use xray_transport::memory_settings::QuicParamsConfig;
 
 use crate::client::{
-    ChunkStream, ClientCore, OutRequest, REQUEST_PROGRESS_CHUNK, StallGuard, with_stall,
+    BodyLimit, ChunkStream, ClientCore, OutRequest, REQUEST_PROGRESS_CHUNK, StallGuard,
+    collect_stream_limited, with_stall,
 };
 
 /// h3 单独 ALPN（Go `client.go:235` 的触发值；quinn 握手只协商一个）。
@@ -159,35 +160,31 @@ impl H3Client {
     }
 
     /// 一条请求：method/headers/body → status/body（Go `RoundTrip` 的全量缓冲形态，
-    /// 与 [`crate::client::service_round_trip`] 的 h2/h1 面同语义同停滞口径）。
+    /// 与 [`crate::client::service_round_trip_limited`] 的 h2/h1 面同语义同停滞口径）。
     ///
     /// # Errors
     /// 非 https 目标、建连/流错误、或 `stall` 内无字节推进（[`crate::client::err_stalled`]）。
-    pub(crate) async fn round_trip(
+    pub(crate) async fn round_trip_limited(
         &self,
         req: OutRequest,
         stall: Duration,
+        limit: Option<BodyLimit>,
     ) -> io::Result<(StatusCode, Bytes)> {
-        let (status, _headers, mut stream) = self.round_trip_stream(req, stall).await?;
-        let mut payload = Vec::new();
-        while let Some(chunk) = stream.next_chunk().await? {
-            payload.extend_from_slice(&chunk);
-        }
-        Ok((status, payload.into()))
+        let (status, _headers, stream) = self.round_trip_stream(req, stall).await?;
+        let payload = collect_stream_limited(stream, status, limit.as_ref()).await?;
+        Ok((status, payload))
     }
 
     /// 带响应头的全量缓冲面（Drive 需要 Content-Range/Retry-After/Date/Location）。
-    pub(crate) async fn round_trip_parts(
+    pub(crate) async fn round_trip_parts_limited(
         &self,
         req: OutRequest,
         stall: Duration,
+        limit: Option<BodyLimit>,
     ) -> io::Result<(StatusCode, HeaderMap, Bytes)> {
-        let (status, headers, mut stream) = self.round_trip_stream(req, stall).await?;
-        let mut payload = Vec::new();
-        while let Some(chunk) = stream.next_chunk().await? {
-            payload.extend_from_slice(&chunk);
-        }
-        Ok((status, headers, payload.into()))
+        let (status, headers, stream) = self.round_trip_stream(req, stall).await?;
+        let payload = collect_stream_limited(stream, status, limit.as_ref()).await?;
+        Ok((status, headers, payload))
     }
 
     /// 流式响应面（Drive `readFrameStream` 的逐块消费 + 早停）。
@@ -445,7 +442,7 @@ mod tests {
             headers: Vec::new(),
             body: None,
         };
-        let err = client.round_trip(req, Duration::from_secs(1)).await.unwrap_err();
+        let err = client.round_trip_limited(req, Duration::from_secs(1), None).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("https"), "{err}");
     }

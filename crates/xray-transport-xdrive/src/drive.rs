@@ -7,8 +7,10 @@
 //! 共享冷却窗/请求节拍。
 //!
 //! 未铺满的 Go 面（登记见报告）：三泳道 `connPool`/`permits` 加权选择与 media
-//! spread（保留既有 SessionTransport 池）、Chromium h2 模拟、`progressBody`
-//! 读侧上限流式中止（S3 同族）。
+//! spread（保留既有单 ConnPool + 双信号量）；Chromium h2 的
+//! HEADER_TABLE_SIZE/HEADERS 优先级/`StrictMaxConcurrentStreams` 单连接排队无
+//! hyper-util 旋钮（流窗/连接窗/头列上限已对齐）。读侧响应上限已改流式中止
+//! （`BodyCap`；Drive 错误体截断 8192、成功体超限流式中止）。
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -32,9 +34,9 @@ use xray_transport::dialer::StreamSettings;
 
 use crate::{
     client::{
-        ChunkStream, ClientCore, ConnPool, DRIVE_INITIAL_BACKOFF_MS, DRIVE_MAX_ATTEMPTS,
-        DRIVE_MAX_INFLIGHT, DRIVE_TIMEOUT, OutRequest, SessionTransport, UnitClient,
-        build_unit_client, xdrive_xmux_config,
+        BodyCap, BodyLimit, ChunkStream, ClientCore, ConnPool, DRIVE_INITIAL_BACKOFF_MS,
+        DRIVE_MAX_ATTEMPTS, DRIVE_MAX_INFLIGHT, DRIVE_TIMEOUT, OutRequest, SessionTransport,
+        UnitClient, build_unit_client, response_too_large, xdrive_xmux_config,
     },
     config::Config,
     slots::{
@@ -43,8 +45,8 @@ use crate::{
     },
     storage::{
         DriveFile, Entry, SlotStore, Storage, WriteCreditCheck, announcement_claimed_error,
-        drive_range_error, drive_scope_error, drive_size_error, is_not_found, not_found,
-        refused_payload_error, retryable_create_error,
+        drive_range_error, drive_scope_error, drive_size_error, is_drive_size, is_not_found,
+        not_found, refused_payload_error, retryable_create_error,
     },
 };
 
@@ -190,7 +192,8 @@ pub struct DriveStorage {
     reason = "基座独立 hyper 客户端 vs 会话传输句柄是 Go driveStorage 双形态的固有尺寸；单存储仅两实例，不装箱"
 )]
 enum Sink {
-    Base(UnitClient),
+    /// 基座客户端（`None` = 已 Close，连接随 drop 关）。
+    Base(parking_lot::Mutex<Option<UnitClient>>),
     Session(SessionTransport),
 }
 
@@ -337,7 +340,7 @@ impl DriveStorage {
         let folder = if folder.is_empty() { shared.folder.clone() } else { folder };
         Self {
             shared,
-            sink: Sink::Base(token_client),
+            sink: Sink::Base(parking_lot::Mutex::new(Some(token_client))),
             inflight: Arc::new(Semaphore::new(DRIVE_MAX_INFLIGHT)),
             reserved: Arc::new(Semaphore::new(DRIVE_RESERVED_INFLIGHT)),
             child: DriveChildState {
@@ -522,22 +525,25 @@ impl DriveStorage {
             )],
             body: Some(form.into()),
         };
-        let (status, headers, payload) =
-            match self.shared.token_client.round_trip_parts(req, DRIVE_TIMEOUT).await {
-                Ok((status, headers, payload)) => (status, headers, payload),
-                Err(e) => {
-                    return Err(token_retry_error(format!(
-                        "failed to refresh the access token: {e}"
-                    )));
-                },
-            };
+        let limit: BodyLimit = Arc::new(|_| BodyCap::error(1 << 20));
+        let (status, headers, payload) = match self
+            .shared
+            .token_client
+            .round_trip_parts_limited(req, DRIVE_TIMEOUT, Some(limit))
+            .await
+        {
+            Ok((status, headers, payload)) => (status, headers, payload),
+            Err(e) => {
+                if response_too_large(&e).is_some() {
+                    return Err(drive_size_error());
+                }
+                return Err(token_retry_error(format!("failed to refresh the access token: {e}")));
+            },
+        };
         let code = status.as_u16();
         if retryable_status(code) || code == 408 {
             self.delay_requests(&headers);
             return Err(token_retry_error(format!("the token endpoint answered {code}")));
-        }
-        if payload.len() > (1 << 20) {
-            return Err(drive_size_error());
         }
         if status == StatusCode::OK {
             let parsed: serde_json::Value = serde_json::from_slice(&payload).map_err(|e| {
@@ -605,9 +611,35 @@ impl DriveStorage {
             }
             let out =
                 OutRequest { method: req.method.clone(), uri, headers, body: req.body.clone() };
-            let (status, resp_headers, body) = match &self.sink {
-                Sink::Base(client) => client.round_trip_parts(out, DRIVE_TIMEOUT).await?,
-                Sink::Session(session) => session.round_trip_parts(out, DRIVE_TIMEOUT).await?,
+            let success_limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
+            let limit: BodyLimit = Arc::new(move |status: StatusCode| {
+                if status.is_success() {
+                    BodyCap::error(success_limit)
+                } else {
+                    // Go 非 2xx：`io.ReadAll(io.LimitReader(resp.Body, 8192))`。
+                    BodyCap::truncate(8192)
+                }
+            });
+            let sent = match &self.sink {
+                Sink::Base(cell) => {
+                    let client = cell
+                        .lock()
+                        .clone()
+                        .ok_or_else(|| io::Error::other("the session is closed"))?;
+                    client.round_trip_parts_limited(out, DRIVE_TIMEOUT, Some(limit)).await
+                },
+                Sink::Session(session) => {
+                    session.round_trip_parts_limited(out, DRIVE_TIMEOUT, Some(limit)).await
+                },
+            };
+            let (status, resp_headers, body) = match sent {
+                Ok(value) => value,
+                Err(e) => {
+                    if response_too_large(&e).is_some() {
+                        return Err(drive_size_error());
+                    }
+                    return Err(e);
+                },
             };
             let resp = DriveResp {
                 status,
@@ -646,7 +678,7 @@ impl DriveStorage {
             let resp = match self.send_once(&req).await {
                 Ok(resp) => resp,
                 Err(e) => {
-                    if is_auth_error(&e) {
+                    if is_auth_error(&e) || is_drive_size(&e) {
                         return Err(e);
                     }
                     if is_token_retry(&e) {
@@ -667,9 +699,6 @@ impl DriveStorage {
                     return Err(io::Error::other(format!(
                         "expected HTTP 200 for Drive media announcement, got {code}"
                     )));
-                }
-                if resp.body.len() as u64 > req.limit {
-                    return Err(drive_size_error());
                 }
                 return Ok(resp);
             }
@@ -783,7 +812,13 @@ impl DriveStorage {
                 .map_err(|e| io::Error::other(format!("failed to build a Drive request: {e}")))?;
             let out = OutRequest { method: Method::GET, uri, headers, body: None };
             let streamed = match &self.sink {
-                Sink::Base(client) => client.round_trip_stream(out, DRIVE_TIMEOUT).await,
+                Sink::Base(cell) => {
+                    let Some(client) = cell.lock().clone() else {
+                        drop(permit);
+                        return Err(io::Error::other("the session is closed"));
+                    };
+                    client.round_trip_stream(out, DRIVE_TIMEOUT).await
+                },
                 Sink::Session(session) => session.round_trip_stream(out, DRIVE_TIMEOUT).await,
             };
             let (status, resp_headers, stream) = match streamed {
@@ -1807,8 +1842,13 @@ impl Storage for DriveStorage {
     }
 
     async fn close(&self) -> io::Result<()> {
-        if let Sink::Session(session) = &self.sink {
-            session.close();
+        match &self.sink {
+            Sink::Session(session) => session.close(),
+            // Go 基座 `Close` 关池 + tokenClient idle；hyper-util 无 close-idle API
+            // ⇒ 丢基座客户端（登记差异：关闭后本基座不再可发请求）。
+            Sink::Base(cell) => {
+                let _ = cell.lock().take();
+            },
         }
         Ok(())
     }
@@ -2155,7 +2195,7 @@ fn parse_rfc3339(s: &str) -> Option<SystemTime> {
     }
 }
 
-fn parse_http_date(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
     // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() < 6 {
