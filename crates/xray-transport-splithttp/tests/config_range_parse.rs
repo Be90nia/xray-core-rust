@@ -26,6 +26,8 @@ fn public_config_api_rejects_invalid_range_strings() {
     for json in [
         r#"{"scMaxEachPostBytes":"-114-514"}"#,
         r#"{"scMaxEachPostBytes":"-5--1"}"#,
+        r#"{"scMaxEachPostBytes":{"from":-1,"to":0}}"#,
+        r#"{"scMaxEachPostBytes":"-1-0"}"#,
         r#"{"scMaxEachPostBytes":"1-2-3"}"#,
         r#"{"scMaxEachPostBytes":4294967301}"#,
         r#"{"scMaxEachPostBytes":true}"#,

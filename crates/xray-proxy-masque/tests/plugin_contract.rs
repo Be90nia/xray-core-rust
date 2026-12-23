@@ -129,7 +129,7 @@ async fn valid_server_section_builds() {
 fn client_settings_negative() {
     let e = xray_proxy_masque::client::parse_client_settings(&json!({}))
         .expect_err("缺 address 必须拒");
-    assert!(e.contains("address"), "got: {e}");
+    assert_eq!(e, r#"MASQUE: "address" is not set"#);
     let e = xray_proxy_masque::client::parse_client_settings(&json!({ "address": "127.0.0.1" }))
         .expect_err("缺 port 必须拒");
     assert!(e.contains("port"), "got: {e}");

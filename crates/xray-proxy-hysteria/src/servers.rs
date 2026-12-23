@@ -33,12 +33,20 @@ pub fn select_server(settings: &serde_json::Value) -> Result<HysteriaServerSelec
             return Err(format!("hysteria version {ver} not supported (only version 2)"));
         }
     }
-    let first = match settings.get("servers").and_then(|v| v.as_array()) {
+    let servers = settings.get("servers").and_then(|v| v.as_array());
+    let flat = servers.is_none();
+    let first = match servers {
         Some(servers) => servers.first().ok_or_else(|| "servers array is empty".to_string())?,
         None => settings,
     };
-    let address =
-        first.get("address").and_then(|v| v.as_str()).ok_or("missing servers[0].address")?;
+    // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错。
+    let address = first.get("address").and_then(|v| v.as_str()).ok_or_else(|| {
+        if flat {
+            r#"Hysteria: "address" is not set"#.to_string()
+        } else {
+            "missing servers[0].address".to_string()
+        }
+    })?;
     let port = first.get("port").and_then(|v| v.as_u64()).ok_or("missing servers[0].port")?;
     let auth =
         first.get("auth").or_else(|| first.get("password")).and_then(|v| v.as_str()).unwrap_or("");
@@ -123,6 +131,11 @@ mod tests {
         assert_eq!(
             select_server(&json!({ "address": "a.com", "port": 443, "version": 1 })).unwrap_err(),
             "hysteria version 1 not supported (only version 2)"
+        );
+        // 扁平形态缺 address（Go 5d3b40fc 后 AnyIP；本仓维持 fail-visible 硬错）
+        assert_eq!(
+            select_server(&json!({ "port": 443, "version": 2 })).unwrap_err(),
+            r#"Hysteria: "address" is not set"#
         );
     }
 

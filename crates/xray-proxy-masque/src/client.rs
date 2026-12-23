@@ -59,7 +59,11 @@ const DEFAULT_REMOTE_DNS: [IpAddr; 4] = [
 /// outbound settings JSON → [`MasqueClientSettings`]（装配负向：缺 address /
 /// port → `Err`；Go `Build()` 同款文案）。
 pub fn parse_client_settings(v: &serde_json::Value) -> Result<MasqueClientSettings, String> {
-    let address_text = v.get("address").and_then(|a| a.as_str()).ok_or("\"address\" is not set")?;
+    // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错（Go 同文）。
+    let address_text = v
+        .get("address")
+        .and_then(|a| a.as_str())
+        .ok_or_else(|| r#"MASQUE: "address" is not set"#.to_string())?;
     let address: Address =
         address_text.parse().map_err(|e| format!("invalid address {address_text:?}: {e}"))?;
     let port_raw = v.get("port").and_then(|p| p.as_u64()).unwrap_or(0);

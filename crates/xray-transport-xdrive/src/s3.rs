@@ -6,18 +6,14 @@
 //!
 //! ## 与 Go 的已声明差异
 //!
-//! 1. Retry-After 头不可见：B2 发送面（`service_round_trip`/ `SessionTransport::round_trip`）只回
-//!    (status, body)，本批不改 client.rs （B4 领地）⇒ 重试退避的 `retryAfter` 恒 0（Go `max(jitter,
-//!    retryAfter)`）。 只影响退避精度，不影响正确性；其 HTTP-date 形态随之不解析（S3 实际响应
-//!    恒秒数形态）。
-//! 2. 响应上限在缓冲完成后判定（Go LimitReader 读途中截断）：发送面恒全量缓冲， 超限同样
-//!    fail-visible；失控端点的峰值内存差为一次段级缓冲。
-//! 3. DNS 错误分类不可见（hyper 折叠）：传输错误重试判定按 [`io::ErrorKind`]；Go
+//! 1. DNS 错误分类不可见（hyper 折叠）：传输错误重试判定按 [`io::ErrorKind`]；Go
 //!    `dns.IsTimeout||IsTemporary` 由 `TimedOut` 覆盖。
-//! 4. 全数字四段主机名在 virtual-hosted 校验按 IP 字面量拒（Go `net.ParseIP` 只拒合法
+//! 2. 全数字四段主机名在 virtual-hosted 校验按 IP 字面量拒（Go `net.ParseIP` 只拒合法
 //!    IP，非法四段如 `999.1.2.3` 放行）——偏严 fail-visible。
-//! 5. 「读响应失败」不保留 status（发送面合一）：Go 读响应失败时 do() 可凭 `status≥300`
+//! 3. 「读响应失败」不保留 status（发送面合一）：Go 读响应失败时 do() 可凭 `status≥300`
 //!    提前终止；Rust 侧该错误按传输错误继续重试，终态同为 lastErr 上抛，仅多尝试几轮。
+//! 4. 基座 `Close`：hyper-util legacy Client 无 `close_idle_connections` API ⇒ 丢基座
+//!    客户端即关连接（Go `CloseIdleConnections` 后仍可复用客户端）。
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -28,7 +24,7 @@ use std::{
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
-use http::{Method, StatusCode, Uri};
+use http::{HeaderMap, Method, StatusCode, Uri};
 use sha2::{Digest, Sha256};
 use std_ext::{
     clock::rfc3339::format_rfc3339_seconds,
@@ -40,11 +36,12 @@ use xray_transport::dialer::StreamSettings;
 
 use crate::{
     client::{
-        ClientCore, ConnPool, DRIVE_INITIAL_BACKOFF_MS, DRIVE_MAX_ATTEMPTS, DRIVE_MAX_INFLIGHT,
-        DRIVE_TIMEOUT, OutRequest, SessionTransport, UnitClient, build_unit_client,
-        xdrive_xmux_config,
+        BodyCap, BodyLimit, ClientCore, ConnPool, DRIVE_INITIAL_BACKOFF_MS, DRIVE_MAX_ATTEMPTS,
+        DRIVE_MAX_INFLIGHT, DRIVE_TIMEOUT, OutRequest, SessionTransport, UnitClient,
+        build_unit_client, response_too_large, xdrive_xmux_config,
     },
     config::Config,
+    drive::parse_http_date,
     storage::{Entry, SegmentWindow, Storage, not_found},
 };
 
@@ -56,8 +53,12 @@ const DRIVE_MAX_BACKOFF: Duration = Duration::from_secs(8);
 /// 单对象响应上限（Go `params.go maxSegmentBytes`；params.rs 同值私有，本地
 /// 常量避免跨模块扩公开面）。
 const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
-/// 非 2xx 响应体上限（Go `64 << 10` = 64KiB；错误 XML 足够）。
+/// 非 2xx 响应体上限（Go `adapterMaxErrorBody` = 64KiB；错误 XML 足够）。
 const ERROR_BODY_LIMIT: usize = 64 << 10;
+/// 列表响应体上限（Go `adapterMaxListResponse` = 32MiB，c932fd8f）。
+const ADAPTER_MAX_LIST_RESPONSE: usize = 32 << 20;
+/// 非对象/列表 2xx 响应体上限（Go `adapterMaxMetadataBody` = 1MiB，c932fd8f）。
+const ADAPTER_MAX_METADATA_BODY: usize = 1 << 20;
 /// 对象 key 字节上限（Go `objectKey`）。
 const S3_KEY_MAX_BYTES: usize = 1024;
 /// `Content-Type`（Go `http.MethodPut` 分支固定值）。
@@ -129,6 +130,51 @@ fn is_ip_literal(hostname: &str) -> bool {
 
 fn s3_region(region: &str) -> String {
     if region.is_empty() { "us-east-1".to_string() } else { region.to_string() }
+}
+
+/// Go `httpguts.ValidHostHeader` 的字节白名单（含 sub-delims、IPv6 括号与端口冒号）。
+fn valid_host_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'$'
+                | b'%'
+                | b'&'
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b'-'
+                | b'.'
+                | b':'
+                | b';'
+                | b'='
+                | b'['
+                | b'\''
+                | b']'
+                | b'_'
+                | b'~'
+        )
+}
+
+fn valid_host_header(host: &str) -> bool {
+    host.bytes().all(valid_host_byte)
+}
+
+/// Go `httpguts.PunycodeHostPort`：纯 ASCII 原样返回；非 ASCII 走 IDNA 转 punycode
+/// （`url` 已是 workspace 依赖，其 host 解析即 IDNA UTS46 ToASCII）。
+fn punycode_authority(authority: &str) -> Option<String> {
+    if authority.is_ascii() {
+        return Some(authority.to_string());
+    }
+    let parsed = url::Url::parse(&format!("http://{authority}/")).ok()?;
+    let host = parsed.host_str()?;
+    let (_, port) = split_authority(authority);
+    Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
 }
 
 /// authority 拆 hostname/port（Go `u.Hostname()`/`u.Port()`）。IPv6 走括号形态。
@@ -257,6 +303,11 @@ fn parse_endpoint(endpoint: &str) -> io::Result<Endpoint> {
     if authority.is_empty() || authority.contains('@') {
         return Err(bad());
     }
+    let authority =
+        punycode_authority(authority).ok_or_else(|| invalid("invalid S3 endpoint authority"))?;
+    if !valid_host_header(&authority) {
+        return Err(invalid("invalid S3 endpoint authority"));
+    }
     // 段重编码（Go：EscapedPath 按 `/` 分段 → PathUnescape（失败得空段）→
     // s3EscapePath → 段内 `/` 回写 `%2F`）。
     let escaped_path = path_raw
@@ -267,11 +318,11 @@ fn parse_endpoint(endpoint: &str) -> io::Result<Endpoint> {
         })
         .collect::<Vec<_>>()
         .join("/");
-    let (hostname, port) = split_authority(authority);
+    let (hostname, port) = split_authority(&authority);
     if hostname.is_empty() {
         return Err(bad());
     }
-    Ok(Endpoint { scheme, authority: authority.to_string(), hostname, port, escaped_path })
+    Ok(Endpoint { scheme, authority, hostname, port, escaped_path })
 }
 
 /// Go `url.PathUnescape` 的字节等价：`%XX` 解码；畸形序列返回空（Go 错误路径
@@ -629,7 +680,8 @@ pub struct S3Storage {
     reason = "基座独立请求客户端 vs 会话传输句柄是 Go s3Storage 双形态的固有尺寸；单存储仅两实例，不装箱"
 )]
 enum Sink {
-    Base(UnitClient),
+    /// 基座客户端（`None` = 已 Close，连接随 drop 关）。
+    Base(parking_lot::Mutex<Option<UnitClient>>),
     Session(SessionTransport),
 }
 
@@ -681,7 +733,7 @@ impl S3Storage {
                 secret_key: config.secrets[1].clone(),
                 token: config.secrets.get(2).cloned().unwrap_or_default(),
             }),
-            sink: Sink::Base(build_unit_client(&core)?),
+            sink: Sink::Base(parking_lot::Mutex::new(Some(build_unit_client(&core)?))),
             inflight: Arc::new(Semaphore::new(DRIVE_MAX_INFLIGHT)),
         })
     }
@@ -708,11 +760,21 @@ impl S3Storage {
         url.parse().map_err(|e| io::Error::other(format!("failed to build S3 request: {e}")))
     }
 
-    /// 发送面（Go `client.Do` 两路）。
-    async fn send(&self, req: OutRequest) -> io::Result<(StatusCode, bytes::Bytes)> {
+    /// 发送面（Go `client.Do` 两路）；响应头随回（Retry-After 解析）。
+    async fn send(
+        &self,
+        req: OutRequest,
+        limit: Option<BodyLimit>,
+    ) -> io::Result<(StatusCode, HeaderMap, bytes::Bytes)> {
         match &self.sink {
-            Sink::Base(client) => client.round_trip(req, DRIVE_TIMEOUT).await,
-            Sink::Session(session) => session.round_trip(req, DRIVE_TIMEOUT).await,
+            Sink::Base(cell) => {
+                let client =
+                    cell.lock().clone().ok_or_else(|| io::Error::other("the session is closed"))?;
+                client.round_trip_parts_limited(req, DRIVE_TIMEOUT, limit).await
+            },
+            Sink::Session(session) => {
+                session.round_trip_parts_limited(req, DRIVE_TIMEOUT, limit).await
+            },
         }
     }
 
@@ -733,10 +795,15 @@ impl S3Storage {
                 return AttemptOutcome {
                     status: 0,
                     payload: bytes::Bytes::new(),
+                    after: Duration::ZERO,
                     err: Some(io::Error::other("failed to build S3 request")),
                 };
             },
         };
+        let is_get = method == Method::GET;
+        // Go `query.Get("list-type") != ""`：列表请求的响应上限独立（32MiB）。
+        let is_list = query.split('&').any(|part| part.starts_with("list-type="));
+
         let content_type = if method == Method::PUT { PUT_CONTENT_TYPE } else { "" };
         let mut headers = sign_request(
             method.as_str(),
@@ -756,23 +823,35 @@ impl S3Storage {
         }
         let req =
             OutRequest { method, uri, headers, body: Some(bytes::Bytes::copy_from_slice(body)) };
-        match self.send(req).await {
-            Err(e) => AttemptOutcome { status: 0, payload: bytes::Bytes::new(), err: Some(e) },
-            Ok((status, payload)) => {
-                let limit = if (200..300).contains(&status.as_u16()) {
-                    MAX_SEGMENT_BYTES
+        let limit: BodyLimit = Arc::new(move |status: StatusCode| {
+            let cap = if (200..300).contains(&status.as_u16()) {
+                if is_get {
+                    if is_list { ADAPTER_MAX_LIST_RESPONSE } else { MAX_SEGMENT_BYTES }
                 } else {
-                    ERROR_BODY_LIMIT
-                };
-                if payload.len() > limit {
-                    AttemptOutcome {
-                        status: 0,
-                        payload: bytes::Bytes::new(),
-                        err: Some(io::Error::other("S3 response exceeds size limit")),
-                    }
-                } else {
-                    AttemptOutcome { status: status.as_u16(), payload, err: None }
+                    ADAPTER_MAX_METADATA_BODY
                 }
+            } else {
+                ERROR_BODY_LIMIT
+            };
+            BodyCap::error(cap)
+        });
+        match self.send(req, Some(limit)).await {
+            Err(e) => {
+                let err = if response_too_large(&e).is_some() {
+                    io::Error::other("S3 response exceeds size limit")
+                } else {
+                    e
+                };
+                AttemptOutcome {
+                    status: 0,
+                    payload: bytes::Bytes::new(),
+                    after: Duration::ZERO,
+                    err: Some(err),
+                }
+            },
+            Ok((status, headers, payload)) => {
+                let after = retry_after(&headers);
+                AttemptOutcome { status: status.as_u16(), payload, after, err: None }
             },
         }
     }
@@ -789,7 +868,6 @@ impl S3Storage {
         let payload_hash = s3_hash(&body);
         let mut backoff = Duration::from_millis(DRIVE_INITIAL_BACKOFF_MS);
         let mut last_err: Option<io::Error> = None;
-        // 差异 1：Retry-After 头不可见，恒零退避。
         let mut retry_after = Duration::ZERO;
         for attempt in 0..DRIVE_MAX_ATTEMPTS {
             if attempt > 0 {
@@ -805,7 +883,7 @@ impl S3Storage {
                 .map_err(|e| io::Error::other(format!("inflight semaphore closed: {e}")))?;
             let outcome = self.attempt(method.clone(), key, query, &body, &payload_hash).await;
             drop(permit);
-            let AttemptOutcome { status, payload, err } = outcome;
+            let AttemptOutcome { status, payload, after, err } = outcome;
             if let Some(err) = err {
                 // Go：`err != nil && (!retryS3Error(err) || status >= 300 &&
                 // !retryableStatus(status))`。
@@ -815,14 +893,14 @@ impl S3Storage {
                     return Err(err);
                 }
                 last_err = Some(err);
-                retry_after = Duration::ZERO;
+                retry_after = after;
                 continue;
             }
             if !retryable_status(status) {
                 return Ok((status, payload));
             }
             last_err = Some(s3_response_error(method.as_str(), status, &payload));
-            retry_after = Duration::ZERO;
+            retry_after = after;
         }
         Err(last_err.unwrap_or_else(|| io::Error::other("S3 request failed")))
     }
@@ -890,7 +968,28 @@ impl S3Storage {
 struct AttemptOutcome {
     status: u16,
     payload: bytes::Bytes,
+    /// Go `attempt` 第四返回值：`Retry-After` 退避（封顶 `driveMaxBackoff`）。
+    after: Duration,
     err: Option<io::Error>,
+}
+
+/// Go `attempt` 的 `Retry-After` 解析：秒数（`ParseInt(32)`）优先，否则 IMF-fixdate。
+fn retry_after(headers: &HeaderMap) -> Duration {
+    let Some(raw) = headers.get("retry-after").and_then(|v| v.to_str().ok()) else {
+        return Duration::ZERO;
+    };
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(seconds) = raw.parse::<i32>() {
+            if seconds > 0 {
+                return Duration::from_secs(seconds as u64).min(DRIVE_MAX_BACKOFF);
+            }
+        }
+        return Duration::ZERO;
+    }
+    let Some(at) = parse_http_date(raw) else { return Duration::ZERO };
+    let now = xray_frame::compat::clock().now_system();
+    let delay = at.duration_since(now).unwrap_or(Duration::ZERO);
+    delay.min(DRIVE_MAX_BACKOFF)
 }
 
 #[async_trait]
@@ -951,7 +1050,7 @@ impl Storage for S3Storage {
                 let Some(rest) = full.as_str().strip_prefix(list_prefix.as_str()) else { continue };
                 let name = rest.split('/').next().unwrap_or("");
                 if !name.is_empty() && valid_s3_name(name) && seen.insert(name.to_string()) {
-                    entries.push(Entry { name: name.to_string(), inline: None });
+                    entries.push(Entry { name: name.to_string(), ..Entry::default() });
                 }
             }
             Ok(())
@@ -1003,7 +1102,7 @@ impl Storage for S3Storage {
                     window.ahead = true;
                     return Ok(window);
                 }
-                window.entries.push(Entry { name: name.to_string(), inline: None });
+                window.entries.push(Entry { name: name.to_string(), ..Entry::default() });
             }
             if !page.is_truncated {
                 return Ok(window);
@@ -1016,8 +1115,14 @@ impl Storage for S3Storage {
     }
 
     async fn close(&self) -> io::Result<()> {
-        if let Sink::Session(session) = &self.sink {
-            session.close();
+        match &self.sink {
+            Sink::Session(session) => session.close(),
+            // Go 基座 `Close`：关池 + `client.CloseIdleConnections()`。hyper-util
+            // legacy Client 无 close-idle API ⇒ 丢客户端即关其空闲连接（登记差异：
+            // 关闭后本基座不再可发请求）。
+            Sink::Base(cell) => {
+                let _ = cell.lock().take();
+            },
         }
         Ok(())
     }
@@ -1065,6 +1170,8 @@ mod tests {
             "http://h#f",
             "http://",
             "http://h/?q",
+            "http://bad host/x",
+            "http://exa{mple}.com/x",
         ] {
             assert!(parse_endpoint(bad).is_err(), "{bad} must be rejected");
         }
@@ -1075,6 +1182,32 @@ mod tests {
         assert_eq!(ok.port.as_deref(), Some("9000"));
         // 已编码段解码后重编码：`%2F` 段 → `/` → 回写 `%2F`。
         assert_eq!(ok.escaped_path, "/base/path%2Fx");
+    }
+
+    #[test]
+    fn endpoint_punycode_authority_matches_go() {
+        let e = parse_endpoint("https://bücher.example:9000/p").unwrap();
+        assert_eq!(e.authority, "xn--bcher-kva.example:9000");
+        assert_eq!(e.hostname, "xn--bcher-kva.example");
+        assert_eq!(e.port.as_deref(), Some("9000"));
+        // ASCII 原样（Go PunycodeHostPort 的 ASCII 快径）。
+        assert_eq!(parse_endpoint("http://S3.Example:80/").unwrap().authority, "S3.Example:80");
+    }
+
+    #[test]
+    fn retry_after_header_matches_go() {
+        let header = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("retry-after", v.parse().unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), Duration::ZERO);
+        assert_eq!(header("5"), Duration::from_secs(5));
+        assert_eq!(header("999"), DRIVE_MAX_BACKOFF);
+        assert_eq!(header("99999999999"), Duration::ZERO, "int32 overflow parses as 0");
+        assert_eq!(header("soon"), Duration::ZERO);
+        assert_eq!(header("Wed, 21 Oct 2099 07:28:00 GMT"), DRIVE_MAX_BACKOFF);
+        assert_eq!(header("Wed, 21 Oct 2015 07:28:00 GMT"), Duration::ZERO);
     }
 
     #[test]

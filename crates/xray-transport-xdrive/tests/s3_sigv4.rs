@@ -9,7 +9,7 @@
 use std::{
     convert::Infallible,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -31,15 +31,21 @@ struct Step {
     /// 非 false：响应前压到「下一个整秒界 + 延迟」（429 重签测试的 x-amz-date
     /// 跨秒确定性对齐）。
     hold_to_next_second: bool,
+    headers: Vec<(String, String)>,
 }
 
 impl Step {
     fn at(status: StatusCode, body: impl Into<String>) -> Self {
-        Self { status, body: body.into(), hold_to_next_second: false }
+        Self { status, body: body.into(), hold_to_next_second: false, headers: Vec::new() }
     }
 
     fn held(status: StatusCode, body: impl Into<String>) -> Self {
-        Self { status, body: body.into(), hold_to_next_second: true }
+        Self { hold_to_next_second: true, ..Self::at(status, body) }
+    }
+
+    fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
 }
 
@@ -99,7 +105,11 @@ async fn handle(
         let into_second = now.subsec_nanos();
         tokio::time::sleep(Duration::from_nanos(1_000_000_000 - u64::from(into_second))).await;
     }
-    Ok(Response::builder().status(step.status).body(Full::new(Bytes::from(step.body))).unwrap())
+    let mut builder = Response::builder().status(step.status);
+    for (name, value) in &step.headers {
+        builder = builder.header(name, value);
+    }
+    Ok(builder.body(Full::new(Bytes::from(step.body))).unwrap())
 }
 
 async fn start_mock(script: Vec<Step>) -> (Arc<Mutex<MockState>>, u16) {
@@ -317,6 +327,18 @@ async fn delete_recursive_rejects_outside_prefix() {
     assert_eq!(state.lock().await.requests.len(), 1, "越界即拒，不得发出任何 DELETE");
 }
 
+/// c932fd8f `adapterMaxMetadataBody`：非 GET 2xx 响应 > 1MiB ⇒ 拒（旧口径按
+/// 16MiB 段上限放行）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_rejects_oversize_success_body() {
+    let body = "x".repeat((1 << 20) + 1);
+    let (state, port) = start_mock(vec![Step::at(StatusCode::OK, body)]).await;
+    let storage = new_storage(&s3_settings(port, true, "examplebucket"));
+    let err = storage.put("big", b"data").await.unwrap_err();
+    assert!(err.to_string().contains("exceeds size limit"), "{err}");
+    assert_eq!(state.lock().await.requests.len(), 1, "oversize response must not be retried");
+}
+
 /// 429 → 重试且重签：首响应压到下一整秒界，第二次 attempt 的 x-amz-date 必
 /// 跨秒 ⇒ Authorization 必不同。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -373,4 +395,35 @@ async fn session_view_shares_backend_semantics() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].target, "/examplebucket/streams/s.bin");
     assert_eq!(requests[1].target, "/examplebucket/streams/s.bin");
+}
+
+/// `Retry-After` 头（秒数形态）驱动退避：1s 间隔必须压过普通 jitter（200-300ms）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_header_delays_retry() {
+    let (state, port) = start_mock(vec![
+        Step::at(StatusCode::TOO_MANY_REQUESTS, "").with_header("Retry-After", "1"),
+        Step::at(StatusCode::OK, "ok"),
+    ])
+    .await;
+    let storage = new_storage(&s3_settings(port, true, "examplebucket"));
+
+    let started = Instant::now();
+    let got = storage.get("f.bin").await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(got, b"ok");
+    assert_eq!(state.lock().await.requests.len(), 2);
+    assert!(elapsed >= Duration::from_millis(900), "Retry-After 1s not honored: {elapsed:?}");
+}
+
+/// 基座 `Close` 关连接：关闭后本基座请求 fail-visible（不再打到后端）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn base_close_stops_client() {
+    let (state, port) = start_mock(vec![Step::at(StatusCode::OK, "ok")]).await;
+    let storage = new_storage(&s3_settings(port, true, "examplebucket"));
+    assert_eq!(storage.get("a").await.unwrap(), b"ok");
+    storage.close().await.unwrap();
+    let err = storage.get("b").await.unwrap_err();
+    assert!(err.to_string().contains("closed"), "{err}");
+    assert_eq!(state.lock().await.requests.len(), 1, "closed base must not send requests");
 }

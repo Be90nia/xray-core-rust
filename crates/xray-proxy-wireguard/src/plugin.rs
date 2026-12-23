@@ -282,12 +282,9 @@ fn parse_device_settings(v: &serde_json::Value) -> std::result::Result<DeviceCon
             );
         }
     }
-    // Go c7e569b0：remoteDNS（隧道内 DNS 服务器列表；["local"] 已废弃回落默认
-    // 隧道 DNS，语义在消费侧）。
-    let dns = wg_get(v, "remoteDNS", "remote_dns")
-        .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>())
-        .unwrap_or_default();
+    // Go c7e569b0 + 5d3b40fc：remoteDNS 逐项 IP 校验（配置构建期即拒，Go 同文
+    // 错误；["local"] 既有 warn 回落语义在消费侧 resolve_dns）。
+    let dns = crate::config::parse_remote_dns_from_json(wg_get(v, "remoteDNS", "remote_dns"))?;
     Ok(DeviceConfig { secret_key, peers, endpoint, mtu, reserved, dns, ..Default::default() })
 }
 
@@ -417,5 +414,25 @@ mod tests {
         }))
         .expect_err("密钥非 hex/base64");
         assert!(err.to_string().contains("key"), "{err}");
+
+        // Go 5d3b40fc：remoteDNS 非法 IP 配置构建期硬错（Go 同文）
+        let err = parse_wireguard_section(&json!({
+            "settings": { "secretKey": hex_key(0x11), "remoteDNS": ["dns.google"] }
+        }))
+        .expect_err("remoteDNS 非 IP");
+        assert!(err.to_string().contains(r#"WireGuard: invalid "remoteDNS" dns.google"#), "{err}");
+        // null / 空数组合法（Go nil 语义）
+        assert!(
+            parse_wireguard_section(&json!({
+                "settings": { "secretKey": hex_key(0x11), "remoteDNS": null }
+            }))
+            .is_ok()
+        );
+        assert!(
+            parse_wireguard_section(&json!({
+                "settings": { "secretKey": hex_key(0x11), "remoteDNS": [] }
+            }))
+            .is_ok()
+        );
     }
 }

@@ -47,6 +47,24 @@ struct MockState {
     forbidden_left: usize,
     /// /upload/ 二跳收到的 PUT 数。
     uploads: usize,
+    /// token 端点收到的表单体（Go `url.Values.Encode` 对齐锚）。
+    token_bodies: Vec<String>,
+    /// Some：token 请求挂起直到 notify（单飞/关闭锚）。
+    token_gate: Option<Arc<tokio::sync::Notify>>,
+    /// 分页脚本面：/api/list 已收到的 pageToken（解码后）。
+    page_tokens: Vec<String>,
+    /// 下一页应答成非 JSON 体（分页永久错锚）。
+    list_invalid_json: bool,
+    /// 首页 token 用非字符串（分页永久错锚）。
+    list_bad_token: bool,
+    /// 第二页重复首页 token（分页永久错锚）。
+    list_repeat_token: bool,
+    /// 置 N：接下来的 2xx 响应体填充 N 字节（响应上限锚）。
+    pad_response: usize,
+    /// Some(code)：下一请求返回该状态（错误体上限锚）。
+    error_status: Option<u16>,
+    /// 与 error_status 配套的错误体填充字节数。
+    error_pad: usize,
 }
 
 fn full(
@@ -63,6 +81,23 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     })
 }
 
+/// 2xx 响应体按 `pad` 填充（响应上限锚）；其他响应原样。
+fn padded(
+    response: Result<Response<Full<bytes::Bytes>>, Infallible>,
+    pad: usize,
+) -> Result<Response<Full<bytes::Bytes>>, Infallible> {
+    if pad == 0 {
+        return response;
+    }
+    match response {
+        Ok(mut response) if response.status().is_success() => {
+            *response.body_mut() = Full::new(vec![0u8; pad].into());
+            Ok(response)
+        },
+        other => other,
+    }
+}
+
 async fn handle(
     req: Request<Incoming>,
     state: Arc<Mutex<MockState>>,
@@ -77,6 +112,11 @@ async fn handle(
     let mut st = state.lock().await;
     if path == "/token" {
         st.tokens += 1;
+        st.token_bodies.push(String::from_utf8_lossy(&body).into_owned());
+        if let Some(gate) = st.token_gate.take() {
+            drop(st);
+            gate.notified().await;
+        }
         return full(StatusCode::OK, r#"{"access_token":"tok-fake","expires_in":3600}"#);
     }
     let record = || Record { method: method.to_string(), path: path.clone(), auth: auth.clone() };
@@ -105,6 +145,49 @@ async fn handle(
 
     let route = path.split('?').next().unwrap_or_default().to_string();
 
+    if let Some(code) = st.error_status.take() {
+        let pad = st.error_pad;
+        return full(StatusCode::from_u16(code).unwrap(), vec![0u8; pad]);
+    }
+
+    // 分页列表端点（nextPagePath/{pageToken} 行为锚）。
+    if route == "/api/list" {
+        let token = query_param(&path, "pageToken").unwrap_or_default();
+        st.page_tokens.push(token.clone());
+        if st.list_invalid_json {
+            return full(StatusCode::OK, bytes::Bytes::from_static(b"not-json"));
+        }
+        if token.is_empty() {
+            let next = if st.list_bad_token {
+                serde_json::Value::from(7)
+            } else {
+                serde_json::json!("t 1/2")
+            };
+            return padded(
+                full(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "items": [{"name": "a.seg"}, {"name": "b.seg"}],
+                        "nextPageToken": next
+                    })
+                    .to_string(),
+                ),
+                st.pad_response,
+            );
+        }
+        if st.list_repeat_token {
+            return full(
+                StatusCode::OK,
+                serde_json::json!({
+                    "items": [{"name": "c.seg"}],
+                    "nextPageToken": "t 1/2"
+                })
+                .to_string(),
+            );
+        }
+        return full(StatusCode::OK, serde_json::json!({"items": [{"name": "c.seg"}]}).to_string());
+    }
+
     // 两跳的第二跳落点（Go presigned：URL 原样、无 auth、无自定义头）。
     if let Some(key) = path.strip_prefix("/upload/") {
         st.objects.insert(key.to_string(), body.to_vec());
@@ -119,7 +202,7 @@ async fn handle(
     let Some(key) = route.strip_prefix("/folder/") else {
         return full(StatusCode::NOT_FOUND, bytes::Bytes::from_static(b"no route"));
     };
-    match method.as_str() {
+    let response = match method.as_str() {
         "PUT" => {
             st.objects.insert(key.to_string(), body.to_vec());
             full(StatusCode::CREATED, bytes::Bytes::from_static(b""))
@@ -132,14 +215,8 @@ async fn handle(
             None => full(StatusCode::NOT_FOUND, bytes::Bytes::from_static(b"")),
         },
         "DELETE" => {
-            // flatten 键空间无真目录；"streams~<sid>" 前缀按子树语义回收
-            // （对应 local 后端 rm_all 的 Storage::delete 契约，collector 消费）。
-            if key.starts_with("streams~") {
-                let prefix = key.to_string();
-                st.objects.retain(|k, _| !k.starts_with(&prefix));
-            } else {
-                st.objects.remove(key);
-            }
+            // Go flatten Delete：逐对象精确删除（含 collector 的子树展开）。
+            st.objects.remove(key);
             full(StatusCode::NO_CONTENT, bytes::Bytes::from_static(b""))
         },
         "PROPFIND" => {
@@ -153,7 +230,9 @@ async fn handle(
                 .unwrap())
         },
         _ => full(StatusCode::METHOD_NOT_ALLOWED, bytes::Bytes::from_static(b"")),
-    }
+    };
+    let pad = st.pad_response;
+    padded(response, pad)
 }
 
 async fn start_mock() -> (Arc<Mutex<MockState>>, String) {
@@ -266,8 +345,242 @@ async fn template_ops_put_get_list_delete() {
     assert_eq!(log[2].method, "PROPFIND");
     assert_eq!(log[2].path, "/folder/?prefix=streams~abc~c2s");
     assert_eq!(log[3].method, "GET", "get(missing)");
-    assert_eq!(log[4].method, "DELETE");
+    // flatten Delete：先完整列举子树（Go 分页完成后才删），再逐对象删除。
+    assert_eq!(log[4].method, "PROPFIND", "delete must list descendants first");
+    assert!(log[4].path.contains("prefix=streams~abc~c2s~000000000.seg~"), "{}", log[4].path);
     assert_eq!(log[5].method, "DELETE");
+    assert_eq!(log[5].path, "/folder/streams~abc~c2s~000000000.seg");
+    assert_eq!(log[6].method, "PROPFIND", "the second delete lists again");
+    assert_eq!(log[7].method, "DELETE");
+}
+
+// ── 用例 6：nextPagePath 分页 / {pageToken} 校验 / 永久错 ────────────────────
+
+fn paginated_template(base: &str) -> serde_json::Value {
+    json!({
+        "flatten": false,
+        "auth": {"type": "none"},
+        "put": {"method": "PUT", "url": format!("{base}/folder/{{name}}")},
+        "get": {"method": "GET", "url": format!("{base}/folder/{{name}}")},
+        "delete": {"method": "DELETE", "url": format!("{base}/folder/{{name}}")},
+        "list": {
+            "method": "GET",
+            "url": format!("{base}/api/list?prefix={{prefix}}&pageToken={{pageToken}}"),
+            "namesRegex": "\"name\":\"([^\"]+)\"",
+            "nextPagePath": "nextPageToken"
+        },
+        "retry": retry_429_5xx()
+    })
+}
+
+fn paginated_backend(base: &str) -> Arc<dyn Storage> {
+    let settings = template_settings(paginated_template(base));
+    let config = Config::from_settings(&settings).unwrap();
+    Arc::new(TemplateStorage::new(&settings, &config).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_pagination_walks_pages_and_escapes_token() {
+    let (state, base) = start_mock().await;
+    let storage = paginated_backend(&base);
+
+    let entries = storage.list("streams/x").await.unwrap();
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["a.seg", "b.seg", "c.seg"], "two pages must merge in order");
+
+    let st = state.lock().await;
+    // mock 的 query_param 不解码：线上 token 必须 url.Values 编码（空格→+、/→%2F）。
+    assert_eq!(st.page_tokens, vec![String::new(), "t+1%2F2".to_string()]);
+    assert!(
+        st.log.iter().any(|r| r.path.contains("pageToken=t+1%2F2")),
+        "the continuation token must be url.Values-encoded: {:?}",
+        st.log.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_pagination_permanent_failures_stop_retries() {
+    // token 非字符串 → 永久错，停止重试。
+    let (state, base) = start_mock().await;
+    state.lock().await.list_bad_token = true;
+    let storage = paginated_backend(&base);
+    let err = storage.list("streams/x").await.unwrap_err();
+    assert!(err.to_string().contains("continuation token must be a string"), "{err}");
+    assert_eq!(
+        state.lock().await.page_tokens.len(),
+        1,
+        "a permanent pagination error must stop after one attempt"
+    );
+
+    // 重复 token → 永久错。
+    let (state, base) = start_mock().await;
+    state.lock().await.list_repeat_token = true;
+    let storage = paginated_backend(&base);
+    let err = storage.list("streams/x").await.unwrap_err();
+    assert!(err.to_string().contains("pagination did not advance"), "{err}");
+    assert_eq!(state.lock().await.page_tokens.len(), 2);
+
+    // 非 JSON 体 → 永久错。
+    let (state, base) = start_mock().await;
+    state.lock().await.list_invalid_json = true;
+    let storage = paginated_backend(&base);
+    let err = storage.list("streams/x").await.unwrap_err();
+    assert!(err.to_string().contains("invalid JSON in paginated template list response"), "{err}");
+    assert_eq!(state.lock().await.page_tokens.len(), 1);
+}
+
+// ── 用例 7：flatten Delete 逐对象删子树 ─────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_flatten_delete_removes_subtree_object_by_object() {
+    let (state, base) = start_mock().await;
+    let storage = backend(&base, auth_none(), retry_429_5xx());
+    storage.put("streams/del/a.seg", b"1").await.unwrap();
+    storage.put("streams/del/sub/b.seg", b"2").await.unwrap();
+    storage.put("streams/other/x.seg", b"3").await.unwrap();
+
+    storage.delete("streams/del").await.unwrap();
+    let st = state.lock().await;
+    assert!(st.objects.contains_key("streams~other~x.seg"), "sibling must stay");
+    assert!(
+        !st.objects.keys().any(|k| k.starts_with("streams~del")),
+        "subtree must go: {:?}",
+        st.objects.keys().collect::<Vec<_>>()
+    );
+    let paths: Vec<&str> =
+        st.log.iter().filter(|r| r.method == "DELETE").map(|r| r.path.as_str()).collect();
+    assert!(paths.contains(&"/folder/streams~del~a.seg"), "{paths:?}");
+    assert!(paths.contains(&"/folder/streams~del~sub~b.seg"), "{paths:?}");
+    assert!(
+        paths.contains(&"/folder/streams~del"),
+        "the flat object itself must be deleted too: {paths:?}"
+    );
+}
+
+// ── 用例 8：响应上限矩阵（1MiB / 64KiB / 16MiB）与永久错停重试 ───────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_response_caps_stop_retries_permanently() {
+    let (state, base) = start_mock().await;
+    let storage = backend(&base, auth_none(), retry_429_5xx());
+    let s = storage.as_ref();
+
+    // metadata 上限（put 缺省 1MiB）。
+    state.lock().await.pad_response = (1 << 20) + 1;
+    let err = s.put("streams/cap/0.seg", b"x").await.unwrap_err();
+    assert!(err.to_string().contains("adapter response exceeds the 1048576 byte cap"), "{err}");
+    assert_eq!(
+        state.lock().await.log.iter().filter(|r| r.method == "PUT").count(),
+        1,
+        "a capped response is permanent and must not retry"
+    );
+    state.lock().await.pad_response = 0;
+
+    // 错误体上限 64KiB。
+    {
+        let mut st = state.lock().await;
+        st.error_status = Some(400);
+        st.error_pad = (64 << 10) + 1;
+    }
+    let err = s.put("streams/cap/1.seg", b"x").await.unwrap_err();
+    assert!(err.to_string().contains("adapter response exceeds the 65536 byte cap"), "{err}");
+    {
+        let mut st = state.lock().await;
+        st.error_pad = 0;
+    }
+
+    // 对象体上限 16MiB（Go maxSegmentBytes）。
+    state.lock().await.pad_response = (16 << 20) + 1;
+    let err = s.get("streams/cap/0.seg").await.unwrap_err();
+    assert!(err.to_string().contains("adapter response exceeds the 16777216 byte cap"), "{err}");
+    state.lock().await.pad_response = 0;
+}
+
+// ── 用例 9：token 单飞 / 表单编码 / 关闭取消 ────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn template_token_singleflight_form_encoding_and_close() {
+    // 单飞 + url.Values.Encode（键排序 + QueryEscape）。
+    let (state, base) = start_mock().await;
+    let auth = json!({
+        "type": "oauth2",
+        "tokenUrl": format!("{base}/token"),
+        "form": {"refresh_token": "a b&c=d", "grant_type": "refresh_token"},
+        "header": {"Authorization": "Bearer {token}"}
+    });
+    let settings = template_settings(template_json(&base, auth, retry_429_5xx()));
+    let config = Config::from_settings(&settings).unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(TemplateStorage::new(&settings, &config).unwrap());
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    state.lock().await.token_gate = Some(Arc::clone(&gate));
+    let put_a = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move { storage.put("streams/sf/0.seg", b"1").await }
+    });
+    let put_b = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move { storage.put("streams/sf/1.seg", b"2").await }
+    });
+    // 等 token 请求挂到服务端（单飞在飞），再放行应答——两个等待者共享同一航班。
+    for _ in 0..200 {
+        if state.lock().await.tokens == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+        put_a.await.unwrap().unwrap();
+        put_b.await.unwrap().unwrap();
+    })
+    .await
+    .expect("both ops must finish after the token arrives");
+    {
+        let st = state.lock().await;
+        assert_eq!(st.tokens, 1, "concurrent oauth2 ops must share one token flight");
+        assert_eq!(
+            st.token_bodies[0], "grant_type=refresh_token&refresh_token=a+b%26c%3Dd",
+            "the form must be url.Values-encoded: {:?}",
+            st.token_bodies
+        );
+    }
+
+    // 关闭：取消在飞 token 请求并等任务收净（Go closeTokenWorkers）。
+    let (state2, base2) = start_mock().await;
+    let auth2 = json!({
+        "type": "oauth2",
+        "tokenUrl": format!("{base2}/token"),
+        "form": {"grant_type": "refresh_token"},
+        "header": {"Authorization": "Bearer {token}"}
+    });
+    let settings2 = template_settings(template_json(&base2, auth2, retry_429_5xx()));
+    let config2 = Config::from_settings(&settings2).unwrap();
+    let storage2: Arc<dyn Storage> = Arc::new(TemplateStorage::new(&settings2, &config2).unwrap());
+    let gate2 = Arc::new(tokio::sync::Notify::new());
+    state2.lock().await.token_gate = Some(Arc::clone(&gate2));
+    let pending = tokio::spawn({
+        let storage = Arc::clone(&storage2);
+        async move { storage.put("streams/cl/0.seg", b"x").await }
+    });
+    for _ in 0..200 {
+        if state2.lock().await.tokens == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(state2.lock().await.tokens, 1, "the token request must be in flight");
+    storage2.close().await.unwrap();
+    gate2.notify_one();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), pending)
+        .await
+        .expect("the blocked op must finish after close");
+    let err = outcome.unwrap();
+    assert!(err.is_err(), "the canceled token flight must fail the op");
+    assert!(
+        err.unwrap_err().to_string().contains("context canceled"),
+        "the failure must report the cancellation"
+    );
 }
 
 // ── 用例 2：hrefPath 两跳（正/反） ─────────────────────────────────────────

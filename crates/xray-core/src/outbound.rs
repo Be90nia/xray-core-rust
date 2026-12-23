@@ -1527,14 +1527,10 @@ pub(crate) fn parse_vless_config(data: &[u8]) -> std::result::Result<VlessOutbou
     // -udp443 上 wire 前截成 XRV（outbound.go:250）并把 allowUDP443 记进配置
     // （归一化在 `with_flow` 内走同一份 `normalize_outbound_flow`）。
     xray_proxy_vless::normalize_outbound_flow(raw_flow).map_err(|e| e.to_string())?;
-    let encryption = v.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
-    // Go infra/conf/vless.go:355-360：非空且非 none 的 encryption 解析失败 =
-    // 启动硬错（拼错 mlkem 串静默降级明文是机密性回退）。空串/none 走明文
-    // 通过（Rust 缺字段 unwrap_or("none")，较 Go 的空串硬错宽松，存量配置兼容）。
-    let enc_params = xray_proxy_vless::encryption::parse_client_encryption(&encryption);
-    if enc_params.is_none() && !encryption.is_empty() && encryption != "none" {
-        return Err(format!(r#"VLESS users: unsupported "encryption": {encryption}"#));
-    }
+    let encryption = v.get("encryption").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    // Go parseVLESSEncryption(.., true)（5d3b40fc）：缺省/空串要求显式 "none"，
+    // 畸形串按 mode/rtt/key 段报 Go 同文错误；`None` = 明文 "none"。
+    let enc_params = xray_proxy_vless::encryption::parse_client_encryption(&encryption)?;
     let level = v.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let email = v.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308：`reverse.tag` 挂在 user 上；
@@ -1597,8 +1593,10 @@ pub(crate) fn parse_trojan_config(
     if let Some(w) = trojan_flow_removed_warning(&v) {
         return Err(w);
     }
-    let address =
-        v.get("address").and_then(|v| v.as_str()).ok_or_else(|| "missing address".to_string())?;
+    let address = v
+        .get("address")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Trojan server address is not set.".to_string())?;
     let port = v.get("port").and_then(|v| v.as_u64()).ok_or_else(|| "missing port".to_string())?;
     let password =
         v.get("password").and_then(|v| v.as_str()).ok_or_else(|| "missing password".to_string())?;
@@ -1980,8 +1978,10 @@ pub(crate) fn parse_socks_outbound_config(
             r#"flat "settings" ("address", "port", ... directly in "settings")"#,
         ));
     }
-    let address =
-        v.get("address").and_then(|v| v.as_str()).ok_or_else(|| "missing address".to_string())?;
+    let address = v
+        .get("address")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| r#"SOCKS: "address" is not set"#.to_string())?;
     let port = v.get("port").and_then(|v| v.as_u64()).ok_or_else(|| "missing port".to_string())?;
     let server_addr =
         format!("{address}:{}", u16::try_from(port).map_err(|_| "port out of range")?);
@@ -4390,11 +4390,13 @@ pub(crate) fn parse_wireguard_config(data: &[u8]) -> std::result::Result<DeviceC
     warn_wireguard_domain_strategy(
         wg_get(&v, "domainStrategy", "domain_strategy").and_then(|x| x.as_str()),
     );
-    // Go c7e569b0：`remoteDNS`（隧道内 DNS 服务器列表；["local"] 已废弃，回落默认隧道 DNS）。
-    let dns = wg_get(&v, "remoteDNS", "remote_dns")
-        .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>())
-        .unwrap_or_default();
+    // Go c7e569b0 + 5d3b40fc：`remoteDNS` 逐项 IP 校验（配置构建期即拒，文案
+    // `WireGuard: invalid "remoteDNS" <s>`）。
+    let dns = xray_proxy_wireguard::config::parse_remote_dns_from_json(wg_get(
+        &v,
+        "remoteDNS",
+        "remote_dns",
+    ))?;
     // Go wireguard.go:126 `config.NoKernelTun = c.NoKernelTun`。Rust 唯一实现是
     // 用户态 netstack（无 kernel TUN 设备路径）⇒ 本仓**恒**以 userspace 运行，
     // 该开关在本仓无消费面。缺省 false（Go 缺省 = 用内核 TUN）与显式 false 都
@@ -5504,7 +5506,8 @@ mod tests {
         let settings = r#"{
             "address": "example.com",
             "port": 443,
-            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": "none"
         }"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("vless", "vless-out", settings));
@@ -5638,7 +5641,8 @@ mod tests {
         let data = r#"{
             "address": "server.example.com",
             "port": 8443,
-            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": "none"
         }"#;
         let config = parse_vless_config(data.as_bytes()).unwrap();
         assert_eq!(config.server_port.value(), 8443);
@@ -5648,9 +5652,9 @@ mod tests {
         }
     }
 
-    /// 回归（bd s3xx）：非空且非 none 的 encryption 解析失败必须启动硬错
-    /// （Go infra/conf/vless.go:355-360），禁静默降级明文；""/"none"/缺字段
-    /// 明文通过；合法 mlkem 串不受影响。
+    /// 回归（bd s3xx + 5d3b40fc）：encryption 按 Go `parseVLESSEncryption` 校验——
+    /// 缺字段/null/空串要求显式 "none"；未知 mode/rtt、畸形/缺失 key 段启动硬错；
+    /// `"none"` 明文通过；合法 mlkem 串挂载 enc_params。
     #[test]
     fn parse_vless_config_encryption_mismatch_hard_error() {
         let mk = |enc: &str| {
@@ -5664,24 +5668,49 @@ mod tests {
             )
         };
 
-        // 拼错 mode（nativ ≠ native）→ 拒启，错误含 Go 原文前缀。
+        // 拼错 mode（nativ ≠ native）→ 拒启，Go 同文 mode 错误。
         let err =
             parse_vless_config(mk("mlkem768x25519plus.nativ.0rtt.AAAA").as_bytes()).unwrap_err();
-        assert!(
-            err.contains(r#"unsupported "encryption""#) && err.contains("nativ"),
-            "拼错 mode 必须拒启，got: {err}"
-        );
+        assert_eq!(err, r#"VLESS users: unsupported "encryption" mode: nativ"#);
 
-        // 非法 rtt / 畸形 key 段同样拒启。
-        assert!(parse_vless_config(mk("mlkem768x25519plus.native.5rtt.AAAA").as_bytes()).is_err());
-        assert!(
+        // 非法 rtt / 畸形 key 段 / 缺失 key 段同样拒启（Go 同文）。
+        assert_eq!(
+            parse_vless_config(mk("mlkem768x25519plus.native.5rtt.AAAA").as_bytes()).unwrap_err(),
+            r#"VLESS users: unsupported "encryption" rtt: 5rtt"#
+        );
+        assert_eq!(
             parse_vless_config(mk("mlkem768x25519plus.native.0rtt.!!!not-base64!").as_bytes())
-                .is_err()
+                .unwrap_err(),
+            r#"VLESS users: missing "encryption" key segment"#
+        );
+        assert_eq!(
+            parse_vless_config(mk("mlkem768x25519plus.native.0rtt.abc").as_bytes()).unwrap_err(),
+            r#"VLESS users: missing "encryption" key segment"#
         );
 
-        // none / 显式空串 / 缺字段 → 明文通过。
+        // 空串 / 缺字段 / null → Go 语义要求显式 "none"。
+        assert_eq!(
+            parse_vless_config(mk("").as_bytes()).unwrap_err(),
+            r#"VLESS users: please add/set "encryption":"none""#
+        );
+        for bare in [
+            r#"{"address":"s.example.com","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}"#,
+            r#"{"address":"s.example.com","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":null}"#,
+        ] {
+            assert_eq!(
+                parse_vless_config(bare.as_bytes()).unwrap_err(),
+                r#"VLESS users: please add/set "encryption":"none""#
+            );
+        }
+        // 缺 address（Go 5d3b40fc 后 AnyIP；本仓维持 fail-visible）
+        let err = parse_vless_config(
+            br#"{"port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err, r#"VLESS: "address" is not set"#);
+
+        // none → 明文通过。
         assert!(parse_vless_config(mk("none").as_bytes()).is_ok());
-        assert!(parse_vless_config(mk("").as_bytes()).is_ok());
 
         // 合法 mlkem 串（32B base64url X25519 ek）→ Ok 且 params 已挂载。
         let ok = mk("mlkem768x25519plus.native.0rtt.GS1D3kYFox-0dmcTK1u-2LaiSB-iM_Kve8N4bT--DhE");
@@ -5698,6 +5727,7 @@ mod tests {
             "address": "flat.example.com",
             "port": 443,
             "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": "none",
             "testseed": [900,500,900,256],
             "testpre": 2
         }"#;
@@ -5708,7 +5738,7 @@ mod tests {
         // 缺省：空 seed + testpre=0（运行时兜底默认，对齐 Go len<4 分支）。
         let bare = r#"{
             "address": "b.example.com", "port": 443,
-            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"
         }"#;
         let config = parse_vless_config(bare.as_bytes()).unwrap();
         assert!(config.testseed.is_empty());
@@ -5740,6 +5770,7 @@ mod tests {
             "address": "flat.example.com",
             "port": 443,
             "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": "none",
             "reverse": { "tag": "portal-flat" }
         }"#;
         let config = parse_vless_config(flat.as_bytes()).unwrap();
@@ -5751,16 +5782,39 @@ mod tests {
         // 未配置 reverse（或空 tag）→ 普通出站：反向域名拨号由 dispatcher 报错。
         let bare = r#"{
             "address": "b.example.com", "port": 443,
-            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"
         }"#;
         assert!(parse_vless_config(bare.as_bytes()).unwrap().reverse.is_none());
         let empty_tag = r#"{
             "address": "b.example.com",
             "port": 443,
             "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": "none",
             "reverse": { "tag": "" }
         }"#;
         assert!(parse_vless_config(empty_tag.as_bytes()).unwrap().reverse.is_none());
+    }
+
+    /// Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓六族维持 fail-visible 硬错，
+    /// 文案对齐 Go 显式错误（缺字段 / null 同判）。
+    #[test]
+    fn outbound_client_missing_address_messages_match_go() {
+        assert_eq!(
+            parse_trojan_config(br#"{"port":443,"password":"p"}"#).unwrap_err(),
+            "Trojan server address is not set."
+        );
+        assert_eq!(
+            parse_trojan_config(br#"{"address":null,"port":443,"password":"p"}"#).unwrap_err(),
+            "Trojan server address is not set."
+        );
+        assert_eq!(
+            parse_socks_outbound_config(br#"{"port":1080}"#).unwrap_err(),
+            r#"SOCKS: "address" is not set"#
+        );
+        assert_eq!(
+            parse_socks_outbound_config(br#"{"address":null,"port":1080}"#).unwrap_err(),
+            r#"SOCKS: "address" is not set"#
+        );
     }
 
     #[test]
@@ -5788,6 +5842,7 @@ mod tests {
             "address": "flat.example.com",
             "port": 8443,
             "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": "none",
             "flow": "xtls-rprx-vision"
         }"#;
         let config = parse_vless_config(data.as_bytes()).unwrap();

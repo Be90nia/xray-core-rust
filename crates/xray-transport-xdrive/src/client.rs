@@ -9,7 +9,7 @@
 //! | Go | Rust |
 //! |---|---|
 //! | `serviceTransport.RoundTrip`（停滞检测 + `progressBody` 16KiB 推进） | `service_round_trip` + `StallGuard` + `ProgressBody` |
-//! | `secureTransport`（h2 每 host 一连接；h1 回退多连接 + `h1Hosts` 共享表） | hyper-util 连接池 + ALPN 原生承担：rustls ALPN 协商 h2/h1；h1 并发由池按需开连接（无共享表——两形态等价，每池单元仍 ≈ 一条 h2 连接） |
+//! | `secureTransport`（h2 每 host 一连接；h1 回退多连接 + `h1Hosts` 共享表） | hyper-util 连接池 + ALPN 原生承担：rustls ALPN 协商 h2/h1（h1 主机协商后走 http1 连接池，等价 `chromiumH2` 的 `h1Hosts` 回退）；h2 发送 Chromium 同款 INITIAL_WINDOW_SIZE 6MiB / 连接窗 15MiB / MAX_HEADER_LIST_SIZE 256KiB；HEADER_TABLE_SIZE（hyper-util 0.1.20 无旋钮）、HEADERS 优先级与 `StrictMaxConcurrentStreams` 单连接排队无对应旋钮（登记差距） |
 //! | `connPool`（每 storage 一个 `XmuxManager`） | `ConnPool` |
 //! | `poolConn`（xmux 连接单元：closing/inflight/取消） | `XdriveHttpClient` |
 //! | `sessionTransport`（会话在池连接间迁移 + 慢连接退役） | `SessionTransport`（退役 `stalled` 钩子随 B4 drive 的 `do()` 接入——template 不消费，Go 同款） |
@@ -28,7 +28,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{Method, StatusCode, Uri, request::Request};
+use http::{HeaderMap, Method, StatusCode, Uri, request::Request};
 use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::body::Frame;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder, MaybeHttpsStream};
@@ -71,9 +71,58 @@ pub(crate) const REQUEST_PROGRESS_CHUNK: usize = 16 << 10;
 /// 每池单元（= 每 xmux 连接）的空闲连接上界：h2 单连接复用语义的池面表达
 /// （Go `secure(1)` MaxConnsPerHost=1；h1 并发由池按需开连接、空闲只留一条）。
 const POOL_MAX_IDLE_PER_HOST: usize = 1;
+/// Chromium 159 h2 SETTINGS（Go `common/http2/chromium.go`；HEADER_TABLE_SIZE
+/// 未设——hyper-util 0.1.20 Builder 无 `http2_header_table_size` 入口）。
+const CHROMIUM_H2_STREAM_WINDOW: u32 = 6 << 20;
+const CHROMIUM_H2_CONNECTION_WINDOW: u32 = 15 << 20;
+const CHROMIUM_H2_MAX_HEADER_LIST_SIZE: u32 = 256 << 10;
 
 pub(crate) type ReqBody = BoxBody<Bytes, io::Error>;
 pub(crate) type HyperClient = Client<XdriveConnector, ReqBody>;
+
+/// 读侧响应体上限（Go `io.LimitReader` + 调用方分类）：`truncate` = 保留前 N
+/// 字节继续正常返回（Drive 错误 detail 8192），否则超限即流式中止。
+#[derive(Clone, Copy)]
+pub(crate) struct BodyCap {
+    pub(crate) limit: usize,
+    pub(crate) truncate: bool,
+}
+
+impl BodyCap {
+    pub(crate) fn error(limit: usize) -> Self {
+        Self { limit, truncate: false }
+    }
+
+    pub(crate) fn truncate(limit: usize) -> Self {
+        Self { limit, truncate: true }
+    }
+}
+
+/// 按响应状态码给上限（template 非 2xx / 2xx 档位不同）。
+pub(crate) type BodyLimit = Arc<dyn Fn(StatusCode) -> BodyCap + Send + Sync>;
+
+/// 流式读超限的 typed 错误（调用方按自身文案重写，保留 status 供分类）。
+#[derive(Debug)]
+pub(crate) struct ResponseTooLarge {
+    pub(crate) status: StatusCode,
+    pub(crate) limit: usize,
+}
+
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "response body exceeded the {} byte cap (HTTP {})", self.limit, self.status)
+    }
+}
+
+impl std::error::Error for ResponseTooLarge {}
+
+/// 提取流式读超限错误（`(status, limit)`）。
+#[must_use]
+pub(crate) fn response_too_large(e: &io::Error) -> Option<(StatusCode, usize)> {
+    e.get_ref()
+        .and_then(|r| r.downcast_ref::<ResponseTooLarge>())
+        .map(|too_large| (too_large.status, too_large.limit))
+}
 
 /// 对外一条请求（Go `http.NewRequestWithContext` 的入参面）。
 #[derive(Debug, Clone)]
@@ -174,31 +223,62 @@ fn progress_body(body: Option<Bytes>, guard: Arc<StallGuard>) -> ReqBody {
     ProgressBody { data: body.unwrap_or_default(), pos: 0, guard }.boxed()
 }
 
-/// 服务级一次请求：停滞检测包发送与响应缓冲两段（Go `serviceTransport.RoundTrip`
-/// + `doneBody` 的全量读等价——template/drive 的 `do()` 恒全量缓冲）。
-///
-/// # Errors
-/// 连接/协议错误（可重试面）或 `stall` 内无字节推进（[`err_stalled`]）。
-pub(crate) async fn service_round_trip(
+/// 流式响应体（Drive `readFrameStream` 的逐块消费/早停面）。
+#[async_trait::async_trait]
+pub(crate) trait ChunkStream: Send {
+    async fn next_chunk(&mut self) -> io::Result<Option<Bytes>>;
+}
+
+struct HyperChunkStream {
+    body: hyper::body::Incoming,
+    guard: Arc<StallGuard>,
+    stall: Duration,
+}
+
+#[async_trait::async_trait]
+impl ChunkStream for HyperChunkStream {
+    async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        loop {
+            let frame = loop {
+                let mut body_frame = Box::pin(self.body.frame());
+                tokio::select! {
+                    f = body_frame.as_mut() => match f {
+                        Some(Ok(frame)) => break frame,
+                        Some(Err(e)) => return Err(io::Error::other(e)),
+                        None => return Ok(None),
+                    },
+                    _ = tokio::time::sleep(self.stall) => {
+                        if self.guard.silence() >= self.stall {
+                            return Err(err_stalled());
+                        }
+                    },
+                }
+            };
+            self.guard.bump();
+            if let Ok(data) = frame.into_data() {
+                return Ok(Some(data));
+            }
+        }
+    }
+}
+
+async fn send_hyper_request(
     client: &HyperClient,
     req: OutRequest,
+    guard: &Arc<StallGuard>,
     stall: Duration,
-) -> io::Result<(StatusCode, Bytes)> {
-    let guard = Arc::new(StallGuard::new(xray_frame::compat::clock()));
-
+) -> io::Result<hyper::Response<hyper::body::Incoming>> {
     let mut builder = Request::builder().method(req.method).uri(req.uri);
     for (key, value) in req.headers {
         builder = builder.header(key, value);
     }
     let http_req =
-        builder.body(progress_body(req.body, Arc::clone(&guard))).map_err(io::Error::other)?;
-
-    // 发送段：body 帧推进 + 等响应头，stall 静默即断。
+        builder.body(progress_body(req.body, Arc::clone(guard))).map_err(io::Error::other)?;
     let mut send = Box::pin(client.request(http_req));
-    let response = loop {
+    loop {
         tokio::select! {
             r = send.as_mut() => match r {
-                Ok(response) => break response,
+                Ok(response) => return Ok(response),
                 Err(e) => return Err(io::Error::other(e)),
             },
             _ = tokio::time::sleep(stall) => {
@@ -207,32 +287,123 @@ pub(crate) async fn service_round_trip(
                 }
             },
         }
-    };
-    guard.bump();
+    }
+}
 
-    // 响应缓冲段：帧推进，stall 静默即断（Go `progressBody` 的响应侧 + ReadAll）。
+/// 带读侧流式上限的全量缓冲 + 响应头（Go `readLimited`/`readAdapterBody`
+/// 的边读边断等价面；Drive 需要 Content-Range/Retry-After/Date/Location 等）。
+pub(crate) async fn service_round_trip_parts_limited(
+    client: &HyperClient,
+    req: OutRequest,
+    stall: Duration,
+    limit: Option<BodyLimit>,
+) -> io::Result<(StatusCode, HeaderMap, Bytes)> {
+    let guard = Arc::new(StallGuard::new(xray_frame::compat::clock()));
+    let response = send_hyper_request(client, req, &guard, stall).await?;
+    guard.bump();
+    let status = response.status();
+    let cap = limit.as_ref().map(|limit_for| limit_for(status));
     let (parts, mut body) = response.into_parts();
     let mut payload = Vec::new();
-    loop {
-        tokio::select! {
-            frame = body.frame() => match frame {
-                Some(Ok(f)) => {
-                    if let Ok(data) = f.into_data() {
-                        payload.extend_from_slice(&data);
-                        guard.bump();
+    let mut done = false;
+    while !done {
+        let frame = loop {
+            let mut body_frame = Box::pin(body.frame());
+            tokio::select! {
+                f = body_frame.as_mut() => match f {
+                    Some(Ok(frame)) => break Some(frame),
+                    Some(Err(e)) => return Err(io::Error::other(e)),
+                    None => break None,
+                },
+                _ = tokio::time::sleep(stall) => {
+                    if guard.silence() >= stall {
+                        return Err(err_stalled());
                     }
                 },
-                Some(Err(e)) => return Err(io::Error::other(e)),
-                None => break,
-            },
-            _ = tokio::time::sleep(stall) => {
-                if guard.silence() >= stall {
-                    return Err(err_stalled());
+            }
+        };
+        match frame {
+            None => done = true,
+            Some(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    if let Some(cap) = cap {
+                        if payload.len().saturating_add(data.len()) > cap.limit {
+                            if cap.truncate {
+                                let take = cap.limit.saturating_sub(payload.len());
+                                payload.extend_from_slice(&data[..take]);
+                                done = true;
+                                continue;
+                            }
+                            return Err(io::Error::other(ResponseTooLarge {
+                                status,
+                                limit: cap.limit,
+                            }));
+                        }
+                    }
+                    payload.extend_from_slice(&data);
+                    guard.bump();
                 }
             },
         }
     }
-    Ok((parts.status, payload.into()))
+    Ok((parts.status, parts.headers, payload.into()))
+}
+
+/// 流式响应（响应头立即返回，体经 [`ChunkStream`] 逐块读）。
+pub(crate) async fn service_round_trip_stream(
+    client: &HyperClient,
+    req: OutRequest,
+    stall: Duration,
+) -> io::Result<(StatusCode, HeaderMap, Box<dyn ChunkStream>)> {
+    let guard = Arc::new(StallGuard::new(xray_frame::compat::clock()));
+    let response = send_hyper_request(client, req, &guard, stall).await?;
+    guard.bump();
+    let (parts, body) = response.into_parts();
+    Ok((
+        parts.status,
+        parts.headers,
+        Box::new(HyperChunkStream { body, guard, stall }) as Box<dyn ChunkStream>,
+    ))
+}
+
+/// 服务级一次请求：停滞检测包发送与响应缓冲两段（Go `serviceTransport.RoundTrip`
+/// + `doneBody` 的全量读等价——template/s3/drive 非流式请求全量缓冲）。
+///
+/// # Errors
+/// 连接/协议错误（可重试面）或 `stall` 内无字节推进（[`err_stalled`]）。
+pub(crate) async fn service_round_trip_limited(
+    client: &HyperClient,
+    req: OutRequest,
+    stall: Duration,
+    limit: Option<BodyLimit>,
+) -> io::Result<(StatusCode, Bytes)> {
+    let (status, _headers, body) =
+        service_round_trip_parts_limited(client, req, stall, limit).await?;
+    Ok((status, body))
+}
+
+/// 把流式响应读成 Bytes，并在越限时按 [`BodyCap`] 截断或流式中止。
+pub(crate) async fn collect_stream_limited(
+    mut stream: Box<dyn ChunkStream>,
+    status: StatusCode,
+    limit: Option<&BodyLimit>,
+) -> io::Result<Bytes> {
+    let cap = limit.map(|limit_for| limit_for(status));
+    let mut payload = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await? {
+        if let Some(cap) = cap {
+            if payload.len().saturating_add(chunk.len()) > cap.limit {
+                if cap.truncate {
+                    let take = cap.limit.saturating_sub(payload.len());
+                    payload.extend_from_slice(&chunk[..take]);
+                    break;
+                }
+                return Err(io::Error::other(ResponseTooLarge { status, limit: cap.limit }));
+            }
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    Ok(payload.into())
 }
 
 // ── 连接器（Go dial / dialPlain / dialTLS）────────────────────────────────
@@ -298,7 +469,7 @@ impl ClientCore {
     }
 }
 
-/// TCP 流包装（Go `ctxConn` 的连接面；connCtx 生命周期托管随 B5 spareBox 接入）。
+/// TCP 流包装（Go `ctxConn` 的连接面；连接寿命随请求/会话关闭收尾）。
 pub(crate) struct XdriveTcpStream(TokioIo<tokio::net::TcpStream>);
 
 impl hyper::rt::Read for XdriveTcpStream {
@@ -513,6 +684,12 @@ pub(crate) fn build_hyper_client(core: &ClientCore) -> HyperClient {
         .pool_idle_timeout(Some(Duration::from_secs(90)))
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .timer(TokioTimer::new())
+        // Go `http2.Transport{Browser: Chromium}` 的握手 SETTINGS（client_test.go
+        // 断言 {1:65536,2:0,4:6291456,6:262144} + 连接窗 15MiB；hyper-util
+        // 0.1.20 无 HEADER_TABLE_SIZE 旋钮，该项登记差距）。
+        .http2_initial_stream_window_size(CHROMIUM_H2_STREAM_WINDOW)
+        .http2_initial_connection_window_size(CHROMIUM_H2_CONNECTION_WINDOW)
+        .http2_max_header_list_size(CHROMIUM_H2_MAX_HEADER_LIST_SIZE)
         .http2_keep_alive_while_idle(true)
         .http2_keep_alive_timeout(Duration::from_secs(15));
     if let Some(period) = core.keepalive {
@@ -539,14 +716,40 @@ impl UnitClient {
     ///
     /// # Errors
     /// 连接/协议错误或停滞。
-    pub(crate) async fn round_trip(
+    pub(crate) async fn round_trip_limited(
         &self,
         req: OutRequest,
         stall: Duration,
+        limit: Option<BodyLimit>,
     ) -> io::Result<(StatusCode, Bytes)> {
         match self {
-            Self::Hyper(client) => service_round_trip(client, req, stall).await,
-            Self::H3(client) => client.round_trip(req, stall).await,
+            Self::Hyper(client) => service_round_trip_limited(client, req, stall, limit).await,
+            Self::H3(client) => client.round_trip_limited(req, stall, limit).await,
+        }
+    }
+
+    pub(crate) async fn round_trip_parts_limited(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+        limit: Option<BodyLimit>,
+    ) -> io::Result<(StatusCode, HeaderMap, Bytes)> {
+        match self {
+            Self::Hyper(client) => {
+                service_round_trip_parts_limited(client, req, stall, limit).await
+            },
+            Self::H3(client) => client.round_trip_parts_limited(req, stall, limit).await,
+        }
+    }
+
+    pub(crate) async fn round_trip_stream(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+    ) -> io::Result<(StatusCode, HeaderMap, Box<dyn ChunkStream>)> {
+        match self {
+            Self::Hyper(client) => service_round_trip_stream(client, req, stall).await,
+            Self::H3(client) => client.round_trip_stream(req, stall).await,
         }
     }
 }
@@ -779,6 +982,24 @@ pub(crate) struct SessionTransport {
     state: parking_lot::Mutex<SessionState>,
 }
 
+struct AccountedStream {
+    inner: Box<dyn ChunkStream>,
+    client: Arc<XmuxClient<XdriveHttpClient>>,
+}
+
+#[async_trait::async_trait]
+impl ChunkStream for AccountedStream {
+    async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        self.inner.next_chunk().await
+    }
+}
+
+impl Drop for AccountedStream {
+    fn drop(&mut self) {
+        self.client.conn.finish();
+    }
+}
+
 struct SessionState {
     client: Option<Arc<XmuxClient<XdriveHttpClient>>>,
     closed: bool,
@@ -794,10 +1015,11 @@ impl SessionTransport {
     ///
     /// # Errors
     /// 会话已关闭、池无客户端、连接/协议错误或停滞。
-    pub(crate) async fn round_trip(
+    pub(crate) async fn round_trip_limited(
         &self,
         req: OutRequest,
         stall: Duration,
+        limit: Option<BodyLimit>,
     ) -> io::Result<(StatusCode, Bytes)> {
         let clock = xray_frame::compat::clock();
         let client = {
@@ -840,10 +1062,81 @@ impl SessionTransport {
                 return Err(io::Error::other("the session is closed"));
             },
         };
-        let result = unit_client.round_trip(req, stall).await;
+        let result = unit_client.round_trip_limited(req, stall, limit).await;
         // served 标记（退役判定输入）随 B4 stalled 钩子接入。
         conn.finish();
         result
+    }
+
+    /// 带响应头的全量缓冲（同 [`Self::round_trip_limited`] 的选路/记账）。
+    pub(crate) async fn round_trip_parts_limited(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+        limit: Option<BodyLimit>,
+    ) -> io::Result<(StatusCode, HeaderMap, Bytes)> {
+        let client = self.acquire_client()?;
+        let Some(unit_client) = client.conn.client() else {
+            client.conn.finish();
+            return Err(io::Error::other("the session is closed"));
+        };
+        let result = unit_client.round_trip_parts_limited(req, stall, limit).await;
+        client.conn.finish();
+        result
+    }
+
+    /// 流式响应（记账持续到响应体流被 drop）。
+    pub(crate) async fn round_trip_stream(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+    ) -> io::Result<(StatusCode, HeaderMap, Box<dyn ChunkStream>)> {
+        let client = self.acquire_client()?;
+        let Some(unit_client) = client.conn.client() else {
+            client.conn.finish();
+            return Err(io::Error::other("the session is closed"));
+        };
+        match unit_client.round_trip_stream(req, stall).await {
+            Ok((status, headers, inner)) => Ok((
+                status,
+                headers,
+                Box::new(AccountedStream { inner, client }) as Box<dyn ChunkStream>,
+            )),
+            Err(e) => {
+                client.conn.finish();
+                Err(e)
+            },
+        }
+    }
+
+    fn acquire_client(&self) -> io::Result<Arc<XmuxClient<XdriveHttpClient>>> {
+        let clock = xray_frame::compat::clock();
+        let mut session = self.state.lock();
+        if session.closed {
+            return Err(io::Error::other("the session is closed"));
+        }
+        let mut migrate = false;
+        if let Some(current) = session.client.as_ref() {
+            let conn = &current.conn;
+            if conn.is_closed() || conn.reuse_expired(clock.as_ref()) {
+                migrate = true;
+            } else {
+                current.dec_left_requests();
+                migrate = current.left_requests() <= 0;
+            }
+        }
+        if session.client.is_none() || migrate {
+            let next = self.pool.get_xmux_client();
+            next.inc_open_usage();
+            next.dec_left_requests();
+            if let Some(current) = session.client.take() {
+                current.dec_open_usage();
+            }
+            session.client = Some(Arc::clone(&next));
+        }
+        let client = Arc::clone(session.client.as_ref().expect("client set above"));
+        client.conn.begin();
+        Ok(client)
     }
 
     /// 会话收尾（Go `sessionTransport.Close`）：归还池记账。
@@ -858,7 +1151,68 @@ impl SessionTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
     use super::*;
+
+    struct ScriptStream {
+        chunks: VecDeque<Bytes>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChunkStream for ScriptStream {
+        async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.chunks.pop_front())
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_stream_limited_aborts_at_cap() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let stream = Box::new(ScriptStream {
+            chunks: VecDeque::from([
+                Bytes::from_static(b"123456"),
+                Bytes::from_static(b"789012"),
+                Bytes::from_static(b"never-read"),
+            ]),
+            reads: Arc::clone(&reads),
+        });
+        let limit: BodyLimit = Arc::new(|_| BodyCap::error(10));
+        let err = collect_stream_limited(stream, StatusCode::OK, Some(&limit)).await.unwrap_err();
+        assert_eq!(response_too_large(&err), Some((StatusCode::OK, 10)), "{err}");
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "must stop before consuming rest of body");
+    }
+
+    #[tokio::test]
+    async fn collect_stream_limited_truncates_and_stops() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let stream = Box::new(ScriptStream {
+            chunks: VecDeque::from([
+                Bytes::from_static(b"123456"),
+                Bytes::from_static(b"789012"),
+                Bytes::from_static(b"never-read"),
+            ]),
+            reads: Arc::clone(&reads),
+        });
+        let limit: BodyLimit = Arc::new(|_| BodyCap::truncate(10));
+        let bytes = collect_stream_limited(stream, StatusCode::OK, Some(&limit)).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"1234567890"));
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "truncation must stop at the cap");
+    }
+
+    #[test]
+    fn chromium_h2_settings_match_go() {
+        // Go common/http2/chromium.go: chromiumStreamWindow=6<<20,
+        // chromiumConnWindow=15<<20, chromiumMaxHeaderListSize=256<<10.
+        assert_eq!(CHROMIUM_H2_STREAM_WINDOW, 6 << 20);
+        assert_eq!(CHROMIUM_H2_CONNECTION_WINDOW, 15 << 20);
+        assert_eq!(CHROMIUM_H2_MAX_HEADER_LIST_SIZE, 256 << 10);
+    }
 
     #[test]
     fn xmux_defaults_when_empty() {

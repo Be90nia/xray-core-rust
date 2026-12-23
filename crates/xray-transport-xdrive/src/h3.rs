@@ -24,12 +24,15 @@
 use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Buf as _, Bytes};
-use http::{Request, StatusCode};
+use http::{HeaderMap, Request, StatusCode};
 use rustls::ClientConfig as RustlsClientConfig;
 use xray_common::net::address::Address;
 use xray_transport::memory_settings::QuicParamsConfig;
 
-use crate::client::{ClientCore, OutRequest, REQUEST_PROGRESS_CHUNK, StallGuard, with_stall};
+use crate::client::{
+    BodyLimit, ChunkStream, ClientCore, OutRequest, REQUEST_PROGRESS_CHUNK, StallGuard,
+    collect_stream_limited, with_stall,
+};
 
 /// h3 单独 ALPN（Go `client.go:235` 的触发值；quinn 握手只协商一个）。
 const H3_ALPN: &[u8] = b"h3";
@@ -157,15 +160,39 @@ impl H3Client {
     }
 
     /// 一条请求：method/headers/body → status/body（Go `RoundTrip` 的全量缓冲形态，
-    /// 与 [`crate::client::service_round_trip`] 的 h2/h1 面同语义同停滞口径）。
+    /// 与 [`crate::client::service_round_trip_limited`] 的 h2/h1 面同语义同停滞口径）。
     ///
     /// # Errors
     /// 非 https 目标、建连/流错误、或 `stall` 内无字节推进（[`crate::client::err_stalled`]）。
-    pub(crate) async fn round_trip(
+    pub(crate) async fn round_trip_limited(
         &self,
         req: OutRequest,
         stall: Duration,
+        limit: Option<BodyLimit>,
     ) -> io::Result<(StatusCode, Bytes)> {
+        let (status, _headers, stream) = self.round_trip_stream(req, stall).await?;
+        let payload = collect_stream_limited(stream, status, limit.as_ref()).await?;
+        Ok((status, payload))
+    }
+
+    /// 带响应头的全量缓冲面（Drive 需要 Content-Range/Retry-After/Date/Location）。
+    pub(crate) async fn round_trip_parts_limited(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+        limit: Option<BodyLimit>,
+    ) -> io::Result<(StatusCode, HeaderMap, Bytes)> {
+        let (status, headers, stream) = self.round_trip_stream(req, stall).await?;
+        let payload = collect_stream_limited(stream, status, limit.as_ref()).await?;
+        Ok((status, headers, payload))
+    }
+
+    /// 流式响应面（Drive `readFrameStream` 的逐块消费 + 早停）。
+    pub(crate) async fn round_trip_stream(
+        &self,
+        req: OutRequest,
+        stall: Duration,
+    ) -> io::Result<(StatusCode, HeaderMap, Box<dyn ChunkStream>)> {
         let uri = req.uri.clone();
         // Go http3.Transport 只发 https URL（h3 恒 TLS）；http 目标在此 fail-visible。
         if uri.scheme_str() != Some("https") {
@@ -222,24 +249,12 @@ impl H3Client {
         .await?;
         guard.bump();
         let status = response.status();
-
-        let mut payload = Vec::new();
-        loop {
-            let chunk = with_stall(
-                async { stream.recv_data().await.map_err(h3_err("recv_data")) },
-                &guard,
-                stall,
-            )
-            .await?;
-            match chunk {
-                Some(data) => {
-                    payload.extend_from_slice(data.chunk());
-                    guard.bump();
-                },
-                None => break,
-            }
-        }
-        Ok((status, payload.into()))
+        let headers = response.headers().clone();
+        Ok((
+            status,
+            headers,
+            Box::new(H3ChunkStream { stream, guard, stall }) as Box<dyn ChunkStream>,
+        ))
     }
 
     /// 取（必要时建立）origin 连接。握手失败不落缓存（下次重试）。
@@ -324,6 +339,31 @@ impl H3Client {
     }
 }
 
+struct H3ChunkStream {
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    guard: Arc<StallGuard>,
+    stall: Duration,
+}
+
+#[async_trait::async_trait]
+impl ChunkStream for H3ChunkStream {
+    async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        let chunk = with_stall(
+            async { self.stream.recv_data().await.map_err(h3_err("recv_data")) },
+            &self.guard,
+            self.stall,
+        )
+        .await?;
+        match chunk {
+            Some(data) => {
+                self.guard.bump();
+                Ok(Some(Bytes::copy_from_slice(data.chunk())))
+            },
+            None => Ok(None),
+        }
+    }
+}
+
 /// 拥塞控制（Go client.go:259-268）：h3 只接受 `""`/`bbr`/`reno`，其余（含 `brutal`
 /// 与 `force-brutal`）硬错——brutal 是给 Hysteria 服务端的，不是给普通服务用的。
 ///
@@ -402,7 +442,7 @@ mod tests {
             headers: Vec::new(),
             body: None,
         };
-        let err = client.round_trip(req, Duration::from_secs(1)).await.unwrap_err();
+        let err = client.round_trip_limited(req, Duration::from_secs(1), None).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("https"), "{err}");
     }

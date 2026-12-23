@@ -16,6 +16,12 @@ fn walk<T>(payload: &[u8], path: &str, leaf: impl for<'a> Fn(&'a Value) -> Optio
     leaf(node)
 }
 
+/// 点路径取原值（Go `jsonWalk`：非法 JSON/中途失配 → `None`）。
+#[must_use]
+pub(crate) fn json_walk(payload: &[u8], path: &str) -> Option<Value> {
+    walk(payload, path, |v| Some(v.clone()))
+}
+
 /// 点路径取字符串值；缺省 `""`（Go `jsonString`）。
 #[must_use]
 pub(crate) fn json_string(payload: &[u8], path: &str) -> String {

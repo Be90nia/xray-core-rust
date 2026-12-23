@@ -1585,6 +1585,8 @@ mod tests {
             (r#"-5"#, "from=-5 to=-5"),
             (r#"{"from":-5,"to":5}"#, "from=-5 to=5"),
             (r#"{"from":0,"to":8}"#, "from=0 to=8"),
+            (r#"{"from":-1,"to":0}"#, "from=-1 to=0"),
+            (r#"{"from":0,"to":-1}"#, "from=-1 to=0"),
         ] {
             let settings = StreamSettings {
                 protocol: "splithttp".into(),
@@ -1616,7 +1618,7 @@ mod tests {
     async fn build_context_rejects_invalid_sc_max_each_post_bytes() {
         let owner = xray_frame::scope::ComponentScope::new("splithttp-hub-test");
         let (handler, _count) = greeting_handler();
-        for (from, to) in [(-5, -5), (-5, 5), (0, 8), (900_000, 100_000)] {
+        for (from, to) in [(-5, -5), (-5, 5), (0, 8), (-1, 0), (900_000, 100_000)] {
             let config = Arc::new(Config {
                 sc_max_each_post_bytes: Some(crate::config::RangeConfig::new(from, to)),
                 ..Default::default()

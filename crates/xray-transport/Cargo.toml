@@ -52,6 +52,8 @@ aes = "0.9"
 rsa = "0.9"
 # xmc 服务端密码恒时比较（对齐 Go xmc/server.go subtle.ConstantTimeCompare；已在 lockfile 传递依赖）
 subtle = { version = "2", default-features = false }
+# xmc Set Compression 解压（对齐 Go xmc/compression.go compress/zlib；workspace 既有依赖，零新增外部 crate）
+flate2 = { workspace = true }
 # num-bigint 全仓零引用；rsa 内部使用 num-bigint-dig(BigUint 实现)。
 num-traits = "0.2"
 num-integer = "0.1"

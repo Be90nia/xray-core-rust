@@ -1323,8 +1323,9 @@ mod tests {
         assert_eq!(cfg.sc_max_buffered_posts_limit().unwrap(), 30);
     }
 
-    /// GH #572：缺省归一化不变——缺失，或**交换后**仍 `to == 0`（`0` / `"0"` / `"0-0"` /
-    /// `{"from":-5,"to":0}`；Go 探针逐值同 → 默认 1MB），`1` 与正常大值照常放行。
+    /// GH #572：缺省归一化不变——缺失，或 `to == 0` 且无负下界（`0` / `"0"` / `"0-0"`；
+    /// Go 探针逐值同 → 默认 1MB），`1` 与正常大值照常放行。`{"from":-5,"to":0}`
+    /// 原先按 `to==0` 归一成默认；Go 5d3b40fc 的 `From < 0` 检查改为硬错。
     #[test]
     fn parse_splithttp_sc_max_each_post_bytes_keeps_default_and_legal_values() {
         let normalized = |json: Option<&str>| {
@@ -1344,10 +1345,17 @@ mod tests {
             Some(r#"{"scMaxEachPostBytes":0}"#),
             Some(r#"{"scMaxEachPostBytes":"0"}"#),
             Some(r#"{"scMaxEachPostBytes":"0-0"}"#),
-            Some(r#"{"scMaxEachPostBytes":{"from":-5,"to":0}}"#),
         ] {
             assert_eq!(normalized(json), (1_000_000, 1_000_000), "{json:?}");
         }
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"scMaxEachPostBytes":{"from":-5,"to":0}}"#).unwrap();
+        let err = parse_splithttp_config(Some(&v)).expect_err("负 From 必须硬错（Go 5d3b40fc）");
+        assert!(
+            err.to_string().contains("`scMaxEachPostBytes` must be greater than 0")
+                && err.to_string().contains("from=-5 to=0"),
+            "{err}"
+        );
         assert_eq!(normalized(None), (1_000_000, 1_000_000));
         assert_eq!(normalized(Some(r#"{"scMaxEachPostBytes":1}"#)), (1, 1));
         assert_eq!(normalized(Some(r#"{"scMaxEachPostBytes":"1"}"#)), (1, 1));

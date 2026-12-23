@@ -150,10 +150,10 @@ impl DeviceConfig {
     /// 解析 `dns` 字段语义（Go efc9e6da 删除 "local" 模式后）。
     ///
     /// - 空 → [`DnsConfig::Default`]（Cloudflare 四址）
-    /// - `["local"]` → 已废弃（Go 删除后 `netip.MustParseAddr` 直接 panic；Rust 保翻
-    ///   先例不硬错）：警告后回落 [`DnsConfig::Default`] 隧道 DNS
-    /// - 其余 → [`DnsConfig::Servers`]（非法 IP 字面量报错；Go 侧 `netip.MustParseAddr` 直接
-    ///   panic，Rust 侧返回错误更合理）
+    /// - `["local"]` → 已废弃（Go 5d3b40fc 起配置构建期 `netip.ParseAddr` 直接报错； Rust 保留既有
+    ///   warn 回落 [`DnsConfig::Default`] 先例，见 db7e1a17）
+    /// - 其余 → [`DnsConfig::Servers`]（非法 IP 字面量报 Go 同文错误 `WireGuard: invalid
+    ///   "remoteDNS" <s>`）
     pub fn resolve_dns(&self) -> Result<DnsConfig> {
         match self.dns.as_slice() {
             [] => Ok(DnsConfig::Default),
@@ -168,7 +168,7 @@ impl DeviceConfig {
                 let mut servers = Vec::with_capacity(entries.len());
                 for e in entries {
                     let ip: std::net::IpAddr = e.parse().map_err(|_| {
-                        WgError::InvalidConfig(format!("remoteDNS: invalid IP: {e}"))
+                        WgError::InvalidConfig(format!(r#"WireGuard: invalid "remoteDNS" {e}"#))
                     })?;
                     servers.push(ip);
                 }
@@ -176,6 +176,36 @@ impl DeviceConfig {
             },
         }
     }
+}
+
+/// 解析 JSON `remoteDNS`（camelCase/snake_case 取值由调用方完成）并按 Go
+/// `WireGuardConfig.Build`（5d3b40fc）逐项校验 IP 字面量。
+///
+/// `None`/`null` → 空；非数组/非字符串元素 → 硬错（Go JSON unmarshal 同拒）；
+/// 非法 IP → Go 同文 `WireGuard: invalid "remoteDNS" <s>`。`["local"]` 保留既有
+/// 兼容语义（db7e1a17：警告后回落默认隧道 DNS），不在构建期拒绝。
+pub fn parse_remote_dns_from_json(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<Vec<String>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = value.as_array() else {
+        return Err(format!(r#"WireGuard: invalid "remoteDNS": expected an array, got {value}"#));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!(
+                r#"WireGuard: invalid "remoteDNS": entries must be strings, got {item}"#
+            ));
+        };
+        if s != "local" && s.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!(r#"WireGuard: invalid "remoteDNS" {s}"#));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 /// `remoteDNS` 解析结果（Go client.go `dnses` 列表的 Rust 形态；efc9e6da 后无 "local" 模式）。
@@ -253,7 +283,29 @@ mod tests {
 
         cfg.dns = vec!["dns.google".into()];
         let err = cfg.resolve_dns().unwrap_err();
-        assert!(err.to_string().contains("invalid IP"), "{err}");
+        assert!(err.to_string().contains(r#"WireGuard: invalid "remoteDNS" dns.google"#), "{err}");
+    }
+
+    #[test]
+    fn parse_remote_dns_from_json_matches_go_validation() {
+        use serde_json::json;
+        assert_eq!(parse_remote_dns_from_json(None).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_remote_dns_from_json(Some(&json!(null))).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_remote_dns_from_json(Some(&json!([]))).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_remote_dns_from_json(Some(&json!(["1.1.1.1", "2606:4700:4700::1111"]))).unwrap(),
+            vec!["1.1.1.1".to_string(), "2606:4700:4700::1111".to_string()]
+        );
+        // Go 同文错误：非法 IP 字面量（5d3b40fc）
+        assert_eq!(
+            parse_remote_dns_from_json(Some(&json!(["dns.google"]))).unwrap_err(),
+            r#"WireGuard: invalid "remoteDNS" dns.google"#
+        );
+        // 非数组 / 非字符串元素：Go JSON unmarshal 硬错，Rust 同样拒绝
+        assert!(parse_remote_dns_from_json(Some(&json!("1.1.1.1"))).is_err());
+        assert!(parse_remote_dns_from_json(Some(&json!([1]))).is_err());
+        // 既有兼容语义（db7e1a17）：["local"] 留到 resolve_dns 警告回落
+        assert_eq!(parse_remote_dns_from_json(Some(&json!(["local"]))).unwrap(), vec!["local"]);
     }
 
     #[test]

@@ -470,10 +470,12 @@ impl Config {
         }
     }
 
-    /// [`Self::normalized_sc_max_each_post_bytes`] 的受校验形态：归一化结果必须
-    /// `from > 0`、`to > 0`、`from <= to`，否则返回点名字段与实际值的文案。两条配置
-    /// 入口（JSON [`crate::register::parse_splithttp_config`] / proto
-    /// [`Self::from_proto`]）与运行期消费点（[`Self::sc_max_each_post_bytes_limit`] /
+    /// [`Self::normalized_sc_max_each_post_bytes`] 的受校验形态：原始区间不得
+    /// 负值 / 零下界，归一化结果必须 `from > 0`、`to > 0`、`from <= to`，否则返回
+    /// 点名字段与实际值的文案（前缀对齐 Go 5d3b40fc
+    /// `` `scMaxEachPostBytes` must be greater than 0 ``）。两条配置入口（JSON
+    /// [`crate::register::parse_splithttp_config`] / proto [`Self::from_proto`]）与
+    /// 运行期消费点（[`Self::sc_max_each_post_bytes_limit`] /
     /// [`Self::sampled_sc_max_each_post_bytes`]）共用同一判据。
     ///
     /// Go 配置期不校验，恶果留到运行期：出站 packet-up 拨号见 `From <= 0` 直接 panic
@@ -484,13 +486,23 @@ impl Config {
     pub(crate) fn validated_sc_max_each_post_bytes(
         &self,
     ) -> std::result::Result<RangeConfig, String> {
+        // Go `SplitHTTPConfig.Build`（5d3b40fc）：先按原始区间拒负值 / 零下界，
+        // 再归一（`to == 0` → 默认 1MB）。修前 `Some({from:-1,to:0})` 归一成默认
+        // 而绕过校验（Go 报 From<0）。错误前缀与 Go 同文，并保留区间细节便于定位。
+        if let Some(raw) = self.sc_max_each_post_bytes {
+            if raw.from < 0 || raw.to < 0 || (raw.to > 0 && raw.from <= 0) {
+                return Err(format!(
+                    "`scMaxEachPostBytes` must be greater than 0 (from={} to={})",
+                    raw.from, raw.to
+                ));
+            }
+        }
         let range = self.normalized_sc_max_each_post_bytes();
         if range.from > 0 && range.to > 0 && range.from <= range.to {
             Ok(range)
         } else {
             Err(format!(
-                "splithttpSettings.scMaxEachPostBytes must satisfy from > 0, to > 0 and \
-                 from <= to, got from={} to={}",
+                "`scMaxEachPostBytes` must be greater than 0 (from={} to={})",
                 range.from, range.to
             ))
         }

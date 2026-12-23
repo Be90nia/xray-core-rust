@@ -106,8 +106,12 @@ impl std::fmt::Debug for ResolverConfig {
 impl ResolverConfig {
     /// Go `NewResolver`（resolver.go:17-27）的 `type` 分派：udp/tcp 照常构造，
     /// https（DOH）配置期校验并产出 `doh::DohParams`；未知 type 同 Go 报
-    /// "unknown type"。
+    /// "unknown type"。`quic_config.congestion == "brutal"` 依 Go `XDNS.Build`
+    /// （5d3b40fc）硬错（宁不做任何 type 的静默接受）。
     pub fn from_proto(p: &ResolverProto) -> io::Result<Self> {
+        if p.quic_config.as_ref().is_some_and(|q| q.congestion.eq_ignore_ascii_case("brutal")) {
+            return Err(mask_err(XDNS_BRUTAL_ERROR));
+        }
         let kind = match p.r#type.as_str() {
             "udp" => ResolverKind::Udp,
             "tcp" => ResolverKind::Tcp,
@@ -134,6 +138,10 @@ impl ResolverConfig {
         })
     }
 }
+
+/// Go `XDNS.Build`（5d3b40fc）：`quicConfig.congestion == "brutal"` 硬错文案。
+const XDNS_BRUTAL_ERROR: &str =
+    r#"XDNS: "brutal" is for Hysteria, use "force-brutal", "bbr" or "reno""#;
 
 /// xdns 配置（对应 Go `xdns.Config` protobuf）。
 #[derive(Debug, Clone, Default)]
@@ -301,6 +309,15 @@ pub(crate) fn build_resolver_configs(v: &serde_json::Value) -> io::Result<Vec<Re
             _ => 0,
         };
         let worker = if worker == 0 { 32 } else { worker };
+        // Go `XDNS.Build`（5d3b40fc）：任一 resolver 带 quicConfig 时先 Build
+        // QuicParamsConfig（含 ToLower），congestion == "brutal" 即配置期硬错
+        // （与 addr scheme 无关）。
+        if let Some(quic) = obj.get("quicConfig").filter(|v| !v.is_null()) {
+            let qp = crate::memory_settings::parse_quic_params_config(Some(quic))?;
+            if qp.as_ref().is_some_and(|p| p.congestion.eq_ignore_ascii_case("brutal")) {
+                return Err(mask_err(XDNS_BRUTAL_ERROR));
+            }
+        }
         let addrs: &[serde_json::Value] = match obj.get("addrs") {
             None | Some(serde_json::Value::Null) => &[],
             Some(serde_json::Value::Array(a)) => a,
@@ -660,6 +677,40 @@ mod tests {
         assert_eq!(rc.kind, ResolverKind::Tcp);
         assert_eq!(rc.addr, "1.1.1.1:53");
         assert_eq!(rc.worker, 2);
+    }
+
+    /// 5d3b40fc：Go `XDNS.Build` 任一 resolver 的 quicConfig congestion=brutal 硬错
+    /// （Go 同文；udp/tcp 的 quicConfig Go 也 Build，不因未消费而跳过）。
+    #[test]
+    fn quic_config_brutal_rejected_like_go() {
+        for resolver in [
+            serde_json::json!({"addrs": ["1.1.1.1:53"], "quicConfig": {"congestion": "brutal"}}),
+            serde_json::json!({"addrs": ["https://dns.google/dns-query"], "quicConfig": {"congestion": "BRUTAL"}}),
+            serde_json::json!({"addrs": ["tcp://1.1.1.1:53"], "quicConfig": {"congestion": "brutal"}}),
+        ] {
+            let v = serde_json::json!({"resolvers": [resolver]});
+            let err = build_resolver_configs(&v).expect_err("brutal 必须硬错");
+            assert!(err.to_string().contains(XDNS_BRUTAL_ERROR), "resolver={resolver}: {err}");
+        }
+        // bbr / null quicConfig / 缺失 quicConfig 放行
+        for resolver in [
+            serde_json::json!({"addrs": ["1.1.1.1:53"], "quicConfig": {"congestion": "bbr"}}),
+            serde_json::json!({"addrs": ["1.1.1.1:53"], "quicConfig": null}),
+            serde_json::json!({"addrs": ["1.1.1.1:53"]}),
+        ] {
+            let v = serde_json::json!({"resolvers": [resolver]});
+            build_resolver_configs(&v).expect("合法 quicConfig 必须放行");
+        }
+        // proto 路径同判
+        let Err(e) = ResolverConfig::from_proto(&ResolverProto {
+            r#type: "udp".into(),
+            addr: "1.1.1.1:53".into(),
+            quic_config: Some(QuicParams { congestion: "brutal".into(), ..Default::default() }),
+            ..Default::default()
+        }) else {
+            panic!("proto udp + brutal 必须硬错");
+        };
+        assert!(e.to_string().contains(XDNS_BRUTAL_ERROR), "{e}");
     }
 
     /// `from_proto` 按 Go `resolver.go NewResolver` 分派：udp/tcp/https 均构造

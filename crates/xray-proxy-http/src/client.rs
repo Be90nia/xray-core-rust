@@ -101,8 +101,11 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
         ));
     }
     // 地址：Go `Address.Build()` = ParseAddress（IP 字面量 → IP，否则域名）。
-    let addr_str =
-        v.get("address").and_then(|a| a.as_str()).ok_or_else(|| "missing address".to_string())?;
+    // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错。
+    let addr_str = v
+        .get("address")
+        .and_then(|a| a.as_str())
+        .ok_or_else(|| r#"HTTP: "address" is not set"#.to_string())?;
     let address: Address = addr_str.parse().map_err(|e| format!("invalid address: {e}"))?;
     // Go `Port uint16`：缺失/越界语义——缺失=0（Go zero value）；越界在
     // as_u64 后按 u16 上限校验（Go json 解码 uint16 对 65536+ 直接报错）。
@@ -905,8 +908,12 @@ mod tests {
 
     #[test]
     fn parse_http_config_missing_address_fails() {
-        let err = parse_http_config(b"{}").unwrap_err();
-        assert!(err.contains("address"), "unexpected error: {err}");
+        // Go 5d3b40fc 后缺 address 走 AnyIP 兜底；本仓维持 fail-visible 硬错。
+        assert_eq!(parse_http_config(b"{}").unwrap_err(), r#"HTTP: "address" is not set"#);
+        assert_eq!(
+            parse_http_config(br#"{"address":null,"port":8080}"#).unwrap_err(),
+            r#"HTTP: "address" is not set"#
+        );
     }
 
     /// GH #622：Go legacy 顶层单服务器形态（address/port/user/pass/level/email），

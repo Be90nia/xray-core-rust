@@ -1,10 +1,10 @@
 //! `Storage` 契约 + 构造分派 + 共享实例表。对应 Go `storage.go`。
 //!
 //! 归属（规划 §4.1）：对象名布局是 xdrive 的 wire 契约 → 协议方向件留本 crate。
-//! [`SlotStore`] 是 B5 环形槽位的 trait 形态（Go `slotStore`）；B4 落 Drive 实现、
-//! B5 填四方法并由 `slots.rs` 消费。
+//! [`SlotStore`] 是 Go `driveStorage` 槽位/媒体帧线协议面的 trait 形态（B5 环形
+//! 槽位 v2 由 `slots.rs` 消费）。
 
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, fmt, io, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -16,11 +16,17 @@ use crate::{config::Config, local::LocalStorage};
 pub const TEMP_PREFIX: &str = ".xdrive-tmp-";
 
 /// 单条 list 结果（Go `Entry`）。`inline` 只有槽位/announce 内联载荷才有值；
-/// local 后端恒 `None`。
-#[derive(Debug, Clone)]
+/// local 后端恒 `None`。`created` / `drive_*` 仅 google-drive 列表填充
+/// （Go `Entry.created` / `driveID` / `driveDescription` / `driveParentID`）。
+#[derive(Debug, Clone, Default)]
 pub struct Entry {
     pub name: String,
     pub inline: Option<Vec<u8>>,
+    /// 后端给出的创建时刻（已换算到本端时钟；Go `Entry.created`）。
+    pub created: Option<SystemTime>,
+    pub drive_id: String,
+    pub drive_description: String,
+    pub drive_parent_id: String,
 }
 
 /// 序号窗口列举结果（GH #732 / bd 8da8i）：只带序号落在 `[from, from + limit]`
@@ -39,7 +45,13 @@ impl SegmentWindow {
         let until = from.saturating_add(i64::try_from(limit).unwrap_or(i64::MAX));
         let mut window = Self { entries: Vec::new(), ahead: false };
         for entry in listed {
-            let Some(seq) = crate::wal::parse_entry(&entry.name) else { continue };
+            let seq = match crate::wal::parse_entry(&entry.name) {
+                Some(seq) => seq,
+                None => match crate::wal::parse_commit_entry(&entry.name) {
+                    Some(seq) => seq,
+                    None => continue,
+                },
+            };
             if seq < from {
                 continue; // 已消费的历史段：不占本轮状态
             }
@@ -64,6 +76,18 @@ pub trait Storage: Send + Sync {
     /// 缺失 → [`ErrorKind::NotFound`](std::io::ErrorKind)（对齐 Go `errNotFound`
     /// 哨兵；调用方用 [`is_not_found`] 判定）。
     async fn get(&self, name: &str) -> io::Result<Vec<u8>>;
+
+    /// 带上限读取（Go `adapterObjectLimit` 的 ctx 覆写面；template 据此把
+    /// 响应体上限收到调用方额度，其余后端缺省忽略）。
+    async fn get_limited(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let _ = limit;
+        self.get(name).await
+    }
+
+    /// 是否需要 WAL `.commit` 旁证（Go `requiresWALCommit`：仅 template 后端）。
+    fn requires_wal_commit(&self) -> bool {
+        false
+    }
 
     async fn delete(&self, name: &str) -> io::Result<()>;
 
@@ -108,29 +132,110 @@ pub trait Storage: Send + Sync {
     }
 }
 
-/// 环形槽位存储契约（Go `slotStore`）：按 id 写读对象（description + body）。
-/// `lane=true` 走 Drive reserved 车道（Go `laneKey`，槽位控制面）；仅
-/// google-drive 实现（Go 实测 template/s3/local 均无 makeSlot/setSlot）。
+/// Drive 文件元数据（Go `driveFile`）。槽位/公告对象除 `description` 外还携带
+/// `properties` / 名字 / 父目录等确认字段。
+#[derive(Debug, Clone, Default)]
+pub struct DriveFile {
+    pub properties: HashMap<String, String>,
+    pub mime_type: String,
+    pub trashed: bool,
+    pub created_time: String,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub parents: Vec<String>,
+}
+
+impl DriveFile {
+    /// Go `driveFile.regular`：非 Google 原生文档（对象创建用 `application/octet-stream`）。
+    #[must_use]
+    pub fn regular(&self) -> bool {
+        !self.mime_type.is_empty() && !self.mime_type.starts_with("application/vnd.google-apps.")
+    }
+}
+
+/// Drive 写回确认钩子（Go `driveWriteCredit`）：写后读回确认等待期间，可由
+/// 缓存命中或对端信用先行判定成功，避免整段宽限窗空等。
+#[async_trait]
+pub trait WriteCreditCheck: Send + Sync {
+    /// 已缓存/带内信用是否已证实该帧（Go `cached()`）。
+    fn cached(&self) -> bool;
+    /// 主动读对端水位线核验（Go `poll(ctx)`）。
+    async fn poll(&self) -> io::Result<bool>;
+}
+
+/// 环形槽位 + 媒体帧存储契约（Go `*driveStorage` 的槽位读写面）。
 #[async_trait]
 pub trait SlotStore: Send + Sync {
-    /// 槽位创建（Go `makeSlot`）：空 description 建档，返回后端对象 id。
-    async fn make_slot(&self, name: &str, lane: bool) -> io::Result<String>;
+    /// 预留 `2*(depth+1)+1` 个槽位/公告对象 ID（Go `takeIDs` → `generateIds`）。
+    async fn take_ids(&self, depth: usize) -> io::Result<Vec<String>>;
 
-    /// 槽位写（Go `setSlot`）：description 必写；`body` 有则一并写入。
-    async fn set_slot(
+    /// 按 id 读对象元数据（Go `readFile`；字段列表逗号分隔）。
+    async fn read_file(&self, id: &str, fields: &str) -> io::Result<DriveFile>;
+
+    /// 写对象（Go `writeFile`）：`name` 非空 = 创建（展平名字），空 = PATCH 既有
+    /// id；`payload` 非空 = multipart（`tag` 为每 256KiB 块前缀的 8B 序列 tag）。
+    async fn write_file(
         &self,
         id: &str,
-        description: &str,
-        body: Option<&[u8]>,
-        lane: bool,
+        name: &str,
+        file: DriveFile,
+        payload: Option<&[u8]>,
+        tag: &[u8],
+        check_ack: Option<Arc<dyn WriteCreditCheck>>,
     ) -> io::Result<()>;
 
-    /// 槽位描述读（Go `readDescription`）；缺失 →
-    /// [`ErrorKind::NotFound`](std::io::ErrorKind)（[`is_not_found`] 判定）。
-    async fn read_description(&self, id: &str, lane: bool) -> io::Result<String>;
+    /// 流式读一帧媒体体（Go `readFrameStream`）：256KiB 块 8B tag + Range 续传。
+    async fn read_frame_stream(
+        &self,
+        id: &str,
+        frame: &crate::slots::SlotFrame,
+        out: tokio::sync::mpsc::Sender<Vec<u8>>,
+        verified: Arc<std::sync::atomic::AtomicI64>,
+    ) -> io::Result<()>;
 
-    /// 槽位体读（Go `readBody`）；缺失 → NotFound。
-    async fn read_body(&self, id: &str) -> io::Result<Vec<u8>>;
+    /// 从公告条目读并解码环（Go `readRing`）；不合法 → `Ok(None)`。
+    async fn read_ring(
+        &self,
+        session: &str,
+        entry: &Entry,
+    ) -> io::Result<Option<crate::slots::Ring>>;
+
+    /// 认领下行环末槽位（写 `xdriveAccepted` 属性，Go `claimAnnouncement`）。
+    async fn claim_announcement(
+        &self,
+        table: &mut crate::slots::SlotTable,
+        owner: &str,
+    ) -> io::Result<()>;
+
+    /// 目录列举（Go `lookup`）：`cleanup=false` 列目录条目；`cleanup=true` 列
+    /// 待删物理 id（键为 id，含空键占位）。仅 `sessions`/`streams` 及其清理面。
+    async fn lookup(&self, path: &str, cleanup: bool) -> io::Result<HashMap<String, Entry>>;
+
+    /// 按物理 id 删对象（Go `deleteFile`）；404 视为成功。
+    async fn delete_file(&self, id: &str) -> io::Result<()>;
+
+    /// 读媒体体（Go `getMedia`），带上限。
+    async fn get_media(&self, id: &str, limit: usize) -> io::Result<Vec<u8>>;
+
+    /// Drive 共享冷却窗是否生效（Go `rideStorage.cooling`；环槽读写据此让路）。
+    fn cooling(&self) -> bool;
+
+    /// 该 id 是否仍在对端预选未核验集合中（Go `driveStorage.unchecked.Load`）。
+    fn is_unchecked(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// 是否 Drive `appDataFolder` 空间（Go `drive.space == "appDataFolder"`）：
+    /// 公告清理据此按物理 file id 删除而非按名字再查。
+    fn app_data_folder(&self) -> bool {
+        false
+    }
+
+    /// 媒体读并发车道数（Go `len(store.pools[mediaLane].lanes)`，至少 4）。
+    fn media_lanes(&self) -> usize {
+        4
+    }
 }
 
 /// 「对象不存在」哨兵（Go `errNotFound`）。
@@ -142,6 +247,116 @@ pub fn not_found() -> io::Error {
 #[must_use]
 pub fn is_not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
+}
+
+macro_rules! typed_error {
+    ($name:ident, $text:expr) => {
+        #[derive(Debug)]
+        pub struct $name;
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str($text)
+            }
+        }
+
+        impl std::error::Error for $name {}
+    };
+}
+
+typed_error!(DriveSizeError, "Drive response exceeds size limit");
+typed_error!(DriveScopeError, "Drive file does not belong to the announced session");
+typed_error!(DriveRangeError, "Drive range not yet available");
+typed_error!(InvalidCreditError, "invalid receiver watermark");
+typed_error!(AnnouncementClaimedError, "Drive announcement already claimed");
+
+/// 模板适配层永久错误（Go `adapterPermanentError`）：不可重试的配置/响应缺陷。
+#[derive(Debug)]
+pub struct AdapterPermanentError(pub String);
+impl fmt::Display for AdapterPermanentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for AdapterPermanentError {}
+
+/// 拒收上传载荷（Go `refusedPayload`，400/413 on POST/PATCH）：不可重试/不可覆写。
+#[derive(Debug)]
+pub struct RefusedPayloadError(pub String);
+impl fmt::Display for RefusedPayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RefusedPayloadError {}
+
+/// 可重放的创建失败（Go `retryableDriveCreate`）：POST 5xx 可换生成 ID 重放一次。
+#[derive(Debug)]
+pub struct RetryableDriveCreateError(pub String);
+impl fmt::Display for RetryableDriveCreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RetryableDriveCreateError {}
+
+pub(crate) fn drive_size_error() -> io::Error {
+    io::Error::other(DriveSizeError)
+}
+pub(crate) fn drive_scope_error() -> io::Error {
+    io::Error::other(DriveScopeError)
+}
+pub(crate) fn drive_range_error() -> io::Error {
+    io::Error::other(DriveRangeError)
+}
+pub(crate) fn invalid_credit_error() -> io::Error {
+    io::Error::other(InvalidCreditError)
+}
+pub(crate) fn announcement_claimed_error() -> io::Error {
+    io::Error::other(AnnouncementClaimedError)
+}
+pub(crate) fn refused_payload_error(message: impl Into<String>) -> io::Error {
+    io::Error::other(RefusedPayloadError(message.into()))
+}
+pub(crate) fn retryable_create_error(message: impl Into<String>) -> io::Error {
+    io::Error::other(RetryableDriveCreateError(message.into()))
+}
+pub(crate) fn adapter_permanent_error(message: impl Into<String>) -> io::Error {
+    io::Error::other(AdapterPermanentError(message.into()))
+}
+#[must_use]
+pub(crate) fn is_adapter_permanent(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<AdapterPermanentError>())
+}
+
+#[must_use]
+pub(crate) fn is_drive_size(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<DriveSizeError>())
+}
+
+#[must_use]
+pub(crate) fn is_drive_scope(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<DriveScopeError>())
+}
+#[must_use]
+pub(crate) fn is_drive_range(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<DriveRangeError>())
+}
+#[must_use]
+pub(crate) fn is_invalid_credit(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<InvalidCreditError>())
+}
+#[must_use]
+pub(crate) fn is_announcement_claimed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<AnnouncementClaimedError>())
+}
+#[must_use]
+pub(crate) fn is_refused_payload(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<RefusedPayloadError>())
+}
+#[must_use]
+pub(crate) fn is_retryable_create(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<RetryableDriveCreateError>())
 }
 
 /// 该 `service` 是否提供槽位后端（`Storage::as_slot_store` 的覆写面：当前仅
@@ -157,33 +372,57 @@ pub fn service_has_slots(service: &str) -> bool {
     crate::config::DRIVE_SERVICES.contains(&service)
 }
 
-/// 按流设置构造后端（Go `newStorage`）。
+/// 按流设置构造后端（Go `newStorage`），返回带 root 计数的持有者。
 ///
-/// `local` 直建；`template` 经共享实例表去重（Go `sharedStorage`）——dial/serve
-/// 同配置共享同一后端与 XMUX 连接池；`s3`/`google-drive` 随 B3/B4 接入。
+/// 非 local 且无 finalmask 掩码的后端按 [`share_key`] 进程级去重；命中即共享
+/// 同一后端并累加 root 计数；末持有者 `release` 后摘除并调用后端 `Close`。
+pub fn new_storage_owner(
+    settings: &xray_transport::dialer::StreamSettings,
+) -> io::Result<Arc<StorageOwner>> {
+    // Go `testStorageFactory`：测试替换后端工厂（生产恒 None）。测试后端不走共享表。
+    let factory = TEST_FACTORY.read().clone();
+    if let Some(factory) = factory {
+        let backend = factory(settings)?;
+        return Ok(StorageOwner::new(backend, String::new()));
+    }
+    let config = Config::from_settings(settings)?;
+    if let Some(key) = sharing_key(settings, &config) {
+        let mut table = SHARED.lock();
+        if let Some(owner) = table.owners.get(&key).cloned() {
+            owner.hold_locked("", 1);
+            return Ok(owner);
+        }
+        let backend = build_backend(settings, &config)?;
+        let owner = StorageOwner::new(backend, key.clone());
+        table.owners.insert(key, Arc::clone(&owner));
+        return Ok(owner);
+    }
+    let backend = build_backend(settings, &config)?;
+    Ok(StorageOwner::new(backend, String::new()))
+}
+
+fn build_backend(
+    settings: &xray_transport::dialer::StreamSettings,
+    config: &Config,
+) -> io::Result<Arc<dyn Storage>> {
+    match config.service.as_str() {
+        "local" => Ok(Arc::new(LocalStorage::new(&config.remote_folder)?)),
+        service if service_has_slots(service) => {
+            Ok(Arc::new(crate::drive::DriveStorage::new(settings, config)?))
+        },
+        "template" => Ok(Arc::new(crate::template::TemplateStorage::new(settings, config)?)),
+        "s3" => Ok(Arc::new(crate::s3::S3Storage::new(settings, config)?)),
+        other => Err(io::Error::other(format!("unsupported service: {other}"))),
+    }
+}
+
+/// 按流设置构造后端（兼容面：返回 root 持有者的 `Storage` 视图，不自动释放 root）。
+///
+/// 生产路径（dial/serve）用 [`new_storage_owner`] 显式 `session`/`release`。
 pub fn new_storage(
     settings: &xray_transport::dialer::StreamSettings,
 ) -> io::Result<Arc<dyn Storage>> {
-    // Go `testStorageFactory`：测试替换后端工厂（生产恒 None）。
-    let factory = TEST_FACTORY.read().clone();
-    if let Some(factory) = factory {
-        return factory(settings);
-    }
-    let config = Config::from_settings(settings)?;
-    match config.service.as_str() {
-        "local" => Ok(Arc::new(LocalStorage::new(&config.remote_folder)?)),
-        service if service_has_slots(service) => shared_storage(Some(settings), &config, || {
-            Ok(Arc::new(crate::drive::DriveStorage::new(settings, &config)?))
-        }),
-        "template" => shared_storage(Some(settings), &config, || {
-            Ok(Arc::new(crate::template::TemplateStorage::new(settings, &config)?))
-        }),
-        // s3 分派臂：XdriveB3 移交（bd hjtlk B3；构造在 S3Storage::new 内 fail-visible）。
-        "s3" => shared_storage(Some(settings), &config, || {
-            Ok(Arc::new(crate::s3::S3Storage::new(settings, &config)?))
-        }),
-        other => Err(io::Error::other(format!("unsupported service: {other}"))),
-    }
+    Ok(new_storage_owner(settings)? as Arc<dyn Storage>)
 }
 
 // ── 测试替换工厂（Go `testStorageFactory`）────────────────────────────────
@@ -211,53 +450,299 @@ pub fn reset_test_storage_factory() {
     *TEST_FACTORY.write() = None;
 }
 
-/// 会话存储（Go `sessionStorage`）：云后端返回会话视图（走 XMUX 连接池），
-/// 其余原样返回（Dial 每会话、Listener 每接受连接各取一次）。
+/// 会话存储（Go `sessionStorage` 的直接会话视图面；生产 dial/serve 走
+/// [`StorageOwner::session`] 租约）。云后端返回会话视图，其余原样返回。
 #[must_use]
 pub fn session_storage(storage: Arc<dyn Storage>) -> Arc<dyn Storage> {
     storage.session().unwrap_or(storage)
 }
 
-// ── 共享实例表（Go `shared`/`sharedStorage`/`shareKey`/`resetSharedStorage`）──
-//
-// 云后端按 share_key 进程级去重（token/连接复用）：B2 起 `template` 分派臂消费
-// （`new_storage`），dial 与 serve 同配置共享同一后端实例与 XMUX 连接池。
+// ── 共享实例表（Go `shared`/`shareKey`/`storageOwner`/`resetSharedStorage`）────
 
-static SHARED: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, Arc<dyn Storage>>>> =
-    std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+struct SharedTable {
+    owners: HashMap<String, Arc<StorageOwner>>,
+}
 
-/// 共享实例去重键（Go `shareKey`）：service/remoteFolder/s3 三元/secrets/
-/// security 类型/destination 以 `\0` 连接后 sha256 hex（禁 FNV/XXH——非加密摘要
-/// 做凭据键会引入可碰撞面）。
+static SHARED: std::sync::LazyLock<parking_lot::Mutex<SharedTable>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(SharedTable { owners: HashMap::new() }));
+
+/// 共享实例去重键（Go `shareKey`）：JSON profile（字段/元素边界保留、map 键有序）
+/// 覆盖 Template/Xmux/TLS/Socket/Quic/Destination/S3；sha256 hex。
 #[must_use]
 pub fn share_key(
     settings: Option<&xray_transport::dialer::StreamSettings>,
     config: &Config,
 ) -> String {
-    let mut parts: Vec<String> = vec![config.service.clone(), config.remote_folder.clone()];
+    let mut profile = vec![
+        serde_json::json!(config.service),
+        serde_json::json!(config.remote_folder),
+        config.template.clone().unwrap_or(serde_json::Value::Null),
+        serde_json::json!(config.secrets),
+        config.xmux.clone().unwrap_or(serde_json::Value::Null),
+        serde_json::json!(settings.map_or("", |s| s.security.as_str())),
+        settings.and_then(|s| s.security_json.clone()).unwrap_or(serde_json::Value::Null),
+        settings.and_then(|s| s.sockopt_json.clone()).unwrap_or(serde_json::Value::Null),
+        settings
+            .and_then(|s| s.finalmask_json.as_ref())
+            .and_then(|f| f.get("quicParams"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    ];
+    if let Some((address, port)) = settings.and_then(|s| s.fronting.as_ref()) {
+        profile.push(serde_json::json!(format!("tcp:{address}:{port}")));
+    }
     if let Some(s3) = config.s3.as_ref() {
-        // s3 子对象 B3 才强类型化；去重键按 Go 字段直读（缺省空串 + region 缺省）。
         let get = |k: &str| s3.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let path_style = s3.get("pathStyle").and_then(|v| v.as_bool()).unwrap_or(false);
-        parts.push(get("endpoint"));
-        parts.push(if get("region").is_empty() { "us-east-1".to_string() } else { get("region") });
-        parts.push(get("bucket"));
-        parts.push(if path_style { "path-style" } else { "virtual-hosted-style" }.to_string());
+        let region = get("region");
+        profile.push(serde_json::json!(get("endpoint")));
+        profile.push(serde_json::json!(if region.is_empty() {
+            "us-east-1".to_string()
+        } else {
+            region
+        }));
+        profile.push(serde_json::json!(get("bucket")));
+        profile.push(serde_json::json!(path_style));
     }
-    parts.extend(config.secrets.iter().cloned());
-    if let Some(settings) = settings {
-        parts.push(settings.security.clone());
-        if let Some((address, port)) = settings.fronting.as_ref() {
-            parts.push(format!("{address}:{port}"));
-        }
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(parts.join("\x00"));
-    let sum = hasher.finalize();
+    let bytes = serde_json::to_vec(&profile).unwrap_or_default();
+    let sum = Sha256::digest(&bytes);
     std_ext::encode::hex_encode(&sum, std_ext::encode::HexCase::Lower)
 }
 
-/// 进程级共享实例获取（Go `sharedStorage`）：命中即复用，未命中 build 后入表。
+fn finalmask_has_masks(settings: &xray_transport::dialer::StreamSettings) -> bool {
+    let Some(fm) = settings.finalmask_json.as_ref() else { return false };
+    let non_empty =
+        |key: &str| fm.get(key).and_then(|v| v.as_array()).is_some_and(|arr| !arr.is_empty());
+    non_empty("tcp") || non_empty("udp")
+}
+
+/// 共享键（Go `newStorage` 条件）：local 与带 finalmask 掩码的配置不共享。
+fn sharing_key(
+    settings: &xray_transport::dialer::StreamSettings,
+    config: &Config,
+) -> Option<String> {
+    if config.service == "local" || finalmask_has_masks(settings) {
+        return None;
+    }
+    Some(share_key(Some(settings), config))
+}
+
+/// 共享后端持有者（Go `storageOwner`）：空 ID 计 root（Dial/Listener）；会话 ID
+/// 计连接或独占清理标记（-1）。
+pub struct StorageOwner {
+    backend: Arc<dyn Storage>,
+    key: String,
+    sessions: parking_lot::Mutex<HashMap<String, i64>>,
+}
+
+impl StorageOwner {
+    /// 新建持有者（root 计数 1）；仅测试/分派内部使用。
+    pub(crate) fn new(backend: Arc<dyn Storage>, key: String) -> Arc<Self> {
+        let mut sessions = HashMap::new();
+        sessions.insert(String::new(), 1);
+        Arc::new(Self { backend, key, sessions: parking_lot::Mutex::new(sessions) })
+    }
+
+    fn hold_locked(&self, id: &str, delta: i64) -> bool {
+        let mut sessions = self.sessions.lock();
+        let n = sessions.get(id).copied().unwrap_or(0);
+        if n < 0 || (n > 0 && delta < 0) {
+            return false;
+        }
+        let next = n + delta;
+        if next == 0 {
+            sessions.remove(id);
+        } else {
+            sessions.insert(id.to_string(), next);
+        }
+        true
+    }
+
+    /// 计数变动（Go `hold`）：独占清理标记 `delta=-1` 要求当前位置无持有者。
+    pub fn hold(&self, id: &str, delta: i64) -> bool {
+        let _table = SHARED.lock();
+        self.hold_locked(id, delta)
+    }
+
+    /// 计数回退与末持有者收尾（Go `release`）：先摘表再调后端 `Close`。
+    pub async fn release(&self, id: &str) -> io::Result<()> {
+        let should_close = {
+            let mut table = SHARED.lock();
+            let mut sessions = self.sessions.lock();
+            let next = sessions.get(id).copied().unwrap_or(0) - 1;
+            if next <= 0 {
+                sessions.remove(id);
+            } else {
+                sessions.insert(id.to_string(), next);
+            }
+            let empty = sessions.is_empty();
+            if empty
+                && !self.key.is_empty()
+                && table.owners.get(&self.key).is_some_and(|owner| {
+                    std::ptr::eq(Arc::as_ptr(owner), self as *const StorageOwner)
+                })
+            {
+                table.owners.remove(&self.key);
+            }
+            empty
+        };
+        if should_close { self.backend.close().await } else { Ok(()) }
+    }
+
+    /// 当前持有计数（Go `storage.sessions[id]` 读侧；prune/测试观测用）。
+    #[must_use]
+    pub fn session_count(&self, id: &str) -> i64 {
+        let _table = SHARED.lock();
+        self.sessions.lock().get(id).copied().unwrap_or(0)
+    }
+
+    /// 会话租约（Go `session(id)`）：`errSessionInUse` 拒绝活会话/清理中的 ID；
+    /// 返回的会话视图 `close()` 时归还子视图并减计数。
+    pub fn session(self: &Arc<Self>, id: &str) -> io::Result<Arc<dyn Storage>> {
+        let held = {
+            let _table = SHARED.lock();
+            self.hold_locked(id, 1)
+        };
+        if !held {
+            return Err(io::Error::other("session is live or already being collected"));
+        }
+        let child = self.backend.session().unwrap_or_else(|| Arc::clone(&self.backend));
+        Ok(Arc::new(SessionLeaseStorage {
+            owner: Arc::clone(self),
+            id: id.to_string(),
+            child,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    /// 底层后端句柄（collector 的整会话删除面）。
+    #[must_use]
+    pub fn backend(&self) -> &Arc<dyn Storage> {
+        &self.backend
+    }
+
+    /// 槽位能力句柄（上层 `slot_store` 所有权转移）。
+    pub fn slot_store_arc(self: &Arc<Self>) -> Option<Arc<dyn SlotStore>> {
+        Arc::clone(&self.backend).slot_store()
+    }
+}
+
+#[async_trait]
+impl Storage for StorageOwner {
+    async fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.backend.put(name, data).await
+    }
+
+    async fn get(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.backend.get(name).await
+    }
+
+    async fn get_limited(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        self.backend.get_limited(name, limit).await
+    }
+
+    async fn delete(&self, name: &str) -> io::Result<()> {
+        self.backend.delete(name).await
+    }
+
+    async fn list(&self, prefix: &str) -> io::Result<Vec<Entry>> {
+        self.backend.list(prefix).await
+    }
+
+    async fn list_window(
+        &self,
+        prefix: &str,
+        from: i64,
+        limit: usize,
+    ) -> io::Result<SegmentWindow> {
+        self.backend.list_window(prefix, from, limit).await
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.release("").await
+    }
+
+    fn requires_wal_commit(&self) -> bool {
+        self.backend.requires_wal_commit()
+    }
+
+    fn as_slot_store(&self) -> Option<&dyn SlotStore> {
+        self.backend.as_slot_store()
+    }
+
+    fn slot_store(self: Arc<Self>) -> Option<Arc<dyn SlotStore>> {
+        self.slot_store_arc()
+    }
+}
+
+/// 会话租约视图（Go `session()` 子后端 + `release` 闭包）：`close` 恰一次归还。
+struct SessionLeaseStorage {
+    owner: Arc<StorageOwner>,
+    id: String,
+    child: Arc<dyn Storage>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl SessionLeaseStorage {
+    fn lease_slot_store(&self) -> Option<&dyn SlotStore> {
+        self.child.as_slot_store()
+    }
+}
+
+#[async_trait]
+impl Storage for SessionLeaseStorage {
+    async fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.child.put(name, data).await
+    }
+
+    async fn get(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.child.get(name).await
+    }
+
+    async fn get_limited(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        self.child.get_limited(name, limit).await
+    }
+
+    async fn delete(&self, name: &str) -> io::Result<()> {
+        self.child.delete(name).await
+    }
+
+    async fn list(&self, prefix: &str) -> io::Result<Vec<Entry>> {
+        self.child.list(prefix).await
+    }
+
+    async fn list_window(
+        &self,
+        prefix: &str,
+        from: i64,
+        limit: usize,
+    ) -> io::Result<SegmentWindow> {
+        self.child.list_window(prefix, from, limit).await
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let child_result = self.child.close().await;
+        let release_result = self.owner.release(&self.id).await;
+        child_result.and(release_result)
+    }
+
+    fn requires_wal_commit(&self) -> bool {
+        self.child.requires_wal_commit()
+    }
+
+    fn as_slot_store(&self) -> Option<&dyn SlotStore> {
+        self.lease_slot_store()
+    }
+
+    fn slot_store(self: Arc<Self>) -> Option<Arc<dyn SlotStore>> {
+        Arc::clone(&self.child).slot_store()
+    }
+}
+
+/// 进程级共享实例获取（Go `sharedStorage` 兼容面）：命中复用并累加 root 计数。
 pub fn shared_storage(
     settings: Option<&xray_transport::dialer::StreamSettings>,
     config: &Config,
@@ -265,17 +750,19 @@ pub fn shared_storage(
 ) -> io::Result<Arc<dyn Storage>> {
     let key = share_key(settings, config);
     let mut table = SHARED.lock();
-    if let Some(storage) = table.get(&key) {
-        return Ok(Arc::clone(storage));
+    if let Some(owner) = table.owners.get(&key).cloned() {
+        owner.hold_locked("", 1);
+        return Ok(owner as Arc<dyn Storage>);
     }
-    let storage = build()?;
-    table.insert(key, Arc::clone(&storage));
-    Ok(storage)
+    let backend = build()?;
+    let owner = StorageOwner::new(backend, key.clone());
+    table.owners.insert(key, Arc::clone(&owner));
+    Ok(owner as Arc<dyn Storage>)
 }
 
 /// 清空共享实例表（Go `resetSharedStorage`；测试隔离用）。
 pub fn reset_shared_storage() {
-    SHARED.lock().clear();
+    SHARED.lock().owners.clear();
 }
 
 #[cfg(test)]
@@ -313,8 +800,56 @@ mod tests {
         assert_ne!(base, tls);
     }
 
+    /// Go profile：Template/Xmux/TLS/Socket/Quic/Destination/S3 逐维区分。
     #[test]
-    fn shared_storage_reuses_instance() {
+    fn share_key_profile_covers_adapter_dimensions() {
+        let base_cfg = config("template", "folder");
+        let base = share_key(None, &base_cfg);
+
+        let mut varied = base_cfg.clone();
+        varied.template = Some(serde_json::json!({"put": {"url": "http://x"}}));
+        assert_ne!(share_key(None, &varied), base, "template must enter the profile");
+        let mut varied = base_cfg.clone();
+        varied.xmux = Some(serde_json::json!({"maxConnections": {"from": 2, "to": 2}}));
+        assert_ne!(share_key(None, &varied), base, "xmux must enter the profile");
+        let mut varied = base_cfg.clone();
+        varied.secrets = vec!["tok".to_string()];
+        assert_ne!(share_key(None, &varied), base, "secrets must enter the profile");
+
+        let mut settings = xray_transport::dialer::StreamSettings::tcp();
+        let plain = share_key(Some(&settings), &base_cfg);
+        settings.security = "tls".to_string();
+        assert_ne!(share_key(Some(&settings), &base_cfg), plain, "security type must differ");
+        settings.security_json = Some(serde_json::json!({"serverName": "relay"}));
+        assert_ne!(share_key(Some(&settings), &base_cfg), plain, "tls settings must differ");
+        settings.security = String::new();
+        settings.security_json = None;
+        settings.sockopt_json = Some(serde_json::json!({"tcpKeepAliveInterval": 5}));
+        assert_ne!(share_key(Some(&settings), &base_cfg), plain, "socket settings must differ");
+        settings.sockopt_json = None;
+        settings.finalmask_json = Some(serde_json::json!({"quicParams": {"congestion": "bbr"}}));
+        assert_ne!(share_key(Some(&settings), &base_cfg), plain, "quic params must differ");
+        settings.finalmask_json = None;
+        settings.fronting = Some((xray_common::net::address::Address::new_domain("relay"), 443));
+        assert_ne!(share_key(Some(&settings), &base_cfg), plain, "fronting must differ");
+
+        let mut s3 = config("s3", "folder");
+        s3.s3 = Some(serde_json::json!({
+            "endpoint": "http://e", "region": "", "bucket": "b", "pathStyle": true
+        }));
+        let first = share_key(None, &s3);
+        s3.s3 = Some(serde_json::json!({
+            "endpoint": "http://e2", "region": "eu", "bucket": "b2", "pathStyle": false
+        }));
+        assert_ne!(share_key(None, &s3), first, "s3 fields must differ");
+        assert_ne!(first, base);
+    }
+
+    static SHARED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn shared_storage_reuses_instance() {
+        let _guard = SHARED_TEST_LOCK.lock().await;
         reset_shared_storage();
         let root = std::env::temp_dir().join(format!("xdrive-shared-{}", std::process::id()));
         let c = config("local", root.to_string_lossy().as_ref());
@@ -325,5 +860,79 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         reset_shared_storage();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn template_owner_settings() -> xray_transport::dialer::StreamSettings {
+        xray_transport::dialer::StreamSettings::from_json(Some(&serde_json::json!({
+            "network": "xdrive",
+            "xdriveSettings": {
+                "service": "template",
+                "remoteFolder": "folder",
+                "template": {
+                    "flatten": false,
+                    "put": {"method": "PUT", "url": "http://127.0.0.1:1/put/{name}"},
+                    "get": {"method": "GET", "url": "http://127.0.0.1:1/get/{name}"},
+                    "delete": {"method": "DELETE", "url": "http://127.0.0.1:1/del/{name}"},
+                    "list": {
+                        "method": "GET",
+                        "url": "http://127.0.0.1:1/list?prefix={prefix}",
+                        "namesRegex": "\"n\":\"([^\"]+)\""
+                    }
+                }
+            }
+        })))
+    }
+
+    /// Go `storageOwner`：同 profile 共享、租约/独占清理互斥、末持有者摘表关闭。
+    #[tokio::test]
+    async fn owner_shares_and_closes_on_last_release() {
+        let _guard = SHARED_TEST_LOCK.lock().await;
+        reset_shared_storage();
+        let settings = template_owner_settings();
+        let first = new_storage_owner(&settings).unwrap();
+        let second = new_storage_owner(&settings).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "same profile must share one owner");
+        assert_eq!(second.session_count(""), 2);
+
+        let lease = second.session("s1").unwrap();
+        assert_eq!(second.session_count("s1"), 1);
+        assert!(!second.hold("s1", -1), "a live session must block the cleanup lease");
+
+        let mut masked = settings.clone();
+        masked.finalmask_json = Some(serde_json::json!({"tcp": [{"type": "sudoku"}]}));
+        let masked_owner = new_storage_owner(&masked).unwrap();
+        assert!(!Arc::ptr_eq(&masked_owner, &second), "finalmask profiles must not share");
+
+        let local_root =
+            std::env::temp_dir().join(format!("xdrive-owner-local-{}", std::process::id()));
+        let local_settings =
+            xray_transport::dialer::StreamSettings::from_json(Some(&serde_json::json!({
+                "network": "xdrive",
+                "xdriveSettings": {
+                    "service": "local",
+                    "remoteFolder": local_root.to_string_lossy()
+                }
+            })));
+        let l1 = new_storage_owner(&local_settings).unwrap();
+        let l2 = new_storage_owner(&local_settings).unwrap();
+        assert!(!Arc::ptr_eq(&l1, &l2), "local stores must not share");
+
+        first.release("").await.unwrap();
+        second.release("").await.unwrap();
+        masked_owner.release("").await.unwrap();
+        l1.release("").await.unwrap();
+        l2.release("").await.unwrap();
+        let _ = std::fs::remove_dir_all(local_root);
+
+        let third = new_storage_owner(&settings).unwrap();
+        assert!(Arc::ptr_eq(&third, &second), "the session lease must keep the owner shared");
+        third.release("").await.unwrap();
+        lease.close().await.unwrap();
+        assert_eq!(second.session_count(""), 0);
+
+        let fourth = new_storage_owner(&settings).unwrap();
+        assert!(!Arc::ptr_eq(&fourth, &second), "last release must evict the shared owner");
+        fourth.release("").await.unwrap();
+        reset_shared_storage();
     }
 }

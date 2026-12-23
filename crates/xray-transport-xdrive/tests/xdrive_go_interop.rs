@@ -10,9 +10,9 @@
 //! | B：**Go client** → Rust server | `go_client_64k_roundtrip_via_rust_server` | `#[ignore]` + `XDRIVE_GO_XRAY` | 同 A（判据面在 Rust 服务端一侧的文件夹） |
 //! | C：Rust client ↔ **Rust server** | `rust_to_rust_64k_roundtrip` | 默认跑（零外部依赖） | 同 A + 段计数**确定性**断言：存储边界单调 PUT 计数（c2s/s2c 各 ≥ ⌈64KiB/16KiB⌉），与消费删除时序无关 |
 //!
-//! 运行（A/B，需 Go v26.11.9 二进制 + 本仓 `cargo build -p xray-cli` 产物）：
+//! 运行（A/B，需 Go v26.12.22 二进制 + 本仓 `cargo build -p xray-cli` 产物）：
 //! ```text
-//! XDRIVE_GO_XRAY=D:/tmp/xray-v2611/xray.exe \
+//! XDRIVE_GO_XRAY=D:/tmp/xray-v2612/xray.exe \
 //!   cargo test -p xray-transport-xdrive --test xdrive_go_interop -- --ignored --nocapture
 //! ```
 //! 运行（C，默认套件）：
@@ -21,7 +21,7 @@
 //! ```
 //!
 //! Rust 二进制解析顺序：`XDRIVE_RUST_XRAY` → 测试可执行文件同级的 `target/<profile>/xray[.exe]`。
-//! Go 二进制解析顺序：`XDRIVE_GO_XRAY` → `D:/tmp/xray-v2611/xray.exe`。
+//! Go 二进制解析顺序：`XDRIVE_GO_XRAY` → `D:/tmp/xray-v2612/xray.exe`。
 //! 两个二进制都是**完整 xray 进程**（A/B 是真机对拍，不是进程内替身）。
 //!
 //! 对拍坑（B6 实测，沿用）：VLESS 入站的 freedom 有内建「私网阻断」最终规则
@@ -74,10 +74,10 @@ const DIRECTION_TIMEOUT: Duration = Duration::from_secs(180);
 
 // ── 二进制解析 ──────────────────────────────────────────────────────────────
 
-/// Go xray 二进制（v26.11.9；`D:/Project/Xray-core` @ 676eaf66 `go build ./main`）。
+/// Go xray 二进制（v26.12.22；`D:/Project/Xray-core` @ cb0b20ee `go build ./main`）。
 fn go_binary() -> PathBuf {
     let bin = std::env::var("XDRIVE_GO_XRAY")
-        .unwrap_or_else(|_| "D:/tmp/xray-v2611/xray.exe".to_string());
+        .unwrap_or_else(|_| "D:/tmp/xray-v2612/xray.exe".to_string());
     let bin = PathBuf::from(bin);
     assert!(
         bin.is_file(),
@@ -621,9 +621,9 @@ async fn run_direction(
 
 // ── 方向 A：Rust client → Go server ─────────────────────────────────────────
 
-/// 方向 A：本仓 Rust client（socks5 + VLESS/mux/xdrive）→ **Go v26.11.9 server**。
+/// 方向 A：本仓 Rust client（socks5 + VLESS/mux/xdrive）→ **Go v26.12.22 server**。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "env 门控：需要 Go v26.11.9 二进制（XDRIVE_GO_XRAY）——规划 §5 B6 互操作锚"]
+#[ignore = "env 门控：需要 Go v26.12.22 二进制（XDRIVE_GO_XRAY）——规划 §5 B6 互操作锚"]
 async fn go_server_64k_roundtrip() {
     let root = TempRoot::new("a");
     let (matched, stats) = run_direction("A", &rust_binary(), &go_binary(), root.path()).await;
@@ -637,9 +637,9 @@ async fn go_server_64k_roundtrip() {
 
 // ── 方向 B：Go client → Rust server ─────────────────────────────────────────
 
-/// 方向 B：**Go v26.11.9 client** → 本仓 Rust server（同一份配置，角色互换）。
+/// 方向 B：**Go v26.12.22 client** → 本仓 Rust server（同一份配置，角色互换）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "env 门控：需要 Go v26.11.9 二进制（XDRIVE_GO_XRAY）——规划 §5 B6 互操作锚"]
+#[ignore = "env 门控：需要 Go v26.12.22 二进制（XDRIVE_GO_XRAY）——规划 §5 B6 互操作锚"]
 async fn go_client_64k_roundtrip_via_rust_server() {
     let root = TempRoot::new("b");
     let (matched, stats) = run_direction("B", &go_binary(), &rust_binary(), root.path()).await;

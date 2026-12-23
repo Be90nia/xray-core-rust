@@ -304,10 +304,9 @@ pub(super) fn endpoint_address(
     endpoint: &ServerEndpoint,
     field: &'static str,
 ) -> Result<String, TypedMessageError> {
-    let address = endpoint
-        .address
-        .as_ref()
-        .ok_or_else(|| invalid(field, "server endpoint address is missing"))?;
+    // Go protocol.NewServerSpecFromPB（5d3b40fc）：spec/Address 为 nil → 同文硬错。
+    let address =
+        endpoint.address.as_ref().ok_or_else(|| invalid(field, "server address is not set"))?;
     super::ip_or_domain_to_string(address, field)
 }
 
@@ -878,6 +877,16 @@ mod tests {
             vmess_security_name(Some(&cfg(SecurityType::Chacha20Poly1305 as i32))),
             "chacha20-poly1305"
         );
+    }
+
+    /// Go `protocol.NewServerSpecFromPB`（5d3b40fc）：nil spec/address →
+    /// `server address is not set`（Rust 同文，不 panic）。
+    #[test]
+    fn endpoint_address_missing_matches_go_server_spec_error() {
+        let err = endpoint_address(&ServerEndpoint::default(), "proxy_settings")
+            .expect_err("missing address must fail")
+            .to_string();
+        assert!(err.contains("server address is not set"), "{err}");
     }
 
     #[test]

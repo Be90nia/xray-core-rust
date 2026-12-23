@@ -18,7 +18,7 @@ const DEFAULT_HOLE_TIMEOUT: Duration = Duration::from_millis(30_000);
 const DEFAULT_SESSION_TTL: Duration = Duration::from_millis(5 * 60 * 1000);
 const DEFAULT_CONCURRENCY: usize = 8;
 
-const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENCY: usize = 256;
 
 /// WAL 读写节拍参数（Go `params` struct）。
@@ -91,19 +91,15 @@ impl Params {
         }
     }
 
-    /// 槽位后端缺省覆盖（只动配置留 0 的字段，Go `paramsForStorage` 同款）。
+    /// 槽位后端覆盖（Go `paramsForStorage`）：只改 Drive 槽路径的 concurrency
+    /// 缺省（64）与 maxPoll 缺省（200ms，且不低于 minPoll）；**不改 flush**
+    /// （Go `c932fd8f`：flush 只属 WAL）。
     fn with_slot_defaults(c: &Config) -> Self {
-        let mut cc = c.clone();
-        if cc.concurrency == 0 {
-            cc.concurrency = 64;
-        }
-        if cc.flush_interval_ms == 0 {
-            cc.flush_interval_ms = 10;
-        }
-        if cc.max_poll_interval_ms == 0 {
-            cc.max_poll_interval_ms = 200;
-        }
-        Self::from_config(&cc)
+        let mut p = Self::from_config(c);
+        p.concurrency = capped(c.concurrency, 64, MAX_CONCURRENCY);
+        p.max_poll_interval =
+            p.min_poll_interval.max(millis(c.max_poll_interval_ms, Duration::from_millis(200)));
+        p
     }
 
     /// 每会话 WAL 缓冲账面上限（字节），由归一化字段派生（bd 8e4fn / GH #729）。
@@ -193,13 +189,13 @@ mod tests {
     }
 
     /// 账本/预算闸的归一化入口与运行时 `for_storage` 同一判据：service 名单
-    /// 与 `Storage::as_slot_store` 覆盖面一致（槽位缺省 64/10ms/200ms）。
+    /// 与 `Storage::as_slot_store` 覆盖面一致（槽位缺省 64/20ms/200ms；flush 不变）。
     #[test]
     fn for_config_matches_runtime_slot_overrides() {
         let drive = config("google-drive");
         let p = Params::for_config(&drive);
         assert_eq!(p.concurrency, 64);
-        assert_eq!(p.flush_interval, Duration::from_millis(10));
+        assert_eq!(p.flush_interval, Duration::from_millis(20));
         assert_eq!(p.max_poll_interval, Duration::from_millis(200));
         assert!(crate::storage::service_has_slots("google-drive"));
         assert!(crate::storage::service_has_slots("Google Drive"));

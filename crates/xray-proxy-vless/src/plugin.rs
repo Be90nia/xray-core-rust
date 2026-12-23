@@ -280,17 +280,11 @@ fn parse_outbound_config(settings: &serde_json::Value) -> Result<VlessOutboundCo
     // 其余拒启（-udp443 由 `with_flow` 归一成 XRV + allow_udp443）。
     let raw_flow = settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
     crate::normalize_outbound_flow(raw_flow).map_err(|e| PluginError::Other(e.into()))?;
-    let encryption =
-        settings.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
-    // Go infra/conf/vless.go:355-360：非空且非 none 的 encryption 解析失败 = 启动
-    // 硬错；空串/none 走明文通过（Rust 缺字段 unwrap_or("none")，较 Go 宽松，
-    // 存量配置兼容，同规生产）。encryption 串只含公钥材料，回显同规生产。
-    let enc_params = parse_client_encryption(&encryption);
-    if enc_params.is_none() && !encryption.is_empty() && encryption != "none" {
-        return Err(PluginError::Other(
-            format!(r#"VLESS users: unsupported "encryption": {encryption}"#).into(),
-        ));
-    }
+    let encryption = settings.get("encryption").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    // Go parseVLESSEncryption(.., true)：缺省/空串要求显式 "none"，畸形串按
+    // mode/rtt/key 段报 Go 同文错误（5d3b40fc）。encryption 串只含公钥材料，回显同规生产。
+    let enc_params =
+        parse_client_encryption(&encryption).map_err(|e| PluginError::Other(e.into()))?;
     let level = settings.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let email = settings.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308：`reverse.tag` 挂在扁平
@@ -436,23 +430,15 @@ fn parse_validator(settings: &serde_json::Value) -> Result<MemoryValidator, Plug
 /// 同规 xray-core `inbound.rs::build_vless_decryption`：`"none"` → `None`（无
 /// ENC 层）；`"mlkem768x25519plus.<mode>.<seconds>s.<keys>"` → 初始化
 /// [`ServerInstance`]（私钥 32B=X25519 / 64B=ML-KEM-768 seed）。缺省/空串/非法
-/// 非 none 值拒启（Go vless.go:152-159，**禁** unwrap_or("none") 静默兜底）；
+/// 非 none 值拒启，错误文案走 Go `parseVLESSEncryption` 同文（5d3b40fc）；
 /// ENC 启用时 fallbacks 字段在场即互斥拒启（Go :161-163）。
 fn parse_decryption(
     settings: &serde_json::Value,
 ) -> Result<Option<Arc<ServerInstance>>, PluginError> {
     let raw = settings.get("decryption").and_then(|d| d.as_str()).unwrap_or("");
-    let Some(p) = parse_server_decryption(raw) else {
-        if raw.is_empty() {
-            return Err(PluginError::Other(
-                r#"VLESS settings: please add/set "decryption":"none" to every settings"#.into(),
-            ));
-        }
-        if raw != "none" {
-            return Err(PluginError::Other(
-                format!(r#"VLESS settings: unsupported "decryption": {raw}"#).into(),
-            ));
-        }
+    // Go parseVLESSEncryption(.., false)：空串要求显式 "none"，畸形串按
+    // mode/seconds/key 段报 Go 同文错误（5d3b40fc）。
+    let Some(p) = parse_server_decryption(raw).map_err(|e| PluginError::Other(e.into()))? else {
         return Ok(None);
     };
     if settings.get("fallbacks").is_some() {
@@ -788,6 +774,7 @@ mod tests {
             "address": "flat.example.com",
             "port": 443,
             "id": UUID_A,
+            "encryption": "none",
             "flow": "xtls-rprx-vision",
             "level": 1,
             "email": "cli@x"
@@ -811,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn outbound_missing_encryption_rejected_like_go() {
+        // Go parseVLESSEncryption(.., true)：缺字段/null/空串均要求显式 "none"。
+        for v in [
+            json!({ "address": "a.com", "port": 443, "id": UUID_A }),
+            json!({ "address": "a.com", "port": 443, "id": UUID_A, "encryption": null }),
+            json!({ "address": "a.com", "port": 443, "id": UUID_A, "encryption": "" }),
+        ] {
+            let err = parse_err(&v);
+            assert!(
+                err.to_string().contains(r#"VLESS users: please add/set "encryption":"none""#),
+                "实际: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn outbound_unsupported_encryption_rejected() {
         // Go vless.go:355-360：拼错 mlkem 串 = 启动硬错，禁静默降级明文。
         let err = parse_err(&json!({
@@ -825,7 +828,7 @@ mod tests {
         // Go infra/conf/vless.go:302-308：reverse.tag 挂 user 上 → Bridge 注册表；
         // reverse 只允许 simplified（顶层 address）形态（`:318-322`）。
         let VlessFace::Outbound(config) = parse_section(&json!({
-            "address": "a.com", "port": 443, "id": UUID_A,
+            "address": "a.com", "port": 443, "id": UUID_A, "encryption": "none",
             "reverse": { "tag": "portal-1" }
         }))
         .expect("parse") else {
@@ -848,7 +851,7 @@ mod tests {
     fn outbound_flow_udp443_normalized_and_unknown_rejected() {
         // Go :331 白名单三值；`-udp443` 上 wire 前截成 XRV（outbound.go:250）。
         let VlessFace::Outbound(config) = parse_section(&json!({
-            "address": "a.com", "port": 443, "id": UUID_A,
+            "address": "a.com", "port": 443, "id": UUID_A, "encryption": "none",
             "flow": "xtls-rprx-vision-udp443"
         }))
         .expect("parse") else {
@@ -857,7 +860,8 @@ mod tests {
         assert_eq!(config.flow, FLOW_XRV, "上 wire 的 flow 必须是 XRV");
         assert!(config.allow_udp443, "-udp443 记进 allow_udp443");
         let err = parse_err(&json!({
-            "address": "a.com", "port": 443, "id": UUID_A, "flow": "xtls-rprx-direct"
+            "address": "a.com", "port": 443, "id": UUID_A, "encryption": "none",
+            "flow": "xtls-rprx-direct"
         }));
         assert!(err.to_string().contains("doesn't support"), "实际: {err}");
     }
@@ -879,7 +883,7 @@ mod tests {
     #[test]
     fn outbound_testseed_testpre_from_flat_top_level() {
         let VlessFace::Outbound(config) = parse_section(&json!({
-            "address": "a.com", "port": 443, "id": UUID_A,
+            "address": "a.com", "port": 443, "id": UUID_A, "encryption": "none",
             "testseed": [9, 9, 9, 9], "testpre": 2
         }))
         .expect("parse") else {
