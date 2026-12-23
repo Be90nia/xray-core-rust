@@ -210,21 +210,15 @@ pub fn is_protocol_version_reject(reason: &str) -> bool {
 }
 
 /// vanilla 对不支持版本发送的 Login Disconnect 原因；1.20.5（754）为界：
-/// 旧客户端提示升级，新客户端提示服务端不兼容。
+/// 旧客户端提示升级，新客户端提示服务端不兼容。版本参数是服务端呈现的行名。
 #[must_use]
-pub fn login_reject_reason(number: i32) -> String {
-    let latest = latest_protocol_version();
-    if number < 754 {
-        format!(
-            r#"{{"translate":"multiplayer.disconnect.outdated_client","with":[{:?}]}}"#,
-            latest.name
-        )
+pub fn login_reject_reason(server: &ProtocolVersion, number: i32) -> String {
+    let key = if number < 754 {
+        "multiplayer.disconnect.outdated_client"
     } else {
-        format!(
-            r#"{{"translate":"multiplayer.disconnect.incompatible","with":[{:?}]}}"#,
-            latest.name
-        )
-    }
+        "multiplayer.disconnect.incompatible"
+    };
+    format!(r#"{{"translate":{key:?},"with":[{:?}]}}"#, server.name)
 }
 
 #[cfg(test)]
@@ -318,12 +312,19 @@ mod tests {
 
     #[test]
     fn login_reject_reason_splits_at_1_20_5() {
-        assert!(login_reject_reason(700).contains("multiplayer.disconnect.outdated_client"));
+        let server = latest_protocol_version();
+        assert!(
+            login_reject_reason(server, 700).contains("multiplayer.disconnect.outdated_client")
+        );
         for number in [754, 775, 778] {
-            let got = login_reject_reason(number);
+            let got = login_reject_reason(server, number);
             assert!(got.contains("multiplayer.disconnect.incompatible"), "{got}");
             assert!(got.contains(r#""with":["26.3"]"#), "{got}");
         }
+        // 服务端呈现旧行时，原因里的版本名跟着该行（Go 7593）。
+        let old = &PROTOCOL_VERSIONS[0];
+        let got = login_reject_reason(old, 777);
+        assert!(got.contains(r#""with":["1.21.1"]"#), "{got}");
     }
 
     #[test]

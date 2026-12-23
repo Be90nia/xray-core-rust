@@ -27,6 +27,7 @@ pub mod channels;
 pub mod conn;
 pub mod derivation;
 pub(crate) mod handshake_secret;
+pub(crate) mod kick;
 pub mod padding;
 pub mod padding_preset;
 pub(crate) mod probe;
@@ -54,6 +55,15 @@ pub struct Profile {
     pub textures_signature: String,
 }
 
+/// Yggdrasil 登录后的 UUID 白名单条目（对应 Go `xmc.YggdrasilAllow`）。
+///
+/// `uuid` 是唯一匹配字段；`name` 只进日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YggdrasilAllow {
+    pub uuid: [u8; 16],
+    pub name: String,
+}
+
 /// 第三方 Yggdrasil 登录配置（对应 Go `xmc.Yggdrasil` / config.proto field 13）。
 ///
 /// `api` 是 Yggdrasil API 根（如 `https://skin.example.com/api/yggdrasil`）：
@@ -67,6 +77,8 @@ pub struct Yggdrasil {
     pub password: String,
     /// 可选角色名；账号拥有多个角色时必填。
     pub player: String,
+    /// 服务端可选的 UUID 白名单；空 = 开放给所有通过 Yggdrasil 校验的玩家。
+    pub allow: Vec<YggdrasilAllow>,
 }
 
 // Debug 脱敏：Yggdrasil 登录口令不得落入日志/panic 输出。
@@ -77,6 +89,7 @@ impl std::fmt::Debug for Yggdrasil {
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
             .field("player", &self.player)
+            .field("allow", &self.allow)
             .finish()
     }
 }
@@ -119,8 +132,9 @@ pub struct Config {
     pub data_channel: String,
     /// 启动 padding custom payload 通道（对应 Go `Config.PaddingChannel`）；空 = `xmc:pad`。
     pub padding_channel: String,
-    /// 客户端登录广告的 Minecraft 协议号（对应 Go `Config.ProtocolVersion`）；
-    /// 0 = 对端 status 探测/回退最新（26.3/777），已知值需在版本表内（767..=777）。
+    /// Minecraft 版本协议号（对应 Go `Config.ProtocolVersion`）。客户端：握手广告
+    /// 该版本，0 = 对端 status 探测/回退最新；服务端：status 上报并只接受该版本登录，
+    /// 其余按 vanilla Login Disconnect 拒绝，0 = 最新行。已知值需在版本表内。
     pub protocol_version: u32,
 }
 
@@ -233,6 +247,9 @@ impl Tcpmask for Config {
     fn wrap_conn_server(&self, raw: Box<dyn AsyncIo>) -> io::Result<Box<dyn AsyncIo>> {
         let padding_schedule = self.padding_schedule(false)?;
         let (data_channel, padding_channel) = self.channel_ids().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}"))
+        })?;
+        protocol_table::validate_protocol_version(self.protocol_version).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}"))
         })?;
         if let Some(yggdrasil) = &self.yggdrasil {
@@ -418,6 +435,7 @@ mod tests {
                 username: "user@example.com".into(),
                 password: "ygg-secret-login".into(),
                 player: "TestUser".into(),
+                allow: Vec::new(),
             }),
             ..test_config("legacy-secret", vec![], vec![])
         };
@@ -515,6 +533,12 @@ mod tests {
         let (_keep, raw) = tokio::io::duplex(64);
         let err = match bad_version.wrap_conn_client(Box::new(raw)) {
             Ok(_) => panic!("invalid protocol version must fail at wrap"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("unsupported protocol version 778"), "{err}");
+        let (_keep, raw) = tokio::io::duplex(64);
+        let err = match bad_version.wrap_conn_server(Box::new(raw)) {
+            Ok(_) => panic!("invalid protocol version must fail at server wrap"),
             Err(e) => e,
         };
         assert!(err.to_string().contains("unsupported protocol version 778"), "{err}");

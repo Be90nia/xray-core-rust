@@ -15,9 +15,11 @@ use super::*;
 use crate::finalmask::{
     Tcpmask,
     xmc::{
-        Config, Profile, Yggdrasil,
-        conn::{LoginProfile, LoginProperty, verify_yggdrasil_login_with},
-        derivation,
+        Config, Profile, Yggdrasil, YggdrasilAllow,
+        conn::{
+            self, LoginProfile, LoginProperty, YggdrasilVerifyError, verify_yggdrasil_login_with,
+        },
+        derivation, protocol,
     },
 };
 
@@ -670,7 +672,8 @@ async fn has_joined_polls_until_account_and_surfaces_mismatches() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("name mismatch"), "{err}");
-    assert!(!err.is_not_joined());
+    assert!(matches!(err, YggdrasilVerifyError::ProfileMismatch(_)));
+    assert!(err.is_verification_failure());
 
     let err = verify_yggdrasil_login_with(
         &verifier,
@@ -684,6 +687,8 @@ async fn has_joined_polls_until_account_and_surfaces_mismatches() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("UUID mismatch"), "{err}");
+    assert!(matches!(err, YggdrasilVerifyError::ProfileMismatch(_)));
+    assert!(err.is_verification_failure());
 
     let err = verify_yggdrasil_login_with(
         &verifier,
@@ -696,7 +701,8 @@ async fn has_joined_polls_until_account_and_surfaces_mismatches() {
     )
     .await
     .unwrap_err();
-    assert!(err.is_not_joined(), "{err}");
+    assert!(matches!(err, YggdrasilVerifyError::NotJoined(_)), "{err}");
+    assert!(err.is_verification_failure());
     assert!(err.to_string().contains("did not join"), "{err}");
 
     let err = verify_yggdrasil_login_with(
@@ -710,7 +716,7 @@ async fn has_joined_polls_until_account_and_surfaces_mismatches() {
     )
     .await
     .unwrap_err();
-    assert!(!err.is_not_joined(), "{err}");
+    assert!(!err.is_verification_failure(), "{err}");
     assert!(err.to_string().contains("yggdrasil hasJoined"), "{err}");
 }
 
@@ -741,6 +747,7 @@ async fn handshake_with_yggdrasil_roundtrips_data() {
             username: String::new(),
             password: String::new(),
             player: String::new(),
+            allow: Vec::new(),
         }),
     };
     let client_config = Config {
@@ -759,6 +766,7 @@ async fn handshake_with_yggdrasil_roundtrips_data() {
             username: "user@example.com".into(),
             password: "password".into(),
             player: "SkinUser".into(),
+            allow: Vec::new(),
         }),
     };
 
@@ -812,6 +820,7 @@ async fn handshake_fails_when_yggdrasil_login_fails() {
             username: "user@example.com".into(),
             password: "password".into(),
             player: String::new(),
+            allow: Vec::new(),
         }),
     };
     let (_keep, raw) = tokio::io::duplex(1024);
@@ -827,6 +836,101 @@ async fn handshake_fails_when_yggdrasil_login_fails() {
     .err()
     .expect("login should fail");
     assert!(err.to_string().contains("yggdrasil login:"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn yggdrasil_allow_list_rejects_unlisted_player() {
+    let fake = fake_yggdrasil().await;
+    let api = fake.server.api();
+    let profile_uuid = normalize_minecraft_uuid("0123456789abcdef0123456789abcdef").unwrap();
+
+    let private_key = derivation::derive_rsa_key("yggdrasil-allow-seed").unwrap();
+    let private_der =
+        rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_der(&private_key).unwrap().as_bytes().to_vec();
+    let public_der =
+        rsa::RsaPublicKey::from(&private_key).to_public_key_der().unwrap().as_bytes().to_vec();
+    let server_config = Config {
+        profiles: vec![],
+        password: String::new(),
+        rsa_private_key: private_der,
+        rsa_public_key: public_der,
+        hostname: "localhost".into(),
+        paddings: vec![],
+        no_padding: true,
+        data_channel: String::new(),
+        padding_channel: String::new(),
+        protocol_version: 777,
+        yggdrasil: Some(Yggdrasil {
+            api: api.clone(),
+            username: String::new(),
+            password: String::new(),
+            player: String::new(),
+            allow: vec![YggdrasilAllow { uuid: [0x99; 16], name: "Other".into() }],
+        }),
+    };
+
+    let (mut client, server_raw) = tokio::io::duplex(256 * 1024);
+    let server_task = tokio::spawn(async move {
+        conn::handshake_phase(Box::new(server_raw), false, &server_config, &[], "xmc:pad", None)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+
+    let mut handshake = Vec::new();
+    protocol::write_varint(&mut handshake, 777).unwrap();
+    protocol::write_string(&mut handshake, "localhost").unwrap();
+    protocol::write_u16_be(&mut handshake, 25565).unwrap();
+    protocol::write_varint(&mut handshake, 2).unwrap();
+    let mut packet = Vec::new();
+    protocol::write_packet(&mut packet, 0x00, &handshake).unwrap();
+    client.write_all(&packet).await.unwrap();
+
+    let mut start = Vec::new();
+    protocol::write_string(&mut start, "SkinUser").unwrap();
+    protocol::write_uuid(&mut start, &profile_uuid).unwrap();
+    packet.clear();
+    protocol::write_packet(&mut packet, 0x00, &start).unwrap();
+    client.write_all(&packet).await.unwrap();
+
+    let (packet_id, data) = conn::read_packet_async(&mut client).await.unwrap();
+    assert_eq!(packet_id, 0x01, "encryption request");
+    let mut cursor = std::io::Cursor::new(data.as_slice());
+    let server_id_field = protocol::read_string(&mut cursor).unwrap();
+    let server_public_key = protocol::read_bytes(&mut cursor).unwrap();
+    let verify_token = protocol::read_bytes(&mut cursor).unwrap();
+    assert!(protocol::read_bool(&mut cursor).unwrap());
+
+    let shared_secret = [0x33; 16];
+    let server_id = minecraft_server_id(&server_id_field, &shared_secret, &server_public_key);
+    let auth = test_auth(&api, "SkinUser");
+    auth.join(&server_id).await.unwrap();
+
+    let public =
+        <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&server_public_key)
+            .unwrap();
+    let mut rng = rsa::rand_core::OsRng;
+    let encrypted_shared = public.encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &shared_secret).unwrap();
+    let encrypted_token = public.encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &verify_token).unwrap();
+    let mut response = Vec::new();
+    protocol::write_bytes(&mut response, &encrypted_shared).unwrap();
+    protocol::write_bytes(&mut response, &encrypted_token).unwrap();
+    packet.clear();
+    protocol::write_packet(&mut packet, 0x01, &response).unwrap();
+    client.write_all(&packet).await.unwrap();
+
+    let result = server_task.await.unwrap().expect_err("allow list must reject");
+    assert!(result.contains("authentication rejected"), "{result}");
+    let mut encrypted = Vec::new();
+    client.read_to_end(&mut encrypted).await.unwrap();
+    assert!(!encrypted.is_empty(), "allow-list rejection must send Login Disconnect");
+    let mut plain = encrypted;
+    crate::finalmask::xmc::cfb8::Cfb8Dec::new(&shared_secret, &shared_secret).decrypt(&mut plain);
+    let mut cursor = std::io::Cursor::new(plain.as_slice());
+    let (packet_id, data) = protocol::read_packet(&mut cursor).unwrap();
+    assert_eq!(packet_id, 0, "login disconnect");
+    let reason = protocol::read_string(&mut std::io::Cursor::new(data.as_slice())).unwrap();
+    assert_eq!(reason, r#"{"translate":"multiplayer.disconnect.not_whitelisted"}"#);
 }
 
 #[test]

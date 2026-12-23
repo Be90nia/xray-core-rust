@@ -229,7 +229,7 @@ mod tests {
     fn status_response_shape_pins_latest_version() {
         let latest = protocol_table::latest_protocol_version();
         let got = crate::finalmask::xmc::conn::status_response(latest);
-        let want = r#"{"description":"A Minecraft Server","players":{"max":20,"online":0,"sample":[]},"version":{"name":"26.3","protocol":777},"enforcesSecureChat":true}"#;
+        let want = r#"{"description":"A Minecraft Server","players":{"max":20,"online":0},"version":{"name":"26.3","protocol":777},"enforcesSecureChat":true}"#;
         assert_eq!(got, want);
         let first = &protocol_table::PROTOCOL_VERSIONS[0];
         assert!(

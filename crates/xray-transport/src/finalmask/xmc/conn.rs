@@ -19,6 +19,7 @@
 //! 握手 + padding 整体受 2 分钟 deadline（对应 Go `deadline.go` handshakeTimeout）。
 
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -34,14 +35,17 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
     sync::{mpsc, watch},
 };
-use xray_frame::{deadline::Budget, scope::ComponentScope};
+use xray_frame::{
+    deadline::{Budget, BudgetDeadline},
+    scope::ComponentScope,
+};
 
 use super::{
     super::AsyncIo,
-    Config, Profile,
+    Config, Profile, YggdrasilAllow,
     cfb8::{Cfb8Dec, Cfb8Enc},
     handshake_secret::{self, SHARED_SECRET_SIZE},
-    probe, protocol,
+    kick, probe, protocol,
     protocol_table::{
         self, ConfigurationPacketIds, HANDSHAKE_SERVERBOUND_INTENTION, ProtocolVersion,
         STATUS_CLIENTBOUND_PONG, STATUS_CLIENTBOUND_RESPONSE, STATUS_SERVERBOUND_PING,
@@ -63,6 +67,20 @@ type DynIo = Box<dyn AsyncIo>;
 
 /// 握手整体 deadline（对应 Go `deadline.go` `handshakeTimeout`）。
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 服务端登录窗口（对应 Go `serverHandshakeTimeout`）：vanilla 30s 后发
+/// `multiplayer.disconnect.slow_login` 并关闭。
+const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 登录窗口超时后留给 slow_login 写出的时间（对应 Go `loginTimeoutWriteWindow`）。
+const LOGIN_TIMEOUT_WRITE_WINDOW: Duration = Duration::from_secs(5);
+/// 1.7 之前的 server list ping 前缀字节（对应 Go `legacyPingPrefix`）。
+const LEGACY_PING_PREFIX: u8 = 0xFE;
+const LEGACY_PING_VERSION_ONE: u8 = 0x01;
+const LEGACY_PING_PROTOCOL_VERSION: i32 = 127;
+const LEGACY_CUSTOM_PAYLOAD_PACKET: u8 = 250;
+const LEGACY_PING_HOST_CHANNEL: &str = "MC|PingHost";
+const LEGACY_PING_MIN_PROTOCOL: u8 = 73;
+/// 读到 0xFE 后等同一批到达字节的短暂窗口（Go bufio.Peek 读缓冲的近似）。
+const LEGACY_PING_SETTLE: Duration = Duration::from_millis(10);
 /// Yggdrasil hasJoined 校验总时限（对应 Go `yggdrasilVerifyTimeout`）。
 const YGGDRASIL_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// hasJoined 首次轮询间隔；未命中时指数退避到 [`YGGDRASIL_VERIFY_MAX_POLL`]。
@@ -70,6 +88,8 @@ const YGGDRASIL_VERIFY_FIRST_POLL: Duration = Duration::from_millis(10);
 const YGGDRASIL_VERIFY_MAX_POLL: Duration = Duration::from_millis(200);
 /// vanilla Login Start 名字长度上限（`readUtf(16)`）。
 const MAX_PLAYER_NAME_LENGTH: usize = 16;
+/// `readUtf(16)` 的编码字节上限（`ByteBufUtil.utf8MaxBytes(16)`）。
+const MAX_PLAYER_NAME_ENCODED_LENGTH: i32 = 3 * MAX_PLAYER_NAME_LENGTH as i32;
 
 fn io_err(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -80,11 +100,11 @@ fn ct_password_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-/// status 伪装 JSON（对应 Go `statusResponse`）：折叠 description、空 sample、
-/// 协商版本名/协议号。
+/// status 伪装 JSON（对应 Go `statusResponse`）：折叠 description、玩家计数、
+/// 服务端呈现的版本名/协议号。vanilla 只在玩家列表非空时才写 `sample`。
 pub(super) fn status_response(version: &ProtocolVersion) -> String {
     format!(
-        r#"{{"description":"A Minecraft Server","players":{{"max":20,"online":0,"sample":[]}},"version":{{"name":{:?},"protocol":{}}},"enforcesSecureChat":true}}"#,
+        r#"{{"description":"A Minecraft Server","players":{{"max":20,"online":0}},"version":{{"name":{:?},"protocol":{}}},"enforcesSecureChat":true}}"#,
         version.name, version.number
     )
 }
@@ -92,6 +112,179 @@ pub(super) fn status_response(version: &ProtocolVersion) -> String {
 /// vanilla 26.x Login Start 玩家名校验：≤16 字节且全为可打印 ASCII。
 fn valid_player_name(name: &str) -> bool {
     name.len() <= MAX_PLAYER_NAME_LENGTH && name.bytes().all(|b| (33..=126).contains(&b))
+}
+
+#[derive(Debug)]
+enum PlayerNameError {
+    TooLong,
+    Io(io::Error),
+}
+
+/// vanilla `playerName.readFrom`（`readUtf(16)`）：先按编码字节上限 48 判错，
+/// 再按 UTF-16 code unit 数判超长。两者都对应 decoder 异常而非用户名校验失败。
+fn read_player_name(cursor: &mut io::Cursor<&[u8]>) -> Result<String, PlayerNameError> {
+    let length = protocol::read_varint(cursor).map_err(PlayerNameError::Io)?;
+    if !(0..=MAX_PLAYER_NAME_ENCODED_LENGTH).contains(&length) {
+        return Err(PlayerNameError::TooLong);
+    }
+    let mut buf = vec![0u8; length as usize];
+    std::io::Read::read_exact(cursor, &mut buf).map_err(PlayerNameError::Io)?;
+    // Go `[]rune(name)` 对无效 UTF-8 每字节计 1 个 RuneError（1 个 UTF-16 单元），
+    // 而 Rust lossy 替换可能合并坏序列；长度判罚必须与 Go 逐字节口径一致。
+    if count_utf16_code_units(&buf) > MAX_PLAYER_NAME_LENGTH {
+        return Err(PlayerNameError::TooLong);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Go `utf16.Encode([]rune(s))` 的 code unit 计数：合法 UTF-8 序列按 char 展开，
+/// 非法/截断字节各计 1 个 RuneError。
+fn count_utf16_code_units(bytes: &[u8]) -> usize {
+    let mut units = 0;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(valid) => {
+                units += valid.encode_utf16().count();
+                break;
+            },
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&bytes[offset..offset + valid_up_to])
+                        .expect("valid utf8 prefix");
+                    units += valid.encode_utf16().count();
+                    offset += valid_up_to;
+                }
+                units += 1;
+                offset += 1;
+            },
+        }
+    }
+    units
+}
+
+/// 1.7 之前的 ping 应答（对应 Go `legacyResponse`）。
+fn legacy_response(data: &[u8], server: &ProtocolVersion) -> Option<(usize, String)> {
+    if data.is_empty() || data[0] != LEGACY_PING_PREFIX {
+        return None;
+    }
+    const MOTD: &str = "A Minecraft Server";
+    const ONLINE: usize = 0;
+    const MAX_PLAYERS: usize = 20;
+    let version0 = format!("{MOTD}§{ONLINE}§{MAX_PLAYERS}");
+    let version1 = format!(
+        "§1\0{LEGACY_PING_PROTOCOL_VERSION}\0{}\0{MOTD}\0{ONLINE}\0{MAX_PLAYERS}",
+        server.name
+    );
+    if data.len() == 1 {
+        return Some((1, version0));
+    }
+    if data[1] != LEGACY_PING_VERSION_ONE {
+        return None;
+    }
+    if data.len() == 2 {
+        return Some((2, version1));
+    }
+    if !valid_legacy_custom_payload(&data[2..]) {
+        return None;
+    }
+    Some((data.len(), version1))
+}
+
+/// 对应 Go `validLegacyCustomPayload`：1.6 ping 的 `MC|PingHost` 插件消息。
+fn valid_legacy_custom_payload(data: &[u8]) -> bool {
+    struct Reader<'a> {
+        data: &'a [u8],
+        offset: usize,
+    }
+    impl Reader<'_> {
+        fn byte(&mut self) -> Option<u8> {
+            let value = *self.data.get(self.offset)?;
+            self.offset += 1;
+            Some(value)
+        }
+
+        fn short(&mut self) -> Option<usize> {
+            let hi = usize::from(self.byte()?);
+            let lo = usize::from(self.byte()?);
+            Some((hi << 8) | lo)
+        }
+
+        fn int(&mut self) -> Option<i64> {
+            let mut value = 0i64;
+            for _ in 0..4 {
+                value = (value << 8) | i64::from(self.byte()?);
+            }
+            Some(value)
+        }
+
+        fn legacy_string(&mut self) -> Option<String> {
+            let char_count = self.short()?;
+            if char_count * 2 > self.data.len() - self.offset {
+                return None;
+            }
+            let mut units = Vec::with_capacity(char_count);
+            for i in 0..char_count {
+                let hi = u16::from(self.data[self.offset + 2 * i]);
+                let lo = u16::from(self.data[self.offset + 2 * i + 1]);
+                units.push((hi << 8) | lo);
+            }
+            self.offset += char_count * 2;
+            Some(String::from_utf16_lossy(&units))
+        }
+    }
+    let mut reader = Reader { data, offset: 0 };
+    let Some(packet_id) = reader.byte() else { return false };
+    if packet_id != LEGACY_CUSTOM_PAYLOAD_PACKET {
+        return false;
+    }
+    let Some(channel) = reader.legacy_string() else { return false };
+    if channel != LEGACY_PING_HOST_CHANNEL {
+        return false;
+    }
+    let Some(payload_size) = reader.short() else { return false };
+    if payload_size != data.len() - reader.offset {
+        return false;
+    }
+    let Some(protocol) = reader.byte() else { return false };
+    if protocol < LEGACY_PING_MIN_PROTOCOL {
+        return false;
+    }
+    if reader.legacy_string().is_none() {
+        return false;
+    }
+    let Some(port) = reader.int() else { return false };
+    port <= 65535
+}
+
+/// 对应 Go `writeLegacyKick`：0xFF + UTF-16 code unit 数（BE short）+ UTF-16BE 原因。
+fn encode_legacy_kick(reason: &str) -> Vec<u8> {
+    let units: Vec<u16> = reason.encode_utf16().collect();
+    let mut buf = Vec::with_capacity(3 + 2 * units.len());
+    buf.push(0xFF);
+    buf.extend_from_slice(&(units.len() as u16).to_be_bytes());
+    for unit in units {
+        buf.extend_from_slice(&unit.to_be_bytes());
+    }
+    buf
+}
+
+fn format_minecraft_uuid(id: &[u8; 16]) -> String {
+    let hex = hex::encode(id);
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+fn yggdrasil_allows(allow: &[YggdrasilAllow], uuid: &[u8; 16]) -> bool {
+    allow.is_empty() || allow.iter().any(|entry| &entry.uuid == uuid)
+}
+
+fn log_yggdrasil_not_allowed(profile: &LoginProfile) {
+    crate::LOG.info(format!(
+        "XMC: player {} ({}) passed Yggdrasil login but is not in the allow list",
+        profile.username,
+        format_minecraft_uuid(&profile.uuid)
+    ));
 }
 
 /// 异步读 Minecraft VarInt（int32，7-bit 编码，最多 5 字节）。
@@ -476,19 +669,24 @@ fn read_login_finished(data: &[u8], version: &ProtocolVersion) -> io::Result<Log
 #[derive(Debug)]
 pub(crate) enum YggdrasilVerifyError {
     NotJoined(String),
+    /// API 返回的角色与正在登录的客户端不符（UUID/名字）：vanilla 按
+    /// unverified_username 拒绝，而不是 authservers_down。
+    ProfileMismatch(String),
     Other(String),
 }
 
 impl YggdrasilVerifyError {
-    pub(crate) fn is_not_joined(&self) -> bool {
-        matches!(self, Self::NotJoined(_))
+    pub(crate) fn is_verification_failure(&self) -> bool {
+        matches!(self, Self::NotJoined(_) | Self::ProfileMismatch(_))
     }
 }
 
 impl std::fmt::Display for YggdrasilVerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotJoined(message) | Self::Other(message) => f.write_str(message),
+            Self::NotJoined(message) | Self::ProfileMismatch(message) | Self::Other(message) => {
+                f.write_str(message)
+            },
         }
     }
 }
@@ -533,12 +731,12 @@ pub(crate) async fn verify_yggdrasil_login_with(
                 let profile_uuid =
                     normalize_minecraft_uuid(&account.id).map_err(YggdrasilVerifyError::Other)?;
                 if profile_uuid != *uuid {
-                    return Err(YggdrasilVerifyError::Other(
+                    return Err(YggdrasilVerifyError::ProfileMismatch(
                         "yggdrasil profile UUID mismatch".into(),
                     ));
                 }
                 if account.name != username {
-                    return Err(YggdrasilVerifyError::Other(
+                    return Err(YggdrasilVerifyError::ProfileMismatch(
                         "yggdrasil profile name mismatch".into(),
                     ));
                 }
@@ -878,6 +1076,152 @@ where
     }
 }
 
+fn timeout_error(stage: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("xmc {stage}: login window timed out"))
+}
+
+async fn deadline_op<T, F>(deadline: &BudgetDeadline, stage: &str, fut: F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    match deadline.timeout(fut).await {
+        Ok(result) => result,
+        Err(_) => Err(timeout_error(stage)),
+    }
+}
+
+enum LoginReadError {
+    Io(io::Error),
+    Timeout(bool),
+}
+
+async fn read_login_packet<T, F>(
+    deadline: &BudgetDeadline,
+    login_heard: &mut bool,
+    fut: F,
+) -> Result<T, LoginReadError>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    match deadline.timeout(fut).await {
+        Ok(Ok(value)) => {
+            *login_heard = true;
+            Ok(value)
+        },
+        Ok(Err(e)) => Err(LoginReadError::Io(e)),
+        Err(_) => Err(LoginReadError::Timeout(*login_heard)),
+    }
+}
+
+async fn write_plain_disconnect<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    packet_id: i32,
+    reason: &str,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(reason.len() + 5);
+    protocol::write_string(&mut payload, reason)?;
+    write_packet_with_length_async(writer, packet_id, &payload).await?;
+    Ok(())
+}
+
+async fn write_plain_reject<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    protocol_version: &ProtocolVersion,
+    reason: &str,
+    deadline: &BudgetDeadline,
+) -> io::Result<()> {
+    match deadline
+        .timeout(write_plain_disconnect(
+            writer,
+            protocol_version.login.clientbound_login_disconnect,
+            reason,
+        ))
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(timeout_error("write login disconnect")),
+    }
+}
+
+async fn reject_login_plain<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    protocol_version: &ProtocolVersion,
+    reason: &str,
+    deadline: &BudgetDeadline,
+) -> io::Error {
+    match write_plain_reject(writer, protocol_version, reason, deadline).await {
+        Ok(()) => io_err(format!("login rejected: {reason}")),
+        Err(e) => io_err(format!("write login disconnect: {e}")),
+    }
+}
+
+async fn write_encrypted_reject<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    enc: &mut Cfb8Enc,
+    protocol_version: &ProtocolVersion,
+    reason: &str,
+    deadline: &BudgetDeadline,
+) -> io::Result<()> {
+    match deadline
+        .timeout(write_encrypted_disconnect(
+            writer,
+            enc,
+            protocol_version.login.clientbound_login_disconnect,
+            reason,
+        ))
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(timeout_error("write login disconnect")),
+    }
+}
+
+async fn reject_login_encrypted<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    enc: &mut Cfb8Enc,
+    protocol_version: &ProtocolVersion,
+    reason: &str,
+    deadline: &BudgetDeadline,
+) -> io::Error {
+    match write_encrypted_reject(writer, enc, protocol_version, reason, deadline).await {
+        Ok(()) => io_err(format!("login rejected: {reason}")),
+        Err(e) => io_err(format!("write login disconnect: {e}")),
+    }
+}
+
+/// 超时后尽力写出明文 slow_login（对应 Go `noteLoginPacket`）：写失败与 Go 一致
+/// 被忽略，连接随即关闭。
+async fn write_slow_login_plain<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    protocol_version: &ProtocolVersion,
+) {
+    let budget = Budget::tokio().deadline(LOGIN_TIMEOUT_WRITE_WINDOW);
+    let _ = budget
+        .timeout(write_plain_disconnect(
+            writer,
+            protocol_version.login.clientbound_login_disconnect,
+            kick::DISCONNECT_SLOW_LOGIN,
+        ))
+        .await;
+}
+
+/// 超时后尽力写出加密 slow_login（Login Finished 后的窗口）；写失败被忽略。
+async fn write_slow_login_encrypted<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    enc: &mut Cfb8Enc,
+    protocol_version: &ProtocolVersion,
+) {
+    let budget = Budget::tokio().deadline(LOGIN_TIMEOUT_WRITE_WINDOW);
+    let _ = budget
+        .timeout(write_encrypted_disconnect(
+            writer,
+            enc,
+            protocol_version.login.clientbound_login_disconnect,
+            kick::DISCONNECT_SLOW_LOGIN,
+        ))
+        .await;
+}
+
 /// 服务端登录（握手包读完、协议行选定之后；对应 Go `serverConn.login`）。
 #[allow(clippy::too_many_arguments)]
 async fn server_login<R, W>(
@@ -889,6 +1233,8 @@ async fn server_login<R, W>(
     rsa_public_key_der: &[u8],
     password: &str,
     yggdrasil: Option<&YggdrasilVerifier>,
+    yggdrasil_allow: &[YggdrasilAllow],
+    deadline: &BudgetDeadline,
 ) -> io::Result<HandshakeDone>
 where
     R: AsyncRead + Unpin,
@@ -897,21 +1243,41 @@ where
     let rsa_private_key = rsa::RsaPrivateKey::from_pkcs1_der(rsa_private_key_der).map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidData, format!("parse rsa private key: {e}"))
     })?;
+    let mut login_heard = false;
 
     // 1. 读 Login Start（版本对应 id）
-    let (packet_id, data) = read_packet_async(&mut reader)
-        .await
-        .map_err(|e| io_err(format!("read login start packet: {e}")))?;
+    let (packet_id, data) =
+        match read_login_packet(deadline, &mut login_heard, read_packet_async(&mut reader)).await {
+            Ok(value) => value,
+            Err(LoginReadError::Io(e)) => {
+                return Err(io_err(format!("read login start packet: {e}")));
+            },
+            Err(LoginReadError::Timeout(after_hello)) => {
+                if after_hello {
+                    write_slow_login_plain(&mut writer, &protocol_version).await;
+                }
+                return Err(timeout_error("read login start packet"));
+            },
+        };
     if packet_id != protocol_version.login.serverbound_login_start {
         return Err(io_err("bad login start packet id"));
     }
-    let mut cursor = io::Cursor::new(&data);
-    let username = protocol::read_string(&mut cursor)
-        .map_err(|e| io_err(format!("read login start packet: {e}")))?;
+    let mut cursor = io::Cursor::new(data.as_slice());
+    let username = match read_player_name(&mut cursor) {
+        Ok(name) => name,
+        Err(PlayerNameError::TooLong) => {
+            let reason = kick::generic_reason(kick::EXCEPTION_NAME_TOO_LONG);
+            return Err(reject_login_plain(&mut writer, &protocol_version, &reason, deadline).await);
+        },
+        Err(PlayerNameError::Io(e)) => {
+            return Err(io_err(format!("read login start packet: {e}")));
+        },
+    };
     let uuid = protocol::read_uuid(&mut cursor)
         .map_err(|e| io_err(format!("read login start packet: {e}")))?;
     if !valid_player_name(&username) {
-        return Err(io_err(format!("invalid player name: {username:?}")));
+        let reason = kick::generic_reason(kick::EXCEPTION_INVALID_USERNAME);
+        return Err(reject_login_plain(&mut writer, &protocol_version, &reason, deadline).await);
     }
     let found_profile = find_profile(profiles, &username, &uuid);
 
@@ -923,98 +1289,184 @@ where
     protocol::write_bytes(&mut p, rsa_public_key_der)?;
     protocol::write_bytes(&mut p, &verify_token)?;
     protocol::write_bool(&mut p, true)?; // shouldAuthenticate
-    write_packet_with_length_async(&mut writer, protocol_version.login.clientbound_hello, &p)
-        .await
-        .map_err(|e| io_err(format!("write encryption request: {e}")))?;
+    deadline_op(
+        deadline,
+        "write encryption request",
+        write_packet_with_length_async(&mut writer, protocol_version.login.clientbound_hello, &p),
+    )
+    .await
+    .map_err(|e| io_err(format!("write encryption request: {e}")))?;
 
     // 3. 读 Encryption Response
-    let (packet_id, data) = read_packet_async(&mut reader)
-        .await
-        .map_err(|e| io_err(format!("read encrypt response: {e}")))?;
+    let (packet_id, data) =
+        match read_login_packet(deadline, &mut login_heard, read_packet_async(&mut reader)).await {
+            Ok(value) => value,
+            Err(LoginReadError::Io(e)) => {
+                return Err(io_err(format!("read encrypt response: {e}")));
+            },
+            Err(LoginReadError::Timeout(after_hello)) => {
+                if after_hello {
+                    write_slow_login_plain(&mut writer, &protocol_version).await;
+                }
+                return Err(timeout_error("read encrypt response"));
+            },
+        };
+    if packet_id == protocol_version.login.serverbound_login_start {
+        let reason = kick::generic_reason(kick::EXCEPTION_UNEXPECTED_HELLO);
+        return Err(reject_login_plain(&mut writer, &protocol_version, &reason, deadline).await);
+    }
     if packet_id != protocol_version.login.serverbound_key {
         return Err(io_err("bad encrypt response packet id"));
     }
-    let mut cursor = io::Cursor::new(&data);
+    let mut cursor = io::Cursor::new(data.as_slice());
     let encrypted_shared_secret = protocol::read_bytes(&mut cursor)
         .map_err(|e| io_err(format!("read encrypt response: {e}")))?;
     let encrypted_verify_token = protocol::read_bytes(&mut cursor)
         .map_err(|e| io_err(format!("read encrypt response: {e}")))?;
 
-    // 4. 顺序与 vanilla 一致：challenge 在安装密文前校验（失败明文断开，不泄露
-    //    任何秘密）；共享密钥走 RFC 3218 session-key 反制，永不按 padding 判错。
+    // 4. 顺序与 vanilla 一致：challenge 在安装密文前校验（失败仍按 vanilla 发 genericReason
+    //    Protocol error 明文包）；共享密钥走 RFC 3218 session-key 反制。
     let Some(decrypted_verify_token) =
         handshake_secret::decrypt_verify_token(&rsa_private_key, &encrypted_verify_token)
     else {
-        return Err(io_err("verify token mismatch"));
+        let reason = kick::generic_reason(kick::EXCEPTION_PROTOCOL_ERROR);
+        return Err(reject_login_plain(&mut writer, &protocol_version, &reason, deadline).await);
     };
     if !handshake_secret::challenges_equal(&verify_token, &decrypted_verify_token) {
-        return Err(io_err("verify token mismatch"));
+        let reason = kick::generic_reason(kick::EXCEPTION_PROTOCOL_ERROR);
+        return Err(reject_login_plain(&mut writer, &protocol_version, &reason, deadline).await);
     }
     let shared_secret =
         handshake_secret::decrypt_shared_secret(&rsa_private_key, &encrypted_shared_secret);
     let mut enc = Cfb8Enc::new(&shared_secret, &shared_secret);
     let mut dec = DecryptReader::new(reader, Cfb8Dec::new(&shared_secret, &shared_secret));
 
-    // 5. 认证（此后所有拒绝都走加密流上的 Login Disconnect）
+    // 5. 认证（此后所有拒绝都是加密流上的 Login Disconnect）
     let profile = if let Some(verifier) = yggdrasil {
-        // Online-mode：challenge 必须恰好 4 字节（无追加密码）。
         if decrypted_verify_token.len() != verify_token.len() {
-            return Err(io_err("verify token mismatch"));
+            let reason = kick::generic_reason(kick::EXCEPTION_PROTOCOL_ERROR);
+            return Err(reject_login_encrypted(
+                &mut writer,
+                &mut enc,
+                &protocol_version,
+                &reason,
+                deadline,
+            )
+            .await);
         }
         let server_id = minecraft_server_id("", &shared_secret, rsa_public_key_der);
         match verify_yggdrasil_login(verifier, &username, &uuid, &server_id).await {
-            Ok(profile) => profile,
+            Ok(profile) => {
+                if !yggdrasil_allows(yggdrasil_allow, &profile.uuid) {
+                    log_yggdrasil_not_allowed(&profile);
+                    if let Err(e) = write_encrypted_reject(
+                        &mut writer,
+                        &mut enc,
+                        &protocol_version,
+                        kick::DISCONNECT_NOT_WHITELISTED,
+                        deadline,
+                    )
+                    .await
+                    {
+                        return Err(io_err(format!("write login disconnect: {e}")));
+                    }
+                    return Err(io_err("authentication rejected"));
+                }
+                profile
+            },
             Err(err) => {
-                let reason = if err.is_not_joined() {
-                    r#"{"translate":"multiplayer.disconnect.unverified_username"}"#
+                let reason = if err.is_verification_failure() {
+                    kick::DISCONNECT_UNVERIFIED_USERNAME
                 } else {
-                    r#"{"translate":"multiplayer.disconnect.authservers_down"}"#
+                    kick::DISCONNECT_AUTH_SERVERS_DOWN
                 };
-                write_encrypted_disconnect(
+                if let Err(e) = write_encrypted_reject(
                     &mut writer,
                     &mut enc,
-                    protocol_version.login.clientbound_login_disconnect,
+                    &protocol_version,
                     reason,
+                    deadline,
                 )
                 .await
-                .map_err(|e| io_err(format!("write login disconnect: {e}")))?;
+                {
+                    return Err(io_err(format!("write login disconnect: {e}")));
+                }
                 return Err(io_err("authentication rejected"));
             },
         }
     } else {
         let received_password = &decrypted_verify_token[verify_token.len()..];
         let reason = if !ct_password_eq(received_password, password.as_bytes()) {
-            // 密码错报成 session 校验失败（vanilla 同款）；只有口令持有者才能到达
-            // 白名单分支，猜解者永远看不到白名单答复。
-            Some(r#"{"translate":"multiplayer.disconnect.authservers_down"}"#)
+            // 传统模式无 vanilla 等价退出，最贴近的是 unverified_username。
+            Some(kick::DISCONNECT_UNVERIFIED_USERNAME)
         } else if found_profile.is_none() {
-            Some(r#"{"text":"You are not white-listed on this server!"}"#)
+            Some(kick::DISCONNECT_NOT_WHITELISTED)
         } else {
             None
         };
         if let Some(reason) = reason {
-            write_encrypted_disconnect(
-                &mut writer,
-                &mut enc,
-                protocol_version.login.clientbound_login_disconnect,
-                reason,
-            )
-            .await
-            .map_err(|e| io_err(format!("write login disconnect: {e}")))?;
+            if let Err(e) =
+                write_encrypted_reject(&mut writer, &mut enc, &protocol_version, reason, deadline)
+                    .await
+            {
+                return Err(io_err(format!("write login disconnect: {e}")));
+            }
             return Err(io_err("authentication rejected"));
         }
         LoginProfile::from_config(found_profile.expect("profile presence checked above"))
     };
 
     // 6. 写 Login Finished（无 Set Compression，同 Go 语义）
-    write_login_finished(&mut writer, &mut enc, &protocol_version, &profile)
+    match deadline
+        .timeout(write_login_finished(&mut writer, &mut enc, &protocol_version, &profile))
         .await
-        .map_err(|e| io_err(format!("write login finished: {e}")))?;
+    {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => return Err(io_err(format!("write login finished: {e}"))),
+        Err(_) => return Err(timeout_error("write login finished")),
+    }
 
     // 7. 读 Login Acknowledged（版本对应 id，空 payload），记完整 wire 长度
-    let (packet_id, data, wire_len) = read_packet_with_length_async(&mut dec)
-        .await
-        .map_err(|e| io_err(format!("read login acknowledged: {e}")))?;
+    let (packet_id, data, wire_len) = match read_login_packet(
+        deadline,
+        &mut login_heard,
+        read_packet_with_length_async(&mut dec),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(LoginReadError::Io(e)) => {
+            return Err(io_err(format!("read login acknowledged: {e}")));
+        },
+        Err(LoginReadError::Timeout(after_hello)) => {
+            if after_hello {
+                write_slow_login_encrypted(&mut writer, &mut enc, &protocol_version).await;
+            }
+            return Err(timeout_error("read login acknowledged"));
+        },
+    };
+    if packet_id == protocol_version.login.serverbound_login_start {
+        let reason = kick::generic_reason(kick::EXCEPTION_UNEXPECTED_HELLO);
+        return Err(reject_login_encrypted(
+            &mut writer,
+            &mut enc,
+            &protocol_version,
+            &reason,
+            deadline,
+        )
+        .await);
+    }
+    if packet_id == protocol_version.login.serverbound_key {
+        let reason = kick::generic_reason(kick::EXCEPTION_UNEXPECTED_KEY);
+        return Err(reject_login_encrypted(
+            &mut writer,
+            &mut enc,
+            &protocol_version,
+            &reason,
+            deadline,
+        )
+        .await);
+    }
     if packet_id != protocol_version.login.serverbound_login_acknowledged {
         return Err(io_err(format!("bad login acknowledged packet id: {packet_id}")));
     }
@@ -1031,13 +1483,20 @@ where
 }
 
 /// 服务端握手：解析 Handshake → status/transfer/版本选择 → 登录。
+///
+/// 对应 Go `server.go`：整个登录前阶段受 `login_window`（vanilla 30s）约束；
+/// 收到首个登录包后超时发 `slow_login`，未收到则静默关闭。
+#[allow(clippy::too_many_arguments)]
 async fn server_handshake<RW>(
     raw: &mut RW,
+    server_protocol: &ProtocolVersion,
     profiles: &[Profile],
     rsa_private_key_der: &[u8],
     rsa_public_key_der: &[u8],
     password: &str,
     yggdrasil: Option<&YggdrasilVerifier>,
+    yggdrasil_allow: &[YggdrasilAllow],
+    login_window: Duration,
 ) -> io::Result<HandshakeDone>
 where
     RW: AsyncRead + AsyncWrite + Unpin,
@@ -1052,83 +1511,156 @@ where
         return Err(io_err("empty rsa public key"));
     }
 
-    let (mut rd, mut wr) = tokio::io::split(&mut *raw);
+    let deadline = Budget::tokio().deadline(login_window);
 
-    // 1. 读 Handshake (0x00)
-    let (packet_id, data) = read_packet_async(&mut rd).await?;
-    if packet_id != HANDSHAKE_SERVERBOUND_INTENTION {
-        return Err(io_err(format!("bad handshake packet id: {packet_id}")));
+    // 1.7 之前的 ping 以 0xFE 开头，不可能是本协议的帧长度；vanilla 由帧解码器之前的
+    // pipeline handler 应答，这里先看首字节并回同形 0xFF+UTF-16BE 踢出包。
+    let mut first = [0u8; 1];
+    match deadline.timeout(raw.read_exact(&mut first)).await {
+        Ok(Ok(_)) => {},
+        Ok(Err(e)) => return Err(io_err(format!("read handshake packet: {e}"))),
+        Err(_) => return Err(timeout_error("read handshake packet")),
     }
-    let mut cursor = io::Cursor::new(&data);
-    let protocol_number = protocol::read_varint(&mut cursor)?;
-    let _address = protocol::read_string(&mut cursor)?;
-    let _port = protocol::read_u16_be(&mut cursor)?;
-    let next_state = protocol::read_varint(&mut cursor)?;
+    let mut prefix = vec![first[0]];
+    if first[0] == LEGACY_PING_PREFIX {
+        let mut more = [0u8; 4096];
+        let settle = Budget::tokio().deadline(LEGACY_PING_SETTLE);
+        if let Ok(Ok(n)) = settle.timeout(raw.read(&mut more)).await {
+            if n > 0 {
+                prefix.extend_from_slice(&more[..n]);
+            }
+        }
+        if let Some((_consumed, body)) = legacy_response(&prefix, server_protocol) {
+            let frame = encode_legacy_kick(&body);
+            match deadline.timeout(raw.write_all(&frame)).await {
+                Ok(Ok(())) => {},
+                Ok(Err(e)) => return Err(io_err(format!("write legacy ping response: {e}"))),
+                Err(_) => return Err(timeout_error("write legacy ping response")),
+            }
+            return Err(io_err("legacy ping"));
+        }
+    }
 
-    if next_state == 1 {
-        // status ping 伪装（对应 Go server.go nextState==1 分支）：恰好消费 2 包
-        // （Status Request→回 statusResponse / Ping→回显 Long），随后按错误关闭。
-        for _ in 0..2 {
-            let (req_id, req_data) = read_packet_async(&mut rd).await?;
-            if req_id == STATUS_SERVERBOUND_REQUEST {
-                let mut p = Vec::with_capacity(256);
-                protocol::write_string(
-                    &mut p,
-                    &status_response(protocol_table::latest_protocol_version()),
-                )?;
-                write_packet_with_length_async(&mut wr, STATUS_CLIENTBOUND_RESPONSE, &p).await?;
-            } else if req_id == STATUS_SERVERBOUND_PING {
-                if req_data.len() < 8 {
-                    return Err(io_err("read ping packet: short payload"));
+    let (rd, mut wr) = tokio::io::split(&mut *raw);
+    let mut rd = PrefixedReader::new(rd, prefix);
+
+    // 2. 读 Handshake (0x00)
+    let (packet_id, data) = match deadline.timeout(read_packet_async(&mut rd)).await {
+        Ok(Ok(packet)) => packet,
+        Ok(Err(e)) => return Err(io_err(format!("read handshake packet: {e}"))),
+        Err(_) => return Err(timeout_error("read handshake packet")),
+    };
+    if packet_id != HANDSHAKE_SERVERBOUND_INTENTION {
+        return Err(io_err("bad handshake packet id"));
+    }
+    let mut cursor = io::Cursor::new(data.as_slice());
+    let protocol_number = protocol::read_varint(&mut cursor)
+        .map_err(|e| io_err(format!("read handshake packet: {e}")))?;
+    let _address = protocol::read_string(&mut cursor)
+        .map_err(|e| io_err(format!("read handshake packet: {e}")))?;
+    let _port = protocol::read_u16_be(&mut cursor)
+        .map_err(|e| io_err(format!("read handshake packet: {e}")))?;
+    let next_state = protocol::read_varint(&mut cursor)
+        .map_err(|e| io_err(format!("read handshake packet: {e}")))?;
+
+    match next_state {
+        1 => server_status(&mut rd, &mut wr, server_protocol, &deadline).await,
+        2 | 3 => {
+            if next_state == 3 {
+                // Go `_ = writePacket`：应答写失败不改变「连接按拒绝关闭」的结果。
+                let _ = write_plain_reject(
+                    &mut wr,
+                    server_protocol,
+                    kick::DISCONNECT_TRANSFERS_DISABLED,
+                    &deadline,
+                )
+                .await;
+                return Err(io_err("transfers are disabled"));
+            }
+
+            // 一份配置只呈现一个 vanilla 版本：status 上报它、登录只接受它。
+            let matches = protocol_table::protocol_version_by_number(protocol_number)
+                .is_some_and(|selected| selected.number == server_protocol.number);
+            if !matches {
+                let reason = protocol_table::login_reject_reason(server_protocol, protocol_number);
+                let _ = write_plain_reject(&mut wr, server_protocol, &reason, &deadline).await;
+                return Err(io_err(format!(
+                    "unsupported protocol version: {protocol_number} (server presents {})",
+                    server_protocol.number
+                )));
+            }
+
+            server_login(
+                rd,
+                wr,
+                *server_protocol,
+                profiles,
+                rsa_private_key_der,
+                rsa_public_key_der,
+                password,
+                yggdrasil,
+                yggdrasil_allow,
+                &deadline,
+            )
+            .await
+        },
+        _ => Err(io_err(format!("bad handshake packet: bad next state: {next_state}"))),
+    }
+}
+
+/// status 状态（对应 Go `status`）：首个 Status Request 应答一次，第二次无应答
+/// 直接关闭；Ping 回显后关闭（未先请求也可应答）。
+async fn server_status<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    server_protocol: &ProtocolVersion,
+    deadline: &BudgetDeadline,
+) -> io::Result<HandshakeDone>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut responded = false;
+    loop {
+        let (packet_id, data) = match deadline.timeout(read_packet_async(reader)).await {
+            Ok(Ok(packet)) => packet,
+            Ok(Err(e)) => return Err(io_err(format!("read status packet: {e}"))),
+            Err(_) => return Err(timeout_error("read status packet")),
+        };
+        match packet_id {
+            STATUS_SERVERBOUND_REQUEST => {
+                if responded {
+                    return Err(io_err("duplicate status request"));
                 }
-                let mut payload_cursor = io::Cursor::new(&req_data);
-                let payload = protocol::read_i64_be(&mut payload_cursor)
+                responded = true;
+                let mut payload = Vec::with_capacity(256);
+                protocol::write_string(&mut payload, &status_response(server_protocol))?;
+                deadline_op(
+                    deadline,
+                    "write status response",
+                    write_packet_with_length_async(writer, STATUS_CLIENTBOUND_RESPONSE, &payload),
+                )
+                .await
+                .map_err(|e| io_err(format!("write status response: {e}")))?;
+            },
+            STATUS_SERVERBOUND_PING => {
+                let mut cursor = io::Cursor::new(data.as_slice());
+                let payload = protocol::read_i64_be(&mut cursor)
                     .map_err(|e| io_err(format!("read ping packet: {e}")))?;
                 let mut p = Vec::with_capacity(8);
                 protocol::write_i64_be(&mut p, payload)?;
-                write_packet_with_length_async(&mut wr, STATUS_CLIENTBOUND_PONG, &p).await?;
-            }
+                deadline_op(
+                    deadline,
+                    "write ping response",
+                    write_packet_with_length_async(writer, STATUS_CLIENTBOUND_PONG, &p),
+                )
+                .await
+                .map_err(|e| io_err(format!("write ping response: {e}")))?;
+                return Err(io_err("ping"));
+            },
+            _ => return Err(io_err(format!("bad status packet id: {packet_id}"))),
         }
-        return Err(io_err("ping"));
     }
-
-    // 2. Login nextState=2 或 TRANSFER nextState=3。transfer 未被允许 ⇒ 拒绝。
-    if next_state != 2 && next_state != 3 {
-        return Err(io_err(format!("bad handshake packet: bad next state: {next_state}")));
-    }
-    if next_state == 3 {
-        let latest = protocol_table::latest_protocol_version();
-        let mut p = Vec::new();
-        protocol::write_string(
-            &mut p,
-            r#"{"translate":"multiplayer.disconnect.transfers_disabled"}"#,
-        )?;
-        write_packet_with_length_async(&mut wr, latest.login.clientbound_login_disconnect, &p)
-            .await?;
-        return Err(io_err("transfers are disabled"));
-    }
-
-    // 版本选择：协议行由客户端在 Handshake 中指名；未知版本回同款 Login Disconnect。
-    let Some(selected) = protocol_table::protocol_version_by_number(protocol_number) else {
-        let latest = protocol_table::latest_protocol_version();
-        let mut p = Vec::new();
-        protocol::write_string(&mut p, &protocol_table::login_reject_reason(protocol_number))?;
-        write_packet_with_length_async(&mut wr, latest.login.clientbound_login_disconnect, &p)
-            .await?;
-        return Err(io_err(format!("unsupported protocol version: {protocol_number}")));
-    };
-
-    server_login(
-        rd,
-        wr,
-        *selected,
-        profiles,
-        rsa_private_key_der,
-        rsa_public_key_der,
-        password,
-        yggdrasil,
-    )
-    .await
 }
 
 /// 握手 + padding 产物（数据面所需）。
@@ -1140,10 +1672,11 @@ pub(crate) struct HandshakeOutput {
     pub(crate) configuration: ConfigurationPacketIds,
 }
 
-/// 握手 + padding 阶段（受 2 分钟整体 deadline）。
+/// 握手 + padding 阶段。客户端整体受 2 分钟 deadline；服务端登录窗口 30s（超时
+/// 语义在 `server_handshake` 内处理），Login Acknowledged 后 padding 重置为 2 分钟。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handshake_phase(
-    mut raw: DynIo,
+    raw: DynIo,
     is_client: bool,
     config: &Config,
     padding_schedule: &[super::padding::PaddingTurn],
@@ -1152,8 +1685,9 @@ pub(crate) async fn handshake_phase(
 ) -> io::Result<HandshakeOutput> {
     let client_protocol =
         if is_client { Some(config.client_protocol(remote).await?) } else { None };
-    let phase = async {
-        let done = if let Some(protocol_version) = client_protocol {
+    if let Some(protocol_version) = client_protocol {
+        let phase = async {
+            let mut raw = raw;
             let protocol_version = *protocol_version;
             let auth = match config.yggdrasil.as_ref() {
                 Some(y) => Some(
@@ -1162,7 +1696,7 @@ pub(crate) async fn handshake_phase(
                 ),
                 None => None,
             };
-            client_handshake(
+            let done = client_handshake(
                 &mut raw,
                 protocol_version,
                 remote,
@@ -1172,55 +1706,78 @@ pub(crate) async fn handshake_phase(
                 &config.password,
                 auth.as_deref(),
             )
-            .await?
-        } else {
-            let verifier = match config.yggdrasil.as_ref() {
-                Some(y) => Some(yggdrasil::yggdrasil_verifier_for(&y.api).map_err(io_err)?),
-                None => None,
-            };
-            server_handshake(
-                &mut raw,
-                &config.profiles,
-                &config.rsa_private_key,
-                &config.rsa_public_key,
-                &config.password,
-                verifier.as_deref(),
-            )
-            .await?
+            .await?;
+            finish_handshake_phase(raw, done, is_client, padding_schedule, padding_channel).await
         };
+        return match Budget::tokio().deadline(HANDSHAKE_TIMEOUT).timeout(phase).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("xmc handshake timeout after {HANDSHAKE_TIMEOUT:?}"),
+            )),
+        };
+    }
 
-        let (rr, mut ww) = tokio::io::split(raw);
-        let mut dec_reader = DecryptReader::new(rr, done.dec);
-        let mut enc = done.enc;
-
-        // padding 跑在加密流上；首轮前缀 = Login Acknowledged 完整 wire 长度。
-        let padding_prefix = super::padding::run_padding_schedule(
-            &mut dec_reader,
-            &mut EncryptSink::new(&mut ww, &mut enc),
-            is_client,
-            done.login_ack_wire_len,
-            padding_schedule,
-            padding_channel,
-            done.protocol.configuration,
-        )
-        .await?;
-
-        Ok::<_, io::Error>(HandshakeOutput {
-            dec_reader,
-            writer: ww,
-            enc,
-            padding_prefix,
-            configuration: done.protocol.configuration,
-        })
+    let mut raw = raw;
+    let server_protocol = *config.game_version()?;
+    let verifier = match config.yggdrasil.as_ref() {
+        Some(y) => Some(yggdrasil::yggdrasil_verifier_for(&y.api).map_err(io_err)?),
+        None => None,
     };
-
-    match Budget::tokio().deadline(HANDSHAKE_TIMEOUT).timeout(phase).await {
-        Ok(r) => r,
+    let yggdrasil_allow: &[YggdrasilAllow] =
+        config.yggdrasil.as_ref().map_or(&[], |y| y.allow.as_slice());
+    let done = server_handshake(
+        &mut raw,
+        &server_protocol,
+        &config.profiles,
+        &config.rsa_private_key,
+        &config.rsa_public_key,
+        &config.password,
+        verifier.as_deref(),
+        yggdrasil_allow,
+        SERVER_HANDSHAKE_TIMEOUT,
+    )
+    .await?;
+    let padding = finish_handshake_phase(raw, done, is_client, padding_schedule, padding_channel);
+    match Budget::tokio().deadline(HANDSHAKE_TIMEOUT).timeout(padding).await {
+        Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("xmc handshake timeout after {HANDSHAKE_TIMEOUT:?}"),
         )),
     }
+}
+
+async fn finish_handshake_phase(
+    raw: DynIo,
+    done: HandshakeDone,
+    is_client: bool,
+    padding_schedule: &[super::padding::PaddingTurn],
+    padding_channel: &str,
+) -> io::Result<HandshakeOutput> {
+    let (rr, mut ww) = tokio::io::split(raw);
+    let mut dec_reader = DecryptReader::new(rr, done.dec);
+    let mut enc = done.enc;
+
+    // padding 跑在加密流上；首轮前缀 = Login Acknowledged 完整 wire 长度。
+    let padding_prefix = super::padding::run_padding_schedule(
+        &mut dec_reader,
+        &mut EncryptSink::new(&mut ww, &mut enc),
+        is_client,
+        done.login_ack_wire_len,
+        padding_schedule,
+        padding_channel,
+        done.protocol.configuration,
+    )
+    .await?;
+
+    Ok(HandshakeOutput {
+        dec_reader,
+        writer: ww,
+        enc,
+        padding_prefix,
+        configuration: done.protocol.configuration,
+    })
 }
 
 /// 解密读流前缀包装：先吐出 padding 阶段已读出的字节，再读底层流。
@@ -1462,6 +2019,150 @@ mod tests {
         out
     }
 
+    fn protocol_for(number: i32) -> ProtocolVersion {
+        *protocol_table::protocol_version_by_number(number).expect("protocol row")
+    }
+
+    fn handshake_payload(protocol_number: i32, next_state: i32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        protocol::write_varint(&mut payload, protocol_number).unwrap();
+        protocol::write_string(&mut payload, "localhost").unwrap();
+        protocol::write_u16_be(&mut payload, 25565).unwrap();
+        protocol::write_varint(&mut payload, next_state).unwrap();
+        payload
+    }
+
+    fn login_start_payload(username: &str, uuid: &[u8; 16]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        protocol::write_string(&mut payload, username).unwrap();
+        protocol::write_uuid(&mut payload, uuid).unwrap();
+        payload
+    }
+
+    fn spawn_server_with(
+        config: &Config,
+        server_protocol: ProtocolVersion,
+        window: Duration,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<io::Result<HandshakeDone>>) {
+        let config = config.clone();
+        let (client, mut server) = tokio::io::duplex(256 * 1024);
+        let handle = tokio::spawn(async move {
+            server_handshake(
+                &mut server,
+                &server_protocol,
+                &config.profiles,
+                &config.rsa_private_key,
+                &config.rsa_public_key,
+                &config.password,
+                None,
+                &[],
+                window,
+            )
+            .await
+        });
+        (client, handle)
+    }
+
+    async fn read_disconnect(stream: &mut tokio::io::DuplexStream) -> (i32, String) {
+        let (packet_id, data) = read_packet_async(stream).await.expect("read disconnect");
+        let mut cursor = io::Cursor::new(data.as_slice());
+        let reason = protocol::read_string(&mut cursor).expect("read disconnect reason");
+        (packet_id, reason)
+    }
+
+    async fn read_encryption_request_token(stream: &mut tokio::io::DuplexStream) -> [u8; 4] {
+        let (packet_id, data) = read_packet_async(stream).await.expect("read encryption request");
+        assert_eq!(packet_id, LOGIN_PACKET_IDS_121.clientbound_hello);
+        let mut cursor = io::Cursor::new(data.as_slice());
+        assert_eq!(protocol::read_string(&mut cursor).unwrap(), "");
+        let _public_key = protocol::read_bytes(&mut cursor).unwrap();
+        let token = protocol::read_bytes(&mut cursor).unwrap();
+        assert!(protocol::read_bool(&mut cursor).unwrap());
+        token.try_into().expect("verify token 4 bytes")
+    }
+
+    fn rsa_encrypt(public_der: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let key = rsa::RsaPublicKey::from_public_key_der(public_der).expect("parse public key");
+        key.encrypt(&mut rsa::rand_core::OsRng, rsa::Pkcs1v15Encrypt, plaintext)
+            .expect("rsa encrypt")
+    }
+
+    fn encryption_response_payload(
+        config: &Config,
+        shared_secret: &[u8; 16],
+        verify_token: &[u8],
+        password: &[u8],
+    ) -> Vec<u8> {
+        let encrypted_shared = rsa_encrypt(&config.rsa_public_key, shared_secret);
+        let mut token_plaintext = verify_token.to_vec();
+        token_plaintext.extend_from_slice(password);
+        let encrypted_token = rsa_encrypt(&config.rsa_public_key, &token_plaintext);
+        let mut payload = Vec::new();
+        protocol::write_bytes(&mut payload, &encrypted_shared).unwrap();
+        protocol::write_bytes(&mut payload, &encrypted_token).unwrap();
+        payload
+    }
+
+    async fn read_encrypted_byte(
+        stream: &mut tokio::io::DuplexStream,
+        dec: &mut Cfb8Dec,
+    ) -> io::Result<u8> {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await?;
+        dec.decrypt(&mut byte);
+        Ok(byte[0])
+    }
+
+    async fn read_encrypted_packet(
+        stream: &mut tokio::io::DuplexStream,
+        dec: &mut Cfb8Dec,
+    ) -> io::Result<(i32, Vec<u8>)> {
+        let mut length: i32 = 0;
+        let mut position: i32 = 0;
+        loop {
+            let byte = read_encrypted_byte(stream, dec).await?;
+            length |= i32::from(byte & 0x7F) << position;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            position += 7;
+            if position >= 35 {
+                return Err(io_err("test varint too large"));
+            }
+        }
+        let mut body = Vec::with_capacity(length as usize);
+        for _ in 0..length {
+            body.push(read_encrypted_byte(stream, dec).await?);
+        }
+        let mut cursor = io::Cursor::new(body.as_slice());
+        let packet_id = protocol::read_varint(&mut cursor)?;
+        let data = body[cursor.position() as usize..].to_vec();
+        Ok((packet_id, data))
+    }
+
+    fn legacy_string_bytes(value: &str) -> Vec<u8> {
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let mut out = Vec::with_capacity(2 + 2 * units.len());
+        out.extend_from_slice(&(units.len() as u16).to_be_bytes());
+        for unit in units {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        out
+    }
+
+    fn legacy_ping_payload(protocol: u8, host: &str, port: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(LEGACY_CUSTOM_PAYLOAD_PACKET);
+        payload.extend_from_slice(&legacy_string_bytes(LEGACY_PING_HOST_CHANNEL));
+        let host_bytes = legacy_string_bytes(host);
+        let payload_size = 1 + host_bytes.len() + 4;
+        payload.extend_from_slice(&(payload_size as u16).to_be_bytes());
+        payload.push(protocol);
+        payload.extend_from_slice(&host_bytes);
+        payload.extend_from_slice(&port.to_be_bytes());
+        payload
+    }
+
     /// §3.5.6 ①类托管（bd fsdbw）：keepalive tick 住会话账本、任务体不持 owner；
     /// 账本最后一份强引用归零 ⇒ tick 被 abort（不再发包）。
     #[tokio::test(start_paused = true)]
@@ -1491,9 +2192,27 @@ mod tests {
         assert!(rx.try_recv().is_err(), "账本归零 ⇒ tick 已 abort，不再发包");
     }
 
-    /// 握手超时：对端永不响应，start_paused 推进 2 分钟后返回 TimedOut。
+    /// 客户端握手超时：对端永不响应，start_paused 推进 2 分钟后返回 TimedOut。
     #[tokio::test(start_paused = true)]
-    async fn handshake_times_out_after_two_minutes() {
+    async fn client_handshake_times_out_after_two_minutes() {
+        let mut config = test_config();
+        config.protocol_version = 777;
+        let (_keep, raw) = tokio::io::duplex(4096);
+        let raw: DynIo = Box::new(raw);
+        let started = tokio::time::Instant::now();
+        let err =
+            match handshake_phase(raw, true, &config, &[], DEFAULT_PADDING_CHANNEL, None).await {
+                Ok(_) => panic!("handshake should time out"),
+                Err(e) => e,
+            };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("handshake timeout"), "err: {err}");
+        assert_eq!(started.elapsed(), HANDSHAKE_TIMEOUT, "timeout fires at 2m");
+    }
+
+    /// 服务端登录窗口：对端握手前沉默 30s 后静默关闭（vanilla 同款，不发包）。
+    #[tokio::test(start_paused = true)]
+    async fn server_handshake_times_out_after_30s_without_packet() {
         let config = test_config();
         let (_keep, raw) = tokio::io::duplex(4096);
         let raw: DynIo = Box::new(raw);
@@ -1504,8 +2223,8 @@ mod tests {
                 Err(e) => e,
             };
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(err.to_string().contains("handshake timeout"), "err: {err}");
-        assert_eq!(started.elapsed(), HANDSHAKE_TIMEOUT, "timeout fires at 2m");
+        assert!(err.to_string().contains("login window timed out"), "err: {err}");
+        assert_eq!(started.elapsed(), SERVER_HANDSHAKE_TIMEOUT, "server window is 30s");
     }
 
     /// 真实双向握手 + padding + 20Hz 数据面 64KB 往返快速完成。
@@ -1835,10 +2554,20 @@ mod tests {
         let public_c = public_der.clone();
         let server_task = tokio::spawn(async move {
             let mut raw = server_raw;
-            server_handshake(&mut raw, &profiles_c, &private_c, &public_c, "right-password", None)
-                .await
-                .err()
-                .map(|e| e.to_string())
+            server_handshake(
+                &mut raw,
+                &latest(),
+                &profiles_c,
+                &private_c,
+                &public_c,
+                "right-password",
+                None,
+                &[],
+                SERVER_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .err()
+            .map(|e| e.to_string())
         });
         let mut p = Vec::new();
         protocol::write_varint(&mut p, 999).unwrap();
@@ -1861,10 +2590,20 @@ mod tests {
         let (mut client_raw, server_raw) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
             let mut raw = server_raw;
-            server_handshake(&mut raw, &profiles, &private_der, &public_der, "right-password", None)
-                .await
-                .err()
-                .map(|e| e.to_string())
+            server_handshake(
+                &mut raw,
+                &latest(),
+                &profiles,
+                &private_der,
+                &public_der,
+                "right-password",
+                None,
+                &[],
+                SERVER_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .err()
+            .map(|e| e.to_string())
         });
         let mut p = Vec::new();
         protocol::write_varint(&mut p, 777).unwrap();
@@ -1986,6 +2725,7 @@ mod tests {
         let password_owned = password.to_string();
         let version = latest();
         let task = tokio::spawn(async move {
+            let deadline = Budget::tokio().deadline(SERVER_HANDSHAKE_TIMEOUT);
             server_login(
                 c2s_r,
                 s2c_w,
@@ -1995,6 +2735,8 @@ mod tests {
                 &public_der,
                 &password_owned,
                 None,
+                &[],
+                &deadline,
             )
             .await
         });
@@ -2082,7 +2824,7 @@ mod tests {
         );
         let plain = decrypt_with_key(&baseline.1, &[0u8; SHARED_SECRET_SIZE]);
         assert!(
-            read_disconnect_reason(&plain).contains("multiplayer.disconnect.authservers_down"),
+            read_disconnect_reason(&plain).contains("multiplayer.disconnect.unverified_username"),
             "baseline reason"
         );
         let want_len = baseline.1.len();
@@ -2156,7 +2898,7 @@ mod tests {
     async fn encryption_response_challenge_and_rejection_shapes_match_vanilla() {
         let profiles = sample_profiles();
 
-        // 错误 challenge：在安装密文前断开，应答为空。
+        // 错误 challenge：安装密文前仍按 vanilla 发明文 genericReason Protocol error。
         let (result, answer) = drive_server_login(
             "right-password",
             profiles.clone(),
@@ -2171,8 +2913,12 @@ mod tests {
         )
         .await;
         let err = result.err().expect("bad challenge").to_string();
-        assert!(err.contains("verify token mismatch"), "{err}");
-        assert!(answer.is_empty(), "bad challenge answered unencrypted");
+        assert!(err.contains("login rejected"), "{err}");
+        assert_eq!(
+            read_disconnect_reason(&answer),
+            r#"{"translate":"disconnect.genericReason","with":["Internal Exception: java.lang.IllegalStateException: Protocol error"]}"#,
+            "bad challenge answered with vanilla protocol error"
+        );
 
         // 未知档案 + 正确密码：加密流内白名单拒绝。
         let known = vec![Profile {
@@ -2199,6 +2945,409 @@ mod tests {
         assert!(result.is_err());
         let plain = decrypt_with_key(&answer, &[0u8; SHARED_SECRET_SIZE]);
         let reason = read_disconnect_reason(&plain);
-        assert!(reason.contains("not white-listed"), "{reason}");
+        assert!(reason.contains("multiplayer.disconnect.not_whitelisted"), "{reason}");
+    }
+
+    #[test]
+    fn read_player_name_matches_read_utf16_rules() {
+        let parse = |len: i32, bytes: &[u8]| -> Result<String, PlayerNameError> {
+            let mut payload = Vec::new();
+            protocol::write_varint(&mut payload, len).unwrap();
+            payload.extend_from_slice(bytes);
+            let mut cursor = io::Cursor::new(payload.as_slice());
+            read_player_name(&mut cursor)
+        };
+        assert_eq!(parse(16, &[b'a'; 16]).unwrap(), "aaaaaaaaaaaaaaaa");
+        assert!(matches!(parse(17, &[b'a'; 17]), Err(PlayerNameError::TooLong)));
+        assert!(matches!(parse(49, &[b'a'; 49]), Err(PlayerNameError::TooLong)));
+        let emoji = "😀".repeat(9);
+        assert!(matches!(
+            parse(emoji.len() as i32, emoji.as_bytes()),
+            Err(PlayerNameError::TooLong)
+        ));
+        // Go []rune 对坏 UTF-8 每字节计 1 个 RuneError：34 个坏字节 > 16 个单元。
+        let bad_utf8 = [0xE0, 0x80].repeat(17);
+        assert!(matches!(parse(bad_utf8.len() as i32, &bad_utf8), Err(PlayerNameError::TooLong)));
+        let nine_ascii = [b'x'; 9];
+        assert_eq!(parse(9, &nine_ascii).unwrap(), "xxxxxxxxx");
+
+        // 负长度 VarInt（-1 编码 5 字节）也按 readUtf(16) 过长处理。
+        let negative = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        let mut cursor = io::Cursor::new(negative.as_slice());
+        assert!(matches!(read_player_name(&mut cursor), Err(PlayerNameError::TooLong)));
+    }
+
+    #[test]
+    fn legacy_ping_vectors_match_vanilla() {
+        let server = latest();
+        assert_eq!(
+            legacy_response(&[LEGACY_PING_PREFIX], &server).unwrap(),
+            (1, "A Minecraft Server§0§20".to_string())
+        );
+        let version1 = format!(
+            "§1\0{}\0{}\0A Minecraft Server\0{}\0{}",
+            LEGACY_PING_PROTOCOL_VERSION, server.name, 0, 20
+        );
+        assert_eq!(
+            legacy_response(&[LEGACY_PING_PREFIX, LEGACY_PING_VERSION_ONE], &server).unwrap(),
+            (2, version1.clone())
+        );
+
+        let mut data = vec![LEGACY_PING_PREFIX, LEGACY_PING_VERSION_ONE];
+        data.extend_from_slice(&legacy_ping_payload(74, "localhost", 25565));
+        assert_eq!(legacy_response(&data, &server).unwrap(), (data.len(), version1.clone()));
+
+        assert!(legacy_response(&[LEGACY_PING_PREFIX, 0x02], &server).is_none());
+        let mut low_protocol = vec![LEGACY_PING_PREFIX, LEGACY_PING_VERSION_ONE];
+        low_protocol.extend_from_slice(&legacy_ping_payload(72, "localhost", 25565));
+        assert!(legacy_response(&low_protocol, &server).is_none());
+        let mut bad_port = vec![LEGACY_PING_PREFIX, LEGACY_PING_VERSION_ONE];
+        bad_port.extend_from_slice(&legacy_ping_payload(74, "localhost", 70_000));
+        assert!(legacy_response(&bad_port, &server).is_none());
+        let mut truncated = data.clone();
+        truncated.pop();
+        assert!(legacy_response(&truncated, &server).is_none());
+
+        let old = protocol_for(767);
+        let old_version1 =
+            legacy_response(&[LEGACY_PING_PREFIX, LEGACY_PING_VERSION_ONE], &old).unwrap().1;
+        assert!(old_version1.contains("\u{0}1.21.1\u{0}"), "{old_version1:?}");
+
+        let kick = encode_legacy_kick("A Minecraft Server§0§20");
+        assert_eq!(kick[0], 0xFF);
+        let count = usize::from(u16::from_be_bytes([kick[1], kick[2]]));
+        let units: Vec<u16> =
+            kick[3..].chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        assert_eq!(count, units.len());
+        assert_eq!(String::from_utf16(&units).unwrap(), "A Minecraft Server§0§20");
+    }
+
+    #[tokio::test]
+    async fn server_answers_legacy_ping_end_to_end() {
+        let config = test_config();
+        let (mut client, handle) = spawn_server_with(&config, latest(), Duration::from_secs(2));
+        client.write_all(&[LEGACY_PING_PREFIX]).await.unwrap();
+        let mut header = [0u8; 3];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 0xFF);
+        let count = usize::from(u16::from_be_bytes([header[1], header[2]]));
+        let mut body = vec![0u8; count * 2];
+        client.read_exact(&mut body).await.unwrap();
+        let units: Vec<u16> =
+            body.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), "A Minecraft Server§0§20");
+        let err = handle.await.unwrap().err().expect("legacy ping error");
+        assert!(err.to_string().contains("legacy ping"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn status_server_pins_configured_protocol_and_rejects_duplicate_request() {
+        let config = test_config();
+        let server_protocol = protocol_for(767);
+        let (mut client, handle) =
+            spawn_server_with(&config, server_protocol, Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(767, 1),
+            ))
+            .await
+            .unwrap();
+        client.write_all(&encode_packet_for_test(STATUS_SERVERBOUND_REQUEST, &[])).await.unwrap();
+        let (packet_id, data) = read_packet_async(&mut client).await.unwrap();
+        assert_eq!(packet_id, STATUS_CLIENTBOUND_RESPONSE);
+        let resp = protocol::read_string(&mut io::Cursor::new(data.as_slice())).unwrap();
+        assert_eq!(
+            resp,
+            r#"{"description":"A Minecraft Server","players":{"max":20,"online":0},"version":{"name":"1.21.1","protocol":767},"enforcesSecureChat":true}"#
+        );
+        assert!(!resp.contains("sample"));
+
+        client.write_all(&encode_packet_for_test(STATUS_SERVERBOUND_REQUEST, &[])).await.unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0, "duplicate request closes silently");
+        let err = handle.await.unwrap().err().expect("duplicate status error");
+        assert!(err.to_string().contains("duplicate status request"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn status_ping_without_request_gets_pong() {
+        let config = test_config();
+        let (mut client, handle) = spawn_server_with(&config, latest(), Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 1),
+            ))
+            .await
+            .unwrap();
+        let ping = 42_i64.to_be_bytes();
+        client.write_all(&encode_packet_for_test(STATUS_SERVERBOUND_PING, &ping)).await.unwrap();
+        let (packet_id, data) = read_packet_async(&mut client).await.unwrap();
+        assert_eq!(packet_id, STATUS_CLIENTBOUND_PONG);
+        assert_eq!(data, ping);
+        let err = handle.await.unwrap().err().expect("ping error");
+        assert_eq!(err.to_string(), "ping", "{err}");
+    }
+
+    #[tokio::test]
+    async fn protocol_version_mismatch_and_transfer_use_vanilla_disconnects() {
+        let config = test_config();
+        let old = protocol_for(767);
+        let (mut client, handle) = spawn_server_with(&config, old, Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 2),
+            ))
+            .await
+            .unwrap();
+        let (packet_id, reason) = read_disconnect(&mut client).await;
+        assert_eq!(packet_id, old.login.clientbound_login_disconnect);
+        assert_eq!(
+            reason,
+            r#"{"translate":"multiplayer.disconnect.incompatible","with":["1.21.1"]}"#
+        );
+        let err = handle.await.unwrap().err().expect("version mismatch");
+        assert!(err.to_string().contains("server presents 767"), "{err}");
+
+        let (mut client, handle) = spawn_server_with(&config, old, Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(700, 2),
+            ))
+            .await
+            .unwrap();
+        let (_packet_id, reason) = read_disconnect(&mut client).await;
+        assert_eq!(
+            reason,
+            r#"{"translate":"multiplayer.disconnect.outdated_client","with":["1.21.1"]}"#
+        );
+        let _ = handle.await;
+
+        let (mut client, handle) = spawn_server_with(&config, latest(), Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 3),
+            ))
+            .await
+            .unwrap();
+        let (_packet_id, reason) = read_disconnect(&mut client).await;
+        assert_eq!(reason, kick::DISCONNECT_TRANSFERS_DISABLED);
+        let err = handle.await.unwrap().err().expect("transfer error");
+        assert!(err.to_string().contains("transfers are disabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn login_start_name_rejections_use_vanilla_components() {
+        let config = test_config();
+        let long_name = "a".repeat(49);
+        let cases = [
+            ("bad name", kick::generic_reason(kick::EXCEPTION_INVALID_USERNAME)),
+            ("aaaaaaaaaaaaaaaaa", kick::generic_reason(kick::EXCEPTION_NAME_TOO_LONG)),
+            (long_name.as_str(), kick::generic_reason(kick::EXCEPTION_NAME_TOO_LONG)),
+        ];
+        for (username, want_reason) in cases {
+            let (mut client, handle) = spawn_server_with(&config, latest(), Duration::from_secs(2));
+            client
+                .write_all(&encode_packet_for_test(
+                    HANDSHAKE_SERVERBOUND_INTENTION,
+                    &handshake_payload(777, 2),
+                ))
+                .await
+                .unwrap();
+            client
+                .write_all(&encode_packet_for_test(
+                    LOGIN_PACKET_IDS_121.serverbound_login_start,
+                    &login_start_payload(username, &[0x42; 16]),
+                ))
+                .await
+                .unwrap();
+            let (packet_id, reason) = read_disconnect(&mut client).await;
+            assert_eq!(packet_id, LOGIN_PACKET_IDS_121.clientbound_login_disconnect);
+            assert_eq!(reason, want_reason, "username {username:?}");
+            let err = handle.await.unwrap().err().expect("name rejection");
+            assert!(err.to_string().contains("login rejected"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_start_second_hello_and_bad_challenge_rejected() {
+        let config = test_config();
+        let (mut client, handle) = spawn_server_with(&config, latest(), Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 2),
+            ))
+            .await
+            .unwrap();
+        client
+            .write_all(&encode_packet_for_test(
+                LOGIN_PACKET_IDS_121.serverbound_login_start,
+                &login_start_payload("test_user", &[0x42; 16]),
+            ))
+            .await
+            .unwrap();
+        let _token = read_encryption_request_token(&mut client).await;
+        client
+            .write_all(&encode_packet_for_test(
+                LOGIN_PACKET_IDS_121.serverbound_login_start,
+                &login_start_payload("test_user", &[0x42; 16]),
+            ))
+            .await
+            .unwrap();
+        let (_packet_id, reason) = read_disconnect(&mut client).await;
+        assert_eq!(reason, kick::generic_reason(kick::EXCEPTION_UNEXPECTED_HELLO));
+        let _ = handle.await;
+
+        let (mut client, handle) = spawn_server_with(&config, latest(), Duration::from_secs(2));
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 2),
+            ))
+            .await
+            .unwrap();
+        client
+            .write_all(&encode_packet_for_test(
+                LOGIN_PACKET_IDS_121.serverbound_login_start,
+                &login_start_payload("test_user", &[0x42; 16]),
+            ))
+            .await
+            .unwrap();
+        let token = read_encryption_request_token(&mut client).await;
+        let mut wrong_token = token;
+        wrong_token[0] ^= 0xFF;
+        let payload =
+            encryption_response_payload(&config, &[0x11; SHARED_SECRET_SIZE], &wrong_token, b"");
+        client
+            .write_all(&encode_packet_for_test(LOGIN_PACKET_IDS_121.serverbound_key, &payload))
+            .await
+            .unwrap();
+        let (_packet_id, reason) = read_disconnect(&mut client).await;
+        assert_eq!(reason, kick::generic_reason(kick::EXCEPTION_PROTOCOL_ERROR));
+        let _ = handle.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_login_window_timeout_paths() {
+        let config = test_config();
+        let window = Duration::from_secs(10);
+
+        // 握手后沉默：不发 slow_login，静默关闭。
+        let (mut client, handle) = spawn_server_with(&config, latest(), window);
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 2),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(window).await;
+        let err = handle.await.unwrap().err().expect("silent timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let mut buf = [0u8; 16];
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0, "no packet before hello");
+
+        // 收到 Login Start 后沉默：明文 Login Disconnect(slow_login)。
+        let (mut client, handle) = spawn_server_with(&config, latest(), window);
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 2),
+            ))
+            .await
+            .unwrap();
+        client
+            .write_all(&encode_packet_for_test(
+                LOGIN_PACKET_IDS_121.serverbound_login_start,
+                &login_start_payload("test_user", &[0x42; 16]),
+            ))
+            .await
+            .unwrap();
+        let _token = read_encryption_request_token(&mut client).await;
+        tokio::time::advance(window).await;
+        let (_packet_id, reason) = read_disconnect(&mut client).await;
+        assert_eq!(reason, kick::DISCONNECT_SLOW_LOGIN);
+        let err = handle.await.unwrap().err().expect("login timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encrypted_slow_login_follows_login_finished() {
+        let config = test_config();
+        let window = Duration::from_secs(10);
+        let (mut client, handle) = spawn_server_with(&config, latest(), window);
+        client
+            .write_all(&encode_packet_for_test(
+                HANDSHAKE_SERVERBOUND_INTENTION,
+                &handshake_payload(777, 2),
+            ))
+            .await
+            .unwrap();
+        client
+            .write_all(&encode_packet_for_test(
+                LOGIN_PACKET_IDS_121.serverbound_login_start,
+                &login_start_payload("test_user", &[0x42; 16]),
+            ))
+            .await
+            .unwrap();
+        let token = read_encryption_request_token(&mut client).await;
+        let shared_secret = [0x21; SHARED_SECRET_SIZE];
+        let payload = encryption_response_payload(
+            &config,
+            &shared_secret,
+            &token,
+            config.password.as_bytes(),
+        );
+        client
+            .write_all(&encode_packet_for_test(LOGIN_PACKET_IDS_121.serverbound_key, &payload))
+            .await
+            .unwrap();
+        let mut dec = Cfb8Dec::new(&shared_secret, &shared_secret);
+        let (finished_id, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_encrypted_packet(&mut client, &mut dec),
+        )
+        .await
+        .expect("login finished timeout")
+        .expect("login finished read");
+        assert_eq!(finished_id, LOGIN_PACKET_IDS_121.clientbound_login_finished);
+
+        tokio::time::advance(window).await;
+        let (packet_id, data) = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_encrypted_packet(&mut client, &mut dec),
+        )
+        .await
+        .expect("slow login timeout")
+        .expect("slow login read");
+        assert_eq!(packet_id, LOGIN_PACKET_IDS_121.clientbound_login_disconnect);
+        let reason = protocol::read_string(&mut io::Cursor::new(data.as_slice())).unwrap();
+        assert_eq!(reason, kick::DISCONNECT_SLOW_LOGIN);
+        let err = handle.await.unwrap().err().expect("ack timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn yggdrasil_allow_matches_uuid_only() {
+        let allowed = [0x11; 16];
+        let allow = vec![YggdrasilAllow { uuid: allowed, name: "AllowedName".into() }];
+        assert!(yggdrasil_allows(&allow, &allowed));
+        assert!(!yggdrasil_allows(&allow, &[0x22; 16]));
+        assert!(yggdrasil_allows(&[], &[0x22; 16]));
+        assert_eq!(
+            format_minecraft_uuid(&[
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                0x0f, 0x10
+            ]),
+            "01020304-0506-0708-090a-0b0c0d0e0f10"
+        );
     }
 }

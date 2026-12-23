@@ -2055,17 +2055,62 @@ fn yggdrasil_str<'a>(
     }
 }
 
+/// Go `buildYggdrasilAllow`：UUID 规范化（连字符可选/大小写无关）、重复保留首条，
+/// 非法 UUID 在构建期拒启而不是等登录时才报错。
+fn yggdrasil_allow_from_json(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> io::Result<Vec<xmc::YggdrasilAllow>> {
+    let entries = match obj.get("allow") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(_) => return Err(mask_err("xmc: minecraft yggdrasil allow must be an array")),
+    };
+    let mut allow: Vec<xmc::YggdrasilAllow> = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let entry = entry.as_object().ok_or_else(|| {
+            mask_err(format!("xmc: minecraft yggdrasil allow {i} must be an object"))
+        })?;
+        let raw_uuid = match entry.get("uuid") {
+            None | Some(serde_json::Value::Null) => "",
+            Some(serde_json::Value::String(value)) => value.as_str(),
+            Some(_) => {
+                return Err(mask_err(format!(
+                    "xmc: minecraft yggdrasil allow {i}: uuid must be a string"
+                )));
+            },
+        };
+        let parsed = uuid::Uuid::parse_str(raw_uuid).map_err(|e| {
+            mask_err(format!("xmc: minecraft yggdrasil allow {i}: invalid UUID {raw_uuid:?}: {e}"))
+        })?;
+        let uuid = *parsed.as_bytes();
+        if allow.iter().any(|existing| existing.uuid == uuid) {
+            continue;
+        }
+        let name = match entry.get("name") {
+            None | Some(serde_json::Value::Null) => "",
+            Some(serde_json::Value::String(value)) => value.as_str(),
+            Some(_) => {
+                return Err(mask_err(format!(
+                    "xmc: minecraft yggdrasil allow {i}: name must be a string"
+                )));
+            },
+        };
+        allow.push(xmc::YggdrasilAllow { uuid, name: name.to_string() });
+    }
+    Ok(allow)
+}
+
 /// Go `XMC.Build` → `xmc::Config`。
 ///
 /// 旧模式：RSA-1024 密钥从 password 确定性派生。Yggdrasil 模式（5225121a）：
 /// 每进程随机生成 RSA-1024 密钥、`password` 置空且不再派发；登录与玩家校验走
 /// Yggdrasil API（client /join，server /hasJoined）。
 ///
-/// `paddings` / `noPadding` / `yggdrasil` / `dataChannel` / `paddingChannel` /
-/// `protocolVersion` 仅在 JSON 配置面实现：`protos/` 为红线，本地
-/// `xmc/config.proto` 尚未同步 Go 的 field 12..=17，TypedMessage 解码路径缺口见
-/// 报告（恢复点：同步 proto + 重新生成 xray-proto 后在
-/// `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传六字段）。
+/// `paddings` / `noPadding` / `yggdrasil`（含 `allow` 白名单）/ `dataChannel` /
+/// `paddingChannel` / `protocolVersion` 仅在 JSON 配置面实现：`protos/` 为红线，
+/// 本地 `xmc/config.proto` 尚未同步 Go 的 field 12..=17 及 Yggdrasil field 5，
+/// TypedMessage 解码路径缺口见报告（恢复点：同步 proto + 重新生成 xray-proto 后在
+/// `xray-core/src/proto_config/finalmask.rs` `xmc_settings` 透传这些字段）。
 fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
     // 与 Go encoding/json 同语义：缺席与 null 都按未配置处理（nil slice）。
     let paddings_value = match settings.get("paddings") {
@@ -2199,11 +2244,13 @@ fn build_xmc_config(settings: &serde_json::Value) -> io::Result<xmc::Config> {
         if !player.is_empty() && !valid_mc_username(player) {
             return Err(mask_err(format!("xmc: invalid minecraft yggdrasil player: {player:?}")));
         }
+        let allow = yggdrasil_allow_from_json(obj)?;
         yggdrasil_out = Some(xmc::Yggdrasil {
             api: api.strip_suffix('/').unwrap_or(api).to_string(),
             username: username.to_string(),
             password: password.to_string(),
             player: player.to_string(),
+            allow,
         });
     }
 
@@ -3252,6 +3299,7 @@ mod tests {
         assert_eq!(yggdrasil.username, "user@example.com");
         assert_eq!(yggdrasil.password, "login-password");
         assert_eq!(yggdrasil.player, "TestUser");
+        assert!(yggdrasil.allow.is_empty(), "absent allow list stays open");
         assert!(cfg.profiles.is_empty());
         assert_eq!(cfg.password, "", "legacy password must be ignored in yggdrasil mode");
         assert!(!cfg.rsa_private_key.is_empty());
@@ -3283,9 +3331,49 @@ mod tests {
             r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","player":"bad name"}}"#,
             r#"{"yggdrasil":"not-an-object"}"#,
             r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","username":123,"password":"p"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":"not-an-array"}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[123]}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[{}]}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[{"uuid":""}]}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[{"uuid":"not-a-uuid"}]}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[{"uuid":"00112233445566778899aabbccddee"}]}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[{"uuid":123}]}}"#,
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil","allow":[{"uuid":"01234567-89ab-cdef-0123-456789abcdef","name":123}]}}"#,
         ] {
             assert!(build_xmc_config(&fm(bad)).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn parse_json_xmc_yggdrasil_allow_list() {
+        let cfg = build_xmc_config(&fm(r#"{
+            "yggdrasil": {
+                "api": "https://skin.example.com/api/yggdrasil",
+                "allow": [
+                    {"uuid": "01234567-89AB-CDEF-0123-456789ABCDEF", "name": "TestUser"},
+                    {"uuid": "0123456789abcdef0123456789abcdef", "name": "Duplicate"},
+                    {"uuid": "fedcba98-7654-3210-fedc-ba9876543210"}
+                ]
+            }
+        }"#))
+        .unwrap();
+        let allow = &cfg.yggdrasil.as_ref().expect("yggdrasil").allow;
+        assert_eq!(allow.len(), 2, "duplicate UUID collapses");
+        assert_eq!(
+            allow[0].uuid,
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ]
+        );
+        assert_eq!(allow[0].name, "TestUser", "first duplicate keeps its name");
+        assert_eq!(allow[1].name, "");
+
+        let absent = build_xmc_config(&fm(
+            r#"{"yggdrasil":{"api":"https://skin.example.com/api/yggdrasil"}}"#,
+        ))
+        .unwrap();
+        assert!(absent.yggdrasil.unwrap().allow.is_empty());
     }
 
     #[test]
