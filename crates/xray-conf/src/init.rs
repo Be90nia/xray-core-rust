@@ -243,13 +243,30 @@ impl LintStage<Config> for ValidationStage {
                 check_stream_strictness("outbound", &ob.tag, ss)?;
             }
             // 5. xdrive transport 专项校验（出站带 mux 面；Go :399 同款）。
+            // VLESS/VMess 新面 `settings.multiplex` 先校验（负值/非法策略硬错），
+            // 在场时折算为有效 mux 配置供 xdrive 判据（legacy 面保持原文案/语义）。
+            let effective_mux =
+                match crate::built::parse_settings_multiplex(&ob.protocol, ob.settings.as_ref())
+                    .map_err(LintError::new)?
+                {
+                    crate::built::SettingsMultiplex::Enabled(mp) => {
+                        Some(crate::config::MuxConfig {
+                            enabled: true,
+                            concurrency: mp.max_inner_conns,
+                            xudp_concurrency: mp.xudp_max_inner_conns,
+                            xudp_proxy_udp_443: mp.xudp_proxy_udp_443,
+                        })
+                    },
+                    crate::built::SettingsMultiplex::Disabled => None,
+                    crate::built::SettingsMultiplex::Absent => ob.mux.clone(),
+                };
             crate::xdrive::validate_xdrive(
                 "outbound",
                 &ob.tag,
                 &ob.protocol,
                 ob.settings.as_ref(),
                 ob.stream_settings.as_ref(),
-                ob.mux.as_ref(),
+                effective_mux.as_ref(),
                 None,
             )?;
         }

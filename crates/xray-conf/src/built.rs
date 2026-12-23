@@ -27,10 +27,43 @@
 use serde_json::Value;
 
 use crate::{
-    config::Config,
+    config::{Config, MultiplexConfig},
     error::{ConfError, Result},
     outbound_security::{validate_outbound_flat_format, validate_outbound_transport_security},
 };
+
+/// VLESS/VMess `settings.multiplex` 的解析结果（区分「键缺失」与「显式关闭」）。
+pub(crate) enum SettingsMultiplex {
+    /// 未配置或 `null`：走 legacy 顶层 `mux` 兼容路径。
+    Absent,
+    /// 键在场且两池皆 0（Go `NormalizeConfig` 返回 nil）：显式关闭 mux（覆盖 legacy）。
+    Disabled,
+    /// 规范化后的新 schema 配置。
+    Enabled(MultiplexConfig),
+}
+
+/// 解析 VLESS/VMess `settings.multiplex`（Go `infra/conf.MultiplexConfig.Build` +
+/// `NormalizeConfig`）。非 VLESS/VMess 忽略该键（Go 仅这两族解析 Multiplex）。
+pub(crate) fn parse_settings_multiplex(
+    protocol: &str,
+    settings: Option<&Value>,
+) -> std::result::Result<SettingsMultiplex, String> {
+    if !(protocol.eq_ignore_ascii_case("vless") || protocol.eq_ignore_ascii_case("vmess")) {
+        return Ok(SettingsMultiplex::Absent);
+    }
+    let Some(mp) = settings.and_then(|s| s.get("multiplex")) else {
+        return Ok(SettingsMultiplex::Absent);
+    };
+    if mp.is_null() {
+        return Ok(SettingsMultiplex::Absent);
+    }
+    let parsed: MultiplexConfig = serde_json::from_value(mp.clone())
+        .map_err(|e| format!("outbound settings.multiplex: {e}"))?;
+    match parsed.normalize()? {
+        Some(normalized) => Ok(SettingsMultiplex::Enabled(normalized)),
+        None => Ok(SettingsMultiplex::Disabled),
+    }
+}
 
 /// 单个构建产物条目：种类键 + JSON 字节。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,13 +312,43 @@ impl Config {
                 &data,
                 stream_settings_json.as_ref(),
             )?;
+            // 7a229698 / e17392a9：VLESS/VMess `settings.multiplex` 新面（新键
+            // maxInnerConns/xudpMaxInnerConns/maxReuseTimes/xudpMaxReuseTimes）；
+            // 校验失败 = 启动硬错（负值/非法 xudpProxyUDP443）。
+            let settings_multiplex =
+                parse_settings_multiplex(&ob.protocol, ob.settings.as_ref())
+                    .map_err(|message| ConfError::Build { what: "outbound.multiplex", message })?;
+            // D1=b：顶层 legacy `mux` 继续生效（不静默去 mux），但打 deprecated 警告。
+            if ob.mux.is_some() {
+                tracing::warn!(
+                    target: "xray_conf",
+                    tag = %ob.tag,
+                    r#"The legacy "mux" setting is deprecated; use "settings.multiplex" for VLESS or VMess outbounds. It is still honored for compatibility."#
+                );
+            }
+            // `settings.multiplex` 在场即覆盖 legacy（Go 新面唯一入口；Rust 保留
+            // legacy 兼容）。新形态 JSON 用 Go 新键，运行期 `xray-core` 按键识别。
+            let mux_json = match &settings_multiplex {
+                SettingsMultiplex::Enabled(mp) => Some(serde_json::to_value(mp).map_err(|e| {
+                    ConfError::Build { what: "outbound.multiplex", message: e.to_string() }
+                })?),
+                SettingsMultiplex::Disabled => None,
+                SettingsMultiplex::Absent => {
+                    ob.mux.as_ref().map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+                },
+            };
             // 35805f93（Go `infra/conf/xray.go:376-379`）：XHTTP（splithttp/xhttp）
-            // 与 VLESS Multiplex 同开时告警不拦截（文案逐字对齐 Go）。本仓 VLESS
-            // multiplex 开关仍是出站顶层 `mux`（Go 26.12.22 已迁 `settings.multiplex`，
-            // 本仓尚未迁移 schema）⇒ 按本仓实际生效判据 `enabled && concurrency >= 0`
-            // （与 `xray-core::outbound::outbound_mux_concurrency` 同源）。
+            // 与 VLESS Multiplex 同开时告警不拦截（文案逐字对齐 Go）。新面按
+            // Go `MaxInnerConns != 0`；legacy 面按本仓判据 `enabled && concurrency >= 0`。
+            let multiplex_over_xhttp = match &settings_multiplex {
+                SettingsMultiplex::Enabled(mp) => mp.max_inner_conns != 0,
+                SettingsMultiplex::Disabled => false,
+                SettingsMultiplex::Absent => {
+                    ob.mux.as_ref().is_some_and(|m| m.enabled && m.concurrency >= 0)
+                },
+            };
             if ob.protocol.eq_ignore_ascii_case("vless")
-                && ob.mux.as_ref().is_some_and(|m| m.enabled && m.concurrency >= 0)
+                && multiplex_over_xhttp
                 && is_xhttp_stream_settings(stream_settings_json.as_ref())
             {
                 tracing::warn!(
@@ -299,7 +362,7 @@ impl Config {
                 send_through: ob.send_through.clone(),
                 stream_settings_json,
                 proxy_settings_json,
-                mux_json: ob.mux.as_ref().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
+                mux_json,
                 target_strategy: ob.target_strategy.clone(),
             });
         }
@@ -400,6 +463,48 @@ mod tests {
         crate::lint::clear_stages();
         crate::init::register_builtin_stages();
         g
+    }
+
+    /// 测试用 tracing 捕获器：记录 ≤WARN 级别事件的 `field=value` 文本。
+    #[derive(Clone, Default)]
+    struct WarnCapture(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnCapture {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.level() <= &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fmt(String);
+            impl tracing::field::Visit for Fmt {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push_str(&format!("{}={value} ", field.name()));
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut v = Fmt(String::new());
+            event.record(&mut v);
+            self.0.lock().push(v.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
     }
 
     const MINIMAL_CONFIG: &str = r#"{
@@ -852,47 +957,6 @@ mod tests {
     #[test]
     fn build_warns_vless_multiplex_over_xhttp() {
         let _g = registry_lock();
-        #[derive(Clone, Default)]
-        struct WarnCapture(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
-        impl tracing::Subscriber for WarnCapture {
-            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
-                meta.level() <= &tracing::Level::WARN
-            }
-
-            fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-
-            fn event(&self, event: &tracing::Event<'_>) {
-                struct Fmt(String);
-                impl tracing::field::Visit for Fmt {
-                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                        self.0.push_str(&format!("{}={value} ", field.name()));
-                    }
-
-                    fn record_debug(
-                        &mut self,
-                        field: &tracing::field::Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        self.0.push_str(&format!("{}={value:?} ", field.name()));
-                    }
-                }
-                let mut v = Fmt(String::new());
-                event.record(&mut v);
-                self.0.lock().push(v.0);
-            }
-
-            fn enter(&self, _span: &tracing::span::Id) {}
-
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-
         let json = r#"{
             "outbounds": [
                 { "protocol": "vless", "tag": "xhttp-mux", "settings": {},
@@ -923,13 +987,222 @@ mod tests {
             .expect("warning must not reject config");
         assert_eq!(built.outbound_count(), 7);
         let warns = capture.0.lock();
-        assert_eq!(warns.len(), 2, "only xhttp+vless+mux entries warn, got: {warns:?}");
-        for w in warns.iter() {
+        let xhttp: Vec<_> = warns
+            .iter()
+            .filter(|w| w.contains("ATTENTION: Using VLESS Multiplex over XHTTP XMUX"))
+            .collect();
+        assert_eq!(xhttp.len(), 2, "only xhttp+vless+mux entries warn, got: {warns:?}");
+        let legacy: Vec<_> =
+            warns.iter().filter(|w| w.contains("legacy") && w.contains("deprecated")).collect();
+        assert_eq!(legacy.len(), 6, "every legacy top-level mux warns once: {warns:?}");
+        assert_eq!(warns.len(), 8, "2 xhttp + 6 legacy deprecated, got: {warns:?}");
+    }
+
+    fn multiplex_config(protocol: &str, multiplex: serde_json::Value) -> Config {
+        let mut settings = serde_json::json!({
+            "address": "127.0.0.1",
+            "port": 443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        });
+        if protocol == "vless" {
+            settings["encryption"] = serde_json::json!("none");
+        }
+        settings["multiplex"] = multiplex;
+        let json = serde_json::json!({
+            "outbounds": [{ "protocol": protocol, "tag": "out", "settings": settings }]
+        });
+        Config::from_json_str(&json.to_string()).expect("parse multiplex config")
+    }
+
+    /// 7a229698：VLESS/VMess `settings.multiplex` 新键解析（双语种）、缺省补值、
+    /// 旧键 `concurrency`/`xudpConcurrency` 在 `settings.multiplex` 内不再被识别。
+    #[test]
+    fn build_settings_multiplex_new_keys_vless_and_vmess() {
+        let _g = registry_lock();
+        for protocol in ["vless", "vmess"] {
+            let built = multiplex_config(protocol, serde_json::json!({"maxInnerConns": 4}))
+                .build()
+                .unwrap_or_else(|e| panic!("{protocol}: {e}"));
+            let mux = built.outbounds[0].mux_json.as_ref().expect("mux_json set");
+            assert_eq!(mux["maxInnerConns"], serde_json::json!(4), "{protocol}");
+            assert_eq!(mux["xudpMaxInnerConns"], serde_json::json!(0), "{protocol}");
+            assert_eq!(mux["xudpProxyUDP443"], serde_json::json!("reject"), "{protocol}");
+            assert_eq!(mux["maxReuseTimes"], serde_json::json!(1024), "{protocol}");
+            assert_eq!(mux["xudpMaxReuseTimes"], serde_json::json!(1024), "{protocol}");
+
+            let built = multiplex_config(protocol, serde_json::json!({"xudpMaxInnerConns": 8}))
+                .build()
+                .unwrap_or_else(|e| panic!("{protocol}: {e}"));
+            let mux = built.outbounds[0].mux_json.as_ref().expect("mux_json set");
+            assert_eq!(mux["maxInnerConns"], serde_json::json!(0), "{protocol}");
+            assert_eq!(mux["xudpMaxInnerConns"], serde_json::json!(8), "{protocol}");
+            assert_eq!(mux["xudpProxyUDP443"], serde_json::json!("reject"), "{protocol}");
+            assert_eq!(mux["maxReuseTimes"], serde_json::json!(1024), "{protocol}");
+            assert_eq!(mux["xudpMaxReuseTimes"], serde_json::json!(1024), "{protocol}");
+
+            let built = multiplex_config(
+                protocol,
+                serde_json::json!({
+                    "maxInnerConns": 4,
+                    "xudpMaxInnerConns": 8,
+                    "maxReuseTimes": 32,
+                    "xudpMaxReuseTimes": 64,
+                    "xudpProxyUDP443": "allow",
+                }),
+            )
+            .build()
+            .unwrap_or_else(|e| panic!("{protocol}: {e}"));
+            let mux = built.outbounds[0].mux_json.as_ref().expect("mux_json set");
+            assert_eq!(mux["maxInnerConns"], serde_json::json!(4), "{protocol}");
+            assert_eq!(mux["xudpMaxInnerConns"], serde_json::json!(8), "{protocol}");
+            assert_eq!(mux["maxReuseTimes"], serde_json::json!(32), "{protocol}");
+            assert_eq!(mux["xudpMaxReuseTimes"], serde_json::json!(64), "{protocol}");
+            assert_eq!(mux["xudpProxyUDP443"], serde_json::json!("allow"), "{protocol}");
+
+            // 旧键在 settings.multiplex 内不再被 Go 识别 ⇒ 两池皆 0 ⇒ 不启用 mux。
+            let built = multiplex_config(
+                protocol,
+                serde_json::json!({"concurrency": 4, "xudpConcurrency": 8}),
+            )
+            .build()
+            .unwrap_or_else(|e| panic!("{protocol}: {e}"));
             assert!(
-                w.contains("ATTENTION: Using VLESS Multiplex over XHTTP XMUX"),
-                "unexpected warn: {w}"
+                built.outbounds[0].mux_json.is_none(),
+                "{protocol}: renamed keys must not be accepted in settings.multiplex"
             );
         }
+    }
+
+    /// 7a229698 `NormalizeConfig`：四值负值硬错、非法 xudpProxyUDP443 硬错（双语种）。
+    #[test]
+    fn build_settings_multiplex_rejects_negative_and_invalid_policy() {
+        let _g = registry_lock();
+        let cases: &[(serde_json::Value, &str)] = &[
+            (
+                serde_json::json!({"maxInnerConns": -1, "xudpMaxInnerConns": 8}),
+                "must be non-negative",
+            ),
+            (
+                serde_json::json!({"maxInnerConns": 4, "xudpMaxInnerConns": -1}),
+                "must be non-negative",
+            ),
+            (serde_json::json!({"maxInnerConns": 4, "maxReuseTimes": -1}), "must be non-negative"),
+            (
+                serde_json::json!({"xudpMaxInnerConns": 8, "xudpMaxReuseTimes": -1}),
+                "must be non-negative",
+            ),
+            (
+                serde_json::json!({"maxInnerConns": 4, "xudpProxyUDP443": "invalid"}),
+                r#"unknown "xudpProxyUDP443": invalid"#,
+            ),
+        ];
+        for protocol in ["vless", "vmess"] {
+            for (multiplex, needle) in cases {
+                let err = multiplex_config(protocol, multiplex.clone())
+                    .build()
+                    .expect_err("invalid multiplex must fail");
+                let msg = err.to_string();
+                assert!(msg.contains(needle), "{protocol} {multiplex}: got {msg}");
+            }
+        }
+    }
+
+    /// D1=b：顶层 legacy `mux` 仍生效（mux_json 保留旧形态）且打 deprecated 警告；
+    /// `settings.multiplex` 在场覆盖 legacy；新面两池皆 0 显式关闭 mux。
+    #[test]
+    fn build_legacy_mux_still_effective_warns_and_new_multiplex_overrides() {
+        let _g = registry_lock();
+        fn capture_build(json: &str) -> (BuiltConfig, Vec<String>) {
+            let cfg = Config::from_json_str(json).expect("parse");
+            let cap = WarnCapture::default();
+            let built = tracing::subscriber::with_default(cap.clone(), || cfg.build())
+                .expect("build should succeed");
+            let warns = cap.0.lock().clone();
+            (built, warns)
+        }
+
+        for protocol in ["vless", "vmess"] {
+            let base = if protocol == "vless" {
+                r#"{"address":"127.0.0.1","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}"#
+            } else {
+                r#"{"address":"127.0.0.1","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}"#
+            };
+            // legacy 单独在场：生效 + 警告
+            let json = format!(
+                r#"{{"outbounds":[{{"protocol":"{protocol}","tag":"out","settings":{base},
+                    "mux":{{"enabled":true,"concurrency":8}}}}]}}"#
+            );
+            let (built, warns) = capture_build(&json);
+            let mux = built.outbounds[0].mux_json.as_ref().expect("legacy mux kept");
+            assert_eq!(mux["enabled"], serde_json::json!(true), "{protocol}");
+            assert_eq!(mux["concurrency"], serde_json::json!(8), "{protocol}");
+            assert_eq!(
+                warns.iter().filter(|w| w.contains("legacy") && w.contains("deprecated")).count(),
+                1,
+                "{protocol}: expected one legacy mux warning, got {warns:?}"
+            );
+
+            // 新旧并存：settings.multiplex 覆盖 legacy，legacy 仍警告
+            let settings = base.replacen(
+                "}",
+                r#","multiplex":{"maxInnerConns":4,"xudpProxyUDP443":"skip"}}"#,
+                1,
+            );
+            let json = format!(
+                r#"{{"outbounds":[{{"protocol":"{protocol}","tag":"out","settings":{settings},
+                    "mux":{{"enabled":true,"concurrency":8}}}}]}}"#
+            );
+            let (built, warns) = capture_build(&json);
+            let mux = built.outbounds[0].mux_json.as_ref().expect("new multiplex wins");
+            assert_eq!(mux["maxInnerConns"], serde_json::json!(4), "{protocol}");
+            assert_eq!(mux["xudpProxyUDP443"], serde_json::json!("skip"), "{protocol}");
+            assert!(mux.get("enabled").is_none(), "{protocol}: new schema JSON shape");
+            assert_eq!(
+                warns.iter().filter(|w| w.contains("legacy") && w.contains("deprecated")).count(),
+                1,
+                "{protocol}: legacy warning still emitted, got {warns:?}"
+            );
+
+            // 新面两池皆 0：显式关闭 mux（覆盖 legacy）
+            let settings = base.replacen("}", r#","multiplex":{}}"#, 1);
+            let json = format!(
+                r#"{{"outbounds":[{{"protocol":"{protocol}","tag":"out","settings":{settings},
+                    "mux":{{"enabled":true,"concurrency":8}}}}]}}"#
+            );
+            let (built, _) = capture_build(&json);
+            assert!(built.outbounds[0].mux_json.is_none(), "{protocol}: zero pools disable mux");
+        }
+    }
+
+    /// 35805f93 XHTTP 警告同步新面：maxInnerConns!=0 才告警（仅 xudp 不告警）。
+    #[test]
+    fn build_warns_vless_settings_multiplex_over_xhttp() {
+        let _g = registry_lock();
+        let json = r#"{
+            "outbounds": [
+                { "protocol": "vless", "tag": "xhttp-new-mux",
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none",
+                    "multiplex": { "maxInnerConns": 4 } },
+                  "streamSettings": { "network": "xhttp", "security": "tls" } },
+                { "protocol": "vless", "tag": "xhttp-xudp-only",
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none",
+                    "multiplex": { "xudpMaxInnerConns": 8 } },
+                  "streamSettings": { "network": "xhttp", "security": "tls" } }
+            ]
+        }"#;
+        let cfg = Config::from_json_str(json).expect("parse");
+        let cap = WarnCapture::default();
+        let built = tracing::subscriber::with_default(cap.clone(), || cfg.build())
+            .expect("build should succeed");
+        assert_eq!(built.outbound_count(), 2);
+        let warns = cap.0.lock();
+        let hits = warns
+            .iter()
+            .filter(|w| w.contains("ATTENTION: Using VLESS Multiplex over XHTTP XMUX"))
+            .count();
+        assert_eq!(hits, 1, "only maxInnerConns!=0 warns over xhttp, got {warns:?}");
     }
 
     /// Go 5780f0df + 4bcc8d55：六族出站 settings 带 `vnext`/`servers` 键 → 启动期

@@ -822,6 +822,107 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
     }
 }
 
+/// 默认 `maxReuseTimes`（Go `NormalizeConfig` 缺省 1024；legacy 顶层 mux 同值）。
+const DEFAULT_MAX_REUSE_TIMES: u32 = 1024;
+
+/// `mux_json` 整数字段读取：缺省/null → `None`，非整数或越界 → `Err`。
+fn mux_json_int<T: TryFrom<i64>>(v: &serde_json::Value, key: &str) -> Result<Option<T>, ()> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => raw.as_i64().and_then(|n| T::try_from(n).ok()).map(Some).ok_or(()),
+    }
+}
+
+/// 出站 mux 运行期解析结果（覆盖 legacy 顶层 `mux` 与 `settings.multiplex` 新形态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedMux {
+    /// TCP 最大内层连接数；`None` = 仅 xudp 池启用（TCP 直通底层出站）。
+    tcp_max_inner_conns: Option<u32>,
+    xudp_mode: XudpMode,
+    udp443_policy: Option<xray_app_dispatcher::default::Udp443Policy>,
+    max_reuse_times: u32,
+    xudp_max_reuse_times: u32,
+}
+
+fn parse_mux_runtime(ob: &BuiltOutbound) -> Result<Option<ResolvedMux>, ()> {
+    let Some(v) = ob.mux_json.as_ref() else { return Ok(None) };
+    if !v.is_object() {
+        return Err(());
+    }
+    let enabled = match v.get("enabled") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return Err(()),
+    };
+    let xudp_proxy_udp_443 = match v.get("xudpProxyUDP443") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err(()),
+    };
+    let max_inner = mux_json_int::<i16>(v, "maxInnerConns")?;
+    let xudp_max_inner = mux_json_int::<i16>(v, "xudpMaxInnerConns")?;
+    if max_inner.is_some() || xudp_max_inner.is_some() {
+        // 新形态（`settings.multiplex` 规范化 JSON，Go 7a229698 语义）
+        let tcp = max_inner.unwrap_or(0);
+        let udp = xudp_max_inner.unwrap_or(0);
+        if tcp <= 0 && udp <= 0 {
+            return Ok(None);
+        }
+        let reuse = |key: &str| -> Result<u32, ()> {
+            Ok(mux_json_int::<i32>(v, key)?
+                .filter(|n| *n > 0)
+                .map_or(DEFAULT_MAX_REUSE_TIMES, |n| (n as u32).min(u32::from(u16::MAX))))
+        };
+        return Ok(Some(ResolvedMux {
+            tcp_max_inner_conns: (tcp > 0).then_some(tcp as u32),
+            xudp_mode: if udp > 0 { XudpMode::Manager(udp as u32) } else { XudpMode::Carrier },
+            udp443_policy: xray_app_dispatcher::default::Udp443Policy::from_mux(
+                true,
+                xudp_proxy_udp_443,
+            ),
+            max_reuse_times: reuse("maxReuseTimes")?,
+            xudp_max_reuse_times: reuse("xudpMaxReuseTimes")?,
+        }));
+    }
+    // legacy 顶层 mux（Go 26.11.9 前形态；本仓 D1=b 保留兼容）
+    if !enabled {
+        return Ok(None);
+    }
+    let concurrency = mux_json_int::<i16>(v, "concurrency")?.unwrap_or(0);
+    if concurrency < 0 {
+        return Ok(None);
+    }
+    let tcp = if concurrency == 0 { 8 } else { concurrency as u32 };
+    let xudp = mux_json_int::<i16>(v, "xudpConcurrency")?.unwrap_or(0);
+    let xudp_mode = match xudp {
+        n if n < 0 => XudpMode::Direct,
+        0 => XudpMode::Carrier,
+        n => XudpMode::Manager(n as u32),
+    };
+    Ok(Some(ResolvedMux {
+        tcp_max_inner_conns: Some(tcp),
+        xudp_mode,
+        udp443_policy: xray_app_dispatcher::default::Udp443Policy::from_mux(
+            true,
+            xudp_proxy_udp_443,
+        ),
+        max_reuse_times: DEFAULT_MAX_REUSE_TIMES,
+        xudp_max_reuse_times: DEFAULT_MAX_REUSE_TIMES,
+    }))
+}
+
+/// 解析 `BuiltOutbound.mux_json`（legacy 顶层 `mux` 或 `settings.multiplex`）；
+/// 解析失败告警并视作未启用（配置期硬校验在 xray-conf Build）。
+fn resolve_outbound_mux(ob: &BuiltOutbound) -> Option<ResolvedMux> {
+    match parse_mux_runtime(ob) {
+        Ok(m) => m,
+        Err(()) => {
+            tracing::warn!(tag = %ob.tag, "invalid mux config, ignoring");
+            None
+        },
+    }
+}
+
 /// 从 `BuiltOutbound.mux_json` 解析该出站自身的 UDP/443（QUIC over XUDP）策略。
 ///
 /// 对应 Go `NewHandler` 中 `senderSettings.MultiplexSettings` → `Handler.udp443`
@@ -831,15 +932,7 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
 pub(crate) fn outbound_udp443_policy(
     ob: &BuiltOutbound,
 ) -> Option<xray_app_dispatcher::default::Udp443Policy> {
-    let mux_json = ob.mux_json.as_ref()?;
-    let cfg = match serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) {
-        Ok(cfg) => cfg,
-        Err(_) => {
-            tracing::warn!(tag = %ob.tag, "invalid mux config, ignoring udp443 policy");
-            return None;
-        },
-    };
-    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
+    resolve_outbound_mux(ob).and_then(|m| m.udp443_policy)
 }
 /// 本实例 system DNS 作用域的 outbound handler 包装（GH #712）。
 ///
@@ -994,17 +1087,21 @@ fn try_build_handler_scoped(
     let handler: Arc<dyn DispatchHandler> =
         scope_handler_dial(handler, system_dns_client.cloned(), outbound_iface_policy.cloned());
     if ob.entry.kind != "mux" {
-        if let Some(concurrency) = outbound_mux_concurrency(ob) {
-            let policy = outbound_udp443_policy(ob);
-            let (mut mux_bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
-            mux_bridge = mux_bridge.with_udp443_policy(policy);
-            if outbound_mux_udp443_skip(ob) {
+        if let Some(mux) = resolve_outbound_mux(ob) {
+            let (mut mux_bridge, _slot) = MuxBridge::new_with_limits(
+                ob.tag.clone(),
+                mux.tcp_max_inner_conns,
+                mux.max_reuse_times,
+            );
+            mux_bridge = mux_bridge.with_udp443_policy(mux.udp443_policy);
+            if mux.udp443_policy == Some(xray_app_dispatcher::default::Udp443Policy::Skip) {
                 mux_bridge = mux_bridge.with_udp443_skip();
             }
-            // xudpConcurrency 三态消费（Go NewHandler :143-164）
-            match outbound_xudp_mode(ob) {
+            match mux.xudp_mode {
                 XudpMode::Direct => mux_bridge.udp_direct = true,
-                XudpMode::Manager(n) => mux_bridge.attach_xudp_manager(n),
+                XudpMode::Manager(n) => {
+                    mux_bridge.attach_xudp_manager(n, mux.xudp_max_reuse_times);
+                },
                 XudpMode::Carrier => {},
             }
             mux_bridge.set_underlying(Arc::clone(&handler));
@@ -1018,58 +1115,17 @@ fn try_build_handler_scoped(
     Ok((handler, bridge_ref, proxy_chain_tag))
 }
 
-/// 出站级 mux 并发数（Go `NewHandler` :124-133 门控）：mux_json 缺失/解析失败/
-/// enabled=false/concurrency<0 → `None`（不包装）；concurrency==0 → 8，其余按配置值。
+/// xudp 模式（Go `NewHandler` :143-164 + 7a229698 `settings.multiplex`）：
+/// - `Direct`：legacy `xudpConcurrency < 0`——UDP 直发底层出站
+/// - `Carrier`：UDP 并入常规 mux 载体（新形态 `xudpMaxInnerConns == 0`）
+/// - `Manager(n)`：UDP 走独立并发=n 的 worker 管理器
 ///
-/// **刻意偏离 Go**：Go 把 `0 <= n <= 128` 一律改写成 128，本仓保留旧缺省。
-/// 依据 bd 1sl22（CLOSED wontfix-policy，用户裁决 2026-11-10）：Rust-vs-Rust
-/// 24 并发会话实测 358→190 MB/s（-47%，超 A/B 门 9 倍）。恢复该归一化前必须先
-/// 提升单 carrier 吞吐（bd 01rbo），不得以「对齐上游」为由引入回退。
-/// ponytail: MaxConnection 恒 Go 硬编码 1024（见 `mux_client_strategy`），不读
-/// 配置——需要按配置调池深时再拆。
-fn outbound_mux_concurrency(ob: &BuiltOutbound) -> Option<u32> {
-    let cfg = serde_json::from_value::<xray_conf::MuxConfig>(ob.mux_json.clone()?).ok()?;
-    if !cfg.enabled || cfg.concurrency < 0 {
-        return None;
-    }
-    Some(if cfg.concurrency == 0 { 8 } else { cfg.concurrency as u32 })
-}
-
-#[allow(clippy::doc_lazy_continuation)] // 存量清零批次
-/// xudpConcurrency 三态（Go `NewHandler` :143-164）：
-/// - `< 0`：Direct——UDP 直发底层出站（Go `ClientManager{Enabled:false}`）
-/// - `== 0`/缺省：Carrier——UDP 并入常规 mux 载体（GlobalID XUDP 帧）
-/// - `> 0`：Manager(n)——UDP 走独立并发=n 的 worker 管理器
 /// mux 未启用（不包装 MuxBridge）时无消费点，等同 Carrier。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum XudpMode {
     Carrier,
     Direct,
     Manager(u32),
-}
-
-fn outbound_xudp_mode(ob: &BuiltOutbound) -> XudpMode {
-    let Some(v) = ob.mux_json.as_ref() else {
-        return XudpMode::Carrier;
-    };
-    let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(v.clone()) else {
-        return XudpMode::Carrier;
-    };
-    if !cfg.enabled {
-        return XudpMode::Carrier;
-    }
-    match cfg.xudp_concurrency {
-        n if n < 0 => XudpMode::Direct,
-        0 => XudpMode::Carrier,
-        n => XudpMode::Manager(u32::try_from(n).unwrap_or(8)),
-    }
-}
-
-/// 出站级 UDP443 skip 旁路开关（Go `NewHandler` :167 `h.udp443` +
-/// Dispatch :226-228 `case "skip": goto out`）：仅 `xudpProxyUDP443: "skip"`
-/// 时 UDP/443 绕过 mux 直发底层出站。Reject 由 dispatcher 按 tag 处理。
-fn outbound_mux_udp443_skip(ob: &BuiltOutbound) -> bool {
-    outbound_udp443_policy(ob) == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
 }
 
 /// 按协议构建单个 outbound 的 DispatchHandler（DialBridge）。
@@ -1155,6 +1211,9 @@ pub struct MuxBridge {
     /// worker——`ClientManager::dispatch` 的 `pick_available` 只选已建 worker，
     /// 无法创建，见 xray-mux handler.rs:138 注脚）。
     picker: Arc<IncrementalWorkerPicker>,
+    /// TCP 是否走 mux：`settings.multiplex` 仅启 `xudpMaxInnerConns`
+    /// （`maxInnerConns == 0`）时为 false ⇒ TCP 直通底层出站（Go `c.tcp == nil`）。
+    tcp_mux_enabled: bool,
     slot: UnderlyingSlot,
     /// UDP/443 skip 旁路（Go handler.go:226-228 `case "skip": goto out`）。
     udp443_skip: bool,
@@ -1168,20 +1227,36 @@ pub struct MuxBridge {
     xudp_picker: Option<Arc<IncrementalWorkerPicker>>,
 }
 
-/// mux `ClientStrategy`（Go `handler.go:140`/`:161` 两处字面量，值恒同）。
+/// mux `ClientStrategy`（Go `ClientStrategy{MaxInnerConns, MaxReuseTimes}`）。
 ///
-/// `max_connection` 恒 **1024**（Go 硬编码，不读配置）：累计连接达限后
-/// `is_closing → is_full` → picker 另建 carrier（滚动退役，存量会话排干后
-/// monitor 回收旧 worker）；恒 0 会让单 carrier 累计会话无上限（bd 4uuo）。
-fn mux_client_strategy(concurrency: u32) -> ClientStrategy {
-    ClientStrategy { max_concurrency: concurrency, max_connection: 1024 }
+/// `max_reuse_times` = Go `maxReuseTimes`/`xudpMaxReuseTimes`（缺省 1024，
+/// 见 `NormalizeConfig`）；0 用缺省，>65535 夹到 u16::MAX（Go worker 的
+/// `count == 65535` 封顶，Rust 侧 `allocate` 按 u16 比较）。累计连接达限后
+/// `is_closing → is_full` → picker 另建 carrier（滚动退役）。
+fn mux_client_strategy(concurrency: u32, max_reuse_times: u32) -> ClientStrategy {
+    let max_connection = if max_reuse_times == 0 {
+        DEFAULT_MAX_REUSE_TIMES
+    } else {
+        max_reuse_times.min(u32::from(u16::MAX))
+    };
+    ClientStrategy { max_concurrency: concurrency, max_connection }
 }
 
 impl MuxBridge {
     /// 构造 Mux outbound handler。`concurrency` 为最大并发会话数（0 = 不限制）。
     #[must_use]
     pub fn new(tag: impl Into<String>, concurrency: u32) -> (Self, UnderlyingSlot) {
-        let strategy = mux_client_strategy(concurrency);
+        Self::new_with_limits(tag, Some(concurrency), DEFAULT_MAX_REUSE_TIMES)
+    }
+
+    /// 按解析结果构造：`tcp_max_inner_conns = None` 表示仅 xudp 池启用，
+    /// TCP（及无 xudp 可用的 UDP）直通底层出站。
+    pub(crate) fn new_with_limits(
+        tag: impl Into<String>,
+        tcp_max_inner_conns: Option<u32>,
+        max_reuse_times: u32,
+    ) -> (Self, UnderlyingSlot) {
+        let strategy = mux_client_strategy(tcp_max_inner_conns.unwrap_or(0), max_reuse_times);
         // 空槽构造：register Phase 2 拿到底层 handler 后 set_underlying。
 
         let slot: UnderlyingSlot = Arc::new(parking_lot::RwLock::new(None));
@@ -1191,6 +1266,7 @@ impl MuxBridge {
             Self {
                 tag: tag.into(),
                 picker,
+                tcp_mux_enabled: tcp_max_inner_conns.is_some(),
                 slot: Arc::clone(&slot),
                 udp443_skip: false,
                 udp443_policy: None,
@@ -1230,12 +1306,35 @@ impl MuxBridge {
         self
     }
 
-    /// 挂独立 UDP worker 管理器（xudpConcurrency > 0）：与 TCP 载体共用底层
-    /// slot 拨号，但并发账本独立（Go `h.xudp` 独立 ClientManager/Picker）。
-    pub(crate) fn attach_xudp_manager(&mut self, concurrency: u32) {
-        let strategy = mux_client_strategy(concurrency);
+    /// 挂独立 UDP worker 管理器（`xudpMaxInnerConns > 0` / legacy
+    /// `xudpConcurrency > 0`）：与 TCP 载体共用底层 slot 拨号，但并发/复用账本
+    /// 独立（Go `h.xudp` 独立 ClientManager/Picker）。
+    pub(crate) fn attach_xudp_manager(&mut self, concurrency: u32, max_reuse_times: u32) {
+        let strategy = mux_client_strategy(concurrency, max_reuse_times);
         let factory = Arc::new(DialingWorkerFactory::with_slot(Arc::clone(&self.slot), strategy));
         self.xudp_picker = Some(Arc::new(IncrementalWorkerPicker::new(factory)));
+    }
+
+    /// 直通底层出站（`tcp_mux_enabled == false` 或 UDP 旁路）。
+    fn dispatch_underlying(
+        &self,
+        dest: &Destination,
+        link: Link,
+        access: Option<xray_app_dispatcher::default::AccessContext>,
+    ) -> PinFuture<()> {
+        let underlying = self.slot.read().clone();
+        let tag = self.tag.clone();
+        let dest = dest.clone();
+        Box::pin(async move {
+            let Some(u) = underlying else {
+                tracing::error!(tag = %tag, "mux bypass: no underlying outbound registered");
+                return;
+            };
+            match access {
+                Some(access) => u.dispatch_with_access(&dest, link, access).await,
+                None => u.dispatch(&dest, link).await,
+            }
+        })
     }
 
     /// 按 picker 语义把 link 调度到 worker（对齐 Go `ClientManager.Dispatch`
@@ -1310,6 +1409,20 @@ impl DispatchHandler for MuxBridge {
     }
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
+        if !self.tcp_mux_enabled {
+            // 仅 xudp 池启用（`maxInnerConns == 0`）：UDP 进 xudp 池（Go
+            // `c.tcp == nil` 时 `c.udp` 承担 UDP），其余直通底层出站。
+            if dest.network() == xray_common::net::network::Network::UDP {
+                if let Some(picker) = self.xudp_picker.clone() {
+                    let dest = dest.clone();
+                    let tag = self.tag.clone();
+                    return Box::pin(async move {
+                        Self::dispatch_via_picker(&picker, &dest, link, None, &tag).await;
+                    });
+                }
+            }
+            return self.dispatch_underlying(dest, link, None);
+        }
         let dest = dest.clone();
         let tag = self.tag.clone();
         let picker = Arc::clone(&self.picker);
@@ -1356,10 +1469,12 @@ impl DispatchHandler for MuxBridge {
         }
         let dest = dest.clone();
         let tag = self.tag.clone();
-        // xudpConcurrency > 0：UDP 走独立管理器（Go `h.xudp`）；否则并入 TCP 载体。
+        // xudpMaxInnerConns / xudpConcurrency > 0：UDP 走独立管理器（Go
+        // `h.xudp`）；否则并入 TCP 载体。TCP 关闭时无 carrier 可并入 ⇒ 直通。
         let picker = match &self.xudp_picker {
             Some(p) => Arc::clone(p),
-            None => Arc::clone(&self.picker),
+            None if self.tcp_mux_enabled => Arc::clone(&self.picker),
+            None => return self.dispatch_underlying(&dest, link, Some(access)),
         };
         let input = xray_xudp::GlobalIdInput {
             source: format!("udp:{}", access.from),
@@ -6366,17 +6481,23 @@ mod tests {
             ..make_outbound("freedom", "m", "{}")
         };
         let conc = |c: i64| {
-            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": c}))))
+            super::resolve_outbound_mux(&ob(Some(json!({"enabled": true, "concurrency": c}))))
+                .and_then(|m| m.tcp_max_inner_conns)
         };
         // enabled=false → None（Go h.mux = nil）
-        assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": false})))), None);
+        assert_eq!(super::resolve_outbound_mux(&ob(Some(json!({"enabled": false})))), None);
         // 无 mux_json → None
-        assert_eq!(super::outbound_mux_concurrency(&ob(None)), None);
+        assert_eq!(super::resolve_outbound_mux(&ob(None)), None);
         // GH #389 边界表：-1 / 0 / 1 / 128 / 129。
         // concurrency<0 → None（Go ClientManager{Enabled: false} 直通）
         assert_eq!(conc(-1), None);
         // 缺省 0 → 8（Go 为 128：本仓刻意偏差，bd 1sl22）
-        assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true})))), Some(8));
+        assert_eq!(
+            super::resolve_outbound_mux(&ob(Some(json!({"enabled": true}))))
+                .unwrap()
+                .tcp_max_inner_conns,
+            Some(8)
+        );
         // 低值透传（Go 钳成 128）
         assert_eq!(conc(1), Some(1));
         assert_eq!(conc(4), Some(4));
@@ -6385,50 +6506,129 @@ mod tests {
         assert_eq!(conc(129), Some(129));
     }
 
-    /// `max_connection` 恒 Go 硬编码 1024（handler.go:140 mux / :161 xudp，GH #391）：
-    /// 累计 1024 条会话才滚动退役 carrier，128 会提前 8 倍轮换。边界表 1024/1025
-    /// 均按同一硬编码策略；mux 与独立 XUDP 管理器共用 `mux_client_strategy`。
+    /// `ClientStrategy` 复用次数（Go `maxReuseTimes`/`xudpMaxReuseTimes`，缺省 1024）：
+    /// 0 → 1024；显式值生效；> u16::MAX 夹到 65535（Go worker count 封顶）。
     #[test]
-    fn mux_client_strategy_hardcodes_go_max_connection() {
+    fn mux_client_strategy_uses_reuse_times_with_1024_default() {
         for n in [1, 4, 128, 129, 1024, 1025] {
-            let s = super::mux_client_strategy(n);
+            let s = super::mux_client_strategy(n, 0);
             assert_eq!(s.max_concurrency, n, "max_concurrency 必须跟随入参");
-            assert_eq!(s.max_connection, 1024, "Go 硬编码 1024，不得退回 128");
+            assert_eq!(s.max_connection, 1024, "缺省复用次数 1024（Go NormalizeConfig）");
+            let s = super::mux_client_strategy(n, 2048);
+            assert_eq!(s.max_connection, 2048, "显式 maxReuseTimes 生效");
         }
+        assert_eq!(super::mux_client_strategy(4, 70_000).max_connection, 65_535);
     }
 
-    /// xudpConcurrency 三态解析（Go NewHandler :143-164）。
+    /// legacy xudpConcurrency 三态解析（Go NewHandler :143-164）。
     #[test]
     fn outbound_xudp_mode_tri_state_like_go_new_handler() {
         use serde_json::json;
 
-        use super::{XudpMode, outbound_xudp_mode};
+        use super::{XudpMode, resolve_outbound_mux};
         let ob = |mux: Option<serde_json::Value>| BuiltOutbound {
             mux_json: mux,
             ..make_outbound("freedom", "m", "{}")
         };
         // -1 → Direct（UDP 直发，Go ClientManager{Enabled:false}）
         assert_eq!(
-            outbound_xudp_mode(&ob(Some(json!({"enabled": true, "xudpConcurrency": -1})))),
-            XudpMode::Direct
+            resolve_outbound_mux(&ob(Some(json!({"enabled": true, "xudpConcurrency": -1})))),
+            Some(super::ResolvedMux {
+                tcp_max_inner_conns: Some(8),
+                xudp_mode: XudpMode::Direct,
+                udp443_policy: Some(xray_app_dispatcher::default::Udp443Policy::Reject),
+                max_reuse_times: 1024,
+                xudp_max_reuse_times: 1024,
+            })
         );
         // 0 / 缺省 → Carrier（并入常规 mux 载体，Go h.xudp = nil）
         assert_eq!(
-            outbound_xudp_mode(&ob(Some(json!({"enabled": true, "xudpConcurrency": 0})))),
+            resolve_outbound_mux(&ob(Some(json!({"enabled": true, "xudpConcurrency": 0}))))
+                .unwrap()
+                .xudp_mode,
             XudpMode::Carrier
         );
-        assert_eq!(outbound_xudp_mode(&ob(Some(json!({"enabled": true})))), XudpMode::Carrier);
+        assert_eq!(
+            resolve_outbound_mux(&ob(Some(json!({"enabled": true})))).unwrap().xudp_mode,
+            XudpMode::Carrier
+        );
         // >0 → Manager(n)（独立管理器）
         assert_eq!(
-            outbound_xudp_mode(&ob(Some(json!({"enabled": true, "xudpConcurrency": 4})))),
+            resolve_outbound_mux(&ob(Some(json!({"enabled": true, "xudpConcurrency": 4}))))
+                .unwrap()
+                .xudp_mode,
             XudpMode::Manager(4)
         );
-        // mux 未启用 → 不包装，无消费点，等同 Carrier
+        // mux 未启用 → 不包装
         assert_eq!(
-            outbound_xudp_mode(&ob(Some(json!({"enabled": false, "xudpConcurrency": -1})))),
-            XudpMode::Carrier
+            resolve_outbound_mux(&ob(Some(json!({"enabled": false, "xudpConcurrency": -1})))),
+            None
         );
-        assert_eq!(outbound_xudp_mode(&ob(None)), XudpMode::Carrier);
+        assert_eq!(resolve_outbound_mux(&ob(None)), None);
+    }
+
+    /// `settings.multiplex` 新形态（7a229698）：键名映射、缺省 1024、仅 xudp 启
+    /// 用（maxInnerConns=0）时 TCP 关闭、两池皆 0 → 不启用。
+    #[test]
+    fn resolve_outbound_mux_new_settings_multiplex_shape() {
+        use serde_json::json;
+        use xray_app_dispatcher::default::Udp443Policy;
+
+        use super::{XudpMode, resolve_outbound_mux};
+        let ob = |mux: serde_json::Value| BuiltOutbound {
+            mux_json: Some(mux),
+            ..make_outbound("vless", "m", "{}")
+        };
+        let both = resolve_outbound_mux(&ob(json!({
+            "maxInnerConns": 4,
+            "xudpMaxInnerConns": 8,
+            "xudpProxyUDP443": "allow",
+            "maxReuseTimes": 32,
+            "xudpMaxReuseTimes": 64,
+        })))
+        .expect("both pools");
+        assert_eq!(
+            both,
+            super::ResolvedMux {
+                tcp_max_inner_conns: Some(4),
+                xudp_mode: XudpMode::Manager(8),
+                udp443_policy: Some(Udp443Policy::Allow),
+                max_reuse_times: 32,
+                xudp_max_reuse_times: 64,
+            }
+        );
+        let udp_only = resolve_outbound_mux(&ob(json!({
+            "maxInnerConns": 0,
+            "xudpMaxInnerConns": 8,
+            "xudpProxyUDP443": "reject",
+            "maxReuseTimes": 1024,
+            "xudpMaxReuseTimes": 1024,
+        })))
+        .expect("xudp only");
+        assert_eq!(udp_only.tcp_max_inner_conns, None, "maxInnerConns=0 → TCP 不经 mux");
+        assert_eq!(udp_only.xudp_mode, XudpMode::Manager(8));
+        assert_eq!(udp_only.udp443_policy, Some(Udp443Policy::Reject));
+        let tcp_only = resolve_outbound_mux(&ob(json!({
+            "maxInnerConns": 4,
+            "xudpMaxInnerConns": 0,
+            "xudpProxyUDP443": "skip",
+            "maxReuseTimes": 1024,
+            "xudpMaxReuseTimes": 1024,
+        })))
+        .expect("tcp only");
+        assert_eq!(tcp_only.tcp_max_inner_conns, Some(4));
+        assert_eq!(tcp_only.xudp_mode, XudpMode::Carrier);
+        assert_eq!(tcp_only.udp443_policy, Some(Udp443Policy::Skip));
+        assert_eq!(
+            resolve_outbound_mux(&ob(json!({
+                "maxInnerConns": 0,
+                "xudpMaxInnerConns": 0,
+                "xudpProxyUDP443": "reject",
+                "maxReuseTimes": 1024,
+                "xudpMaxReuseTimes": 1024,
+            }))),
+            None
+        );
     }
 
     /// Direct 行为（xudpConcurrency=-1）：UDP dispatch_with_access 绕过 mux
@@ -6513,10 +6713,79 @@ mod tests {
     fn mux_bridge_xudp_manager_attaches_independent_picker() {
         let (mut bridge, _slot) = MuxBridge::new("mux-mgr", 4);
         assert!(bridge.xudp_picker.is_none(), "default is carrier mode");
-        bridge.attach_xudp_manager(6);
+        bridge.attach_xudp_manager(6, 2048);
         let p = bridge.xudp_picker.as_ref().expect("manager picker attached");
         // 独立 picker 与 TCP 载体 picker 不同实例
         assert!(!Arc::ptr_eq(p, &bridge.picker), "xudp picker must be independent");
+    }
+
+    /// 仅 xudp 池启用（`maxInnerConns=0`）时 TCP 直通底层出站（Go `c.tcp == nil`）。
+    #[tokio::test]
+    async fn mux_bridge_tcp_disabled_bypasses_tcp_to_underlying() {
+        use tokio::io::AsyncWriteExt as _;
+        use xray_buf::io::Reader as _;
+
+        #[derive(Debug)]
+        struct CaptureUnderlying {
+            captured: Arc<parking_lot::Mutex<Vec<u8>>>,
+        }
+        impl DispatchHandler for CaptureUnderlying {
+            fn tag(&self) -> &str {
+                "capture-tcp-bypass"
+            }
+
+            fn dispatch(&self, _dest: &Destination, link: Link) -> PinFuture<()> {
+                let captured = Arc::clone(&self.captured);
+                Box::pin(async move {
+                    let mut r = xray_buf::reader::BufferedReader::new(link.reader);
+                    loop {
+                        match r.read_multi_buffer().await {
+                            Ok(mb) if !mb.is_empty() => {
+                                let mut c = captured.lock();
+                                for b in mb.iter() {
+                                    c.extend_from_slice(b.bytes());
+                                }
+                            },
+                            _ => break,
+                        }
+                    }
+                })
+            }
+        }
+
+        let (bridge, _slot) = MuxBridge::new_with_limits("mux-udp-only", None, 1024);
+        let captured: Arc<parking_lot::Mutex<Vec<u8>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        bridge.set_underlying(Arc::new(CaptureUnderlying { captured: Arc::clone(&captured) }));
+        let bridge = Arc::new(bridge);
+
+        let (mut child, child_server) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(child_server);
+        let link = Link::new(xray_buf::io::new_reader(sr), xray_buf::io::new_writer(sw));
+        child.write_all(b"tcp-bypass-probe").await.unwrap();
+
+        let dest = Destination::new(
+            Address::ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            Port::new(80),
+            xray_common::net::network::Network::TCP,
+        );
+        let task = tokio::spawn(bridge.dispatch(&dest, link));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !captured.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("TCP bypass bytes reach underlying within timeout");
+        assert_eq!(
+            &captured.lock()[..],
+            b"tcp-bypass-probe",
+            "xudp-only multiplex must not wrap TCP in mux"
+        );
+        task.abort();
     }
 
     /// 包装行为：mux enabled 的 freedom 出站构建出 MuxBridge（tag 不变、
@@ -6547,6 +6816,37 @@ mod tests {
             format!("{handler:?}").starts_with("MuxBridge"),
             "mux enabled must wrap in MuxBridge, got: {handler:?}"
         );
+    }
+
+    /// `settings.multiplex` 新面（vless/vmess）经 xray-conf Build → register_outbounds
+    /// 仍包 MuxBridge（两协议路径均不静默去 mux）。
+    #[test]
+    fn settings_multiplex_vless_and_vmess_outbounds_wrap_in_mux_bridge() {
+        let json = r#"{
+            "outbounds": [
+                { "protocol": "vless", "tag": "vless-new-mux",
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none",
+                    "multiplex": { "maxInnerConns": 4 } } },
+                { "protocol": "vmess", "tag": "vmess-new-mux",
+                  "settings": { "address": "127.0.0.1", "port": 443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                    "multiplex": { "xudpMaxInnerConns": 8 } } }
+            ]
+        }"#;
+        let built = xray_conf::Config::from_json_str(json).unwrap().build().unwrap();
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
+        for tag in ["vless-new-mux", "vmess-new-mux"] {
+            let h = ohm.get_handler(tag).unwrap_or_else(|| panic!("{tag} registered"));
+            assert!(
+                format!("{h:?}").starts_with("MuxBridge"),
+                "{tag} settings.multiplex must wrap MuxBridge, got {h:?}"
+            );
+        }
     }
 
     #[test]
@@ -6580,18 +6880,16 @@ mod tests {
             mux_json: mux,
             ..make_outbound("freedom", "m", "{}")
         };
-        assert!(super::outbound_mux_udp443_skip(&ob(Some(
-            serde_json::json!({"enabled": true, "xudpProxyUDP443": "skip"})
-        ))));
+        let skip = |mux| {
+            super::resolve_outbound_mux(&ob(mux)).and_then(|m| m.udp443_policy)
+                == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
+        };
+        assert!(skip(Some(serde_json::json!({"enabled": true, "xudpProxyUDP443": "skip"}))));
         // reject / allow / 缺省（规范化 reject）/ disabled 均不旁路
-        assert!(!super::outbound_mux_udp443_skip(&ob(Some(
-            serde_json::json!({"enabled": true, "xudpProxyUDP443": "reject"})
-        ))));
-        assert!(!super::outbound_mux_udp443_skip(&ob(Some(
-            serde_json::json!({"enabled": true, "xudpProxyUDP443": "allow"})
-        ))));
-        assert!(!super::outbound_mux_udp443_skip(&ob(Some(serde_json::json!({"enabled": true})))));
-        assert!(!super::outbound_mux_udp443_skip(&ob(None)));
+        assert!(!skip(Some(serde_json::json!({"enabled": true, "xudpProxyUDP443": "reject"}))));
+        assert!(!skip(Some(serde_json::json!({"enabled": true, "xudpProxyUDP443": "allow"}))));
+        assert!(!skip(Some(serde_json::json!({"enabled": true}))));
+        assert!(!skip(None));
     }
 
     #[tokio::test]
