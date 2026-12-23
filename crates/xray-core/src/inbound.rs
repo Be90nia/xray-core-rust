@@ -17044,6 +17044,7 @@ mod tests {
             handler,
             None,
             None,
+            None,
         ));
 
         let dest = Destination::new(

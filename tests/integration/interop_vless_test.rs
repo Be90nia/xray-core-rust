@@ -57,6 +57,7 @@ fn make_vless_validator() -> (Arc<MemoryValidator>, UUID) {
         reverse: None,
         testpre: 0,
         testseed: Vec::new(),
+        cancel: Default::default(),
     };
     let user = VlessUser::new("interop@example.com", 0, account);
     let v = MemoryValidator::new();
