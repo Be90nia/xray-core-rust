@@ -129,8 +129,8 @@ def build_configs(topo, keys):
                           'settings': {'udp': True}}],
             'outbounds': [{
                 'protocol': 'shadowsocks',
-                'settings': {'servers': [{'address': '127.0.0.1', 'port': SRV_PORT,
-                            'method': '2022-blake3-aes-128-gcm', 'password': SS_PSK}]}}]}
+                'settings': {'address': '127.0.0.1', 'port': SRV_PORT,
+                             'method': '2022-blake3-aes-128-gcm', 'password': SS_PSK}}]}
         return srv, cli
     if topo == 'vmess-tcp':
         # 裸 VMess over TCP（无 TLS/WS）：隔离 VMess 服务端下行帧路径本身。
@@ -151,8 +151,8 @@ def build_configs(topo, keys):
                           'settings': {'udp': True}}],
             'outbounds': [{
                 'protocol': 'vmess',
-                'settings': {'vnext': [{'address': '127.0.0.1', 'port': SRV_PORT,
-                    'users': [{'id': UUID, 'alterId': 0, 'security': VMESS_SECURITY}]}]},
+                'settings': {'address': '127.0.0.1', 'port': SRV_PORT,
+                             'id': UUID, 'alterId': 0, 'security': VMESS_SECURITY},
                 'streamSettings': {'network': 'tcp'}}]}
         return srv, cli
     if topo == 'vmess-tls-ws':
@@ -178,8 +178,8 @@ def build_configs(topo, keys):
                           'settings': {'udp': True}}],
             'outbounds': [{
                 'protocol': 'vmess',
-                'settings': {'vnext': [{'address': '127.0.0.1', 'port': SRV_PORT,
-                    'users': [{'id': UUID, 'alterId': 0, 'security': VMESS_SECURITY}]}]},
+                'settings': {'address': '127.0.0.1', 'port': SRV_PORT,
+                             'id': UUID, 'alterId': 0, 'security': VMESS_SECURITY},
                 'streamSettings': {
                     'network': 'ws', 'security': 'tls',
                     'tlsSettings': {'serverName': 'localhost',
@@ -213,8 +213,8 @@ def build_configs(topo, keys):
                           'settings': {'udp': True}}],
             'outbounds': [{
                 'protocol': 'vless',
-                'settings': {'vnext': [{'address': '127.0.0.1', 'port': SRV_PORT,
-                    'users': [{'id': UUID, 'encryption': enc}]}]},
+                'settings': {'address': '127.0.0.1', 'port': SRV_PORT,
+                             'id': UUID, 'encryption': enc},
                 'streamSettings': {
                     'network': 'xhttp', 'security': 'tls',
                     'tlsSettings': {'serverName': 'localhost',
@@ -246,8 +246,8 @@ def build_configs(topo, keys):
                       'settings': {'udp': True}}],
         'outbounds': [{
             'protocol': 'vless',
-            'settings': {'vnext': [{'address': '127.0.0.1', 'port': SRV_PORT,
-                'users': [{'id': UUID, 'encryption': enc}]}]},
+            'settings': {'address': '127.0.0.1', 'port': SRV_PORT,
+                         'id': UUID, 'encryption': enc},
             'streamSettings': {
                 'network': 'xhttp', 'security': 'reality',
                 'realitySettings': {'serverName': 'www.mozilla.org', 'publicKey': rpub,
