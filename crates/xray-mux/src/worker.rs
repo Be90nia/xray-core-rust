@@ -318,7 +318,7 @@ impl ServerWorker {
     pub async fn handle_normal_new(
         &self,
         meta: &FrameMetadata,
-        data: Buffer,
+        data: MultiBuffer,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
     ) -> Result<(), ServerError> {
         let target = meta
@@ -366,7 +366,7 @@ impl ServerWorker {
         // 写入 New frame 的 data 到 session.output（在 spawn 反向 task 前同步完成，
         // 对齐 Go handleStatusNew 中 `buf.Copy(rr, s.output)` 的语义）
         if !data.is_empty() {
-            if let Err(e) = output.write_multi_buffer_impl(MultiBuffer::from_buffer(data)).await {
+            if let Err(e) = output.write_multi_buffer_impl(data).await {
                 // Go server.go handleStatusNew：上游写失败走 `buf.IsWriteError` ⇒
                 // 只关该会话；目标拒收首包不是 carrier/protocol 错误，不得拆整
                 // 条 carrier（GH #66）。会话尚未入册，关掉新建 link 即回收。
@@ -418,7 +418,7 @@ impl ServerWorker {
     pub async fn handle_xudp_new(
         &self,
         meta: &FrameMetadata,
-        data: Buffer,
+        mut data: MultiBuffer,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
         global_id: [u8; 8],
     ) -> Result<(), ServerError> {
@@ -446,10 +446,13 @@ impl ServerWorker {
             // Initializing，故并发的同 GlobalID New 走冲突分支而不是也来抢。
             // upgrade 失败 = 旧 session 已 Close/Expiring → 重建。
             if let Some(old_session) = claim.xudp().mux().and_then(|w| w.upgrade()) {
-                if self
-                    .xudp_hit_rebind(&old_session, &mut claim, meta, data.bytes(), link_writer)
-                    .await
-                {
+                // Go retry（xudp.go accept）的放弃路径 data 未消费、可整份重试；
+                // owned Writer 下唯一例外 = 首包已 move 进旧上游写而失败——无法
+                // 回收，归还语义见 xudp_hit_rebind。
+                let (rebound, data_back) =
+                    self.xudp_hit_rebind(&old_session, &mut claim, meta, data, link_writer).await;
+                data = data_back;
+                if rebound {
                     // Go server.go:227 `errors.LogInfoInner(ctx, err, "XUDP hit ",
                     // meta.GlobalID)`——cone 复用可观测点（同源第二条 mux
                     // session 同 GlobalID 命中即打点，供互通探针断言）。
@@ -481,7 +484,7 @@ impl ServerWorker {
             .await
             .map_err(|e| ServerError::DispatchFailed(format!("disable output buffering: {e}")))?;
         if !data.is_empty() {
-            if let Err(e) = output.write_multi_buffer_impl(MultiBuffer::from_buffer(data)).await {
+            if let Err(e) = output.write_multi_buffer_impl(data).await {
                 // GH #67：目标拒收 XUDP 首包是会话级失败——Go XUDP 分支
                 // `link.Writer.WriteMultiBuffer` 不向 carrier 帧处理传播错误。
                 // 关掉刚建的 dispatch link 并中断读端，claim 的 Drop 回滚
@@ -569,17 +572,21 @@ impl ServerWorker {
     ///
     /// 旧会话 detach → 首包写旧上游 output → 旧 input/output 转移到新
     /// sessionID 装配注册（manager.add + set_xudp + claim.commit）并重泵。
-    /// 返回 `false` = 旧链路不可复用（I/O 已空 / 首包写失败 / manager 已关），
-    /// 调用方落回 miss 重建路径（Go :221 写失败 → x.Interrupt 的等价分流）。
-    /// 每条放弃路径都先回收已 detach 的旧 I/O（GH #59），成功路径不做任何清理。
+    /// 返回 `(false, data)` = 旧链路不可复用（I/O 已空 / manager 已关），
+    /// `data` 原样归还供落回 miss 重建路径复用（Go retry 的"accept 失败不消费
+    /// data、整份重试"语义，xudp.go:99）；`(true, _)` = 重绑成功，首包已交付
+    /// 旧上游。每条放弃路径都先回收已 detach 的旧 I/O（GH #59），成功路径不做
+    /// 任何清理。**唯一例外**：首包已 move 进旧上游写而写失败——owned Writer
+    /// trait 下无法回收，归还空 MultiBuffer（首包不随重建重发，与 miss 分支
+    /// 写失败的 data 丢弃语义一致；bd x3eub 权衡，Go 侧为未消费可重试）。
     async fn xudp_hit_rebind(
         &self,
         old_session: &Arc<Session>,
         claim: &mut XudpClaim,
         meta: &FrameMetadata,
-        data: &[u8],
+        data: MultiBuffer,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
-    ) -> bool {
+    ) -> (bool, MultiBuffer) {
         // Go :216 x.Mux.Close(false)：detach 旧会话——旧 ID 从 manager 摘除、
         // 旧泵任务退出（对客户端发旧 ID End 帧，Go handle 收尾同型）
         old_session.close().await;
@@ -588,28 +595,33 @@ impl ServerWorker {
         old_session.wait_output_pump_done().await;
         // Go :217-226 首包写旧上游 output（cone NAT 下同源多目标共享上游通道）。
         // 写失败 / output 已空 ⇒ 放弃旧上游，先 interrupt 再落回重建。
+        // bd x3eub C1：直收 MultiBuffer piece 零拷贝写（原 `data.to_vec()` 的
+        // 全量 memcpy 已消灭）；逐 buffer set_udp 对齐 #123 逐包目标。
+        let mut data = data;
         if !data.is_empty() {
-            let failed = {
+            let (failed, data_left) = {
                 let mut guard = old_session.output().await;
                 match guard.as_mut() {
-                    None => true,
+                    // output 已空：data 未消费，原样归还
+                    None => (true, data),
                     Some(writer) => {
                         // hit 复用不得沿用旧会话目标（#123）：New 帧的首包必须按
                         // 本帧 meta 目标裹帧，否则 cone-NAT 多目标会被改道。
-                        let mut first = Buffer::from_vec(data.to_vec());
                         if let Some(target) = meta.target() {
-                            first.set_udp(Some(target.to_udp_target()));
+                            let t = Some(target.to_udp_target());
+                            for b in data.iter_mut() {
+                                b.set_udp(t.clone());
+                            }
                         }
-                        writer
-                            .write_multi_buffer_impl(MultiBuffer::from_buffer(first))
-                            .await
-                            .is_err()
+                        // 写失败时 piece 已随 owned 写消费、无法回收 ⇒ 归还空
+                        // （语义权衡见函数 doc）。
+                        (writer.write_multi_buffer_impl(data).await.is_err(), MultiBuffer::new())
                     },
                 }
             };
             if failed {
                 Self::interrupt_session_io(old_session).await;
-                return false;
+                return (false, data_left);
             }
         }
         // Go :247-254 重绑：旧 input/output 转移到新 sessionID
@@ -625,7 +637,7 @@ impl ServerWorker {
                 if let Some(writer) = output.as_mut() {
                     writer.shutdown();
                 }
-                return false;
+                return (false, MultiBuffer::new());
             },
         };
         let session = Session::new(meta.session_id(), TransferType::Packet);
@@ -637,7 +649,7 @@ impl ServerWorker {
             Err(session) => {
                 // manager 已关：注册失败会把会话原样交还，回收其转移过来的 I/O。
                 session.close().await;
-                return false;
+                return (false, MultiBuffer::new());
             },
         };
         let mut xudp = claim.xudp().clone();
@@ -646,7 +658,7 @@ impl ServerWorker {
         session.set_xudp(xudp.clone(), Arc::clone(&self.xudp_manager)).await;
         if session.is_closed() {
             Self::interrupt_session_io(&session).await;
-            return false;
+            return (false, MultiBuffer::new());
         }
         // 静默点先于 Active 发布登记（GH #119）：后续重绑方看到本会话时必须能等到本泵。
         let pump_done = Self::register_output_pump(&session).await;
@@ -654,7 +666,7 @@ impl ServerWorker {
         if !self.session_manager.publish_ready(&session).await {
             session.close().await;
             Self::interrupt_session_io(&session).await;
-            return false;
+            return (false, MultiBuffer::new());
         }
         claim.commit(xudp);
         Self::spawn_session_output(
@@ -664,7 +676,7 @@ impl ServerWorker {
             pump_done,
         )
         .await;
-        true
+        (true, MultiBuffer::new())
     }
 
     /// 创建会话输出泵静默点（GH #119）。必须在会话可被重绑方发现（`claim.commit`
@@ -810,7 +822,9 @@ impl ServerWorker {
         };
         let (meta, _) =
             parse.map_err(|e| ServerError::InvalidFrame(format!("parse meta: {:?}", e)))?;
-        // 4. 如有 data，payload 直读进池化 Buffer（免中间 Vec 与下游 from_vec 二次拷贝）
+        // 4. 如有 data，payload 直读为 MultiBuffer piece（bd x3eub C1：经
+        // read_at_most 零拷贝切片/底层 piece 直传，免逐 buffer 回拷进单 Buffer
+        // 的每字节 memcpy；下游 write_multi_buffer 直收，免 from_buffer 包装）
         let data = if meta.has_data() {
             let mut size_buf = [0u8; 2];
             // 4a. data-length 前缀同样可被 done 打断（GH #57）。
@@ -819,17 +833,14 @@ impl ServerWorker {
                 r = Self::read_exact_slice(reader, &mut size_buf) => r?,
             }
             let size = u16::from_be_bytes(size_buf) as usize;
-            // 按声明长度取池块（bd n6jqu F5）：定长 8 KiB 会让 >8 KiB 帧（Packet
-            // 方向的 32/64 KiB 读块）在此 Err 并拆掉整条 carrier。
-            let mut payload = Buffer::new_pooled(size);
             // 4b. payload body 同样可被 done 打断（GH #57）。
-            tokio::select! {
+            let data = tokio::select! {
                 _ = crate::client::wait_done(self.done_rx.clone()) => return Ok(false),
-                r = Self::read_exact_into(reader, &mut payload, size) => r?,
-            }
-            payload
+                r = Self::read_exact_multi(reader, size) => r?,
+            };
+            data
         } else {
-            Buffer::with_capacity(0)
+            MultiBuffer::new()
         };
         // 5. 按 status 分发
         match meta.session_status() {
@@ -879,7 +890,7 @@ impl ServerWorker {
     pub async fn handle_status_keep(
         &self,
         meta: &FrameMetadata,
-        mut data: Buffer,
+        mut data: MultiBuffer,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
     ) -> Result<(), ServerError> {
         if !meta.has_data() {
@@ -887,7 +898,10 @@ impl ServerWorker {
         }
         // 逐包目标随载荷进入 XudpFramingWriter（#123）：Keep 帧目标不是会话首包目标
         if let Some(target) = meta.target() {
-            data.set_udp(Some(target.to_udp_target()));
+            let t = Some(target.to_udp_target());
+            for b in data.iter_mut() {
+                b.set_udp(t.clone());
+            }
         }
         let Some(session) = self.session_manager.get(meta.session_id()).await else {
             let mut closing = MuxWriter::new_response_writer(
@@ -921,8 +935,8 @@ impl ServerWorker {
         #[allow(clippy::blocks_in_conditions)]
         let write_failure = match { session.output().await.take() } {
             Some(mut writer) => {
-                let mb = MultiBuffer::from_buffer(data);
-                let failed = writer.write_multi_buffer_impl(mb).await.err().map(|e| e.to_string());
+                let failed =
+                    writer.write_multi_buffer_impl(data).await.err().map(|e| e.to_string());
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     writer.shutdown();
@@ -1003,6 +1017,35 @@ impl ServerWorker {
             remaining -= r;
         }
         Ok(())
+    }
+
+    /// 精确读取 n 字节为 MultiBuffer piece（bd x3eub C1 载荷路径）：复用
+    /// [`BufferedReader::read_at_most`]——缓存命中走 `split_bytes` 零拷贝切片，
+    /// 缓存空直传底层 `read_multi_buffer` piece，超限部分留在缓存；无逐字节
+    /// 回拷。EOF/错误形态与 [`Self::read_exact_into`] 逐字同源（offset 0 =
+    /// 干净边界，>0 = 截断）。
+    async fn read_exact_multi(
+        reader: &mut BufferedReader,
+        n: usize,
+    ) -> Result<MultiBuffer, ServerError> {
+        let mut out = MultiBuffer::new();
+        let mut remaining = n;
+        while remaining > 0 {
+            let piece = match reader.read_at_most(remaining).await {
+                Ok(p) => p,
+                Err(xray_buf::io::Error::Eof) => {
+                    return Err(ServerError::Eof { expected: n, offset: n - remaining });
+                },
+                Err(e) => return Err(ServerError::InvalidFrame(e.to_string())),
+            };
+            let got = piece.len();
+            if got == 0 {
+                return Err(ServerError::Eof { expected: n, offset: n - remaining });
+            }
+            remaining -= got;
+            out.merge(piece);
+        }
+        Ok(out)
     }
 }
 
@@ -1190,7 +1233,11 @@ mod tests {
         // Keep + OPTION_DATA（Go 只在带数据时才回 End）
         let meta = FrameMetadata::keep_with_udp_target(42, udp_dest());
         worker
-            .handle_status_keep(&meta, Buffer::from_vec(b"orphan".to_vec()), &link_writer)
+            .handle_status_keep(
+                &meta,
+                MultiBuffer::from_buffer(Buffer::from_vec(b"orphan".to_vec())),
+                &link_writer,
+            )
             .await
             .expect("unknown-session keep must not fail the carrier");
 
@@ -1282,7 +1329,7 @@ mod tests {
         worker
             .handle_status_keep(
                 &FrameMetadata::keep_with_udp_target(5, udp_dest()),
-                Buffer::from_vec(b"x".to_vec()),
+                MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())),
                 &link_writer,
             )
             .await
@@ -1330,7 +1377,11 @@ mod tests {
         let meta = FrameMetadata::keep_with_udp_target(7, udp_dest());
         let keeper = xray_common::testing::spawn("mux-keep-write-output-lock-free", async move {
             worker
-                .handle_status_keep(&meta, Buffer::from_vec(b"x".to_vec()), &link_writer)
+                .handle_status_keep(
+                    &meta,
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())),
+                    &link_writer,
+                )
                 .await
                 .expect("keep must not error the carrier");
         });
@@ -1788,14 +1839,24 @@ mod tests {
                 Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
             let mut meta = FrameMetadata::new_session(1, udp_dest());
             meta.set_global_id(gid);
-            wa.handle_xudp_new(&meta, Buffer::from_vec(b"pa".to_vec()), &lw, gid)
-                .await
-                .expect("A new");
+            wa.handle_xudp_new(
+                &meta,
+                MultiBuffer::from_buffer(Buffer::from_vec(b"pa".to_vec())),
+                &lw,
+                gid,
+            )
+            .await
+            .expect("A new");
             let mut meta = FrameMetadata::new_session(2, udp_dest());
             meta.set_global_id(gid);
-            wb.handle_xudp_new(&meta, Buffer::from_vec(b"pb".to_vec()), &lw, gid)
-                .await
-                .expect("B new");
+            wb.handle_xudp_new(
+                &meta,
+                MultiBuffer::from_buffer(Buffer::from_vec(b"pb".to_vec())),
+                &lw,
+                gid,
+            )
+            .await
+            .expect("B new");
             assert_eq!(a.len().await, 1);
             assert_eq!(b.len().await, 1);
 
@@ -2416,7 +2477,7 @@ mod tests {
                 server
                     .handle_xudp_new(
                         &meta,
-                        Buffer::from_vec(payload.to_vec()),
+                        MultiBuffer::from_buffer(Buffer::from_vec(payload.to_vec())),
                         &Arc::new(AsyncMutex::new(None)),
                         gid,
                     )
@@ -2461,7 +2522,7 @@ mod tests {
             server
                 .handle_status_keep(
                     &keep_meta,
-                    Buffer::from_vec(b"keep-data".to_vec()),
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"keep-data".to_vec())),
                     &keep_link_writer,
                 )
                 .await
@@ -2493,7 +2554,7 @@ mod tests {
                 server
                     .handle_xudp_new(
                         &meta,
-                        Buffer::from_vec(payload.to_vec()),
+                        MultiBuffer::from_buffer(Buffer::from_vec(payload.to_vec())),
                         &Arc::new(AsyncMutex::new(None)),
                         gid,
                     )
@@ -2818,14 +2879,18 @@ mod tests {
             }
         }
 
-        fn xudp_new(gid: [u8; 8], sid: u16) -> (FrameMetadata, Buffer) {
+        fn xudp_new(gid: [u8; 8], sid: u16) -> (FrameMetadata, MultiBuffer) {
             xudp_new_payload(gid, sid, b"probe")
         }
 
-        fn xudp_new_payload(gid: [u8; 8], sid: u16, payload: &[u8]) -> (FrameMetadata, Buffer) {
+        fn xudp_new_payload(
+            gid: [u8; 8],
+            sid: u16,
+            payload: &[u8],
+        ) -> (FrameMetadata, MultiBuffer) {
             let mut meta = FrameMetadata::new_session(sid, udp_dest());
             meta.set_global_id(gid);
-            (meta, Buffer::from_vec(payload.to_vec()))
+            (meta, MultiBuffer::from_buffer(Buffer::from_vec(payload.to_vec())))
         }
 
         /// 可观测上游 dispatcher：交回 (上游读端, 上游写端=会话 input 的写端)。
@@ -3195,7 +3260,11 @@ mod tests {
             let keep_task = tokio::spawn(async move {
                 let meta = FrameMetadata::keep_with_udp_target(42, udp_dest());
                 keep_worker
-                    .handle_status_keep(&meta, Buffer::from_vec(b"x".to_vec()), &keep_slot)
+                    .handle_status_keep(
+                        &meta,
+                        MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())),
+                        &keep_slot,
+                    )
                     .await
             });
             wait_until("carrier write pending", || {
@@ -3279,7 +3348,11 @@ mod tests {
 
             // A 写失败：会话局部关闭 + 记录 DestinationWrite，不影响 B
             worker
-                .handle_status_keep(&raw_keep_meta(5), Buffer::from_vec(b"fail".to_vec()), &slot)
+                .handle_status_keep(
+                    &raw_keep_meta(5),
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"fail".to_vec())),
+                    &slot,
+                )
                 .await
                 .expect("destination failure is not a carrier error");
             assert!(session_a.is_closed(), "failed destination must close only that session");
@@ -3296,7 +3369,11 @@ mod tests {
 
             // B 仍开放且可写
             worker
-                .handle_status_keep(&raw_keep_meta(6), Buffer::from_vec(b"ok".to_vec()), &slot)
+                .handle_status_keep(
+                    &raw_keep_meta(6),
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"ok".to_vec())),
+                    &slot,
+                )
                 .await
                 .expect("unrelated keep");
             assert!(!session_b.is_closed(), "unrelated session on same carrier must stay open");
@@ -3305,7 +3382,11 @@ mod tests {
 
             // Carrier 写端仍可用：未知会话 Keep 的 End 帧正常落盘
             worker
-                .handle_status_keep(&raw_keep_meta(77), Buffer::from_vec(b"x".to_vec()), &slot)
+                .handle_status_keep(
+                    &raw_keep_meta(77),
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())),
+                    &slot,
+                )
                 .await
                 .expect("carrier remains usable");
             let mut reader = BufferedReader::new(Box::new(carrier_r));
