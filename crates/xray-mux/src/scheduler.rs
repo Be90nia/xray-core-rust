@@ -648,6 +648,7 @@ impl Carrier {
         mb: MultiBuffer,
     ) -> Result<EnqueueReceipt, SubmitError> {
         let bytes = mb.len();
+        cadence::bump(&cadence::CARRIER_ENQUEUE_SUBMITS);
         let mut pending_mb = Some(mb);
         let mut wait_rx = self.changed.subscribe();
         loop {
@@ -699,6 +700,7 @@ impl Carrier {
                     return Ok(receipt);
                 },
                 Ok(None) => {
+                    cadence::bump(&cadence::CARRIER_ENQUEUE_WAITED);
                     if wait_rx.changed().await.is_err() {
                         return Err(SubmitError::Closed);
                     }
@@ -790,6 +792,8 @@ impl Carrier {
         guard.completed = true;
         match outcome {
             DirectOutcome::Write(Ok(())) => {
+                cadence::write_done(bytes, true);
+                cadence::maybe_start_dump();
                 self.finish_direct_success(writer, slot, scope_ref, bytes);
                 Ok(())
             },
@@ -827,9 +831,14 @@ impl Carrier {
         lane: Lane,
         mb: MultiBuffer,
     ) -> Result<(), String> {
+        let bytes = mb.len();
         let receipt =
             self.enqueue(slot, scope_ref, key, lane, mb).await.map_err(|e| e.to_string())?;
-        receipt.await_write().await.map(|_| ()).map_err(|e| e.to_string())
+        receipt
+            .await_write()
+            .await
+            .map(|_| cadence::write_done(bytes, false))
+            .map_err(|e| e.to_string())
     }
 
     /// 直写成功收尾（同步、无 await）：记写入统计、归还 writer 槽并决定停靠
@@ -1251,6 +1260,7 @@ async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn 
         }
         match carrier.try_pop() {
             PopOutcome::Item(item) => {
+                cadence::bump(&cadence::WRITER_LOOP_ITEMS);
                 let QueuedItem { bytes, mb, tx, .. } = item;
                 let result = tokio::select! {
                     biased;
@@ -1355,6 +1365,168 @@ async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn 
                 return;
             },
         }
+    }
+}
+
+/// mux 节律/唤醒计数面（实验取证：vless_mux 对 Go 差距主导项定位）。
+///
+/// 默认零成本路径 = Relaxed `fetch_add`（~2ns/事件，语义无影响，与
+/// bridge-tax 实验同款口径）；dump 线程仅当 `XRAY_MUX_CADENCE_DUMP`
+/// 非空时启动（3s 周期 eprintln 进程累计，进程角色由 log 文件区分）。
+pub(crate) mod cadence {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock, OnceLock,
+    };
+
+    /// 字节量直方图桶数：log2(bytes)，覆盖 1B..64MiB。
+    const HIST_BYTES: usize = 27;
+    /// 间隔直方图桶数：log2(ns)，覆盖 1ns..17s。
+    const HIST_GAP: usize = 35;
+
+    pub static CARRIER_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static CARRIER_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static CARRIER_DIRECT_WRITES: AtomicU64 = AtomicU64::new(0);
+    pub static CARRIER_QUEUE_WRITES: AtomicU64 = AtomicU64::new(0);
+    pub static CARRIER_ENQUEUE_SUBMITS: AtomicU64 = AtomicU64::new(0);
+    pub static CARRIER_ENQUEUE_WAITED: AtomicU64 = AtomicU64::new(0);
+    pub static WRITER_LOOP_ITEMS: AtomicU64 = AtomicU64::new(0);
+    pub static BATCH_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static NEW_FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static BATCH_FRAMES: [AtomicU64; 4] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const Z: AtomicU64 = AtomicU64::new(0);
+        [Z; 4]
+    };
+    pub static PUMP_PULLS: AtomicU64 = AtomicU64::new(0);
+    pub static PUMP_PULL_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static FRAME_READS: AtomicU64 = AtomicU64::new(0);
+    pub static FRAME_PAYLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub static WRITE_BYTES_HIST: [AtomicU64; HIST_BYTES] = hist_zeros();
+    pub static PULL_BYTES_HIST: [AtomicU64; HIST_BYTES] = hist_zeros();
+    pub static WRITE_GAP_HIST: [AtomicU64; HIST_GAP] = hist_zeros();
+    pub static PULL_GAP_HIST: [AtomicU64; HIST_GAP] = hist_zeros();
+
+    const fn hist_zeros<const N: usize>() -> [AtomicU64; N] {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const Z: AtomicU64 = AtomicU64::new(0);
+        [Z; N]
+    }
+
+    static LAST_WRITE_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST_PULL_NS: AtomicU64 = AtomicU64::new(0);
+    static T0: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+    fn now_ns() -> u64 {
+        (*T0).elapsed().as_nanos() as u64
+    }
+
+    #[inline]
+    pub fn bump(c: &AtomicU64) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn hist(h: &[AtomicU64], v: u64) {
+        let idx = (u64::BITS - v.max(1).leading_zeros()) as usize;
+        let idx = idx.min(h.len() - 1);
+        h[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// carrier 写回合落盘（`direct` = 空闲快路径，false = 队列/writer 任务）。
+    #[inline]
+    pub fn write_done(bytes: usize, direct: bool) {
+        bump(&CARRIER_WRITE_CALLS);
+        add(&CARRIER_WRITE_BYTES, bytes as u64);
+        hist(&WRITE_BYTES_HIST, bytes as u64);
+        let now = now_ns();
+        let prev = LAST_WRITE_NS.swap(now, Ordering::Relaxed);
+        if prev != 0 {
+            hist(&WRITE_GAP_HIST, now.saturating_sub(prev));
+        }
+        bump(if direct { &CARRIER_DIRECT_WRITES } else { &CARRIER_QUEUE_WRITES });
+    }
+
+    /// 泵一次非空拉取（pipe hop 代理：每秒次数 = 泵被独立唤醒率）。
+    #[inline]
+    pub fn pump_pull(bytes: usize) {
+        bump(&PUMP_PULLS);
+        add(&PUMP_PULL_BYTES, bytes as u64);
+        hist(&PULL_BYTES_HIST, bytes as u64);
+        let now = now_ns();
+        let prev = LAST_PULL_NS.swap(now, Ordering::Relaxed);
+        if prev != 0 {
+            hist(&PULL_GAP_HIST, now.saturating_sub(prev));
+        }
+    }
+
+    /// 解帧面一帧（4 段读完成）。
+    #[inline]
+    pub fn frame_read(payload_bytes: usize) {
+        bump(&FRAME_READS);
+        add(&FRAME_PAYLOAD_BYTES, payload_bytes as u64);
+    }
+
+    fn fmt_hist(h: &[AtomicU64], unit: &str) -> String {
+        let mut out = String::new();
+        for (i, c) in h.iter().enumerate() {
+            let n = c.load(Ordering::Relaxed);
+            if n != 0 {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(&format!("2^{i}{unit}:{n}"));
+            }
+        }
+        out
+    }
+
+    /// dump 线程懒启动（env 门；第一次计数点调用即生效）。
+    pub fn maybe_start_dump() {
+        static START: OnceLock<()> = OnceLock::new();
+        START.get_or_init(|| {
+            if std::env::var_os("XRAY_MUX_CADENCE_DUMP").is_none() {
+                return;
+            }
+            let _ = std::thread::Builder::new().name("mux-cadence".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                dump_now();
+            });
+        });
+    }
+
+    pub fn dump_now() {
+        let t = (*T0).elapsed().as_secs_f64();
+        eprintln!(
+            "mux-cadence t={t:.1} carrier_wr(c={} b={} direct={} queued={}) enqueue(s={} waited={}) wloop_items={} wrb=[{}] wgap_ns=[{}] batch(c={} f1={} f2={} f3={} f4={}) newf={} pump(c={} b={}) pullb=[{}] pullgap_ns=[{}] frames(c={} payb={})",
+            CARRIER_WRITE_CALLS.load(Ordering::Relaxed),
+            CARRIER_WRITE_BYTES.load(Ordering::Relaxed),
+            CARRIER_DIRECT_WRITES.load(Ordering::Relaxed),
+            CARRIER_QUEUE_WRITES.load(Ordering::Relaxed),
+            CARRIER_ENQUEUE_SUBMITS.load(Ordering::Relaxed),
+            CARRIER_ENQUEUE_WAITED.load(Ordering::Relaxed),
+            WRITER_LOOP_ITEMS.load(Ordering::Relaxed),
+            fmt_hist(&WRITE_BYTES_HIST, "B"),
+            fmt_hist(&WRITE_GAP_HIST, "ns"),
+            BATCH_CALLS.load(Ordering::Relaxed),
+            BATCH_FRAMES[0].load(Ordering::Relaxed),
+            BATCH_FRAMES[1].load(Ordering::Relaxed),
+            BATCH_FRAMES[2].load(Ordering::Relaxed),
+            BATCH_FRAMES[3].load(Ordering::Relaxed),
+            NEW_FRAMES.load(Ordering::Relaxed),
+            PUMP_PULLS.load(Ordering::Relaxed),
+            PUMP_PULL_BYTES.load(Ordering::Relaxed),
+            fmt_hist(&PULL_BYTES_HIST, "B"),
+            fmt_hist(&PULL_GAP_HIST, "ns"),
+            FRAME_READS.load(Ordering::Relaxed),
+            FRAME_PAYLOAD_BYTES.load(Ordering::Relaxed),
+        );
     }
 }
 

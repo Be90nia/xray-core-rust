@@ -36,6 +36,7 @@ use xray_frame::scope::ComponentScope;
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
     lanes::LaneGate,
+    scheduler::cadence,
     session::{ClientStrategy, Session, SessionFailure, SessionManager, TransferType},
     writer::{MuxWriter, SharedWriter},
 };
@@ -743,12 +744,13 @@ impl ClientWorker {
             }
         };
         let mut errored = matches!(first, First::Abort);
-        match first {
-            First::Payload(mb) => {
-                if !mb.is_empty() {
-                    session.add_uplink_bytes(mb.len() as u64);
-                }
-                if let Err(e) = writer.write(mb).await {
+    match first {
+        First::Payload(mb) => {
+            if !mb.is_empty() {
+                session.add_uplink_bytes(mb.len() as u64);
+                cadence::pump_pull(mb.len());
+            }
+            if let Err(e) = writer.write(mb).await {
                     session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
                     errored = true;
                 }
@@ -802,6 +804,7 @@ impl ClientWorker {
                     break;
                 }
                 session.add_uplink_bytes(mb.len() as u64);
+                cadence::pump_pull(mb.len());
                 if let Err(e) = writer.write(mb).await {
                     session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
                     writer.set_error();
@@ -1035,6 +1038,8 @@ async fn read_frame(reader: &mut BufferedReader) -> Result<(FrameMetadata, Multi
     } else {
         MultiBuffer::new()
     };
+    cadence::frame_read(data.len());
+    cadence::maybe_start_dump();
     Ok((meta, data))
 }
 

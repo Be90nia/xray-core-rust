@@ -24,6 +24,7 @@ use crate::{
     client::{Link, MUX_COOL_ADDRESS},
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
     lanes::LaneGate,
+    scheduler::cadence,
     session::{
         Session, SessionFailure, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus,
     },
@@ -782,6 +783,7 @@ impl ServerWorker {
             }
             let byte_count = mb.len() as u64;
             session.add_downlink_bytes(byte_count);
+            cadence::pump_pull(mb.len());
             if let Err(e) = rw.write(mb).await {
                 session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
                 rw.set_error();
@@ -879,6 +881,7 @@ impl ServerWorker {
         } else {
             MultiBuffer::new()
         };
+        cadence::frame_read(data.len());
         // 5. bd 06cln 同会话连续 DATA Keep 帧聚批。批的生命周期锚定 reader
         // 缓冲：建立要求缓冲有在途字节（下一帧字节已被对端发出，递延只是
         // 等它在途余量，不新增等待窗）；终结于批满/缓冲触空/异帧/EOF——
