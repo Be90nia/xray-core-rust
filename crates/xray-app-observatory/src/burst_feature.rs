@@ -381,8 +381,9 @@ mod tests {
         }
 
         /// 等到 scheduler 第 n 次选择。`advance` 只拨快虚拟钟，到期定时器要到
-        /// 运行时 park 时才派发 ⇒ 必须真挂起；current_thread 运行时下调度任务让出
-        /// 后本任务才恢复 ⇒ 返回时该轮探测与 cleanup 已完成。
+        /// 运行时 park 时才派发 ⇒ 必须真挂起；current_thread 运行时下 select
+        /// 计数与 round spawn 在主循环同一 poll 内同步完成 ⇒ 返回时该轮已起，
+        /// 探测落地由 `wait_probe_count` 冻结钟收齐（bd 4vksn）。
         async fn wait_for_select_call(&self, n: usize) {
             while self.select_calls.load(Ordering::SeqCst) < n {
                 self.selected.notified().await;
@@ -423,18 +424,37 @@ mod tests {
         })
     }
 
-    /// 等到第 n 条探测落地。3dkvq（GH #310）后采样在 interval 内随机铺开 ⇒
-    /// 轮次 spawn 与实际探测之间有 `[0, interval)` 的随机延迟；按 1ms 虚拟步进
-    /// 轮询到计数到位（虚拟钟，无真实等待）。
+    /// 等到第 n 条探测落地。**冻结钟轮询，不推进虚拟钟**——bd 4vksn 根因：探测
+    /// 在 blocking 线程落地，1ms 虚拟步进会把线程时滞折算成虚拟时间越冲，越过
+    /// 下一轮 tick 边界后该轮用旧 tags 起轮（幻影探测，[a,a,a,b,b] 偶发红）。
+    /// 调用点保证本轮 spread 定时器已到期（deadline 严格 `< interval`，由各
+    /// advance 处注释论证），剩下的只有线程时滞 ⇒ yield + 真实短睡轮询，
+    /// 20s 真实预算上限防死循环。
     async fn wait_probe_count(recorded: &Mutex<Vec<String>>, n: usize) {
         for _ in 0..20_000 {
             if recorded.lock().len() >= n {
                 return;
             }
-            tokio::time::advance(Duration::from_millis(1)).await;
             tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
         }
-        panic!("probe #{n} never recorded within one spread window");
+        panic!("probe #{n} never recorded");
+    }
+
+    /// 等到观测快照恰为 `expected`（本轮 run_round 的轮末 cleanup 已落表）。
+    /// 同为冻结钟轮询——推进虚拟钟等 cleanup 会越过下一 tick 边界（bd 4vksn）。
+    async fn wait_observation(f: &BurstObservatoryFeature, expected: &[&str]) -> Vec<String> {
+        let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        for _ in 0..20_000 {
+            let observed: Vec<String> =
+                f.observer().get_observation().status.into_iter().map(|s| s.outbound_tag).collect();
+            if observed == expected {
+                return observed;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("observation never reached {expected:?} (round-end cleanup did not land)");
     }
 
     /// bd 1z8m5（GH #440）：`subjectSelector` 是**前缀**，每轮对 live outbound 表解析
@@ -443,6 +463,9 @@ mod tests {
     /// 探测，前缀永不匹配，outbound 增删对探测对象零影响。
     ///
     /// 虚拟时间（start_paused）驱动 ticker：interval 下限 10s（Go 同款），不真实等待。
+    /// bd 4vksn：同步改**轮次驱动**——tags 变更先于会触发下一 tick 的推进，探测
+    /// 落地一律冻结钟轮询；1ms 虚拟步进会把 blocking 线程时滞折算成虚拟越冲，
+    /// 越过 tick 边界让下一轮读到旧 tags（幻影轮 → [a,a,a,b,b] 偶发红）。
     #[tokio::test(start_paused = true)]
     async fn burst_selector_prefix_matches_live_outbounds() {
         let backend: Arc<LiveTags> = Arc::new(LiveTags::new(vec!["proxy-a"]));
@@ -455,41 +478,40 @@ mod tests {
         let probed = || executor.0.lock().clone();
 
         // 初始快测（GH #311 起为托管后台任务，start 不再被探测拖住）：前缀
-        // 解析到 live 表里的 proxy-a。
+        // 解析到 live 表里的 proxy-a。时钟未动 ⇒ 首个计划轮（GH #312：tick@0
+        // 立即起轮）的 spread 定时器未到期，探测数到 1 即断言。
         f.start().expect("start");
         wait_probe_count(&executor.0, 1).await;
         assert_eq!(probed(), vec!["proxy-a"], "前缀命中 live tag，而非字面量 proxy-");
 
-        // 3dkvq（GH #310）+ GH #312：首个计划轮在 start 即并发启动（与初始
-        // 快测重叠，同 Go 先起 worker 再等 ticker），轮内采样在 [0, interval)
-        // 随机铺开 ⇒ 用 wait_probe_count 以 1ms 虚拟步进等探测落地。
-        // GH #312 后首个计划轮 t≈0 即起（tags=[a]），且 advance(0→10s) 同时
-        // 触发 tick@10（tags 仍 [a]）——本段共 3 次 a 探测。
+        // advance(10s) 同时到期 R1 的 spread 定时器（deadline 严格 < interval）
+        // 与 tick@10 ⇒ 首个计划轮起轮（tags 仍 [a]，本段共 3 次 a 探测）。
         tokio::time::advance(Duration::from_secs(10)).await;
         backend.wait_for_select_call(3).await;
-        wait_probe_count(&executor.0, 3).await;
-        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-a"]);
 
-        // 运行中摘除 proxy-a、上线 proxy-b → 下一轮 tick 只探 proxy-b，快照同步换人。
+        // 运行中摘除 proxy-a、上线 proxy-b：变更先于会触发 tick@20 的推进 ⇒
+        // 该轮（3dkvq GH #310：采样在 [0, interval) 随机铺开）必读到新表；
+        // 旧两轮探测的 deadline 已随上面两次推进全部到期，冻结钟收齐记录。
         *backend.tags.lock() = vec!["proxy-b".to_string()];
         tokio::time::advance(Duration::from_secs(10)).await;
         backend.wait_for_select_call(4).await;
+        wait_probe_count(&executor.0, 3).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-a"]);
+
+        // R3（tick@20 起，tags=[b]）的 spread deadline ∈ (20, 30)：推进到
+        // tick@30 前 1ns 必到期、必不触发下一轮；冻结钟收记录后等轮末 cleanup
+        // 落表再读快照——推进等收尾会越过 tick@30（bd 4vksn 幻影轮来源）。
+        tokio::time::advance(Duration::from_secs(10) - Duration::from_nanos(1)).await;
         wait_probe_count(&executor.0, 4).await;
         assert_eq!(
             probed(),
             vec!["proxy-a", "proxy-a", "proxy-a", "proxy-b"],
             "摘除的 tag 下一轮不再探"
         );
-        // 轮末 cleanup：让收尾在虚拟钟上跑完再读快照。
-        for _ in 0..50 {
-            tokio::time::advance(Duration::from_millis(1)).await;
-            tokio::task::yield_now().await;
-        }
-        let observed: Vec<String> =
-            f.observer().get_observation().status.into_iter().map(|s| s.outbound_tag).collect();
+        let observed = wait_observation(&f, &["proxy-b"]).await;
         assert_eq!(observed, vec!["proxy-b"], "cleanup 后快照只剩当前受观察 tag");
 
-        // 全部摘除 → 该轮零探测。
+        // 全部摘除 → 该轮零探测（本次推进触发 tick@30，tags 已在上方清空）。
         backend.tags.lock().clear();
         tokio::time::advance(Duration::from_secs(10)).await;
         backend.wait_for_select_call(5).await;
@@ -499,10 +521,14 @@ mod tests {
             "无匹配 tag 的轮次不探测"
         );
 
-        // 重新上线 → 恢复探测。
+        // 重新上线 → 恢复探测。advance 先拨钟到目标值再处理到期定时器 ⇒ 须用
+        // 1ns 微推进让 tick@40 恰在整点被处理（R5 的 spread 窗口落回 [40, 50)
+        // 区间），再推进到 tick@50 前 1ns：R5 的 spread deadline 严格 < interval
+        // 必到期、下一轮必不触发，冻结钟收齐后断言完整精确序列。
         *backend.tags.lock() = vec!["proxy-a".to_string()];
-        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::advance(Duration::from_nanos(1)).await;
         backend.wait_for_select_call(6).await;
+        tokio::time::advance(Duration::from_secs(10) - Duration::from_nanos(1)).await;
         wait_probe_count(&executor.0, 5).await;
         assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-a", "proxy-b", "proxy-a"]);
         f.close().expect("close");
