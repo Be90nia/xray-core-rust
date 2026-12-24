@@ -43,7 +43,7 @@ use xray_transport::link::Link;
 
 use crate::{
     config::DeviceConfig,
-    dispatcher::{SocketWakes, notify_waker},
+    dispatcher::{SocketWakes, next_poll_delay, notify_waker, wait_poll_delay},
     driver::{WgDriver, bind_udp_socket},
     error::Result,
     netstack::{WgNetStack, nanos_now},
@@ -56,9 +56,6 @@ const DUPLEX_BUF: usize = 64 * 1024;
 
 /// accept loop 轮询间隔（ms）。
 const ACCEPT_POLL_MS: u64 = 100;
-
-/// 中继轮询间隔（ms）。
-const RELAY_POLL_MS: u64 = 5;
 
 /// 内层 UDP 会话空闲淘汰（秒）——对齐 tun inbound 同款阈值（票 8gr6/p14e）；
 /// Go `CancelAfterInactivity(4min)` 的保守近似（udp_session.rs ponytail 注：
@@ -521,6 +518,12 @@ async fn wg_accept_loop(
         stack.poll(smoltcp::time::Instant::now());
 
         for event in stack.drain_accepted() {
+            // Go gVisor netstack 缺省无 Nagle、无延迟 ACK；交中继前配置，避免非 MSS
+            // 对齐的尾部残段被扣到 10ms 延迟 ACK 之后。
+            stack.with_tcp_socket(event.handle, |s| {
+                s.set_nagle_enabled(false);
+                s.set_ack_delay(None);
+            });
             // 从 local endpoint 构建 destination（隧道内目标）
             let dest = match ip_endpoint_to_destination(&event.local) {
                 Some(d) => d,
@@ -857,10 +860,6 @@ impl WgTcpRelay {
     /// 才发 FIN 并排空到终态；dispatcher I/O 错与 socket 死透走 abort 立即收尾。
     async fn run(mut self) {
         let wake = SocketWakes::new();
-        let mut timer = tokio::time::interval(Duration::from_millis(RELAY_POLL_MS));
-        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        timer.tick().await; // 消掉首次立即触发
 
         // 上/下行 scratch 缓冲在循环外复用（bd m6pkl-N6：曾每轮 `vec![0u8;8192]`，
         // tick 5ms ⇒ 空转期每连接 200 次/s 分配；内容每次被覆盖，无需清零）。
@@ -879,6 +878,7 @@ impl WgTcpRelay {
                 },
                 WgSmoltcpRecv::Alive | WgSmoltcpRecv::PeerFin => {},
             }
+            let delay = next_poll_delay(&self.netstack).await;
             tokio::select! {
                 // down: dispatcher 写 link.writer 的响应数据 → smoltcp socket send → WG client
                 result = self.from_client.read(&mut user_buf) => {
@@ -910,9 +910,10 @@ impl WgTcpRelay {
                 }
                 // 下行事件（bd jgan9 阶段二）：数据入缓冲 / socket 关闭即唤醒
                 _ = wake.rx.notified() => {}
-                // 兜底 + smoltcp 协议定时器驱动源（Go 对齐节拍，常量不改）：事件之外由它
-                // 推进延迟 ACK / RTO / TIME-WAIT——本 crate 不调 poll_delay/poll_at。
-                _ = timer.tick() => {}
+                // 对端 ACK 腾出 tx 空间 / 关闭态：唤醒重 poll（排空 / 收尾）
+                _ = wake.tx.notified() => {}
+                // 协议定时器（RTO / TIME-WAIT 等）按 smoltcp 给出的截止时间驱动
+                _ = wait_poll_delay(delay) => {}
             }
         }
     }
@@ -960,10 +961,11 @@ impl WgTcpRelay {
                 if matches!(self.recv_from_smoltcp(scratch, wake).await, WgSmoltcpRecv::Dead) {
                     return true;
                 }
-                // ACK 腾出空间走事件分支；5ms 定时器兜底（Go 对齐节拍，常量不改）
+                // ACK 腾出空间走事件分支；RTO 等协议定时器按 poll_delay 兜底
+                let delay = next_poll_delay(&self.netstack).await;
                 tokio::select! {
                     _ = wake.tx.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)) => {},
+                    _ = wait_poll_delay(delay) => {},
                 }
                 stack = self.netstack.lock().await;
             }
@@ -992,8 +994,9 @@ impl WgTcpRelay {
                 let r = stack.with_tcp_socket(self.handle, |s| {
                     // 先注册再取数（bd jgan9 阶段二）：同一把栈锁内没有 poll，二者之间
                     // 不可能有数据入缓冲；锁释放后到达的数据经 rx_waker → Notify permit
-                    // 唤醒下一次等待。
+                    // 唤醒下一次等待。tx waker 同批重注册，供主循环等 ACK 释放空间。
                     s.register_recv_waker(&wake.rx_waker);
+                    s.register_send_waker(&wake.tx_waker);
                     let n = s.recv_slice(scratch).unwrap_or(0);
                     (
                         n,
@@ -1049,26 +1052,40 @@ impl WgTcpRelay {
     /// 超时再移除；超时如实 WARN（GH #142）。
     async fn finish(&mut self) {
         let _ = self.to_client.shutdown().await;
+        let wake = SocketWakes::new();
         let mut stack = self.netstack.lock().await;
         stack.with_tcp_socket(self.handle, |s| s.close());
         let deadline = xray_frame::compat::clock().now_instant() + FINISH_DRAIN_TIMEOUT;
         loop {
-            stack.poll(smoltcp::time::Instant::now());
-            let (active, queued) =
-                stack.with_tcp_socket(self.handle, |s| (s.is_active(), s.send_queue()));
+            let now = smoltcp::time::Instant::now();
+            stack.poll(now);
+            let (active, queued) = stack.with_tcp_socket(self.handle, |s| {
+                // 先注册再查状态：FIN 确认 / tx 数据 ACK 经 waker 唤醒等待。
+                s.register_recv_waker(&wake.rx_waker);
+                s.register_send_waker(&wake.tx_waker);
+                (s.is_active(), s.send_queue())
+            });
             if !active {
                 break;
             }
-            if xray_frame::compat::clock().now_instant() >= deadline {
+            let remaining =
+                deadline.saturating_duration_since(xray_frame::compat::clock().now_instant());
+            if remaining.is_zero() {
                 crate::WG_LOG.warn(format!(
                     "wg tcp relay: drain timeout, {queued} queued bytes dropped handle={:?}",
                     self.handle
                 ));
                 break;
             }
-            // 释放锁让位给 driver drain_tx（事件唤醒 + 100ms 定时器兜底把 tx 发上线路）
+            let delay = stack.poll_delay(now);
+            let wait = delay.map_or(remaining, |delay| delay.min(remaining));
+            // 释放锁让位给 driver drain_tx（事件唤醒 + 协议定时器按 poll_delay 驱动）
             drop(stack);
-            tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+            tokio::select! {
+                _ = wake.rx.notified() => {},
+                _ = wake.tx.notified() => {},
+                _ = wait_poll_delay(Some(wait)) => {},
+            }
             stack = self.netstack.lock().await;
         }
         stack.remove_socket(self.handle);
@@ -1755,7 +1772,7 @@ mod tests {
     ///
     /// 假对端 = 手工注入的 IP/TCP 包，永不 ACK：握手 → 送一段下行数据 → 本端 tx 缓冲被
     /// 64KB 未确认数据占满（空间永不腾出）。此刻启动中继并灌上行数据，中继必进入发送
-    /// 等待。修前等待分支只睡 `RELAY_POLL_MS`，唯一收包点 `recv_from_smoltcp` 走不到 ⇒
+    /// 等待。修前等待分支只按固定周期睡眠，唯一收包点 `recv_from_smoltcp` 走不到 ⇒
     /// 已到达的下行数据永不交付、接收环不再排空 ⇒ 向对端通告零窗口 ⇒ 对端中继同样卡
     /// 在发送等待（WG 数据面集成测试偶红的根因）。
     #[tokio::test]
