@@ -16,10 +16,6 @@ use xray_frame::ipstack::PacketStack;
 /// duplex 缓冲（wireguard DUPLEX_BUF 同值）。
 pub(crate) const DUPLEX_BUF: usize = 64 * 1024;
 
-/// 连接建立等待 / FIN 排空的短轮询间隔（ms）——仅连接期与关闭收尾用，中继稳态
-/// 不再按此节拍轮询（GH #205 事件/deadline 驱动）。
-const RELAY_POLL_MS: u64 = 5;
-
 /// 协议定时器等待上限：防极端 `poll_at` 溢出 tokio 定时器轮（正常 RTO / 延迟
 /// ACK 为秒级，远低于此）。
 const MAX_PROTOCOL_WAIT: Duration = Duration::from_secs(60);
@@ -94,6 +90,13 @@ impl StackTcpRelay {
     /// smoltcp socket 下行事件（rx waker）、协议定时器 deadline（重传 / 延迟
     /// ACK 等）三者之一；空闲连接零唤醒。
     pub(crate) async fn run(mut self) {
+        // 关 Nagle（对齐 Go 轻量栈/tcp_nodelay）：smoltcp 缺省会扣住窗口尾部的
+        // 零头段，等对端延迟 ACK（10ms 定时器，Windows 上还要落到 15.6ms 节拍），
+        // 每个 16 KiB 中转块都白等一次 ACK；Go 栈无此等待。
+        {
+            let mut stack = self.stack.lock().await;
+            stack.with_tcp_socket(self.handle, |s| s.set_nagle_enabled(false));
+        }
         let wake = SocketWakes::new();
         // 上下行 scratch 循环外复用（bd m6pkl-N6：空转期零分配）。
         let mut user_buf = vec![0u8; 8192];
@@ -227,23 +230,40 @@ impl StackTcpRelay {
     }
 
     /// 关闭 socket 并等 FIN 排空（关闭后继续 poll 直到 FIN 确认或超时——
-    /// ACK 撞无主 socket 回 RST 会截断大响应）。
+    /// ACK 撞无主 socket 回 RST 会截断大响应）。socket 状态 waker + 协议
+    /// deadline 驱动，不按固定节拍轮询。
     async fn finish(&self) {
         {
             let mut stack = self.stack.lock().await;
             stack.with_tcp_socket(self.handle, |s| s.close());
         }
-        let deadline = xray_frame::compat::clock().now_instant() + Duration::from_millis(500);
+        let timeout_at = xray_frame::compat::clock().now_instant() + Duration::from_millis(500);
+        let (wake, waker) = notify_waker();
         loop {
-            let mut stack = self.stack.lock().await;
-            stack.poll(smoltcp::time::Instant::now());
-            let active = stack.with_tcp_socket(self.handle, |s| s.is_active());
-            if !active || xray_frame::compat::clock().now_instant() >= deadline {
+            let (active, deadline) = {
+                let mut stack = self.stack.lock().await;
+                stack.poll(smoltcp::time::Instant::now());
+                let active = stack.with_tcp_socket(self.handle, |s| {
+                    s.register_recv_waker(&waker);
+                    s.is_active()
+                });
+                let deadline = next_protocol_deadline(&mut stack);
+                (active, deadline)
+            };
+            if !active || xray_frame::compat::clock().now_instant() >= timeout_at {
+                let mut stack = self.stack.lock().await;
                 stack.remove_socket(self.handle);
                 break;
             }
-            drop(stack);
-            tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+            let remaining =
+                timeout_at.saturating_duration_since(xray_frame::compat::clock().now_instant());
+            let now = tokio::time::Instant::now();
+            let wait =
+                deadline.map_or(remaining, |dl| dl.saturating_duration_since(now).min(remaining));
+            tokio::select! {
+                _ = wake.notified() => {},
+                _ = tokio::time::sleep(wait) => {},
+            }
         }
     }
 }
@@ -298,19 +318,25 @@ pub(crate) fn endpoint_to_destination(
     ))
 }
 
-/// 等待 smoltcp TCP socket 连接建立（轮询，最多 5 秒；判据对齐 wireguard
-/// `dispatcher.rs::wait_tcp_connected`：必须 `Established` 才算连上；时间源 =
-/// compat clock 端口）。
+/// 等待 smoltcp TCP socket 连接建立（事件/协议 deadline 驱动，最多 5 秒；
+/// 判据对齐 wireguard `dispatcher.rs::wait_tcp_connected`：必须 `Established`
+/// 才算连上；时间源 = compat clock 端口）。
 pub(crate) async fn wait_tcp_connected(
     stack: &Arc<AsyncMutex<PacketStack>>,
     handle: smoltcp::iface::SocketHandle,
 ) -> bool {
-    let deadline = xray_frame::compat::clock().now_instant() + Duration::from_secs(5);
+    let timeout_at = xray_frame::compat::clock().now_instant() + Duration::from_secs(5);
+    let (wake, waker) = notify_waker();
     loop {
-        let state = {
+        let (state, deadline) = {
             let mut s = stack.lock().await;
             s.poll(smoltcp::time::Instant::now());
-            s.with_tcp_socket(handle, |sock| sock.state())
+            let state = s.with_tcp_socket(handle, |sock| {
+                sock.register_recv_waker(&waker);
+                sock.state()
+            });
+            let deadline = next_protocol_deadline(&mut s);
+            (state, deadline)
         };
         // bd anygg G4：`is_open()` 对 SynSent 也返回 true（state != Closed 即真），
         // 拿它判「已连接」会把握手中的半开当成功（数据写入 send_slice 恒 0）。
@@ -320,11 +346,19 @@ pub(crate) async fn wait_tcp_connected(
         }
         if state == smoltcp::socket::tcp::State::Closed
             || state == smoltcp::socket::tcp::State::CloseWait
-            || xray_frame::compat::clock().now_instant() >= deadline
+            || xray_frame::compat::clock().now_instant() >= timeout_at
         {
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+        let remaining =
+            timeout_at.saturating_duration_since(xray_frame::compat::clock().now_instant());
+        let now = tokio::time::Instant::now();
+        let wait =
+            deadline.map_or(remaining, |dl| dl.saturating_duration_since(now).min(remaining));
+        tokio::select! {
+            _ = wake.notified() => {},
+            _ = tokio::time::sleep(wait) => {},
+        }
     }
 }
 

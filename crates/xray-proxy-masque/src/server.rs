@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
@@ -56,9 +56,8 @@ const TUNNEL_QUEUE_SIZE: usize = 512;
 /// `TUNNEL_QUEUE_SIZE × mtu` 的字节上限（见 [`TunnelQueue`]）。
 const TUNNEL_TOTAL_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
-/// 栈 driver 轮询间隔（wireguard accept loop 同档；Go readFromStack 是阻塞
-/// 泵，本仓轮询形态取 accept 桥同值）。
-const DRIVER_POLL_MS: u64 = 50;
+/// 栈内 UDP/TCP 监听槽位空闲清扫间隔（清扫阈值 = 30s；不必每包执行）。
+const SWEEP_INTERVAL_MS: u64 = 1_000;
 
 /// 栈内 UDP 会话队列（wireguard WG_UDP_QUEUE_CAP 同值 64）。
 const UDP_QUEUE_CAP: usize = 64;
@@ -365,6 +364,9 @@ pub struct MasqueServer {
     /// §3.5.6 ①类托管：server 任务账本（driver loop + 隧道泵 + 栈桥）。
     scope: ComponentScope,
     closed: std::sync::atomic::AtomicBool,
+    /// 栈 driver 唤醒信号：任一生产者 ingest_rx/poll 后通知 driver 处理
+    /// drain_tx / drain_accepted / drain_udp；close 也用它收掉 driver。
+    driver_wake: Arc<Notify>,
     /// 所属 Instance 认证登记表的世代注销凭据（GH #730）：`close`/Drop 按世代
     /// 撤销，绝不误删后来登记的新 server。
     auth_binding:
@@ -412,6 +414,7 @@ impl MasqueServer {
             dispatch,
             scope,
             closed: std::sync::atomic::AtomicBool::new(false),
+            driver_wake: Arc::new(Notify::new()),
             auth_binding: std::sync::Mutex::new(None),
         });
         server.spawn_driver_loop();
@@ -490,6 +493,7 @@ impl MasqueServer {
     /// 关闭服务端（Go `Server.Close`）：关闸 + 关全部活跃隧道。
     pub fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.driver_wake.notify_one();
         // GH #730：只撤销本 server 自己的世代登记（不误删后来登记的新 server）。
         self.revoke_auth();
         self.scope.close_gate();
@@ -511,19 +515,31 @@ impl MasqueServer {
 
     fn spawn_driver_loop(self: &Arc<Self>) {
         let server = Arc::clone(self);
+        let driver_wake = Arc::clone(&self.driver_wake);
         let _ = self.scope.spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(DRIVER_POLL_MS));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            timer.tick().await; // 消掉首个立即 tick
+            // 事件驱动（替代旧 50ms 固定节拍）：smoltcp 出站包（tx_wake）、握手完成
+            // （accept_waker）、任一生产者 ingest_rx/poll 后（driver_wake）都即时唤醒；
+            // 仅协议定时器（poll_delay）与 30s 空闲清扫需要定时唤醒。
+            let (accept_wake, accept_waker) = crate::relay::notify_waker();
+            let tx_wake = {
+                let mut stack = server.stack.lock().await;
+                stack.set_accept_waker(accept_waker);
+                stack.tx_wake()
+            };
+            let sweep_interval = Duration::from_millis(SWEEP_INTERVAL_MS);
+            let mut next_sweep = tokio::time::Instant::now() + sweep_interval;
             loop {
-                timer.tick().await;
                 // bd xukwf：closed 后协作退出（本任务持强 Arc，闸关不杀在途；
                 // serve 装配 Err 路径靠 close() 的这一标志收掉泄漏）。
                 if server.closed.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
                 let now = nanos_now();
-                {
+                let do_sweep = tokio::time::Instant::now() >= next_sweep;
+                if do_sweep {
+                    next_sweep = tokio::time::Instant::now() + sweep_interval;
+                }
+                let deadline = {
                     let mut stack = server.stack.lock().await;
                     stack.poll(smoltcp::time::Instant::now());
                     // 栈出站包 → 按目的路由到隧道（Go readFromStack；无隧道 = 丢）。
@@ -543,13 +559,35 @@ impl MasqueServer {
                         forward_udp_datagram(&server, &server.udp_sessions, dst, src, payload, now);
                     }
                     // 老化清扫（wireguard 同款：UDP 会话 + TCP 监听槽）。
-                    stack.sweep_udp(now, (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000);
-                    stack.sweep_listens(now, (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000);
+                    if do_sweep {
+                        let idle = (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000;
+                        stack.sweep_udp(now, idle);
+                        stack.sweep_listens(now, idle);
+                    }
+                    crate::relay::next_protocol_deadline(&mut stack)
+                };
+                if do_sweep {
+                    // UDP 会话表摘除（锁外判定过期）。
+                    sweep_udp_sessions(&server.udp_sessions, now);
                 }
-                // UDP 会话表摘除（锁外判定过期）。
-                sweep_udp_sessions(&server.udp_sessions, now);
+                if server.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let wake_at = deadline.map_or(next_sweep, |dl| dl.min(next_sweep));
+                tokio::select! {
+                    _ = driver_wake.notified() => {},
+                    _ = tx_wake.notified() => {},
+                    _ = accept_wake.notified() => {},
+                    _ = tokio::time::sleep_until(wake_at) => {},
+                }
             }
         });
+    }
+
+    /// 通知 driver 处理刚 ingest/poll 进栈的包（UDP 接收与 accept 事件无专用
+    /// socket waker，由生产者显式唤醒）。
+    fn wake_driver(&self) {
+        self.driver_wake.notify_one();
     }
 
     /// 活跃隧道查表（Go `s.lookup`）。
@@ -789,9 +827,12 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
                     if server.in_pool(&dst) && !server.local.contains(&dst) {
                         continue;
                     }
-                    let mut stack = server.stack.lock().await;
-                    stack.ingest_rx(packet);
-                    stack.poll(smoltcp::time::Instant::now());
+                    {
+                        let mut stack = server.stack.lock().await;
+                        stack.ingest_rx(packet);
+                        stack.poll(smoltcp::time::Instant::now());
+                    }
+                    server.wake_driver();
                 },
                 Err(_) => break,
             },
@@ -1358,7 +1399,7 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "non-tls settings must fail serve");
-        // driver loop 下一个 tick（≤ DRIVER_POLL_MS）观察 closed 后退出。
+        // close() 直接唤醒 driver（driver_wake），无需等固定节拍。
         for _ in 0..50 {
             if probe.in_flight() == 0 {
                 break;
@@ -1596,6 +1637,69 @@ mod tests {
         drop(stack);
         assert_eq!(budget.used(), 0, "两侧释放后公共账本必须归零");
         assert_eq!(budget.high_water(), 300 + pkt_len, "聚合峰值保真");
+    }
+
+    /// bd imc3o：driver 事件驱动回归——生产者 ingest 后经 `driver_wake` 立即排空
+    /// UDP 数据报（不得等旧 50ms 节拍或 1s 清扫定时器）。paused 时钟下断言触发完成
+    /// 时虚拟时间未推进（若退回定时器驱动，会先推进到 1s 才被 wake）。
+    #[tokio::test(start_paused = true)]
+    async fn driver_drains_ingested_udp_on_event_without_timer_advance() {
+        struct ProbeDispatch(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+        impl std::fmt::Debug for ProbeDispatch {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ProbeDispatch")
+            }
+        }
+        impl DispatchHandler for ProbeDispatch {
+            fn tag(&self) -> &str {
+                "masque-driver-wake-test"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                if let Some(tx) =
+                    self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+                {
+                    let _ = tx.send(());
+                }
+                Box::pin(async {})
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let settings = MasqueServerSettings {
+            users: vec![user("u@t", "p")],
+            addresses: vec![IpPrefix { addr: "10.0.0.2".parse().expect("addr"), prefix_len: 29 }],
+            mtu: MIN_PACKET_SIZE,
+        };
+        let server = MasqueServer::new(
+            "masque-driver-wake-test",
+            settings,
+            Arc::new(ProbeDispatch(std::sync::Mutex::new(Some(tx)))),
+            ComponentScope::new("masque-driver-wake-test"),
+        )
+        .expect("server");
+        let started = tokio::time::Instant::now();
+        {
+            let mut stack = server.stack.lock().await;
+            assert_eq!(
+                stack.ingest_rx(udp_ipv4_packet(b"ping")),
+                xray_frame::ipstack::RxIngestOutcome::Queued
+            );
+            stack.poll(smoltcp::time::Instant::now());
+        }
+        server.wake_driver();
+        let delivered = tokio::time::timeout(Duration::from_secs(1), rx).await;
+        assert!(matches!(delivered, Ok(Ok(()))), "driver 必须被 wake 并转发 UDP 数据报");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "排空必须事件驱动完成（不得推进到 1s 清扫/协议定时器）"
+        );
+        server.close();
     }
 
     /// 源 UDP 会话条目夹具（channel 上界 = `UDP_QUEUE_CAP`；receiver 即 owner task 面）。
