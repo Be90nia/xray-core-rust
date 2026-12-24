@@ -14,10 +14,10 @@
 //! 用 `tokio::select!` 同时等待 duplex 可读 + 下行事件 + 定时器兜底，驱动 smoltcp socket IO。
 //! UDP 走 XUDP 帧约定（对应 Go `client.go` 的 `udpConnClient`——逐帧 UDP target）。
 //!
-//! # ponytail: 事件驱动桥接（smoltcp per-socket waker，bd jgan9 阶段二）；5ms 定时器不只是
-//! 兜底——整个 crate 不调 `poll_delay`/`poll_at`，延迟 ACK（10ms）/ RTO / TIME-WAIT 都只能
-//! 靠周期 `poll` 推进；有活跃连接时它是唯一的亚 100ms 协议定时器驱动源。要做延迟优化须先把
-//! driver 的 sleep 改成按 `iface.poll_delay` 驱动，再放宽此节拍（bd ncb44 / fc9sa）。
+//! 中继完全事件驱动：smoltcp per-socket waker 唤醒收发，协议定时器（RTO / TIME-WAIT 等）
+//! 按 `PacketStack::poll_delay` 给出的截止时间等待，无固定周期轮询（bd ncb44 / fc9sa）。
+//! TCP socket 关闭 Nagle 与延迟 ACK，对齐 Go gVisor netstack 缺省（避免 10ms ACK 延迟
+//! 让 Nagle 扣住的尾部残段再等一拍）。
 
 use std::{
     io,
@@ -46,9 +46,6 @@ use crate::{config::DeviceConfig, netstack::WgNetStack, outbound::WireguardOutbo
 
 /// duplex 缓冲大小。
 const DUPLEX_BUF: usize = 64 * 1024;
-
-/// 中继轮询间隔（ms）。
-const RELAY_POLL_MS: u64 = 5;
 
 /// 收尾排空时限：`close()` 后等残留数据/FIN 被对端确认的上限，超时即移除
 /// （同 inbound.rs::FINISH_DRAIN_TIMEOUT，票 97ng/2npn6）。
@@ -106,6 +103,21 @@ pub(crate) fn notify_waker() -> (Arc<Notify>, Waker) {
     let notify = Arc::new(Notify::new());
     let waker = Waker::from(Arc::new(NotifyWaker(Arc::clone(&notify))));
     (notify, waker)
+}
+/// smoltcp 下一条协议定时器（RTO / TIME-WAIT 等）距现在的时间；`None` = 只需等事件。
+/// 中继用它替代固定周期轮询：事件走 [`SocketWakes`]，定时器按 smoltcp 自己的
+/// 截止时间驱动。
+pub(crate) async fn next_poll_delay(netstack: &Arc<AsyncMutex<WgNetStack>>) -> Option<Duration> {
+    let mut stack = netstack.lock().await;
+    stack.poll_delay(smoltcp::time::Instant::now())
+}
+
+/// 等到 `next_poll_delay` 给出的截止时间；`None` = 永不超时（只等 select 里的事件分支）。
+pub(crate) async fn wait_poll_delay(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// WireGuard 连接——包装 tokio duplex 的一半。
@@ -193,12 +205,6 @@ impl TcpRelay {
     /// （`close()`）并继续把对端响应搬给用户直到终态/排空超时；I/O 错立即 abort。
     async fn run(mut self) {
         let wake = SocketWakes::new();
-        let poll_interval = Duration::from_millis(RELAY_POLL_MS);
-        let mut timer = tokio::time::interval(poll_interval);
-        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // 消掉首次立即触发
-        timer.tick().await;
 
         // 上/下行 scratch 缓冲在循环外复用（bd m6pkl-N6：曾每轮 `vec![0u8;8192]`，
         // tick 5ms ⇒ 空转期每连接 200 次/s 分配；内容每次被覆盖，无需清零）。
@@ -217,6 +223,7 @@ impl TcpRelay {
                 },
                 TcpRecv::Alive | TcpRecv::PeerFin => {},
             }
+            let delay = next_poll_delay(&self.netstack).await;
 
             tokio::select! {
                 // 用户数据到达（从 WireguardConnection 写入 → from_client 可读）
@@ -260,9 +267,10 @@ impl TcpRelay {
                 }
                 // 下行事件（bd jgan9 阶段二）：数据入缓冲 / socket 关闭即唤醒
                 _ = wake.rx.notified() => {}
-                // 兜底 + smoltcp 协议定时器驱动源（Go 对齐节拍，常量不改）：事件之外由它
-                // 推进延迟 ACK / RTO / TIME-WAIT——本 crate 不调 poll_delay/poll_at。
-                _ = timer.tick() => {}
+                // 对端 ACK 腾出 tx 空间 / 关闭态：唤醒重 poll（排空 / 收尾）
+                _ = wake.tx.notified() => {}
+                // 协议定时器（RTO / TIME-WAIT 等）按 smoltcp 给出的截止时间驱动
+                _ = wait_poll_delay(delay) => {}
             }
         }
     }
@@ -313,10 +321,11 @@ impl TcpRelay {
                 ) {
                     return true;
                 }
-                // ACK 腾出空间走事件分支；5ms 定时器兜底（Go 对齐节拍，常量不改）
+                // ACK 腾出空间走事件分支；RTO 等协议定时器按 poll_delay 兜底
+                let delay = next_poll_delay(&self.netstack).await;
                 tokio::select! {
                     _ = wake.tx.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)) => {},
+                    _ = wait_poll_delay(delay) => {},
                 }
                 stack = self.netstack.lock().await;
             }
@@ -328,7 +337,7 @@ impl TcpRelay {
     /// 从 smoltcp TCP socket 接收数据，写入 duplex（对端→用户方向）。
     ///
     /// 循环 `recv_slice` 直到排空（bd jgan9）：一次把整窗（≤64KiB）交给 duplex，
-    /// 不再一拍 8KiB——旧形态下纯下载被 `8KiB / RELAY_POLL_MS` 钉死。每轮取数前
+    /// 不再一拍 8KiB——旧形态下纯下载被 `8KiB / 5ms 轮询` 钉死。每轮取数前
     /// `poll`：出队腾出的接收窗立即以窗口更新入 tx，driver 事件唤醒出线。
     ///
     /// 三态（GH #142）：`Closed/TimeWait/RST` ⇒ Dead；对端 FIN（CloseWait，缓冲
@@ -351,8 +360,9 @@ impl TcpRelay {
                 let r = stack.with_tcp_socket(self.handle, |s| {
                     // 先注册再取数（bd jgan9 阶段二）：同一把栈锁内没有 poll，二者之间
                     // 不可能有数据入缓冲；锁释放后到达的数据经 rx_waker → Notify permit
-                    // 唤醒下一次等待。
+                    // 唤醒下一次等待。tx waker 同批重注册，供主循环等 ACK 释放空间。
                     s.register_recv_waker(&wake.rx_waker);
+                    s.register_send_waker(&wake.tx_waker);
                     let n = s.recv_slice(scratch).unwrap_or(0);
                     (
                         n,
@@ -440,11 +450,16 @@ impl TcpRelay {
                 ));
                 break;
             }
-            // 释放锁让位给 driver drain_tx（事件唤醒 + 100ms 定时器兜底把 tx 发上线路）
+            // 释放锁让位给 driver drain_tx；对端 ACK/FIN 走事件，协议定时器与排空
+            // 截止时间取较早者。
+            let remaining =
+                deadline.saturating_duration_since(xray_frame::compat::clock().now_instant());
+            let delay = next_poll_delay(&self.netstack).await;
+            let wait = delay.map_or(remaining, |delay| delay.min(remaining));
             tokio::select! {
                 _ = wake.tx.notified() => {},
                 _ = wake.rx.notified() => {},
-                _ = tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)) => {},
+                _ = wait_poll_delay(Some(wait)) => {},
             }
         }
         let mut stack = self.netstack.lock().await;
@@ -479,17 +494,20 @@ struct UdpRelay {
 
 impl UdpRelay {
     async fn run(mut self) {
-        let poll_interval = Duration::from_millis(RELAY_POLL_MS);
-        let mut timer = tokio::time::interval(poll_interval);
-        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        timer.tick().await;
+        let wake = SocketWakes::new();
 
         // 上/下行 scratch 缓冲在循环外复用（bd m6pkl-N6，同 TcpRelay）。
         let mut user_buf = vec![0u8; 8192];
         let mut down_buf = vec![0u8; 65535];
 
         loop {
+            if let Some(frame) =
+                pump_udp_to_client(&self.netstack, self.handle, &self.dest, &mut down_buf, &wake)
+                    .await
+            {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut self.to_client, &frame).await;
+            }
+
             tokio::select! {
                 result = tokio::io::AsyncReadExt::read(&mut self.from_client, &mut user_buf) => {
                     let ended = match result {
@@ -512,13 +530,8 @@ impl UdpRelay {
                         return;
                     }
                 }
-                _ = timer.tick() => {}
-            }
-
-            if let Some(frame) =
-                pump_udp_to_client(&self.netstack, self.handle, &self.dest, &mut down_buf).await
-            {
-                let _ = tokio::io::AsyncWriteExt::write_all(&mut self.to_client, &frame).await;
+                // 隧道内 UDP 回包到达即唤醒（pump 已在栈锁内注册 rx waker）
+                _ = wake.rx.notified() => {}
             }
         }
     }
@@ -602,15 +615,20 @@ pub(crate) async fn pump_udp_to_client(
     handle: smoltcp::iface::SocketHandle,
     default_dest: &Destination,
     scratch: &mut [u8],
+    wake: &SocketWakes,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let received = {
             let mut stack = netstack.lock().await;
             stack.poll(smoltcp::time::Instant::now());
-            stack.with_udp_socket(handle, |sock| match sock.recv_slice(scratch) {
-                Ok((n, meta)) => Some((n, meta.endpoint)),
-                Err(_) => None,
+            stack.with_udp_socket(handle, |sock| {
+                // 先注册再取数（同 TCP 中继）：锁释放后到达的回包经 rx permit 唤醒泵。
+                sock.register_recv_waker(&wake.rx_waker);
+                match sock.recv_slice(scratch) {
+                    Ok((n, meta)) => Some((n, meta.endpoint)),
+                    Err(_) => None,
+                }
             })
         };
         let Some((n, remote)) = received else { break };
@@ -1052,6 +1070,7 @@ pub(crate) async fn resolve_domain_in_tunnel(
         h
     };
 
+    let wake = SocketWakes::new();
     let mut last_err = String::from("wireguard tunnel dns: no query attempted");
     let mut found: Vec<std::net::IpAddr> = Vec::new();
     let mut best_ttl = DEFAULT_DNS_TTL_SECS;
@@ -1090,6 +1109,8 @@ pub(crate) async fn resolve_domain_in_tunnel(
                     stack.poll(smoltcp::time::Instant::now());
                     let mut buf = vec![0u8; 4096];
                     stack.with_udp_socket(handle, |sock| {
+                        // 先注册再取数：锁释放后到达的响应经 rx waker 唤醒等待。
+                        sock.register_recv_waker(&wake.rx_waker);
                         sock.recv_slice(&mut buf)
                             .ok()
                             .map(|(n, meta)| (buf[..n].to_vec(), meta.endpoint))
@@ -1106,11 +1127,16 @@ pub(crate) async fn resolve_domain_in_tunnel(
                         Err(e) => last_err = e,
                     }
                 }
-                if clock.now_instant() >= deadline {
+                let remaining = deadline.saturating_duration_since(clock.now_instant());
+                if remaining.is_zero() {
                     last_err = format!("wireguard tunnel dns: timeout querying {server}");
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+                // 响应到达走事件唤醒；查询截止时间取剩余时长（无固定轮询）。
+                tokio::select! {
+                    _ = wake.rx.notified() => {},
+                    _ = tokio::time::sleep(remaining) => {},
+                }
             }
         }
     }
@@ -1242,25 +1268,44 @@ async fn wait_tcp_connected(
     deadline: std::time::Instant,
     clock: &dyn Clock,
 ) -> bool {
-    let poll_interval = Duration::from_millis(RELAY_POLL_MS);
+    let wake = SocketWakes::new();
 
     loop {
-        {
-            let mut stack = netstack.lock().await;
-            stack.poll(smoltcp::time::Instant::now());
-            let state = stack.with_tcp_socket(handle, |s| s.state());
-            if state == tcp::State::Established {
-                return true;
-            }
-            if state == tcp::State::Closed || state == tcp::State::CloseWait {
-                return false;
-            }
-        }
-
+        // 截止时间已到先返回，不再 poll：避免超时后仍推进 SYN 重传（MockClock
+        // 场景下虚拟时间已过期、真实 RTO 未到，poll 会多发一只 SYN）。
         if clock.now_instant() >= deadline {
             return false;
         }
-        tokio::time::sleep(poll_interval).await;
+        let (state, delay) = {
+            let mut stack = netstack.lock().await;
+            let now = smoltcp::time::Instant::now();
+            stack.poll(now);
+            let state = stack.with_tcp_socket(handle, |s| {
+                // 先注册再查状态：锁释放后的握手状态变化经 waker/Notify permit 唤醒。
+                s.register_recv_waker(&wake.rx_waker);
+                s.register_send_waker(&wake.tx_waker);
+                s.state()
+            });
+            (state, stack.poll_delay(now))
+        };
+        if state == tcp::State::Established {
+            return true;
+        }
+        if state == tcp::State::Closed || state == tcp::State::CloseWait {
+            return false;
+        }
+
+        let remaining = deadline.saturating_duration_since(clock.now_instant());
+        if remaining.is_zero() {
+            return false;
+        }
+        // SYN 重传等协议定时器按 poll_delay，总时限按剩余时间，取较早者。
+        let wait = delay.map_or(remaining, |delay| delay.min(remaining));
+        tokio::select! {
+            _ = wake.rx.notified() => {},
+            _ = wake.tx.notified() => {},
+            _ = wait_poll_delay(Some(wait)) => {},
+        }
     }
 }
 
@@ -1280,6 +1325,12 @@ async fn connect_tcp(
         let handle = {
             let mut stack = netstack.lock().await;
             let handle = stack.add_tcp_socket();
+            // Go gVisor netstack 缺省无 Nagle、无延迟 ACK：保留默认值会让非 MSS 对齐的
+            // 尾部残段被 Nagle 扣住，再等一拍 10ms 延迟 ACK（旧形态 15ms 尾延迟）。
+            stack.with_tcp_socket(handle, |s| {
+                s.set_nagle_enabled(false);
+                s.set_ack_delay(None);
+            });
             stack.tcp_connect(handle, ip, port).map_err(|e| format!("smoltcp tcp_connect: {e}"))?;
             handle
         };
@@ -1423,7 +1474,7 @@ mod tests {
     ///
     /// 假服务端 = 手工注入的 IP/TCP 包，永不 ACK：握手 → 送一段下行数据 → 本端 tx 缓冲被
     /// 64KB 未确认数据占满（空间永不腾出）。此刻启动中继并灌上行数据，中继必进入发送
-    /// 等待。修前等待分支只睡 `RELAY_POLL_MS`，唯一收包点 `recv_from_smoltcp` 走不到 ⇒
+    /// 等待。修前等待分支只按固定周期睡眠，唯一收包点 `recv_from_smoltcp` 走不到 ⇒
     /// 已到达的下行数据永不交付、接收环不再排空 ⇒ 向对端通告零窗口 ⇒ 对端中继同样卡
     /// 在发送等待（WG 数据面集成测试偶红的根因）。
     #[tokio::test]
@@ -1649,7 +1700,7 @@ mod tests {
     }
 
     /// bd jgan9 回归：单次 `recv_from_smoltcp` 必须排空整个接收窗（>8 KiB），
-    /// 不再一拍只交付 8 KiB（旧形态纯下载被 `8KiB / RELAY_POLL_MS` 钉死）。
+    /// 不再一拍只交付 8 KiB（旧形态纯下载被 `8KiB / 5ms 轮询` 钉死）。
     #[tokio::test]
     async fn recv_from_smoltcp_drains_full_window() {
         use smoltcp::{
@@ -2143,30 +2194,33 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 2, "重注册后被真实到达的数据唤醒");
     }
 
-    /// 空闲成本（中继唤醒构成）：10 s 虚拟时间内循环的唤醒全部来自 5ms 兜底定时器
-    /// （2000 次，与阶段一逐拍相同），下行事件唤醒 0 次——事件唤醒没有引入空转。
+    /// 空闲成本（事件驱动取代 5ms 兜底拍）：空闲已建立 TCP socket 无协议定时器
+    /// （`poll_delay` = None）⇒ 10s 虚拟时间内零唤醒（旧形态 2000 次 5ms 拍）。
     #[tokio::test(start_paused = true)]
-    async fn idle_relay_loop_wakes_only_from_fallback_timer() {
+    async fn idle_relay_wait_has_no_periodic_poll_wakeups() {
         let (netstack, handle, ..) = established_tcp_socket().await;
         let wake = SocketWakes::new();
-        let mut timer = tokio::time::interval(Duration::from_millis(RELAY_POLL_MS));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        timer.tick().await; // 消掉首次立即触发（同中继）
+        let delay = {
+            let mut stack = netstack.lock().await;
+            stack.poll(smoltcp::time::Instant::now());
+            stack.with_tcp_socket(handle, |s| {
+                s.register_recv_waker(&wake.rx_waker);
+                s.register_send_waker(&wake.tx_waker);
+            });
+            stack.poll_delay(smoltcp::time::Instant::now())
+        };
+        assert_eq!(delay, None, "空闲已建立连接不得有协议定时器驱动轮询");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let (mut ticks, mut event_wakes) = (0usize, 0usize);
-        while tokio::time::Instant::now() < deadline {
-            // 同中继：栈锁内注册下行 waker，释放锁后再等待
-            {
-                let mut stack = netstack.lock().await;
-                stack.with_tcp_socket(handle, |s| s.register_recv_waker(&wake.rx_waker));
-            }
+        let mut wakes = 0usize;
+        loop {
             tokio::select! {
-                _ = wake.rx.notified() => event_wakes += 1,
-                _ = timer.tick() => ticks += 1,
+                _ = wake.rx.notified() => wakes += 1,
+                _ = wake.tx.notified() => wakes += 1,
+                _ = wait_poll_delay(delay) => wakes += 1,
+                _ = tokio::time::sleep_until(deadline) => break,
             }
         }
-        assert_eq!(event_wakes, 0, "空闲连接 10s 内的下行事件唤醒数");
-        assert_eq!(ticks, 2000, "10s / 5ms 兜底拍（与阶段一相同）");
+        assert_eq!(wakes, 0, "空闲连接 10s 内不应有周期轮询唤醒");
     }
 
     /// I-1（PR #787 补审）：`Notify` 的 permit 语义——事件先于等待（wake 时没有等待者）
@@ -2572,7 +2626,14 @@ mod tests {
         }
 
         let mut down_buf = vec![0u8; 65535];
-        let out = pump_udp_to_client(&netstack, handle, &udp_dest(53), &mut down_buf).await;
+        let out = pump_udp_to_client(
+            &netstack,
+            handle,
+            &udp_dest(53),
+            &mut down_buf,
+            &SocketWakes::new(),
+        )
+        .await;
         let out = out.expect("frame emitted");
         // 读端解帧：payload + 回包源地址
         let pkt = xray_xudp::packet::PacketReader::new(std::io::Cursor::new(&out))
@@ -2891,12 +2952,15 @@ mod tests {
             })
         };
 
+        // 先让 dial 跑起来发出首只 SYN，再把虚拟钟推过总时限；此后不再 poll 栈
+        //（否则真实 RTO 到点 smoltcp 会自行重传 SYN，与连接重试无关）。
         let mut syns = 0;
-        while !dial.is_finished() {
+        while syns == 0 {
             clock.advance(Duration::from_secs(1));
             tokio::task::yield_now().await;
             syns += take_syns(&mut *netstack.lock().await).len();
         }
+        clock.advance(CONNECT_TIMEOUT + Duration::from_secs(1));
         assert_eq!(
             dial.await.expect("dial task"),
             Err("wireguard outbound: tcp connect timeout or failed".to_string())
@@ -2999,7 +3063,7 @@ mod tests {
         tokio::time::timeout(bound, async {
             while !relay.is_finished() {
                 peer.cycle(&mut *netstack.lock().await);
-                tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             relay.await.expect("relay task must not panic");
         })
