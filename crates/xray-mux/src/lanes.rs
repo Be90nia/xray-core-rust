@@ -21,9 +21,10 @@ use xray_buf::{io::Writer, multi::MultiBuffer};
 use xray_frame::scope::{ComponentScope, ScopeRef};
 
 use crate::scheduler::{
-    Carrier, CarrierShutdownReport, CarrierStats, EnqueueReceipt, SessionKey, SubmitError,
-    WriterJoinOutcome,
+    Carrier, CarrierShutdownReport, CarrierStats, SessionKey, WriterJoinOutcome,
 };
+#[cfg(test)]
+use crate::scheduler::{EnqueueReceipt, SubmitError};
 
 /// 连续放行控制帧的上限：满额后让出一帧数据。
 pub(crate) const CONTROL_BURST: u32 = 8;
@@ -118,6 +119,9 @@ impl LaneGate {
 
     /// 把完整编码帧提交给 carrier 的唯一 writer 任务（有界预算 + 背压）。
     /// 调度键 = [`SessionKey`]（wire id + 注册身份，GH #140 残余 3）。
+    /// 调度器单测入口（直接驱动 Carrier 排队/预算语义）；生产写路径走
+    /// [`Self::write_frame`] 的空闲直写 + 有界排队回退。
+    #[cfg(test)]
     pub(crate) async fn enqueue(
         &self,
         slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
@@ -126,6 +130,17 @@ impl LaneGate {
         mb: MultiBuffer,
     ) -> Result<EnqueueReceipt, SubmitError> {
         self.inner.carrier.enqueue(slot, &self.inner.scope_ref, key, lane, mb).await
+    }
+
+    /// 提交完整帧并等待本地写完成：空闲直写快路径，争用/背压回落调度队列。
+    pub(crate) async fn write_frame(
+        &self,
+        slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
+        key: SessionKey,
+        lane: Lane,
+        mb: MultiBuffer,
+    ) -> Result<(), String> {
+        self.inner.carrier.write_frame(slot, &self.inner.scope_ref, key, lane, mb).await
     }
 
     /// 带外中止（同步，不触碰 writer 槽）：停止准入、取消在途写、拒绝排队帧。

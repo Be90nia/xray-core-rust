@@ -458,7 +458,17 @@ impl ReadVReader {
         // 本轮观测 = 实际填满的缓冲数（distribute 已释放尾部空槽）。
         let observed = mb.buffer_count() as u32;
         // Go :143：多缓冲读按实填缓冲数调整**下一轮**分配策略。
-        self.alloc.adjust(observed);
+        // 16KiB 请求-响应突发下内核常先交付首个 8KiB：2 缓冲轮只填满 1 个时
+        // Go 策略会降回 1 缓冲，下一轮 16KiB 突发又被迫单缓冲 read + 第二读。
+        // 已见完整 8KiB 单元时保持 2 缓冲，让下一轮 16KiB 能以一次 readv 读完；
+        // 小/部分读仍按 observed 收敛，重载池化块无额外分配。
+        if observed == 1 && n >= self.block_size && self.alloc.current() >= 2 {
+            if self.alloc.current() > 2 {
+                self.alloc.adjust(2);
+            }
+        } else {
+            self.alloc.adjust(observed);
+        }
         // 块尺寸升窗判定：顶格满载连续命中 → 升 64KB；显著欠载 → 回落（k16um A3）。
         // 观测值（本轮的 observed）与策略（下一轮的 alloc.current）分开传入（GH #649）。
         let total_cap = n_bufs * self.block_size;
@@ -966,5 +976,30 @@ mod tests {
             );
         }
         assert_eq!(total, TOTAL, "短读全程字节守恒");
+    }
+
+    /// 16KiB 请求-响应稳态：2 缓冲轮只填满 1 个 8KiB 后不得降回 1 缓冲，
+    /// 否则每个 16KiB 突发都被拆成两次 8KiB 读（下游 MuxWriter 只能逐帧写）。
+    #[tokio::test]
+    async fn half_capacity_multi_read_keeps_two_buffers() {
+        // 3×8KiB 数据、每轮最多 8KiB：第 1 轮单缓冲（1→2），第 2/3 轮是
+        // 2 缓冲轮但只填满 1 个（observed=1）。
+        let mut reader = ReadVReader::new_scripted(vec![0x5Au8; 3 * alloc::DEFAULT_SIZE], 8192);
+        let first = reader.read_multi().await.expect("first read");
+        assert_eq!(first.len(), alloc::DEFAULT_SIZE);
+        assert_eq!(reader.alloc.current(), 2, "填满单缓冲后升到 2 缓冲");
+
+        let second = reader.read_multi().await.expect("second read");
+        assert_eq!(second.len(), alloc::DEFAULT_SIZE);
+        assert_eq!(
+            reader.alloc.current(),
+            2,
+            "半载 8KiB 轮不得降回单缓冲（16KiB 突发下一轮仍能一次 readv 读完）"
+        );
+        let third = reader.read_multi().await.expect("third read");
+        assert_eq!(third.len(), alloc::DEFAULT_SIZE);
+        assert_eq!(reader.alloc.current(), 2);
+        let eof = reader.read_multi().await.expect("eof read");
+        assert!(eof.is_empty());
     }
 }

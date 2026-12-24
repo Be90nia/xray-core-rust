@@ -14,7 +14,7 @@ use xray_common::{bitmask::Bitmask, net::destination::Destination};
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
     lanes::{Lane, LaneGate},
-    scheduler::{EnqueueReceipt, SessionKey, SubmitError},
+    scheduler::SessionKey,
     session::{RegistrationToken, TransferType},
 };
 
@@ -498,16 +498,6 @@ impl SharedWriter {
     ) -> Self {
         Self { inner, gate }
     }
-
-    /// 仅入队（返回入队接纳回执，不等待写完成）。测试用/指标面。
-    pub(crate) async fn enqueue_frame(
-        &mut self,
-        key: SessionKey,
-        lane: Lane,
-        mb: MultiBuffer,
-    ) -> Result<EnqueueReceipt, SubmitError> {
-        self.gate.enqueue(&self.inner, key, lane, mb).await
-    }
 }
 
 impl FrameSink for SharedWriter {
@@ -518,15 +508,10 @@ impl FrameSink for SharedWriter {
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let receipt = self
-                .enqueue_frame(key, lane, mb)
+            self.gate
+                .write_frame(&self.inner, key, lane, mb)
                 .await
-                .map_err(|e| buf_io::Error::WriteError(e.to_string()))?;
-            receipt
-                .await_write()
-                .await
-                .map(|_written| ())
-                .map_err(|e| buf_io::Error::WriteError(e.to_string()))
+                .map_err(buf_io::Error::WriteError)
         })
     }
 }
