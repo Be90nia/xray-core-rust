@@ -79,7 +79,7 @@ fn contract_surface_declares_all_applicable_and_extra() {
             ("VLESS-VISION", "vision splice gate 禁碰（d8562b56 + a427613b 双 revert 史实）"),
             (
                 "VLESS-MUX",
-                "mux carrier 判据=目的地域名 v1.mux.cool，不校验 VLESS command 字段与端口"
+                "服务端 mux carrier 判据=目的地域名 v1.mux.cool；出站发 Mux command（Go 26.12.22）"
             ),
         ],
         "协议专属条款 VLESS-VISION + VLESS-MUX"

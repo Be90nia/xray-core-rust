@@ -365,6 +365,11 @@ fn outbound_command(
     dest: &Destination,
 ) -> Result<VlessCommand, String> {
     let domain = dest.address().as_domain();
+    // Go mux client 的 carrier 请求恒发 Mux command（outbound.go:127）；Go 26.12.22
+    // xdrive 入站显式要求 Mux/Rvs（inbound.go:563），TCP + v1.mux.cool 会被拒。
+    if !dest.is_udp() && domain == VlessCommand::Mux.fixed_domain() {
+        return Ok(VlessCommand::Mux);
+    }
     let registered =
         config.reverse.as_ref().is_some_and(|reg| domain.is_some_and(|d| reg.contains_domain(d)));
     if !registered && domain != Some(crate::RVS_DOMAIN) {
@@ -815,6 +820,21 @@ mod tests {
         let mut got = Vec::new();
         reader.read_to_end(&mut got).await.unwrap();
         assert_eq!(decode_xudp(&got), vec![p1, p2], "读侧必须交付 XUDP 帧且载荷逐字节一致");
+    }
+
+    #[test]
+    fn outbound_command_maps_mux_carrier_to_mux() {
+        let cfg = VlessOutboundConfig::new(
+            UUID::new(),
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(443),
+        );
+        let mux_dest =
+            Destination::new(Address::new_domain("v1.mux.cool"), Port::new(9527), Network::TCP);
+        assert_eq!(outbound_command(&cfg, &mux_dest).unwrap(), VlessCommand::Mux);
+        let tcp_dest =
+            Destination::new(Address::new_domain("example.com"), Port::new(443), Network::TCP);
+        assert_eq!(outbound_command(&cfg, &tcp_dest).unwrap(), VlessCommand::Tcp);
     }
 
     /// XRV flow + UDP：转 mux 承载（Go outbound.go:303-306）——请求头命令改

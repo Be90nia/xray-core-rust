@@ -15,9 +15,9 @@
 //! - **VLESS-VISION**：vision splice gate 禁碰（d8562b56 + a427613b 双 revert
 //!   史实）；`inbound.rs:3445-3449` 三件套（dup 裸 TCP / RecordFramer / raw 克隆） 是 39824 修 A
 //!   成果，不得拆——本插件是纯壳层，零触碰。
-//! - **VLESS-MUX**：mux carrier 判据 = 目的地域名 `v1.mux.cool`，不校验 VLESS command
-//!   字段与端口（9527 只是惯例）；禁把 carrier 改成 `VlessCommand::Mux` （e2e 红 + Go
-//!   实测不需要，两度证伪）。插件不触碰 command 决策面。
+//! - **VLESS-MUX**：服务端 mux carrier 判据 = 目的地域名 `v1.mux.cool`，不校验入站 VLESS command
+//!   字段与端口（9527 只是惯例）；出站 carrier 发 `VlessCommand::Mux` 对齐 Go outbound.go:127（Go
+//!   26.12.22 xdrive 入站要求 Mux/Rvs，inbound.go:563）。
 //!
 //! 插件只做配置解析与构建接缝：
 //! - 出站面：[`VlessOutboundConfig`] 既有 builder 装配 + 拨号闭包走 crate 既有
@@ -84,7 +84,10 @@ static VLESS_CLAUSES: &[ClauseId] = &[
 /// 协议专属条款（差异表 §2.2 第 1 行，原文照抄派单）。
 static VLESS_EXTRA: &[(&str, &str)] = &[
     ("VLESS-VISION", "vision splice gate 禁碰（d8562b56 + a427613b 双 revert 史实）"),
-    ("VLESS-MUX", "mux carrier 判据=目的地域名 v1.mux.cool，不校验 VLESS command 字段与端口"),
+    (
+        "VLESS-MUX",
+        "服务端 mux carrier 判据=目的地域名 v1.mux.cool；出站发 Mux command（Go 26.12.22）",
+    ),
 ];
 
 static VLESS_CONTRACT: PluginContract =
