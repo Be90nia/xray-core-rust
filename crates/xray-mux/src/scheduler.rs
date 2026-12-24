@@ -39,7 +39,10 @@ use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
 use skeleton_infra::fx::{Spawned, TaskError};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
-use xray_buf::{io::Writer, multi::MultiBuffer};
+use xray_buf::{
+    io::{self as buf_io, Writer},
+    multi::MultiBuffer,
+};
 use xray_frame::scope::ScopeRef;
 
 use crate::{
@@ -691,20 +694,7 @@ impl Carrier {
                 Err(err) => return Err(err),
                 Ok(Some(receipt)) => {
                     if spawn_needed {
-                        let carrier = Arc::clone(self);
-                        let slot = Arc::clone(slot);
-                        // 句柄存进 Carrier（残余 1）：close/done 路径显式 join，
-                        // 不把 Spawned 丢掉造成「结果无人接收」的隐式 detach。
-                        match scope_ref.spawn(async move {
-                            let exit_carrier = Arc::clone(&carrier);
-                            let _exit = TaskExitGuard(exit_carrier);
-                            writer_loop(carrier, slot).await;
-                        }) {
-                            Ok(handle) => *self.writer_task.lock() = Some(handle),
-                            Err(err) => {
-                                self.fail_spawn(format!("mux writer task spawn rejected: {err}"))
-                            },
-                        }
+                        self.spawn_writer_task(slot, scope_ref);
                     }
                     return Ok(receipt);
                 },
@@ -715,6 +705,181 @@ impl Carrier {
                 },
             }
         }
+    }
+
+    /// 创建并登记唯一 writer 任务（句柄存进 Carrier，close/done 路径显式 join）。
+    fn spawn_writer_task(
+        self: &Arc<Self>,
+        slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
+        scope_ref: &ScopeRef,
+    ) {
+        let carrier = Arc::clone(self);
+        let slot = Arc::clone(slot);
+        // 句柄存进 Carrier（残余 1）：close/done 路径显式 join，不把 Spawned
+        // 丢掉造成「结果无人接收」的隐式 detach。
+        match scope_ref.spawn(async move {
+            writer_loop(carrier, slot).await;
+        }) {
+            Ok(handle) => *self.writer_task.lock() = Some(handle),
+            Err(err) => self.fail_spawn(format!("mux writer task spawn rejected: {err}")),
+        }
+    }
+
+    /// 提交完整帧并等待本地写完成。
+    ///
+    /// 空闲快路径：carrier 无排队/无在途且无活跃 writer 任务时，调用方直接取得
+    /// 唯一 writer 槽写本帧（仍经车道预算准入与 in-flight 记账），免去 writer 任务
+    /// 唤醒 + oneshot 回执两次任务切换（Go client 直写 / server controlLoop 同型
+    /// 的低延迟形态）。发生排队、预算等待或槽不可用时整帧落回 [`Self::enqueue`]
+    /// 有界调度路径；控制优先、每会话 FIFO、背压、毒化与取消语义不变。
+    pub(crate) async fn write_frame(
+        self: &Arc<Self>,
+        slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
+        scope_ref: &ScopeRef,
+        key: SessionKey,
+        lane: Lane,
+        mb: MultiBuffer,
+    ) -> Result<(), String> {
+        let bytes = mb.len();
+        let direct_writer = {
+            let mut state = self.state.lock();
+            let idle = matches!(state.status, Status::Open)
+                && state.task == TaskState::Idle
+                && state.in_flight.is_none()
+                && state.queues.is_empty();
+            if idle && matches!(state.check_limit(key, lane, bytes), LimitDecision::Admit) {
+                match slot.try_lock() {
+                    Ok(mut slot_guard) => match slot_guard.take() {
+                        Some(writer) => {
+                            state.next_seq = state.next_seq.wrapping_add(1);
+                            state.in_flight = Some(InFlight { key, lane, bytes });
+                            state.outstanding.add(lane, bytes);
+                            state.session_outstanding.entry(key).or_default().add(lane, bytes);
+                            state.task = TaskState::Running;
+                            Some(writer)
+                        },
+                        None => None,
+                    },
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+        let Some(mut writer) = direct_writer else {
+            return self.write_frame_via_queue(slot, scope_ref, key, lane, mb).await;
+        };
+
+        let mut guard = DirectWriteGuard { carrier: Arc::clone(self), completed: false };
+        let mut abort_rx = self.abort_tx.subscribe();
+        enum DirectOutcome {
+            Write(buf_io::Result<()>),
+            Aborted,
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_aborted(&mut abort_rx) => DirectOutcome::Aborted,
+            result = writer.write_multi_buffer(mb) => DirectOutcome::Write(result),
+        };
+        guard.completed = true;
+        match outcome {
+            DirectOutcome::Write(Ok(())) => {
+                self.finish_direct_success(writer, slot, scope_ref, bytes);
+                Ok(())
+            },
+            DirectOutcome::Write(Err(err)) => {
+                drop(writer);
+                let reason = format!("mux carrier write failed: {err}");
+                let (drained, failure) = self.poison_in_flight(reason);
+                self.state.lock().task = TaskState::Done;
+                self.bump_changed();
+                for item in drained {
+                    let _ = item.tx.send(Err(failure.clone()));
+                }
+                Err(failure.to_string())
+            },
+            DirectOutcome::Aborted => {
+                drop(writer);
+                let (drained, failure) = self.abort_in_flight();
+                self.state.lock().task = TaskState::Done;
+                self.bump_changed();
+                for item in drained {
+                    let _ = item.tx.send(Err(failure.clone()));
+                }
+                Err(failure.to_string())
+            },
+        }
+    }
+
+    /// 生产回退路径：经 [`Self::enqueue`] 排队并等待写回执（错误文本与旧
+    /// `SharedWriter` 映射一致）。
+    async fn write_frame_via_queue(
+        self: &Arc<Self>,
+        slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
+        scope_ref: &ScopeRef,
+        key: SessionKey,
+        lane: Lane,
+        mb: MultiBuffer,
+    ) -> Result<(), String> {
+        let receipt =
+            self.enqueue(slot, scope_ref, key, lane, mb).await.map_err(|e| e.to_string())?;
+        receipt.await_write().await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// 直写成功收尾（同步、无 await）：记写入统计、归还 writer 槽并决定停靠
+    /// （无排队 ⇒ task Idle 交回空闲快路径）或有排队 ⇒ 接力唯一 writer 任务。
+    fn finish_direct_success(
+        self: &Arc<Self>,
+        writer: Box<dyn Writer>,
+        slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
+        scope_ref: &ScopeRef,
+        bytes: usize,
+    ) {
+        let mut writer = Some(writer);
+        let mut handoff = false;
+        let mut drained = Vec::new();
+        let mut failure: Option<WriteFailure> = None;
+        {
+            let mut state = self.state.lock();
+            state.release_in_flight();
+            state.written_frames = state.written_frames.wrapping_add(1);
+            state.written_bytes = state.written_bytes.wrapping_add(bytes as u64);
+            if matches!(state.status, Status::Open) {
+                let returned = match slot.try_lock() {
+                    Ok(mut slot_guard) if slot_guard.is_none() => {
+                        *slot_guard = writer.take();
+                        true
+                    },
+                    _ => false,
+                };
+                if returned {
+                    if state.queues.is_empty() {
+                        state.task = TaskState::Idle;
+                    } else {
+                        handoff = true;
+                    }
+                } else {
+                    let reason =
+                        "mux direct writer could not return writer to carrier slot".to_string();
+                    state.status = Status::Poisoned(reason);
+                    failure = Some(state.status.failure());
+                    drained = state.drain_queued();
+                    state.task = TaskState::Done;
+                }
+            } else {
+                state.task = TaskState::Done;
+            }
+        }
+        drop(writer);
+        if handoff {
+            self.spawn_writer_task(slot, scope_ref);
+        }
+        if let Some(failure) = failure {
+            for item in drained {
+                let _ = item.tx.send(Err(failure.clone()));
+            }
+        }
+        self.bump_changed();
     }
 
     /// 带外中止（同步、幂等）：停止准入、取消在途写、拒绝全部排队帧。
@@ -761,7 +926,6 @@ impl Carrier {
     /// 并确认任务终止。准入关闭由调用方先走 [`Self::close_admission`]（关闸档）。
     pub(crate) async fn drain_writer_task(&self, drain_timeout: Duration) -> WriterJoinOutcome {
         let join = match self.take_writer_task() {
-            None => WriterJoinOutcome::NotStarted,
             Some(handle) => {
                 // join 消费句柄；Elapsed 时句柄随 future 丢弃（Drop 不 abort，
                 // 账本仍托管），任务终止由下方 abort_now + wait_task_done 确认。
@@ -772,6 +936,44 @@ impl Carrier {
                     // join 无截止面：TimedOut 只可能来自账本侧 abort，归 Cancelled。
                     Ok(Err(TaskError::TimedOut)) => WriterJoinOutcome::Cancelled,
                     Err(_elapsed) => {
+                        self.abort_now();
+                        self.wait_task_done().await;
+                        WriterJoinOutcome::TimedOut
+                    },
+                }
+            },
+            None => {
+                // 无独立 writer 任务句柄：可能是调用方直写在途（task Running）。
+                // 有界等它收束（直写完成回 Idle/Done，或接力 spawn 出新句柄）。
+                let wait = async {
+                    let mut rx = self.changed.subscribe();
+                    let mut saw_running = false;
+                    loop {
+                        if let Some(handle) = self.take_writer_task() {
+                            break match handle.join().await {
+                                Ok(()) => WriterJoinOutcome::Finished,
+                                Err(TaskError::Cancelled) => WriterJoinOutcome::Cancelled,
+                                Err(TaskError::Panicked(msg)) => WriterJoinOutcome::Panicked(msg),
+                                Err(TaskError::TimedOut) => WriterJoinOutcome::Cancelled,
+                            };
+                        }
+                        let running = matches!(self.state.lock().task, TaskState::Running);
+                        if !running {
+                            break if saw_running {
+                                WriterJoinOutcome::Finished
+                            } else {
+                                WriterJoinOutcome::NotStarted
+                            };
+                        }
+                        saw_running = true;
+                        if rx.changed().await.is_err() {
+                            break WriterJoinOutcome::Finished;
+                        }
+                    }
+                };
+                match tokio::time::timeout(drain_timeout, wait).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
                         self.abort_now();
                         self.wait_task_done().await;
                         WriterJoinOutcome::TimedOut
@@ -946,11 +1148,41 @@ enum PopOutcome {
     Stop,
 }
 
-struct TaskExitGuard(Arc<Carrier>);
+struct TaskExitGuard(Option<Arc<Carrier>>);
+
+impl TaskExitGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for TaskExitGuard {
     fn drop(&mut self) {
-        self.0.on_task_exit();
+        if let Some(carrier) = self.0.take() {
+            carrier.on_task_exit();
+        }
+    }
+}
+
+/// 空闲直写保护：直接写 future 在物理写挂起时被取消（可能已写出部分字节）
+/// ⇒ 按 carrier 毒化收口并失败全部排队回执（与 writer 任务取消/失败同语义）。
+struct DirectWriteGuard {
+    carrier: Arc<Carrier>,
+    completed: bool,
+}
+
+impl Drop for DirectWriteGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let (drained, failure) =
+            self.carrier.poison_in_flight("mux direct carrier write cancelled".to_string());
+        self.carrier.state.lock().task = TaskState::Done;
+        self.carrier.bump_changed();
+        for item in drained {
+            let _ = item.tx.send(Err(failure.clone()));
+        }
     }
 }
 
@@ -965,10 +1197,11 @@ async fn wait_aborted(abort_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// 唯一 writer 任务：持有底层 writer 直到 Carrier 终止。
+/// 唯一 writer 任务：只在有排队帧时持有 writer；队列清空即把 writer 归槽、落
+/// task Idle 并退出（空闲帧由调用方直写快路径处理）。
 async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn Writer>>>>) {
+    let mut exit_guard = TaskExitGuard(Some(Arc::clone(&carrier)));
     let mut abort_rx = carrier.abort_tx.subscribe();
-    let mut work_rx = carrier.changed.subscribe();
 
     // 从共享槽取出唯一 writer；取槽等待同样可被带外中止。
     let writer = {
@@ -1045,17 +1278,56 @@ async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn 
                 }
             },
             PopOutcome::Idle => {
-                tokio::select! {
-                    biased;
-                    _ = wait_aborted(&mut abort_rx) => {
-                        drop(writer);
-                        let (drained, failure) = carrier.abort_in_flight();
-                        for queued in drained {
-                            let _ = queued.tx.send(Err(failure.clone()));
+                // 空闲停靠：归还 writer 槽后若仍 Open 且无排队 ⇒ task Idle 退出，
+                // 下一帧可走调用方直写快路径（不长期占 writer 任务）。
+                let mut slot_guard = slot.lock().await;
+                if slot_guard.is_some() {
+                    drop(slot_guard);
+                    drop(writer);
+                    let (drained, failure) = carrier.poison_in_flight(
+                        "mux carrier writer slot is not empty when parking".to_string(),
+                    );
+                    for item in drained {
+                        let _ = item.tx.send(Err(failure.clone()));
+                    }
+                    return;
+                }
+                *slot_guard = Some(writer);
+                drop(slot_guard);
+                let parked = {
+                    let mut state = carrier.state.lock();
+                    if matches!(state.status, Status::Open) && state.queues.is_empty() {
+                        // 本任务即将退出：清掉自身完成句柄，避免后续 drain 误把
+                        // 已退出的旧任务当成在途 writer 来 join。
+                        carrier.writer_task.lock().take();
+                        state.task = TaskState::Idle;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if parked {
+                    carrier.bump_changed();
+                    exit_guard.disarm();
+                    return;
+                }
+                // 停靠窗口出现新排队或状态关停/中止：取回 writer 回循环顶收口。
+                let mut slot_guard = slot.lock().await;
+                match slot_guard.take() {
+                    Some(w) => {
+                        drop(slot_guard);
+                        writer = w;
+                    },
+                    None => {
+                        drop(slot_guard);
+                        let (drained, failure) = carrier.poison_in_flight(
+                            "mux carrier writer slot is empty after park".to_string(),
+                        );
+                        for item in drained {
+                            let _ = item.tx.send(Err(failure.clone()));
                         }
                         return;
-                    }
-                    _ = work_rx.changed() => {},
+                    },
                 }
             },
             PopOutcome::Stop => {
@@ -1846,6 +2118,123 @@ mod tests {
             "escalated abort rejects later submissions, got {late:?}"
         );
         assert!(dropped.load(Ordering::SeqCst), "writer dropped on escalation");
+        assert!(gate.stats().aborted);
+    }
+
+    /// 空闲首帧走调用方直写：不创建 writer 任务、不排队；写毕 writer 归槽。
+    #[tokio::test]
+    async fn idle_direct_write_does_not_spawn_writer_task() {
+        let (gate, slot, permits, log, _dropped) = gated_setup();
+        permits.add_permits(1);
+        gate.write_frame(&slot, key(1), Lane::Data, raw_mb(b'A', 64))
+            .await
+            .expect("direct write succeeds");
+
+        assert_eq!(*log.lock(), vec![b'A'], "direct write reached the writer exactly once");
+        let stats = gate.stats();
+        assert_eq!(stats.written_frames, 1);
+        assert!(!stats.in_flight);
+        let report = gate.close_and_drain(Duration::from_secs(1)).await;
+        assert_eq!(
+            report.join,
+            WriterJoinOutcome::NotStarted,
+            "idle direct write must not spawn a dedicated writer task"
+        );
+    }
+
+    /// 直写在途时并发第二帧落回调度队列；首帧完成后接力 writer 任务按序写第二帧。
+    #[tokio::test]
+    async fn direct_inflight_falls_back_to_queue_and_hands_off_in_order() {
+        let (gate, slot, permits, log, _dropped) = gated_setup();
+        let first_gate = gate.clone();
+        let first_slot = Arc::clone(&slot);
+        let first = tokio::spawn(async move {
+            first_gate.write_frame(&first_slot, key(1), Lane::Data, raw_mb(b'A', 64)).await
+        });
+        wait_until("direct write enters", || gate.stats().in_flight).await;
+
+        let second_gate = gate.clone();
+        let second_slot = Arc::clone(&slot);
+        let second = tokio::spawn(async move {
+            second_gate.write_frame(&second_slot, key(2), Lane::Data, raw_mb(b'B', 64)).await
+        });
+        wait_until("second frame queues behind direct write", || gate.pending_frames() == 1).await;
+
+        permits.add_permits(2);
+        first.await.expect("first join").expect("first direct write");
+        second.await.expect("second join").expect("second queued write");
+        assert_eq!(*log.lock(), vec![b'A', b'B'], "直写→排队接力的线序必须保持");
+        let stats = gate.stats();
+        assert_eq!(stats.written_frames, 2);
+        assert_eq!(stats.queued_data_frames, 0);
+        assert!(!stats.in_flight);
+    }
+
+    /// 直写 future 在物理写挂起时被取消：writer 丢弃、carrier 毒化、排队回执失败。
+    #[tokio::test]
+    async fn cancelled_direct_write_poisons_carrier_and_fails_queued_receipt() {
+        let write_started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(PendingWriter {
+            write_started: Arc::clone(&write_started),
+            dropped: Arc::clone(&dropped),
+        }))));
+        let gate = LaneGate::new();
+
+        let first_gate = gate.clone();
+        let first_slot = Arc::clone(&slot);
+        let first = tokio::spawn(async move {
+            first_gate.write_frame(&first_slot, key(1), Lane::Data, raw_mb(b'A', 64)).await
+        });
+        wait_until("direct pending write entered", || {
+            write_started.load(Ordering::SeqCst) && gate.stats().in_flight
+        })
+        .await;
+
+        let second_gate = gate.clone();
+        let second_slot = Arc::clone(&slot);
+        let second = tokio::spawn(async move {
+            second_gate.write_frame(&second_slot, key(2), Lane::Data, raw_mb(b'B', 64)).await
+        });
+        wait_until("queued frame behind direct write", || gate.pending_frames() == 1).await;
+
+        first.abort();
+        let _ = first.await;
+        let err = second
+            .await
+            .expect("second join")
+            .expect_err("queued frame must fail when direct writer is cancelled");
+        assert!(err.contains("poisoned"), "queued receipt must fail poisoned, got {err}");
+        assert!(gate.stats().poisoned, "partial direct write must poison carrier");
+        assert!(dropped.load(Ordering::SeqCst), "cancelled direct writer must be dropped");
+        assert_eq!(gate.stats().queued_data_frames, 0);
+    }
+
+    /// 直写在途时 close_and_drain 无任务句柄也要等它：超时升级 abort 并失败直写 future。
+    #[tokio::test]
+    async fn drain_waits_direct_write_and_escalates_on_timeout() {
+        let write_started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(PendingWriter {
+            write_started: Arc::clone(&write_started),
+            dropped: Arc::clone(&dropped),
+        }))));
+        let gate = LaneGate::new();
+        let write_gate = gate.clone();
+        let write_slot = Arc::clone(&slot);
+        let direct = tokio::spawn(async move {
+            write_gate.write_frame(&write_slot, key(1), Lane::Data, raw_mb(b'A', 64)).await
+        });
+        wait_until("direct pending write entered", || {
+            write_started.load(Ordering::SeqCst) && gate.stats().in_flight
+        })
+        .await;
+
+        let report = gate.close_and_drain(Duration::from_millis(50)).await;
+        assert_eq!(report.join, WriterJoinOutcome::TimedOut, "direct in-flight must block drain");
+        let err = direct.await.expect("direct join").expect_err("direct write aborted");
+        assert!(err.contains("aborted") || err.contains("closed"), "got {err}");
+        assert!(dropped.load(Ordering::SeqCst), "aborted direct writer must be dropped");
         assert!(gate.stats().aborted);
     }
 }

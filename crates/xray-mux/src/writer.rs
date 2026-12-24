@@ -14,12 +14,18 @@ use xray_common::{bitmask::Bitmask, net::destination::Destination};
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
     lanes::{Lane, LaneGate},
-    scheduler::{EnqueueReceipt, SessionKey, SubmitError},
+    scheduler::SessionKey,
     session::{RegistrationToken, TransferType},
 };
 
 /// 流式传输分块大小 (8KB)
 const STREAM_CHUNK_SIZE: usize = 8 * 1024;
+
+/// 单次 write_frame 最多合并的数据帧数（对齐 Go `encodeBatch` 的 4 帧上限）。
+///
+/// 帧仍逐帧编码成完整线格式并保序；合并的只是共享 carrier 写端的落盘回合，
+/// 避免 16KiB 写被拆成两帧时串行等两次写回执。
+const STREAM_BATCH_FRAMES: usize = 4;
 
 /// Mux 帧写入器
 ///
@@ -133,6 +139,11 @@ impl MuxWriter {
     /// cone-NAT 复用的会话目标只是关联上下文，不能当后续数据报的默认目标。
     fn next_frame_meta(&self, target: Option<&Destination>) -> FrameMetadata {
         let status = if self.followup { SessionStatus::Keep } else { SessionStatus::New };
+        self.frame_meta(status, target)
+    }
+
+    /// 按指定帧状态构造元数据（批处理时首帧之后均为 Keep）。
+    fn frame_meta(&self, status: SessionStatus, target: Option<&Destination>) -> FrameMetadata {
         let mut meta = FrameMetadata::new(self.id, status, Bitmask::default());
         if let Some(dest) = target.or(self.dest.as_ref()) {
             meta.set_target(dest.clone());
@@ -230,24 +241,90 @@ impl MuxWriter {
             return self.write_meta_only().await;
         }
         while !mb.is_empty() {
-            let chunk = if self.transfer_type == TransferType::Stream {
-                mb.split_size(STREAM_CHUNK_SIZE)
-            } else {
-                match mb.split_first() {
+            if self.transfer_type != TransferType::Stream {
+                let chunk = match mb.split_first() {
                     Some(b) => {
                         let mut c = MultiBuffer::new();
                         c.push(b);
                         c
                     },
                     None => break,
+                };
+                // 逐包目标随载荷走（#123）：mux wire 段的 Buffer 元数据来自
+                // XudpUnframingReader，Keep 帧必须用它而不是会话首包目标。
+                let target = chunk.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
+                self.write_data(chunk, target).await?;
+                continue;
+            }
+            // 首帧（New）走控制车道单独落盘：保持控制优先级与 New→Keep 提交语义。
+            if !self.followup {
+                let chunk = mb.split_size(STREAM_CHUNK_SIZE);
+                let target = chunk.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
+                self.write_data(chunk, target).await?;
+                continue;
+            }
+            // 后续 Keep 帧（数据车道）：单次提交最多 STREAM_BATCH_FRAMES 帧，
+            // 帧序/线格式不变，省去逐帧写回执的串行等待（对齐 Go encodeBatch）。
+            let mut batch = Vec::with_capacity(STREAM_BATCH_FRAMES);
+            for _ in 0..STREAM_BATCH_FRAMES {
+                if mb.is_empty() {
+                    break;
                 }
-            };
-            // 逐包目标随载荷走（#123）：mux wire 段的 Buffer 元数据来自
-            // XudpUnframingReader，Keep 帧必须用它而不是会话首包目标。
-            let target = chunk.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
-            self.write_data(chunk, target).await?;
+                let chunk = mb.split_size(STREAM_CHUNK_SIZE);
+                let target = chunk.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
+                batch.push((chunk, target));
+            }
+            self.write_keep_batch(batch).await?;
         }
         Ok(())
+    }
+
+    /// 将若干 Keep+DATA 流帧编码进一个 MultiBuffer 后单次提交（数据车道）。
+    ///
+    /// 所有帧都在写之前完成长度预检与编码；任一帧出错不提交任何字节。
+    async fn write_keep_batch(
+        &mut self,
+        batch: Vec<(MultiBuffer, Option<Destination>)>,
+    ) -> Result<(), MuxError> {
+        let key = self.schedule_key();
+        let lane = lane_for(SessionStatus::Keep, true)?;
+        let mut frames = MultiBuffer::with_capacity(batch.len() * 2);
+        for (data, target) in batch {
+            let data_len = u16::try_from(data.len()).map_err(|_| {
+                MuxError::Io(format!(
+                    "mux frame payload {} exceeds u16 length field max {}",
+                    data.len(),
+                    u16::MAX
+                ))
+            })?;
+            let mut meta = self.frame_meta(SessionStatus::Keep, target.as_ref());
+            meta.set_option(OPTION_DATA);
+            self.meta_scratch.clear();
+            meta.write_bytes_into(&mut self.meta_scratch)
+                .map_err(|e| MuxError::Io(format!("meta: {:?}", e)))?;
+            let mut frame = Buffer::new();
+            let meta_len = self.meta_scratch.len();
+            let len_field = data_len.to_be_bytes();
+            let written = frame.write_from(&self.meta_scratch);
+            let len_written = frame.write_from(&len_field);
+            assert_eq!(
+                written + len_written,
+                meta_len + len_field.len(),
+                "mux meta + length exceeds buffer writable capacity"
+            );
+            frames.push(frame);
+            frames.merge(data);
+        }
+        match self.writer.write_frame(key, lane, frames).await {
+            Ok(()) => {
+                self.followup = true;
+                Ok(())
+            },
+            Err(e) => {
+                self.failed = true;
+                Err(MuxError::Io(format!("write: {:?}", e)))
+            },
+        }
     }
 
     /// 关闭写入器，发送 End 帧（整帧单次落盘）
@@ -421,16 +498,6 @@ impl SharedWriter {
     ) -> Self {
         Self { inner, gate }
     }
-
-    /// 仅入队（返回入队接纳回执，不等待写完成）。测试用/指标面。
-    pub(crate) async fn enqueue_frame(
-        &mut self,
-        key: SessionKey,
-        lane: Lane,
-        mb: MultiBuffer,
-    ) -> Result<EnqueueReceipt, SubmitError> {
-        self.gate.enqueue(&self.inner, key, lane, mb).await
-    }
 }
 
 impl FrameSink for SharedWriter {
@@ -441,15 +508,10 @@ impl FrameSink for SharedWriter {
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let receipt = self
-                .enqueue_frame(key, lane, mb)
+            self.gate
+                .write_frame(&self.inner, key, lane, mb)
                 .await
-                .map_err(|e| buf_io::Error::WriteError(e.to_string()))?;
-            receipt
-                .await_write()
-                .await
-                .map(|_written| ())
-                .map_err(|e| buf_io::Error::WriteError(e.to_string()))
+                .map_err(buf_io::Error::WriteError)
         })
     }
 }
@@ -952,6 +1014,125 @@ mod tests {
             task.await.expect("数据任务").expect("数据帧写入");
         }
         control.await.expect("控制任务").expect("End 帧写入");
+    }
+
+    type RecordedCalls = Arc<std::sync::Mutex<Vec<(Lane, Vec<u8>)>>>;
+
+    /// 记录每次 FrameSink::write_frame 提交（车道 + 完整线字节）的测试替身。
+    struct RecordingSink {
+        calls: RecordedCalls,
+    }
+
+    impl FrameSink for RecordingSink {
+        fn write_frame<'a>(
+            &'a mut self,
+            _key: SessionKey,
+            lane: Lane,
+            mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut bytes = Vec::new();
+                for buf in mb.into_buffers() {
+                    bytes.extend_from_slice(buf.bytes());
+                }
+                self.calls.lock().unwrap().push((lane, bytes));
+                Ok(())
+            })
+        }
+    }
+
+    /// 解析线字节为 (帧状态, 载荷)，用于校验批处理的帧序与内容。
+    fn parse_wire_frames(bytes: &[u8]) -> Vec<(SessionStatus, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let mut off = 0;
+        while off < bytes.len() {
+            let meta_len = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+            let (meta, _) = FrameMetadata::read_from_bytes(&bytes[off..off + 2 + meta_len])
+                .expect("frame meta");
+            off += 2 + meta_len;
+            let payload = if meta.has_data() {
+                let len = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+                let start = off + 2;
+                off = start + len;
+                bytes[start..off].to_vec()
+            } else {
+                Vec::new()
+            };
+            frames.push((meta.session_status(), payload));
+        }
+        frames
+    }
+
+    fn recording_stream_writer(calls: &RecordedCalls) -> MuxWriter {
+        MuxWriter::new(
+            1u16,
+            make_tcp_dest(),
+            Box::new(RecordingSink { calls: Arc::clone(calls) }),
+            TransferType::Stream,
+            None,
+        )
+    }
+
+    /// 流首帧（New）单独走控制车道；后续 16KiB 写入的 Keep 帧合并为一次提交。
+    #[tokio::test]
+    async fn stream_new_frame_stays_separate_from_keep_batches() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut w = recording_stream_writer(&calls);
+        let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut mb = MultiBuffer::new();
+        mb.push(Buffer::from_vec(payload.clone()));
+        w.write(mb).await.expect("write 16KiB stream");
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "New frame alone + one Keep batch");
+        assert_eq!(calls[0].0, Lane::Control);
+        let first = parse_wire_frames(&calls[0].1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, SessionStatus::New);
+        assert_eq!(first[0].1, payload[..STREAM_CHUNK_SIZE]);
+
+        assert_eq!(calls[1].0, Lane::Data);
+        let second = parse_wire_frames(&calls[1].1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, SessionStatus::Keep);
+        assert_eq!(second[0].1, payload[STREAM_CHUNK_SIZE..]);
+    }
+
+    /// 已打开会话的 40KiB 写入按 4 帧一批拆分（4 + 1），帧序与载荷不丢不重。
+    #[tokio::test]
+    async fn stream_keep_frames_batch_up_to_four_preserving_order() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut w = recording_stream_writer(&calls);
+        // 空写发仅元数据 New 帧，把会话推进到后续 Keep 帧。
+        w.write(MultiBuffer::new()).await.expect("open session");
+        let payload: Vec<u8> = (0..40 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut mb = MultiBuffer::new();
+        mb.push(Buffer::from_vec(payload.clone()));
+        w.write(mb).await.expect("write 40KiB stream");
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "New meta + batch(4) + batch(1)");
+        assert_eq!(calls[0].0, Lane::Control);
+        assert_eq!(calls[1].0, Lane::Data);
+        assert_eq!(calls[2].0, Lane::Data);
+
+        let batch1 = parse_wire_frames(&calls[1].1);
+        assert_eq!(batch1.len(), STREAM_BATCH_FRAMES);
+        assert!(
+            batch1
+                .iter()
+                .all(|(status, p)| *status == SessionStatus::Keep && p.len() == STREAM_CHUNK_SIZE)
+        );
+        let batch2 = parse_wire_frames(&calls[2].1);
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].0, SessionStatus::Keep);
+        assert_eq!(batch2[0].1.len(), STREAM_CHUNK_SIZE);
+
+        let mut reassembled = Vec::new();
+        for (_, p) in batch1.iter().chain(batch2.iter()) {
+            reassembled.extend_from_slice(p);
+        }
+        assert_eq!(reassembled, payload, "批处理不得改变载荷内容与帧序");
     }
 
     /// 逐帧解析 carrier 字节流（测试用）：(会话号, 帧状态, 载荷长度)。
