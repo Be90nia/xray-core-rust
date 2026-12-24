@@ -675,4 +675,56 @@ mod tests {
             "64KB 请求须落 64KB 池层精确档（裸 with_capacity 会得到精确 64KB 新鲜块，无法区分）"
         );
     }
+
+    /// bd x3eub C1：跨缓存+底层的 `read_at_most` 形态契约——先 `read` 消费底层
+    /// 整块的一部分留下缓存残余，再 `read_at_most` 混合消费缓存残余。
+    /// `read_exact_multi`（mux 载荷零拷贝路径）依赖该语义。
+    #[tokio::test]
+    async fn test_buffered_reader_read_at_most_across_cache_and_underlying() {
+        let inner = make_cursor_reader(b"hello world");
+        let mut reader = BufferedReader::new(inner);
+
+        // 底层整块 11B 进缓存，read 只消费前缀 → 缓存剩 9B
+        let mut prefix = [0u8; 2];
+        assert_eq!(reader.read(&mut prefix).await.expect("read failed"), 2);
+        assert_eq!(&prefix, b"he");
+
+        // 缓存命中：split_bytes 零拷贝切片，不触底层
+        let mb = reader.read_at_most(3).await.expect("read failed");
+        assert_eq!(mb.to_vec(), b"llo");
+
+        // limit 超过缓存剩余：缓存非空时只切缓存（不补底层）
+        let mb = reader.read_at_most(100).await.expect("read failed");
+        assert_eq!(mb.to_vec(), b" world");
+
+        // 排空后：底层空块即 EOF 形态 → Ok(空 MultiBuffer)（read_exact_multi
+        // 按 got==0 把它折成 ServerError::Eof）
+        let mb = reader.read_at_most(1).await.expect("read failed");
+        assert!(mb.is_empty(), "排空后 read_at_most 应返回空 MultiBuffer");
+    }
+
+    /// bd x3eub C1：缓存空时 `read_at_most` 的超限部分必须留在缓存——
+    /// `read_exact_multi` 靠多次调用收集满 n 字节，"超限回缓存"是它不丢
+    /// 字节的根基。
+    #[tokio::test]
+    async fn test_buffered_reader_read_at_most_retains_excess_in_cache() {
+        let inner = make_cursor_reader(b"hello world");
+        let mut reader = BufferedReader::new(inner);
+
+        // 首调：缓存空 → 底层整块 11B → 切前 5B 返回，余 6B 留缓存
+        let mb = reader.read_at_most(5).await.expect("read failed");
+        assert_eq!(mb.to_vec(), b"hello");
+
+        // 二调：缓存命中路径补齐后续（不触底层）
+        let mb = reader.read_at_most(5).await.expect("read failed");
+        assert_eq!(mb.to_vec(), b" worl");
+
+        // 尾巴：缓存仅剩 1B 时不足 limit 只返回剩余
+        let mb = reader.read_at_most(5).await.expect("read failed");
+        assert_eq!(mb.to_vec(), b"d");
+
+        // 排空后：底层空块即 EOF 形态 → Ok(空 MultiBuffer)
+        let mb = reader.read_at_most(1).await.expect("read failed");
+        assert!(mb.is_empty(), "排空后 read_at_most 应返回空 MultiBuffer");
+    }
 }
