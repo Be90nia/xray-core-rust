@@ -18,8 +18,10 @@ use crate::{
     session::{RegistrationToken, TransferType},
 };
 
-/// 流式传输分块大小 (8KB)
-const STREAM_CHUNK_SIZE: usize = 8 * 1024;
+/// 流式传输分块大小 (16KB)：与同会话聚批后的上游供给块同宽（bd 06cln），
+/// 一 chunk 一帧，回程不再把 16KiB 供给拆成 2×8KiB 双帧回合。u16 长度字段
+/// 上限 65535，两端读侧按帧声明长度取池块，16KiB 帧合法。
+const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 
 /// 单次 write_frame 最多合并的数据帧数（对齐 Go `encodeBatch` 的 4 帧上限）。
 ///
@@ -1073,12 +1075,13 @@ mod tests {
         )
     }
 
-    /// 流首帧（New）单独走控制车道；后续 16KiB 写入的 Keep 帧合并为一次提交。
+    /// 流首帧（New）单独走控制车道；超单 chunk 的写入才产生后续 Keep 帧。
+    /// 载荷取「一个 chunk + 100B」，钉住 New/Keep 两条车道在提粒后仍分离。
     #[tokio::test]
     async fn stream_new_frame_stays_separate_from_keep_batches() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut w = recording_stream_writer(&calls);
-        let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..STREAM_CHUNK_SIZE + 100).map(|i| (i % 251) as u8).collect();
         let mut mb = MultiBuffer::new();
         mb.push(Buffer::from_vec(payload.clone()));
         w.write(mb).await.expect("write 16KiB stream");
@@ -1098,14 +1101,14 @@ mod tests {
         assert_eq!(second[0].1, payload[STREAM_CHUNK_SIZE..]);
     }
 
-    /// 已打开会话的 40KiB 写入按 4 帧一批拆分（4 + 1），帧序与载荷不丢不重。
+    /// 已打开会话的 80KiB 写入按 4 帧一批拆分（4 + 1），帧序与载荷不丢不重。
     #[tokio::test]
     async fn stream_keep_frames_batch_up_to_four_preserving_order() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut w = recording_stream_writer(&calls);
         // 空写发仅元数据 New 帧，把会话推进到后续 Keep 帧。
         w.write(MultiBuffer::new()).await.expect("open session");
-        let payload: Vec<u8> = (0..40 * 1024).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..80 * 1024).map(|i| (i % 251) as u8).collect();
         let mut mb = MultiBuffer::new();
         mb.push(Buffer::from_vec(payload.clone()));
         w.write(mb).await.expect("write 40KiB stream");

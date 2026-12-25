@@ -102,7 +102,7 @@
 | # | 站点 | 证据 | 性质 | 处置方向 |
 |---|---|---|---|---|
 | C1 | **mux/carrier 下行入站二次全量拷贝** | `xray-buf/src/reader.rs:155-178` `BufferedReader::read_into`：底层 `read_multi_buffer` 读进池化 MultiBuffer（拷贝①，不可避免）后，`piece` 再逐 buffer `dst.write_from(buf.bytes())` 拷进载荷 Buffer（**拷贝②，纯多余**）；调用点 `xray-mux/src/worker.rs:983-1000` `read_exact_into` | 每字节 1 次额外 memcpy | 载荷路径改交 ownership：缓存空且 piece ≤ limit 时直接返回 MultiBuffer piece（或提供「读直落 dst 池页」原语），消灭拷贝②。对齐 Go `buf.Reader` 零拷贝 view 语义 |
-| C2 | 每帧池翻转（非拷贝） | `worker.rs:824` `Buffer::new_pooled(size)` 每帧 acquire/return；`writer.rs:22` `STREAM_CHUNK_SIZE=8KiB` 帧粒度 | 池 churn + 帧头 4 段读 | 随 C1 一并评估：帧粒度池化保留，避免为此引入跨帧大缓冲 |
+| C2 | 每帧池翻转（非拷贝） | `worker.rs:824` `Buffer::new_pooled(size)` 每帧 acquire/return；`writer.rs:22` `STREAM_CHUNK_SIZE=16KiB` 帧粒度（2026-12-25 随 bd 06cln 从 8KiB 提粒，一 chunk 一帧） | 池 churn + 帧头 4 段读 | 随 C1 一并评估：帧粒度池化保留，避免为此引入跨帧大缓冲 |
 | C3 | 已确认干净（免改） | 出站 `writer.rs:308-341` meta scratch 复用 + payload `into_buffers` move 进帧 MultiBuffer → carrier writev；pipe 交接 `mem::take`（`pipe.rs:298/531`）；桥 writev | 零载荷拷贝 | 不动；作 W2 改动的对照基线 |
 
 > 先例：3287ef93 优化波（vision 写路径单 IoSlice 直借 + splithttp/grpc/kcp 池化）与 xtls_padding 每帧 `Vec::new` 修复属同类 C1/C2 税，修复后用户实测显著提升——C1 是同族残留病灶，优先级提到 W2a。

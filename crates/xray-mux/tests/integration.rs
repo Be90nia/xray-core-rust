@@ -531,7 +531,9 @@ async fn control_end_frame_latency_bounded_under_data_flood() {
 
     const FLOOD_SESSIONS: usize = 8;
     const FLOOD_CHUNKS: usize = 8;
-    const FLOOD_CHUNK_BYTES: usize = 8 * 1024;
+    // 16 KiB 块与提粒后的帧同宽：8 KiB 块在 16K 帧化下全链只出 ~18 个 carrier
+    // 回合，wait_frames(20) 永不满足；字节量翻倍才能铺满闸门。
+    const FLOOD_CHUNK_BYTES: usize = 16 * 1024;
     // 车道闸门：End 只等「当前在写的一帧 + 至多一次调度插入」。FIFO 队列深度
     // 是全洪峰会话（≥ FLOOD_SESSIONS - 1），因此本阈值足以区分两种调度。
     const BOUNDED_FRAMES: usize = 3;
@@ -570,7 +572,7 @@ async fn control_end_frame_latency_bounded_under_data_flood() {
 
     let dest = Destination::new(Address::new_domain("drain.internal"), Port::new(80), Network::TCP);
 
-    // 8 条数据会话：每条连写 8 个 8 KiB 块（首帧 New 之后全是 Keep+数据）
+    // 8 条数据会话：每条连写 8 个 16 KiB 块（首帧 New 之后全是 Keep+数据）
     let mut flood_inputs = Vec::new();
     for _ in 0..FLOOD_SESSIONS {
         let (req_rd, req_wr) = pipe::new();
@@ -615,7 +617,7 @@ async fn control_end_frame_latency_bounded_under_data_flood() {
         .await
         .expect("control payload");
 
-    // 等全部 New 帧出完、数据帧铺满闸门（20 帧后剩余 ~50 帧数据在排队）
+    // 等全部 New 帧出完、数据帧铺满闸门（20 帧后剩余 ~6 个回合数据在排队）
     wait_frames(&frames, 20).await;
     let writes_at_close = frames.lock().unwrap().len();
     #[allow(clippy::disallowed_methods, reason = "测试：控制帧时延测量起点（相对时延夹具）")]

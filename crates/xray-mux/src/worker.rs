@@ -150,6 +150,23 @@ fn new_worker_xudp_manager() -> Arc<XUDPManager> {
     Arc::new(manager)
 }
 
+/// bd 06cln 同会话连续 DATA Keep 帧聚批上限。对齐客户端 `write_keep_batch`
+/// （≤4 帧/批）的对称粒度：批满即落盘，积压不无界增长。
+const KEEP_BATCH_MAX_FRAMES: usize = 4;
+
+/// 递延 dispatch 的 Keep 帧批（bd 06cln）：同会话连续 DATA Keep 帧的载荷先
+/// 并批，批终结时一次写 session.output——把「每帧一次 pipe 写」收敛为「每批
+/// 一次」，消灭 bridge up 泵在帧对之间抢先拉走单块的跨线程 pipe 拆帧竞争
+/// （回程 carrier 写回合 f1 的上游成因）。
+struct PendingKeepBatch {
+    /// 首帧 meta（Clone）。批内各帧的 session_id/target 已验证与首帧一致，
+    /// flush 直接复用 [`ServerWorker::handle_status_keep`] 的既有语义（流量
+    /// 统计、逐 buffer set_udp、未知会话回 End、写失败关会话）。
+    meta: FrameMetadata,
+    data: MultiBuffer,
+    frames: usize,
+}
+
 pub struct ServerWorker {
     dispatcher: Arc<dyn Dispatcher>,
     session_manager: Arc<SessionManager>,
@@ -170,6 +187,10 @@ pub struct ServerWorker {
     scope: ComponentScope,
     /// carrier 写端的控制/数据车道闸门（GH #140）：控制帧越过数据洪峰优先落盘。
     lanes: Arc<LaneGate>,
+    /// bd 06cln 聚批槽。仅帧循环任务访问；锁只为 `&self` 借用，临界区纯内存
+    /// （merge/replace/take），落盘在锁外走 [`Self::handle_status_keep`] 的
+    /// 既有锁纪律。
+    pending_keep: parking_lot::Mutex<Option<PendingKeepBatch>>,
 }
 
 impl ServerWorker {
@@ -189,6 +210,7 @@ impl ServerWorker {
             allowed_network: None,
             scope: ComponentScope::new("xray_frame::mux:carrier"),
             lanes: Arc::new(LaneGate::default()),
+            pending_keep: parking_lot::Mutex::new(None),
         }
     }
 
@@ -780,7 +802,22 @@ impl ServerWorker {
     ///
     /// 对应 Go 版本 `ServerWorker.handleFrame`，单次调用不 spawn 长任务，
     /// 适合测试与可控制并发的场景。
+    ///
+    /// bd 06cln：非 `Ok(true)` 的退出路径（EOF/错误/done 中断）不允许聚批
+    /// 悬挂——已从 carrier 完整读出的载荷必须尽力落盘，再原样返回内层结果。
     pub async fn process_frame(
+        &self,
+        reader: &mut BufferedReader,
+        link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+    ) -> Result<bool, ServerError> {
+        let step = self.process_frame_inner(reader, link_writer).await;
+        if !matches!(step, Ok(true)) {
+            self.flush_pending_keep(link_writer).await;
+        }
+        step
+    }
+
+    async fn process_frame_inner(
         &self,
         reader: &mut BufferedReader,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
@@ -842,8 +879,43 @@ impl ServerWorker {
         } else {
             MultiBuffer::new()
         };
-        // 5. 按 status 分发
-        match meta.session_status() {
+        // 5. bd 06cln 同会话连续 DATA Keep 帧聚批。批的生命周期锚定 reader
+        // 缓冲：建立要求缓冲有在途字节（下一帧字节已被对端发出，递延只是
+        // 等它在途余量，不新增等待窗）；终结于批满/缓冲触空/异帧/EOF——
+        // 批永不跨「无在途数据」点存活，单帧路径与逐帧 dispatch 逐字节等价。
+        let status = meta.session_status();
+        if status == SessionStatus::Keep {
+            // 一次锁取走批所有权再判定：可并路径消费载荷后归槽或落盘，其余
+            // 路径（异会话/异目标/控制帧）先落旧批再常规分发——载荷要么进批
+            // 要么进 dispatch，不存在静默丢弃面。同会话且目标一致才并入：
+            // XUDP 逐包目标（#123）按帧进 set_udp，异目标帧合并会被首帧
+            // target 覆盖，必须各走各批。
+            let pending = self.pending_keep.lock().take();
+            match pending {
+                Some(mut batch)
+                    if meta.has_data()
+                        && meta.session_id() == batch.meta.session_id()
+                        && meta.target() == batch.meta.target() =>
+                {
+                    batch.data.merge(data);
+                    batch.frames += 1;
+                    if batch.frames >= KEEP_BATCH_MAX_FRAMES || reader.buffered_len() == 0 {
+                        self.write_keep_batch(batch, link_writer).await;
+                    } else {
+                        *self.pending_keep.lock() = Some(batch);
+                    }
+                    return Ok(true);
+                },
+                // 异会话/异目标 Keep 落在旧批之后：先落旧批（帧序，GH #140）。
+                Some(batch) => self.write_keep_batch(batch, link_writer).await,
+                None => {},
+            }
+        } else {
+            // 控制帧（New/End/KeepAlive/无 data Keep）落在积压批之后：先落盘
+            // 批再常规分发，保持帧序（GH #140）。无批为空操作。
+            self.flush_pending_keep(link_writer).await;
+        }
+        match status {
             SessionStatus::New => {
                 // Reverse-mux：Go handleStatusNew（:166-174）据 source/local
                 // 覆写 inbound ctx 供日志；Rust dispatcher 无 ctx 管道，先落日志
@@ -874,7 +946,16 @@ impl ServerWorker {
                     self.handle_normal_new(&meta, data, link_writer).await?;
                 }
             },
-            SessionStatus::Keep => self.handle_status_keep(&meta, data, link_writer).await?,
+            SessionStatus::Keep => {
+                if meta.has_data() && reader.buffered_len() > 0 {
+                    // 缓冲有在途字节 ⇒ 下一帧可能背靠背连续 → 递延 dispatch
+                    // 供聚批；缓冲空 ⇒ 即时 dispatch（零延迟，无批悬挂）。
+                    *self.pending_keep.lock() =
+                        Some(PendingKeepBatch { meta: meta.clone(), data, frames: 1 });
+                } else {
+                    self.handle_status_keep(&meta, data, link_writer).await?;
+                }
+            },
             SessionStatus::End => self.handle_status_end(&meta).await?,
             SessionStatus::KeepAlive => {}, // data 已读出丢弃
         }
@@ -935,8 +1016,13 @@ impl ServerWorker {
         #[allow(clippy::blocks_in_conditions)]
         let write_failure = match { session.output().await.take() } {
             Some(mut writer) => {
+                // bd 06cln：整批直写（单次底层写）。write_multi_buffer_impl 按
+                // Buffer 逐个 write_buffer，聚批的「一次 pipe 写」会被拆回逐块、
+                // 泵拉取粒度退化；direct 下块边界与 set_udp 逐 buffer 附着原样
+                // 保留（pipe 保 MultiBuffer 结构，XUDP 逐包目标 #123 不受影响；
+                // session.output 无并发写者，无 txhn 插隔面）。
                 let failed =
-                    writer.write_multi_buffer_impl(data).await.err().map(|e| e.to_string());
+                    writer.write_multi_buffer_direct(data).await.err().map(|e| e.to_string());
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     writer.shutdown();
@@ -956,6 +1042,32 @@ impl ServerWorker {
             session.close().await;
         }
         Ok(())
+    }
+
+    /// 落盘一个 Keep 批：走 [`Self::handle_status_keep`] 的既有语义（逐
+    /// buffer set_udp、流量统计、未知会话回 End、写失败关会话）。该函数对
+    /// 所有会话级失败自闭环（返回值恒 `Ok`），这里的 warn 只兜签名层面
+    /// 理论可达的错误形态。
+    async fn write_keep_batch(
+        &self,
+        batch: PendingKeepBatch,
+        link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+    ) {
+        if let Err(e) = self.handle_status_keep(&batch.meta, batch.data, link_writer).await {
+            warn!(session = batch.meta.session_id(), error = %e, "failed to flush keep batch");
+        }
+    }
+
+    /// 取出并落盘当前积压批（无批则空操作）。退出路径（EOF/错误/done）与
+    /// 异帧分发前共用。
+    async fn flush_pending_keep(
+        &self,
+        link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+    ) {
+        let batch = self.pending_keep.lock().take();
+        if let Some(batch) = batch {
+            self.write_keep_batch(batch, link_writer).await;
+        }
     }
 
     /// 处理 End 帧：关闭并移除对应 session。
@@ -2103,6 +2215,225 @@ mod tests {
                 "unrelated session still transfers"
             );
         }
+    }
+
+    // ===== bd 06cln：同会话连续 DATA Keep 帧聚批 =====
+
+    use tokio::sync::Mutex as AsyncMutex;
+    use xray_buf::{pipe, reader::BufferedReader};
+    use xray_common::serial;
+
+    /// 聚批测试的共享写字节账本（type_complexity：多签名复用同一别名）。
+    type BatchChunks = Arc<parking_lot::Mutex<Vec<Vec<u8>>>>;
+
+    fn batch_tcp_dest() -> Destination {
+        Destination::new(
+            Address::new_domain("example.com".to_string()),
+            Port::new(443),
+            Network::TCP,
+        )
+    }
+
+    fn batch_udp_dest() -> Destination {
+        Destination::new(
+            Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            Port::new(53),
+            Network::UDP,
+        )
+    }
+
+    /// New 帧 + 内联 data 的线格式（mod tests 层级的聚批测试自备，避免跨
+    /// gate_tests 引用）。
+    fn batch_new_frame_with_data(meta: FrameMetadata, payload: &[u8]) -> Vec<u8> {
+        let mut buf = meta.to_bytes().unwrap();
+        buf.extend_from_slice(&serial::write_uint16(payload.len() as u16));
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// Keep + data 的线格式（聚批测试：同会话连续 DATA Keep）。
+    fn keep_frame_with_data(session_id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut option = xray_common::bitmask::Bitmask::default();
+        option.set(crate::frame::OPTION_DATA);
+        let mut buf =
+            FrameMetadata::new(session_id, SessionStatus::Keep, option).to_bytes().unwrap();
+        buf.extend_from_slice(&serial::write_uint16(payload.len() as u16));
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// 带 target 的 Keep + data 线格式（XUDP 逐包目标聚批判定用）。
+    fn keep_frame_with_target(session_id: u16, target: &Destination, payload: &[u8]) -> Vec<u8> {
+        let mut option = xray_common::bitmask::Bitmask::default();
+        option.set(crate::frame::OPTION_DATA);
+        let mut meta = FrameMetadata::new(session_id, SessionStatus::Keep, option);
+        meta.set_target(target.clone());
+        let mut buf = meta.to_bytes().unwrap();
+        buf.extend_from_slice(&serial::write_uint16(payload.len() as u16));
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// 记录 session.output 写次数与各次字节的 writer（聚批断言面）。
+    struct CountingWriter {
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        chunks: BatchChunks,
+    }
+
+    impl Writer for CountingWriter {
+        fn write_multi_buffer<'a>(
+            &'a mut self,
+            mb: MultiBuffer,
+        ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+            let chunks = Arc::clone(&self.chunks);
+            Box::pin(async move {
+                chunks.lock().push(mb.to_vec());
+                self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    /// dispatch 落 CountingWriter 的 dispatcher；ret reader 写端保活，防回程
+    /// 泵立即 EOF 把会话 output 收走。
+    struct CountingDispatcher {
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        chunks: BatchChunks,
+        keepers: Arc<parking_lot::Mutex<Vec<pipe::Writer>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Dispatcher for CountingDispatcher {
+        async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+            let (ret_r, ret_w) = pipe::new();
+            self.keepers.lock().push(ret_w);
+            Ok(Link {
+                reader: Box::new(ret_r),
+                writer: Box::new(CountingWriter {
+                    writes: Arc::clone(&self.writes),
+                    chunks: Arc::clone(&self.chunks),
+                }),
+            })
+        }
+    }
+
+    fn counting_worker() -> (Arc<ServerWorker>, Arc<std::sync::atomic::AtomicUsize>, BatchChunks) {
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunks = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server = Arc::new(ServerWorker::new(Arc::new(CountingDispatcher {
+            writes: Arc::clone(&writes),
+            chunks: Arc::clone(&chunks),
+            keepers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        })));
+        (server, writes, chunks)
+    }
+
+    /// 同会话连续 DATA Keep 帧并成一次 session.output 写（无聚批世界是
+    /// 逐帧 3 次写，这里是 New data + Keep 批共 2 次）。
+    #[tokio::test]
+    async fn keep_frames_same_session_batch_into_single_output_write() {
+        let (server, writes, chunks) = counting_worker();
+        let (_lw_r, lw_w) = pipe::new();
+        let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+            Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+        let mut wire =
+            batch_new_frame_with_data(FrameMetadata::new_session(1, batch_tcp_dest()), b"hi");
+        wire.extend(keep_frame_with_data(1, b"wor"));
+        wire.extend(keep_frame_with_data(1, b"ld!"));
+        let mut reader = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+        for _ in 0..3 {
+            assert!(server.process_frame(&mut reader, &link_writer).await.expect("frame ok"));
+        }
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 2, "两个 Keep 并成一批");
+        assert_eq!(*chunks.lock(), vec![b"hi".to_vec(), b"world!".to_vec()]);
+    }
+
+    /// 对照：Keep 之后无在途字节（缓冲触空）不建立批——保持即时 dispatch，
+    /// 不把载荷悬挂在批槽里。
+    #[tokio::test]
+    async fn lone_keep_frame_without_inflight_bytes_dispatches_immediately() {
+        let (server, writes, chunks) = counting_worker();
+        let (_lw_r, lw_w) = pipe::new();
+        let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+            Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+        let mut wire =
+            batch_new_frame_with_data(FrameMetadata::new_session(1, batch_tcp_dest()), b"hi");
+        wire.extend(keep_frame_with_data(1, b"only"));
+        let mut reader = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+        for _ in 0..2 {
+            assert!(server.process_frame(&mut reader, &link_writer).await.expect("frame ok"));
+        }
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 2, "孤帧即时落盘");
+        assert_eq!(*chunks.lock(), vec![b"hi".to_vec(), b"only".to_vec()]);
+    }
+
+    /// XUDP 逐包目标（#123）：同会话 Keep 帧目标不同时不得并批（合并会让
+    /// 全部 buffer 被 set_udp 成首帧目标）；同目标连续帧仍聚批。
+    #[tokio::test]
+    async fn xudp_keep_frames_merge_only_with_matching_target() {
+        let (server, writes, chunks) = counting_worker();
+        let (_lw_r, lw_w) = pipe::new();
+        let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+            Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+        let dest_a = batch_udp_dest();
+        let dest_b = Destination::new(
+            Address::ipv4(std::net::Ipv4Addr::new(8, 8, 4, 4)),
+            Port::new(53),
+            Network::UDP,
+        );
+        let gid = [7u8; 8];
+        let mut new_meta = FrameMetadata::new_session(9, dest_a.clone());
+        new_meta.set_global_id(gid);
+        let mut wire = batch_new_frame_with_data(new_meta, b"p");
+        // 同目标连续帧：并批（Keep(a) pending，Keep(a) 并入，缓冲触空落盘）。
+        wire.extend(keep_frame_with_target(9, &dest_a, b"x"));
+        wire.extend(keep_frame_with_target(9, &dest_a, b"y"));
+        // 异目标帧：不开新批也不并入——落盘旧批后逐帧 dispatch。
+        wire.extend(keep_frame_with_target(9, &dest_b, b"z"));
+        wire.extend(keep_frame_with_target(9, &dest_a, b"w"));
+
+        let mut reader = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+        for _ in 0..5 {
+            assert!(server.process_frame(&mut reader, &link_writer).await.expect("frame ok"));
+        }
+
+        // New("p") + 同目标批("xy") + 异目标逐帧("z"、"w") = 4 次写。
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 4, "异目标帧不得并批");
+        let payloads: Vec<Vec<u8>> =
+            chunks.lock().iter().map(|c| xudp_payloads(c)).map(|mut v| v.remove(0)).collect();
+        assert_eq!(
+            payloads,
+            vec![b"p".to_vec(), b"xy".to_vec(), b"z".to_vec(), b"w".to_vec()],
+            "逐包目标帧的载荷与批次边界"
+        );
+    }
+
+    /// 控制帧（End）落在批之后：pending 批先落盘再关会话，数据不随批悬挂
+    /// 丢失（GH #140 帧序不变）。
+    #[tokio::test]
+    async fn end_frame_flushes_pending_batch_before_closing_session() {
+        let (server, writes, chunks) = counting_worker();
+        let (_lw_r, lw_w) = pipe::new();
+        let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+            Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+        let mut wire =
+            batch_new_frame_with_data(FrameMetadata::new_session(2, batch_tcp_dest()), b"hi");
+        wire.extend(keep_frame_with_data(2, b"a"));
+        wire.extend(FrameMetadata::end_session(2).to_bytes().unwrap());
+        let mut reader = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+        for _ in 0..3 {
+            assert!(server.process_frame(&mut reader, &link_writer).await.expect("frame ok"));
+        }
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 2, "批在 End 前落盘");
+        assert_eq!(*chunks.lock(), vec![b"hi".to_vec(), b"a".to_vec()]);
+        assert!(server.session_manager().get(2).await.is_none(), "End 已关会话");
     }
 
     /// GH #57 回归：close 必须打断 metadata/payload 中途的阻塞读（Go

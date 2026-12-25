@@ -292,6 +292,14 @@ impl BufferedReader {
     pub fn is_interrupted(&self) -> bool {
         self.interrupt.is_interrupted()
     }
+
+    /// 当前内部缓存字节数（不消费）。`0` = 下一次读必须触底层（可能阻塞）；
+    /// `>0` = 缓存里已有字节，短路读会同步完成。帧处理循环用它判断「下一帧
+    /// 是否已在途」（bd 06cln 聚批的前瞻依据），不做任何等待。
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
 }
 
 impl Reader for BufferedReader {
@@ -324,6 +332,24 @@ mod tests {
             self.0.lock().expect("sink poisoned").extend_from_slice(&mb.to_vec());
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn test_buffered_len_tracks_cache_without_consuming() {
+        let mut reader = BufferedReader::new(make_cursor_reader(b"abcdef"));
+        assert_eq!(reader.buffered_len(), 0, "fresh reader must not report cached bytes");
+        let mut head = [0u8; 2];
+        reader.read(&mut head).await.expect("read failed");
+        assert_eq!(&head, b"ab");
+        assert_eq!(
+            reader.buffered_len(),
+            4,
+            "underlying pull lands in cache; probe must not consume"
+        );
+        let mut rest = [0u8; 4];
+        reader.read(&mut rest).await.expect("read failed");
+        assert_eq!(&rest, b"cdef");
+        assert_eq!(reader.buffered_len(), 0, "drained cache must report zero again");
     }
 
     #[tokio::test]
