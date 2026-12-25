@@ -1200,10 +1200,22 @@ where
             let mut dw_bytes: u64 = 0;
             loop {
                 let (mb, _permit) = tokio::select! {
+                    biased;
                     _ = wait_abort(&mut abort_rx) => break,
                     r = down_rx.recv() => match r {
                         Some(item) => item,
                         None => break,
+                    },
+                    // 泵回合边界（bd lqvkk 写聚合）：下行无货且响应写端有聚合
+                    // 积压 → 推积压（vless F2 / socks 入站响应写端 = AggWriter
+                    // 预算 32KiB 攒批；无此臂串行因果链死等，e2e 实锤）。
+                    // biased 下行优先：有货继续攒（预算满由聚合器自推）。
+                    // 写错误收敛本向（同 write_multi_buffer 错误语义）。
+                    res = writer.flush_pending(), if writer.has_pending() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        continue;
                     },
                 };
                 if p7lm_trace {

@@ -580,6 +580,15 @@ async fn establish_conn(
             .await
             .map_err(|e| format!("vless vision pre-padding: {e}"))?;
         conn = Box::new(vision);
+    } else if command != VlessCommand::Mux {
+        // 写聚合（bd lqvkk）：非 vision 请求帧写攒批到 32KiB/次。vision 的
+        // DIRECT 裸写通道与聚合积压乱序不兼容（红线），vision 臂不 wrap。
+        // env 门 XRAY_WRITE_AGG=0 关闭（对照测量）。响应头延迟读的时序由
+        // ResponseHeaderReader 首读前的 poll_flush 承接（其 poll_read 头
+        // 消费前把挂起写推到 wire，含聚合壳积压）。
+        // **Mux 命令排除**：carrier 连接不聚合（vless_mux 死锁缺口；mux 走
+        // 自身帧批 #1093）——Mux 在 udp_via_mux 改写后已并入 command 变量。
+        conn = xray_transport::writeagg::wrap_conn(conn);
     }
 
     // UDP：长度前缀分帧（Go EncodeBodyAddons UDP → MultiLengthPacketWriter /

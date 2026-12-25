@@ -138,7 +138,9 @@ impl<C> ResponseHeaderReader<C> {
 
 impl<C> AsyncRead for ResponseHeaderReader<C>
 where
-    C: AsyncRead + Unpin,
+    // AsyncWrite：头消费前需 poll_flush 内层（挂起写推到
+    // wire，见 poll_read）。
+    C: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -147,6 +149,14 @@ where
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.done {
+            // 延迟头消费的前置条件（bd lqvkk）：请求可能还挂在写缓冲里——
+            // 直写 socket 的写半、BufWriter 型内层（TLS sendable_tls）、或
+            // 跨调用写聚合壳（xray-buf writeagg 预算 32KiB 积压）都会让
+            // 「poll_write 已 Ok」≠「已到 wire」。服务端收到请求才回响应头，
+            // fill_head 的读会空等错位字节。此处一次性 poll_flush 把挂起写
+            // 推到 wire（仅头消费前一次；done 后直通零成本）。对应 Go
+            // postRequest 并发时序里 bufio SetFlushNext 的显式职责。
+            std::task::ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
             // 头部至少 2 字节（version + addon_len）
             if let Poll::Ready(Err(e)) = Self::fill_head(&mut this.inner, cx, &mut this.head, 2) {
                 return Poll::Ready(Err(e));

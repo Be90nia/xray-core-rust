@@ -27,7 +27,7 @@ use tokio::{
     net::TcpStream,
 };
 use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
-use xray_buf::io::{new_coalescing_writer, new_reader, new_reader_with_capacity, new_writer};
+use xray_buf::io::{new_reader, new_reader_with_capacity, new_writer};
 use xray_common::net::{destination::Destination, network::Network, port::Port};
 use xray_frame::{LogFacade, deadline::Budget};
 use xray_transport::{
@@ -862,13 +862,17 @@ where
             let (rh, wh) = tokio::io::split(stream);
             Link::new(new_reader(rh), new_writer(wh))
         },
-        // F2 服务端写聚合：仅 flow=""（非 vision）TCP 分派启用——vision 帧写批
-        // 边界（IsCompleteRecord 语义）逐批原样；UDP/Mux/Rvs 分派不经此处。
-        // 聚合边界 = 单次 write_multi_buffer 调用（wire 写缓冲拼接，非应用帧）。
+        // F2 服务端写聚合（bd lqvkk 由 writeagg::AggWriter 承接，跨调用预算
+        // 32KiB 聚合为 F2 单调用拼接的超集）：仅 flow=""（非 vision）TCP 分派
+        // 启用——vision 帧写批边界（IsCompleteRecord 语义）逐批原样；UDP/Mux/
+        // Rvs 分派不经此处。响应写端被 pump 回合边界 flush 臂兜底（bridge
+        // down_writer / relay_pump down 腿 select writer.flush_pending），
+        // 不依赖本臂自推；users-form 回程 2B 根因在出站壳 frozen_reader 未
+        // 转发（a4ff9817 已修），与本臂无关。
         (None, _, _) => Link::new(
             // bd 2bw8f：按入站 TLS 报告容量建读器（0 = 池化 8KiB 不变）。
             new_reader_with_capacity(reader, readbuf),
-            new_coalescing_writer(write_half),
+            xray_buf::writeagg::maybe_wrap_writer(write_half),
         ),
     };
     let _ = handler.dispatch_with_access(&dest, link, access.clone()).await;

@@ -911,7 +911,13 @@ impl ClientWorker {
             Some(mut w) => {
                 // 整帧一次底层写：payload 可能是多块 MultiBuffer（read_at_most 切片/
                 // 底层 piece），impl 会按块拆成多次下游写（对齐服务端 #1093 direct）。
-                let failed = w.write_multi_buffer_direct(data).await.err().map(|e| e.to_string());
+                // bd lqvkk：session.output 直通 link.writer（入站 socks/mixed 响应
+                // 写端为 AggWriter 聚合壳）——write Ok ≠ 到 wire，每帧写后
+                // flush_pending 推净（vless_mux no_data 实锤）。
+                let failed = match w.write_multi_buffer_direct(data).await {
+                    Ok(()) => w.flush_pending().await.err().map(|e| e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     w.shutdown();

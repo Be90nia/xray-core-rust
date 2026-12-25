@@ -779,7 +779,13 @@ impl Carrier {
         let outcome = tokio::select! {
             biased;
             _ = wait_aborted(&mut abort_rx) => DirectOutcome::Aborted,
-            result = writer.write_multi_buffer(mb) => DirectOutcome::Write(result),
+            // bd lqvkk 写聚合：carrier 写端套写聚合壳时 poll_write Ok ≠ 已到
+            // wire——mux 帧调度是请求-响应因果（对端收不到帧不回帧，writer
+            // 任务挂下一帧 select 无人驱动 flush ⇒ 死锁）。每帧写后推净。
+            result = async {
+                writer.write_multi_buffer(mb).await?;
+                writer.flush_pending().await.map_err(buf_io::Error::WriteIo)
+            } => DirectOutcome::Write(result),
         };
         guard.completed = true;
         match outcome {
@@ -1249,7 +1255,12 @@ async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn 
                 let result = tokio::select! {
                     biased;
                     _ = wait_aborted(&mut abort_rx) => None,
-                    res = writer.write_multi_buffer(mb) => Some(res),
+                    // bd lqvkk 写聚合：同 direct 快路径——每帧写后推净下游
+                    // 聚合/BufWriter 缓冲，保帧因果。
+                    res = async {
+                        writer.write_multi_buffer(mb).await?;
+                        writer.flush_pending().await.map_err(buf_io::Error::WriteIo)
+                    } => Some(res),
                 };
                 match result {
                     Some(Ok(())) => {

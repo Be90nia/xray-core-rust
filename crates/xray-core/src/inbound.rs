@@ -278,6 +278,12 @@ impl InboundConnMeta for TcpStream {
 
     fn into_link_io(self) -> (Box<dyn Reader>, Box<dyn Writer>) {
         let (rd, wr) = self.into_split();
+        // **写聚合退出**（bd lqvkk round8 回归实锤）：入站响应写端的消费泵
+        // 枚举不完——bridge/relay_pump 之外的直写面（blackhole 403、路由
+        // 拒绝、dokodemo capture/测试 handler、sniffer、mask 探测、UDP relay）
+        // 无 flush 泵臂，AggWriter 积压随 drop 丢失或滞留（Interop geoip/dokodemo
+        // 挂死实锤）。原则「宁可缩小 wrap 面」：该腿退回写穿 new_writer，
+        // 聚合收益保留在有 flush 臂的消费面（vless F2、vmess 整流、ss、freedom）。
         (new_readv_reader(rd), new_writer(wr))
     }
 }
@@ -298,6 +304,7 @@ impl InboundConnMeta for Box<dyn xray_transport::connection::Connection> {
 
     fn into_link_io(self) -> (Box<dyn Reader>, Box<dyn Writer>) {
         let (rd, wr) = tokio::io::split(self);
+        // 写聚合退出（bd lqvkk round8）：同裸 TCP 分支——消费泵枚举不完。
         (new_reader(rd), new_writer(wr))
     }
 }
@@ -331,6 +338,8 @@ impl InboundConnMeta for MaybeTcpMaskConn<TcpStream> {
             Self::Plain(c) => c.into_link_io(),
             Self::Masked(m) => {
                 let (rd, wr) = tokio::io::split(m);
+                // 写聚合退出（bd lqvkk round8）：mask 臂同上——finalmask 探测/
+                // 响应直写面无 flush 泵臂（dokodemo_inbound_wears_finalmask 实锤）。
                 (new_reader(rd), new_writer(wr))
             },
         }
@@ -2424,9 +2433,15 @@ async fn ss_dispatch<C>(
     handler: std::sync::Arc<dyn DispatchHandler>,
     access: xray_app_dispatcher::AccessContext,
 ) where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    // Sync：wrap_conn 需 `Connection`（Send+Sync）；TLS/TCP wire 流均满足。
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    let (r, w) = tokio::io::split(xray_proxy_ss::SsStreamConn::new(ss_stream));
+    // 写聚合（bd lqvkk）：响应帧写进积压攒批，读腿（upstream 读）回合边界
+    // 非阻塞推积压。env 门 XRAY_WRITE_AGG=0 关闭。
+    let conn =
+        xray_transport::writeagg::wrap_conn(Box::new(xray_proxy_ss::SsStreamConn::new(ss_stream))
+            as Box<dyn xray_transport::connection::Connection>);
+    let (r, w) = tokio::io::split(conn);
     let link = Link::new(new_reader(r), xray_proxy_ss::conn::new_link_writer(w));
     let _ = handler.dispatch_with_access(&dest, link, access).await;
 }
@@ -2442,7 +2457,8 @@ pub(crate) async fn ss_legacy_pipeline<C>(
     // sm80④：policy Timeouts.Handshake（Go SessionDefault 60s 同源；装配层注入）
     handshake_timeout: std::time::Duration,
 ) where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    // Sync：下行 ss_dispatch 经 wrap_conn 装 `Connection`（Send+Sync）。
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
     // 首包读超时：静默连接占位防护；transport 分支共用本函数，一并覆盖。
     let handshake = match tokio::time::timeout(handshake_timeout, ib.handle_conn(stream)).await {
@@ -2623,7 +2639,8 @@ pub(crate) async fn ss_mode_conn_pipeline<C>(
     // Legacy / Ss2022 单用户的握手限时；Multi / Relay 保持既有 DEFAULT_HANDSHAKE_TIMEOUT
     handshake_timeout: std::time::Duration,
 ) where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    // Sync：ss_dispatch 经 wrap_conn 装 `Connection`（Send+Sync）；wire 流均满足。
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
     match mode {
         SsInboundMode::Legacy(ib) => {
@@ -8969,6 +8986,10 @@ mod tests {
                 let mut mb = xray_buf::multi::MultiBuffer::new();
                 mb.merge_bytes(b"ok");
                 let _ = writer.write_multi_buffer(mb).await;
+                // bd lqvkk：link.writer 可能是入站响应写端 AggWriter（socks/
+                // mixed/dokodemo into_link_io wrap，32KiB 攒批）——"ok" 进积压
+                // 不推，bench read_exact 挂死（dokodemo_tcp_* 实锤）。推净。
+                let _ = writer.flush_pending().await;
                 // drain 入站：socket 带未读数据关闭会触发 RST
                 loop {
                     match reader.read_multi_buffer().await {
@@ -15504,6 +15525,10 @@ mod tests {
                 let mut mb = xray_buf::multi::MultiBuffer::new();
                 mb.merge_bytes(b"ok");
                 let _ = writer.write_multi_buffer(mb).await;
+                // bd lqvkk：link.writer 可能是入站响应写端 AggWriter（socks/
+                // mixed/dokodemo into_link_io wrap，32KiB 攒批）——"ok" 进积压
+                // 不推，bench read_exact 挂死（dokodemo_tcp_* 实锤）。推净。
+                let _ = writer.flush_pending().await;
                 // drain 入站：socket 带未读数据关闭会触发 RST
                 loop {
                     match reader.read_multi_buffer().await {

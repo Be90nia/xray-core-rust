@@ -296,6 +296,13 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
                 })
                 .await
                 .map_err(|e| format!("failed to find an available destination: {e}"))?;
+            // 写聚合（bd lqvkk）：请求帧写进积压攒批（预算 32KiB），读腿
+            // （响应解帧读）回合边界非阻塞推积压。env 门 XRAY_WRITE_AGG=0 关。
+            // **mux carrier（v1.mux.cool）排除**：carrier 不聚合（vless_mux 死锁
+            // 缺口；mux 走自身帧批 #1093）。
+            if !matches!(&target_addr, Address::Domain(d) if d == "v1.mux.cool") {
+                conn = xray_transport::writeagg::wrap_conn(conn);
+            }
 
             // 2. 解析 security：Auto → 具体算法（与 server 端 has_aes_gcm_hardware_support
             //    同语义）。 客户端发送具体 security 字节，服务端直接使用 → 两端 body 算法必一致。
