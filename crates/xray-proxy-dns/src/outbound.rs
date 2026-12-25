@@ -89,7 +89,11 @@ impl DnsOutbound {
             .await
             .map_err(|e| DnsProxyError::UpstreamForwardFailed(e.to_string()))?;
         // lookup.message() 是上游返回的完整 DNS Message（含 answers）。
-        let response = lookup.message().clone().into_response();
+        let mut response = lookup.message().clone().into_response();
+        // 事务 ID 回写客户端原 ID（bd boo73）：lookup 携带的是 hickory 内部生成 ID，
+        // 不回写客户端将收到陌生 ID 而无法配对请求（Go dns.go handleIPQuery 以
+        // parseQuery 解析出的客户端 id 构建响应头）。
+        response.metadata.id = request.id;
         response.to_vec().map_err(|e| DnsProxyError::ResponseBuildFailed(e.to_string()))
     }
 }

@@ -441,4 +441,81 @@ mod tests {
 
         server.await.expect("server task");
     }
+
+    /// bd boo73 基建：mock UDP DNS 上游（回显收到的 question + A 1.2.3.4 应答）。
+    /// 上游看到的 id 是 hickory 内部生成 ID——outbound 若不回写客户端 ID 即在此暴露。
+    async fn spawn_mock_udp_dns() -> u16 {
+        use std::net::Ipv4Addr;
+
+        use hickory_resolver::proto::{
+            op::{Message as HickoryMessage, MessageType, OpCode},
+            rr::{RData, Record, rdata::A},
+        };
+        use tokio::net::UdpSocket;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let port = sock.local_addr().expect("addr").port();
+        xray_common::testing::spawn("mock-udp-dns-echo", async move {
+            let mut buf = [0u8; 1500];
+            let (len, client) = sock.recv_from(&mut buf).await.expect("recv");
+            let req = HickoryMessage::from_vec(&buf[..len]).expect("parse query");
+            let mut resp = HickoryMessage::new(req.id, MessageType::Response, OpCode::Query);
+            if let Some(q) = req.queries.first().cloned() {
+                let name = q.name().clone();
+                resp.add_query(q);
+                let record = Record::from_rdata(name, 300, RData::A(A(Ipv4Addr::new(1, 2, 3, 4))));
+                resp.add_answer(record);
+            }
+            let bytes = resp.to_vec().expect("serialize");
+            sock.send_to(&bytes, client).await.expect("send");
+        });
+        port
+    }
+
+    /// bd boo73 基建：known-ID 查询（make_query_bytes 的 ID 参数化版）。
+    fn make_query_bytes_with_id(id: u16, domain: &str, q_type: u16) -> Vec<u8> {
+        let mut buf = make_query_bytes(domain, q_type);
+        buf[..2].copy_from_slice(&id.to_be_bytes());
+        buf
+    }
+
+    /// bd boo73 基建：inbound 接 mock 上游端口。
+    fn make_inbound_with_rules_and_upstream(
+        rules: Vec<DnsRuleConfig>,
+        upstream_port: u16,
+    ) -> DnsInbound {
+        let cfg = Config { rule: rules, ..Default::default() };
+        let handler = Handler::init(&cfg, Duration::from_secs(5));
+        let outbound = DnsOutbound::new_with_servers(
+            "mock-upstream",
+            &[(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), upstream_port)],
+        )
+        .expect("build outbound");
+        DnsInbound::new("test-in", handler, outbound)
+    }
+
+    /// bd boo73 回归：上游成功（Direct 转发）路径——响应事务 ID 必须等于客户端请求 ID。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forward_response_preserves_client_id() {
+        let port = spawn_mock_udp_dns().await;
+        let rules = vec![DnsRuleConfig { action: RuleAction::Direct, ..Default::default() }];
+        let inbound = make_inbound_with_rules_and_upstream(rules, port);
+        let query = make_query_bytes_with_id(0x1234, "example.com", 1);
+        let response =
+            inbound.handle_packet(&query).await.expect("process").expect("Direct 动作应返回 Some");
+        let parsed = hickory_resolver::proto::op::Message::from_vec(&response).expect("parse resp");
+        assert_eq!(parsed.id, 0x1234, "响应 ID 必须等于客户端请求 ID（bd boo73）");
+    }
+
+    /// bd boo73 回归：Hijack 路径（无规则 → Go 默认 A/AAAA = Hijack，同转 outbound）同样保 ID。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hijack_response_preserves_client_id() {
+        let port = spawn_mock_udp_dns().await;
+        let inbound = make_inbound_with_rules_and_upstream(vec![], port);
+        let query = make_query_bytes_with_id(0x1234, "example.com", 1);
+        let response =
+            inbound.handle_packet(&query).await.expect("process").expect("Hijack 动作应返回 Some");
+        let parsed = hickory_resolver::proto::op::Message::from_vec(&response).expect("parse resp");
+        assert_eq!(parsed.id, 0x1234, "响应 ID 必须等于客户端请求 ID（bd boo73）");
+    }
 }
