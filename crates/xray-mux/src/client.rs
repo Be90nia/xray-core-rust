@@ -879,7 +879,7 @@ impl ClientWorker {
     /// 对应 Go `handleStatusKeep`（client.go:347-370）。
     /// 未知 session：ResponseWriter 发 End 帧通知对端 + 丢弃数据。
     /// 返回 `true` 表示致命错误（fetch_output 应退出）。
-    async fn handle_status_keep(&self, meta: &FrameMetadata, mut data: Buffer) -> bool {
+    async fn handle_status_keep(&self, meta: &FrameMetadata, mut data: MultiBuffer) -> bool {
         let Some(session) = self.session_manager.get(meta.session_id()).await else {
             let mut closing = MuxWriter::new_response_writer(
                 meta.session_id(),
@@ -893,10 +893,12 @@ impl ClientWorker {
         }
         // 逐包目标随载荷进入 XudpFramingWriter（#123）：Keep 帧目标不是会话首包目标
         if let Some(target) = meta.target() {
-            data.set_udp(Some(target.to_udp_target()));
+            let t = Some(target.to_udp_target());
+            for b in data.iter_mut() {
+                b.set_udp(t.clone());
+            }
         }
         session.add_downlink_bytes(data.len() as u64);
-        let mb = MultiBuffer::from_buffer(data);
         // PM-13：output 锁不跨 carrier 写——take 出所有权落盘再原样归还（同
         // Session::close 的修法）。持锁写会与该会话 close/interrupt 的 take 窗口
         // 互卡在 carrier 写上；写期间 close 的 take 看到 None 跳过 shutdown 时，
@@ -907,7 +909,9 @@ impl ClientWorker {
         #[allow(clippy::blocks_in_conditions)]
         let write_failure = match { session.output().await.take() } {
             Some(mut w) => {
-                let failed = w.write_multi_buffer_impl(mb).await.err().map(|e| e.to_string());
+                // 整帧一次底层写：payload 可能是多块 MultiBuffer（read_at_most 切片/
+                // 底层 piece），impl 会按块拆成多次下游写（对齐服务端 #1093 direct）。
+                let failed = w.write_multi_buffer_direct(data).await.err().map(|e| e.to_string());
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     w.shutdown();
@@ -999,7 +1003,7 @@ pub(crate) async fn wait_done(mut rx: watch::Receiver<bool>) {
 /// 从 carrier 读取一个完整帧（metadata + 可选 data）。
 ///
 /// 返回 `Err("")` 表示干净 EOF（对端正常关闭），其余为错误描述。
-async fn read_frame(reader: &mut BufferedReader) -> Result<(FrameMetadata, Buffer), String> {
+async fn read_frame(reader: &mut BufferedReader) -> Result<(FrameMetadata, MultiBuffer), String> {
     let mut len_buf = [0u8; 2];
     read_exact(reader, &mut len_buf).await?;
     let meta_len = u16::from_be_bytes(len_buf) as usize;
@@ -1014,18 +1018,16 @@ async fn read_frame(reader: &mut BufferedReader) -> Result<(FrameMetadata, Buffe
     let (meta, _) =
         FrameMetadata::read_from_bytes(board.bytes()).map_err(|e| format!("parse meta: {e:?}"))?;
 
-    // payload 直读进池化 Buffer（免中间 Vec 与下游 from_vec 二次拷贝）
-    let data: Buffer = if meta.has_data() {
+    // payload 零拷贝直取 MultiBuffer piece（bd tb90u，对齐 #1091 服务端）：
+    // read_at_most 缓存命中切 split_bytes 切片、缓存空直传底层 piece，免逐字节
+    // 回拷进单 Buffer；下游 write 直接消费本 MultiBuffer。
+    let data: MultiBuffer = if meta.has_data() {
         let mut size_buf = [0u8; 2];
         read_exact(reader, &mut size_buf).await?;
         let size = u16::from_be_bytes(size_buf) as usize;
-        // 按声明长度取池块（bd n6jqu F5）：定长 8 KiB 会让 >8 KiB 帧（Packet 方向
-        // 的 32/64 KiB 读块）在此 Err 并拆掉整条 carrier；池按层向上取整，常况不变。
-        let mut payload = Buffer::new_pooled(size);
-        read_exact_buffer(reader, &mut payload, size).await?;
-        payload
+        read_exact_multi(reader, size).await?
     } else {
-        Buffer::with_capacity(0)
+        MultiBuffer::new()
     };
     Ok((meta, data))
 }
@@ -1067,6 +1069,35 @@ async fn read_exact_buffer(
         off += got;
     }
     Ok(())
+}
+
+/// 精确读取 n 字节为 MultiBuffer piece（bd tb90u）：复用
+/// [`BufferedReader::read_at_most`]——缓存命中走 `split_bytes` 零拷贝切片，缓存空
+/// 直传底层 piece，超限部分留在缓存。错误语义同 `read_exact`：`Err("")` = 干净
+/// EOF，部分读后 EOF 带偏移描述。
+async fn read_exact_multi(reader: &mut BufferedReader, n: usize) -> Result<MultiBuffer, String> {
+    let mut out = MultiBuffer::new();
+    let mut off = 0;
+    while off < n {
+        let piece = match reader.read_at_most(n - off).await {
+            Ok(p) => p,
+            Err(xray_buf::io::Error::Eof) => {
+                return Err(if off == 0 {
+                    String::new()
+                } else {
+                    format!("EOF at offset {off}/{n}")
+                });
+            },
+            Err(e) => return Err(e.to_string()),
+        };
+        let got = piece.len();
+        if got == 0 {
+            return Err(if off == 0 { String::new() } else { format!("EOF at offset {off}/{n}") });
+        }
+        off += got;
+        out.merge(piece);
+    }
+    Ok(out)
 }
 
 // ========== DialingWorkerFactory ==========
@@ -1797,7 +1828,7 @@ mod tests {
         assert_eq!(meta.session_id(), 7);
         assert!(meta.has_data());
         assert_eq!(payload.len(), BIG, "32 KiB payload must arrive intact");
-        assert!(payload.bytes().iter().all(|&b| b == 0x5A), "payload corrupted");
+        assert!(payload.to_vec().iter().all(|&b| b == 0x5A), "payload corrupted");
         let (end, _) = read_frame(&mut reader).await.expect("End frame");
         assert!(!end.has_data(), "第二个帧只能是 End（无数据 ⇒ 写侧未切分）");
     }
@@ -2661,7 +2692,12 @@ mod tests {
                 Network::UDP,
             ),
         );
-        let fatal = worker.handle_status_keep(&meta, Buffer::from_vec(b"payload".to_vec())).await;
+        let fatal = worker
+            .handle_status_keep(
+                &meta,
+                MultiBuffer::from_buffer(Buffer::from_vec(b"payload".to_vec())),
+            )
+            .await;
         assert!(!fatal, "session-local destination failure must not tear down carrier");
         assert!(session.is_closed());
         match session.failure() {
