@@ -161,6 +161,12 @@ impl Connection for ServerConn {
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         Ok(Some(self.local_addr))
     }
+
+    fn tls_readbuf_size(&self) -> usize {
+        // bd h8apu：上传流按批交付（hyper h2 chunk ≤16KiB），与 TLS 同档 64KiB
+        // 读窗——缺省 8KiB 会把每 16KiB 上传 chunk 劈两次读（R1b 传号后生效）。
+        64 * 1024
+    }
 }
 
 /// 新连接回调（对应 Go `internet.ConnHandler`）。
@@ -208,6 +214,27 @@ mod vectored_tests {
         assert!(frame[..8 * 1024].iter().all(|&x| x == 0xAA));
         assert!(frame[8 * 1024..].iter().all(|&x| x == 0xBB));
         assert!(rx.recv().await.is_none(), "同一批只产一帧");
+    }
+
+    /// bd h8apu：ServerConn 必须报告 64KiB 读窗（VLESS 入站经 R1b 传号按此建读器；
+    /// 不实现则缺省 0 → 8KiB 批粒度，16KiB 上传 chunk 被劈两批）。
+    #[tokio::test]
+    async fn server_conn_reports_read_window() {
+        let (tx, _rx) =
+            tokio::sync::mpsc::channel::<io::Result<hyper::body::Frame<bytes::Bytes>>>(1);
+        let (close, _guard) = ServerConnCloseSignal::new();
+        let conn = ServerConn {
+            reader: Box::new(tokio::io::empty()),
+            writer: Box::new(crate::hub::dl_stream::MpscDownlinkWriter::new(tx)),
+            remote_addr: "127.0.0.1:1".parse().expect("addr"),
+            local_addr: "127.0.0.1:2".parse().expect("addr"),
+            close_signal: close,
+        };
+        assert_eq!(
+            conn.tls_readbuf_size(),
+            64 * 1024,
+            "ServerConn 读窗口必须为 64KiB（缺省 0 → 8KiB 劈批）"
+        );
     }
 }
 

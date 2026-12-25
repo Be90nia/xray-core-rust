@@ -981,6 +981,12 @@ where
     fn local_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
         self.inner.local_addr()
     }
+
+    fn tls_readbuf_size(&self) -> usize {
+        // 只转发读批窗口（bd 3qcfi）：写批 IsCompleteRecord 状态机不动；
+        // poll_read 内层 read_tmp 16KiB 自然封顶，仅避免外层读腿退回 8KiB。
+        self.inner.tls_readbuf_size()
+    }
 }
 
 /// 在 IoSlice 批上定位全局偏移 `[off, end)` 是否落在单个切片内；
@@ -3526,5 +3532,58 @@ mod tests {
         let mut got = [0u8; 32];
         let err = conn.read(&mut got).await.expect_err("truncated header must not become payload");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// bd 3qcfi：VisionConn 读窗透传内层（桥层按此建读器；不转发则 8KiB 劈批）。
+    /// 负向对照：删掉 Connection impl 的 `tls_readbuf_size` → 缺省 0 必红。
+    #[tokio::test]
+    async fn connection_forwards_tls_readbuf_size() {
+        struct WindowConn;
+        impl AsyncRead for WindowConn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for WindowConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl InnerRawClone for WindowConn {}
+        impl Connection for WindowConn {
+            fn remote_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> io::Result<Option<std::net::SocketAddr>> {
+                Ok(None)
+            }
+
+            fn tls_readbuf_size(&self) -> usize {
+                64 * 1024
+            }
+        }
+        let conn = VisionConn::new(WindowConn, vec![0xABu8; 16]);
+        assert_eq!(
+            conn.tls_readbuf_size(),
+            64 * 1024,
+            "内层 64KiB 读窗必须透传（不转发则 0 → 读器退回 8KiB）"
+        );
     }
 }

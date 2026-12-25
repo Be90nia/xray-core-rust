@@ -1110,7 +1110,10 @@ pub(crate) fn vless_transport_on_conn(
         let handler = Arc::clone(&handler);
         let validator = Arc::clone(&validator);
         let fallbacks = fallbacks.clone();
-        let options = options.clone();
+        // bd lqvkk：transport hub 已终结 TLS / 上传流并报告读批窗口（httpupgrade/
+        // splithttp 64KiB；ws/grpc 报 0 不变）——传进本连接 options 供下游建读器。
+        let mut options = options.clone();
+        options.tls_readbuf_size = conn.tls_readbuf_size();
         let (peer, local) = transport_conn_addrs(conn.as_ref(), fallback_addr);
         // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
         // 并发许可，停机随父 scope 级联取消；拒发 typed 由 ConnScope 分流件留痕，
@@ -2185,5 +2188,162 @@ mod transport_on_conn_shutdown_tests {
             .expect("被拒连接必须立即关闭（peer 读不得超时）")
             .expect("read");
         assert_eq!(n, 0, "被拒连接必须 drop（peer 读 EOF）");
+    }
+}
+
+#[cfg(test)]
+mod readbuf_wiring_tests {
+    //! bd lqvkk：vless transport 入站读批窗口透传——transport hub 已终结的
+    //! TLS/上传流（httpupgrade/splithttp）报告 `tls_readbuf_size`，闭包必须写进
+    //! 本连接 `options` 供下游按报告容量建读器。
+    //! 负向对照：删掉闭包里 `options.tls_readbuf_size = conn.tls_readbuf_size()`
+    //! 第一条断言必红（8192 ≠ 16384）。
+    use std::time::Duration;
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use xray_app_dispatcher::default::{DispatchHandler, PinFuture};
+    use xray_common::net::{address::Address, destination::Destination};
+    use xray_conf::{BuiltEntry, BuiltInbound};
+    use xray_transport::{connection::Connection, link::Link};
+
+    use super::*;
+
+    /// 单次 `poll_read` 至多 16KiB 的假连接（对应 transport TLS 读批语义）。
+    struct RecordSource {
+        data: Vec<u8>,
+        pos: usize,
+        readbuf: usize,
+    }
+
+    impl AsyncRead for RecordSource {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let n = (self.data.len() - self.pos).min(16 * 1024).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for RecordSource {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Connection for RecordSource {
+        fn remote_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
+            Ok(None)
+        }
+
+        fn local_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
+            Ok(None)
+        }
+
+        fn tls_readbuf_size(&self) -> usize {
+            self.readbuf
+        }
+    }
+
+    /// 记录下发给 outbound 的首批字节数（一批 = 一次 poll_read 的产物）。
+    #[derive(Debug)]
+    struct FirstBatch(tokio::sync::mpsc::UnboundedSender<usize>);
+
+    impl DispatchHandler for FirstBatch {
+        fn tag(&self) -> &str {
+            "first-batch"
+        }
+
+        fn dispatch(&self, _dest: &Destination, mut link: Link) -> PinFuture<()> {
+            let tx = self.0.clone();
+            Box::pin(async move {
+                let mb = link.reader.read_multi_buffer().await.expect("read first batch");
+                let _ = tx.send(mb.len());
+            })
+        }
+    }
+
+    async fn first_batch(readbuf: usize) -> usize {
+        let uuid = "d342d11e-d424-4583-b36e-524ab1f0afa4";
+        let ib = BuiltInbound {
+            entry: BuiltEntry {
+                kind: "vless".into(),
+                data: format!(r#"{{"clients":[{{"id":"{uuid}"}}],"decryption":"none"}}"#)
+                    .into_bytes(),
+            },
+            tag: "vless-readwin".into(),
+            ports: vec![0],
+            listen: Some("127.0.0.1".into()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        };
+        let ohm = Arc::new(SimpleOhm::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ohm.set_default(Arc::new(FirstBatch(tx)) as Arc<dyn DispatchHandler>);
+        let validator = build_vless_validator(&ib.entry.data).expect("validator");
+        let plugin_ctx = Arc::new(xray_frame::PluginContext::for_plugin("vless-readwin"));
+        let on_conn = vless_transport_on_conn(
+            &ib,
+            &ohm,
+            &xray_transport::dialer::StreamSettings::default(),
+            validator,
+            VlessInboundOptions::default(),
+            "127.0.0.1:443".parse().expect("fallback addr"),
+            "127.0.0.1:8443",
+            &plugin_ctx,
+        )
+        .expect("vless transport on_conn");
+
+        let mut wire = Vec::new();
+        let uuid = xray_common::uuid::UUID::parse(uuid).expect("uuid");
+        xray_proxy_vless::encoding::client::encode_request_header(
+            &mut wire,
+            xray_proxy_vless::encoding::VERSION,
+            &uuid,
+            xray_proxy_vless::encoding::VlessCommand::Tcp,
+            Some(&Address::from_ipv4_bytes([127, 0, 0, 1])),
+            Some(443),
+            &xray_proxy_vless::encoding::empty_addons(),
+        )
+        .await
+        .expect("encode request header");
+        wire.extend(std::iter::repeat_n(0x5Au8, 16 * 1024 + 512));
+
+        on_conn(Box::new(RecordSource { data: wire, pos: 0, readbuf }) as Box<dyn Connection>);
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("spawned conn task must dispatch")
+            .expect("handler must report first batch")
+    }
+
+    #[tokio::test]
+    async fn vless_transport_conn_readbuf_wires_into_first_batch() {
+        assert_eq!(
+            first_batch(64 * 1024).await,
+            16 * 1024,
+            "transport 报告的 64KiB 读窗必须经 options 到达读器（缺接线则 8192）"
+        );
+        assert_eq!(first_batch(0).await, 8 * 1024, "无读窗信号必须保持池化 8KiB 批粒度");
     }
 }

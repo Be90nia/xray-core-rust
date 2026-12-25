@@ -842,7 +842,8 @@ where
                     .with_padding_seed(seed),
             );
             let (rh, wh) = tokio::io::split(stream);
-            Link::new(new_reader(rh), new_writer(wh))
+            // bd 3qcfi：读批窗口按入站报告容量建（VisionConn 内读上限 16KiB 封顶）。
+            Link::new(new_reader_with_capacity(rh, readbuf), new_writer(wh))
         },
         (Some(uuid), Some(_), true) => {
             let stream: Box<dyn VlessStream> = Box::new(
@@ -853,14 +854,14 @@ where
                     ),
             );
             let (rh, wh) = tokio::io::split(stream);
-            Link::new(new_reader(rh), new_writer(wh))
+            Link::new(new_reader_with_capacity(rh, readbuf), new_writer(wh))
         },
         (Some(uuid), None, _) => {
             let stream: Box<dyn VlessStream> = Box::new(
                 VisionConn::new(tokio::io::join(reader, write_half), uuid).with_padding_seed(seed),
             );
             let (rh, wh) = tokio::io::split(stream);
-            Link::new(new_reader(rh), new_writer(wh))
+            Link::new(new_reader_with_capacity(rh, readbuf), new_writer(wh))
         },
         // F2 服务端写聚合（bd lqvkk 由 writeagg::AggWriter 承接，跨调用预算
         // 32KiB 聚合为 F2 单调用拼接的超集）：仅 flow=""（非 vision）TCP 分派
@@ -3447,6 +3448,91 @@ mod tests {
             first_batch(64 * 1024).await,
             16 * 1024,
             "64KiB 窗口下 16KiB record 必须一批交付（回退 8KiB 则 8192）"
+        );
+        assert_eq!(first_batch(0).await, 8 * 1024, "缺省 0 必须保持池化 8KiB 批粒度");
+    }
+
+    /// bd 3qcfi：vision 臂同样按入站读批窗口建读器——首帧 16KiB（21B 头 +
+    /// 16363B content）一批交付；缺省 0 保持 8KiB 批粒度（同一帧劈两批）。
+    /// 负向对照：vision 三臂改回 `new_reader` → 第一条断言必红（8192 ≠ 16363）。
+    #[tokio::test]
+    async fn vision_dispatch_uses_inbound_readbuf_window() {
+        struct VisionFrameSource {
+            frame: Vec<u8>,
+            pos: usize,
+        }
+        impl AsyncRead for VisionFrameSource {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let n = (self.frame.len() - self.pos).min(16 * 1024).min(buf.remaining());
+                buf.put_slice(&self.frame[self.pos..self.pos + n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct BatchProbe(Arc<std::sync::atomic::AtomicUsize>);
+        impl xray_app_dispatcher::DispatchHandler for BatchProbe {
+            fn tag(&self) -> &str {
+                "vision-first-batch"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                mut link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                let slot = Arc::clone(&self.0);
+                Box::pin(async move {
+                    let mb = link.reader.read_multi_buffer().await.expect("读首批");
+                    slot.store(mb.len(), std::sync::atomic::Ordering::SeqCst);
+                })
+            }
+        }
+
+        async fn first_batch(readbuf: usize) -> usize {
+            const CONTENT: usize = 16 * 1024 - 21;
+            let (uuid, validator) = make_validator_with_user_flow(crate::FLOW_XRV, &[]);
+            let user = validator.get(&uuid).expect("vision user");
+            let mut frame = user.account.id.uuid().as_bytes().to_vec();
+            frame.push(crate::encryption::vision::COMMAND_PADDING_CONTINUE);
+            frame.extend_from_slice(&(CONTENT as u16).to_be_bytes());
+            frame.extend_from_slice(&0u16.to_be_bytes());
+            frame.extend(std::iter::repeat_n(0x5Au8, CONTENT));
+            let mut decoded = crate::encoding::server::DecodedRequest {
+                address: Some(Address::from_ipv4_bytes([127, 0, 0, 1])),
+                port: Some(443),
+                user: Some(user),
+                ..Default::default()
+            };
+            decoded.addons.flow = crate::FLOW_XRV.to_string();
+            let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
+                Arc::new(BatchProbe(Arc::clone(&slot)));
+            let access = xray_app_dispatcher::AccessContext::default();
+            finish_tcp_dispatch(
+                VisionFrameSource { frame, pos: 0 },
+                tokio::io::sink(),
+                &decoded,
+                &handler,
+                None,
+                &access,
+                None,
+                readbuf,
+            )
+            .await
+            .expect("dispatch");
+            slot.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        assert_eq!(
+            first_batch(64 * 1024).await,
+            16 * 1024 - 21,
+            "64KiB 读窗下 16KiB vision 首帧必须一批交付（回退 8KiB 则 8192）"
         );
         assert_eq!(first_batch(0).await, 8 * 1024, "缺省 0 必须保持池化 8KiB 批粒度");
     }

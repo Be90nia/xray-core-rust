@@ -2441,8 +2441,12 @@ async fn ss_dispatch<C>(
     let conn =
         xray_transport::writeagg::wrap_conn(Box::new(xray_proxy_ss::SsStreamConn::new(ss_stream))
             as Box<dyn xray_transport::connection::Connection>);
+    // bd 6eirh：SsStreamConn 一次 poll_read 交付整 chunk（READ_BUF_CAP 64KiB）；
+    // 读器按报告窗口建，缺省 8KiB 会把每 chunk 劈成多批。
+    let readbuf = xray_transport::connection::Connection::tls_readbuf_size(&*conn);
     let (r, w) = tokio::io::split(conn);
-    let link = Link::new(new_reader(r), xray_proxy_ss::conn::new_link_writer(w));
+    let link =
+        Link::new(new_reader_with_capacity(r, readbuf), xray_proxy_ss::conn::new_link_writer(w));
     let _ = handler.dispatch_with_access(&dest, link, access).await;
 }
 
@@ -5645,6 +5649,8 @@ pub(crate) async fn serve_reality_vless(
                     let mut options = options;
                     if let Some(o) = options.as_mut() {
                         o.outer_tls13 = true;
+                        // bd lqvkk：REALITY 读批窗口随 TLS 后端（rustls 64K / btls 16K）。
+                        o.tls_readbuf_size = tls.readbuf_size();
                     }
                     // Go hub.go:106-120：authConfig.Server 套在 reality 解包之后
                     // （伪装头消费在 TLS 隧道内、协议层之前）。
@@ -8543,6 +8549,73 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// bd 6eirh：ss 入站读腿按 SsStreamConn 报告的 chunk 读窗建读器——一个
+    /// 16KiB chunk 一批交付；缺省 8KiB 会把同一 chunk 劈两批。
+    /// 负向对照：`ss_dispatch` 改回 `new_reader(r)` → 第一条断言必红（8192）。
+    #[tokio::test]
+    async fn ss_dispatch_reads_first_batch_with_chunk_window() {
+        #[derive(Debug)]
+        struct FirstBatch(tokio::sync::mpsc::UnboundedSender<usize>);
+        impl DispatchHandler for FirstBatch {
+            fn tag(&self) -> &str {
+                "ss-first-batch"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                mut link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                let tx = self.0.clone();
+                Box::pin(async move {
+                    let mb = link.reader.read_multi_buffer().await.expect("读首批");
+                    let _ = tx.send(mb.len());
+                })
+            }
+        }
+
+        let account =
+            SsConfigMemoryAccount::from_proto(&xray_proto::xray::proxy::shadowsocks::Account {
+                password: "ss-readwin-pw".to_string(),
+                cipher_type: SsCipherType::Aes128Gcm.as_i32(),
+                iv_check: false,
+            })
+            .expect("ss account");
+        let ib = Arc::new(SsInbound::with_users(vec![xray_proxy_ss::validator::MemoryUser::new(
+            "rw@ss.test",
+            account.clone(),
+        )]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler: Arc<dyn DispatchHandler> = Arc::new(FirstBatch(tx));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        xray_common::testing::spawn("ss-readwin-pipeline", async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            ss_legacy_pipeline(ib, handler, conn, xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT)
+                .await;
+        });
+
+        let client =
+            xray_proxy_ss::client::Client::new(account, "127.0.0.1".to_string(), addr.port());
+        let mut stream = client
+            .dial_target_for_proxy(&Address::Domain("readwin.test".into()), 443)
+            .await
+            .expect("ss client handshake");
+        stream.write_chunk(&vec![0x5Au8; 16 * 1024]).await.expect("write chunk");
+        stream.flush().await.expect("flush");
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("ss dispatch must read first batch")
+            .expect("handler must report first batch");
+        assert_eq!(
+            first,
+            16 * 1024,
+            "64KiB 读窗下一个 16KiB SS chunk 必须一批交付（缺接线则 8KiB 劈批）"
+        );
     }
 
     /// GH #524：SS legacy UDP relay 会话 identity = 首包认证用户的 email/level
