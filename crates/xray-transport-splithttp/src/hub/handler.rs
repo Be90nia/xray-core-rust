@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::{
     HttpSession, HubConnHandler, ServerConn, ServerConnCloseSignal, SessionMap,
-    dl_stream::MpscDownlinkWriter,
+    dl_stream::{DownlinkFrameStream, MpscDownlinkWriter},
     meta::extract_meta,
     session::{SessionUpsertError, is_valid_session_id},
 };
@@ -559,10 +559,11 @@ where
         (None, Some(pump.abort_handle()), Some(cancel_tx))
     };
 
-    // 下行 body = mpsc 直推帧（C3）：dispatcher MultiBuffer 经 CoalescingWriter 聚合 →
-    // ServerConn.writer（MpscDownlinkWriter）一次拷贝产 Bytes → ReceiverStream 产
-    // Frame::data → hyper h2 DATA。对照 Go：dispatcher MultiBuffer 合并写 +
-    // httpServerConn.Write 每写即 Flush（1 写 1 Flush 无中转）。
+    // 下行 body = mpsc 直推帧（C3）：dispatcher 写半 → ServerConn.writer
+    // （MpscDownlinkWriter：池化块拷贝产 Bytes / vectored 批聚单帧 ≤64 KiB）→
+    // DownlinkFrameStream（已就绪相邻帧合到 ≤64 KiB，单帧直通零拷贝）→ hyper h2 DATA。
+    // 对照 Go：dispatcher MultiBuffer 合并写 + httpServerConn.Write 每写即 Flush（1 写
+    // 1 Flush 无中转）。
     // guard 随响应 body 存活：GET 响应终结（流结束或 hyper drop body）即触发
     // 会话删除——对齐 Go hub.go:352-353 `defer h.sessions.Delete(sessionId)`。
     // 同时触发 ServerConn 的 close signal：注入上行读 EOF，dispatcher 桥立即
@@ -576,7 +577,7 @@ where
         close_signal: Some(close_signal),
     });
     let body = StreamBody::new(GuardedStream {
-        inner: tokio_stream::wrappers::ReceiverStream::new(dl_rx),
+        inner: DownlinkFrameStream::new(dl_rx),
         _guard: guard,
         pump_abort,
         pump_cancel: pump_cancel.clone(),
