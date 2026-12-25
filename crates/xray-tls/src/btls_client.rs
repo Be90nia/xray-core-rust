@@ -2016,9 +2016,17 @@ impl<S: Connection + Unpin> AsyncRead for BtlsConn<S> {
 
 impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         // 站点归因（z02z8）：btls 逐写 record 封装分配（4y9ns 嫌疑面）。
         let _site = alloc_site::enter(alloc_site::TLS_WRITE);
@@ -2029,14 +2037,22 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
                 std::task::ready!(this.poll_drive_replay(cx))?;
             }
             let EarlyData::Offering { .. } = this.early else {
-                let write = this.stream.as_mut().poll_write(cx, buf);
+                let write = this.stream.as_mut().poll_write_vectored(cx, bufs);
                 return this.poll_write_flush_drain(cx, write);
             };
-            // 0-RTT 写窗中的写 = early data；缓存字节备拒收重发。
-            match this.stream.as_mut().poll_write(cx, buf) {
+            // 0-RTT 写窗中的写 = early data；缓存已接受字节备拒收重发。
+            match this.stream.as_mut().poll_write_vectored(cx, bufs) {
                 Poll::Ready(Ok(n)) => {
                     if let EarlyData::Offering { written } = &mut this.early {
-                        written.extend_from_slice(&buf[..n]);
+                        let mut remaining = n;
+                        for buf in bufs {
+                            let take = remaining.min(buf.len());
+                            written.extend_from_slice(&buf[..take]);
+                            remaining -= take;
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
                     }
                     // 写超 early data 上限时 BoringSSL 先完成握手再写
                     //（ssl.h:4166），此处顺带捕捉写窗关闭。
@@ -2055,6 +2071,10 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.as_ref().get_ref().is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
