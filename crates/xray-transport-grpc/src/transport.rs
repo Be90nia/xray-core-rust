@@ -14,18 +14,21 @@
 )]
 
 use std::{
+    collections::VecDeque,
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use h2::{client, server};
 use http::Request;
 use skeleton_infra::fx::Spawned;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xray_buf::{buffer::Buffer, multi::MultiBuffer};
 use xray_common::net::destination::Destination;
 use xray_frame::scope::ComponentScope;
 #[cfg(unix)]
@@ -725,16 +728,18 @@ async fn open_stream(
     let (resp_fut, send_stream) = send_req.send_request(req, false).map_err(io_err)?;
     Ok(Box::new(GunConnClient {
         send: send_stream,
-        resp: Some(resp_fut),
-        recv: None,
-        err: None,
         up_done: false,
-        rx_done: false,
-        trailers_only: false,
-        acc: Vec::new(),
-        pos: 0,
-        out: Vec::new(),
-        multi_mode: cfg.multi_mode,
+        shared: Arc::new(GunConnClientShared {
+            read: Mutex::new(GunConnClientRead {
+                resp: Some(resp_fut),
+                recv: None,
+                trailers_only: false,
+                rx_done: false,
+                decoder: HunkDecoder::new(cfg.multi_mode),
+            }),
+            err: Arc::new(Mutex::new(None)),
+            multi_mode: cfg.multi_mode,
+        }),
         _shared: Some(Arc::clone(shared)),
     }))
 }
@@ -1259,15 +1264,17 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         // h2 SendStream/RecvStream（Go hub.go gun server 形态），终态 trailers
         // （0/13）由 poll_shutdown/Drop/错误路径驱动，语义逐条对齐原泵（见 impl）。
         h2(Box::new(GunConnServer {
-            send: send_resp,
-            recv: recv_body,
-            err: None,
-            trailers_done: false,
-            acc: Vec::new(),
-            pos: 0,
-            out: Vec::new(),
-            multi_mode,
-            remote: remote_addr,
+            shared: Arc::new(GunConnServerShared {
+                send: Mutex::new(GunConnServerSend { stream: send_resp, trailers_done: false }),
+                read: Mutex::new(GunConnServerRead {
+                    recv: recv_body,
+                    decoder: HunkDecoder::new(multi_mode),
+                    rx_done: false,
+                }),
+                err: Arc::new(Mutex::new(None)),
+                remote: remote_addr,
+                multi_mode,
+            }),
         }));
     }
     // bd #506：连接结束（对端关闭/GOAWAY 或 listener close）时由宿主显式中止并等净
@@ -1320,65 +1327,176 @@ fn grpc_message_header(e: &io::Error) -> String {
     e.to_string().chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
 }
 
-/// 从累积缓冲解出尽可能多的 gRPC 帧并写入 `buf`（ReadBuf 直写；单帧放不下时进
-/// `out` 溢出缓冲，由调用方下一轮先服务）。返回是否产出了字节。
+/// gRPC hunk 字节流的增量解帧器（GunConn 直驱与零拷贝读腿共用）。
 ///
-/// 借用化解码（P1 F5 既有件 `decode_*_hunk_frame_ref`）：未压缩帧直写下游，
-/// 免每帧一次 `Vec` 分配 + 全量拷贝。`pos` 是读游标——已消费前缀由调用方在
-/// 一轮 chunk 结束时一次性前移（免每帧一次 `drain` 的尾部 memmove）。
+/// - 完整落在同一 h2 DATA chunk 内的帧：借用 `decode_*_hunk_frame_ref` 解出 payload，未压缩帧直接
+///   `Bytes::slice_ref` 零拷贝切出；
+/// - 跨 chunk 边界的帧：只把缺失的残余字节拷进 `acc`（必要拷贝），帧齐后 `freeze` 仍零拷贝切出
+///   payload；
+/// - 解出的 payload 块进 `pending`，AsyncRead 拷贝视图与 frozen 零拷贝视图共享。
 ///
-/// 缓冲里没有完整帧时直接返回（调用方继续读）。
-fn decode_frames_into(
-    acc: &[u8],
-    pos: &mut usize,
-    buf: &mut ReadBuf<'_>,
-    out: &mut Vec<u8>,
+/// 未压缩帧零拷贝；gzip 帧解压产物 `Bytes::from(Vec)`（必要拷贝，零再拷贝）。
+struct HunkDecoder {
     multi_mode: bool,
-) -> io::Result<bool> {
-    let mut produced = false;
-    loop {
-        let frame: Option<(usize, Vec<crate::encoding::HunkData<'_>>)> = if multi_mode {
-            crate::encoding::decode_multi_hunk_frame_ref(&acc[*pos..], None).map_err(io_err)?
-        } else {
-            crate::encoding::decode_hunk_frame_ref(&acc[*pos..], None)
-                .map_err(io_err)?
-                .map(|(used, data)| (used, vec![data]))
-        };
-        let Some((used, datas)) = frame else { break };
-        *pos += used;
-        for data in datas {
-            let s = data.as_slice();
-            if out.is_empty() {
-                // 分片直写：能放多少放多少，剩余进 out——ReadBuf 剩余可能小于
-                // 一帧（tokio read_buf 的 spare 容量），必须至少直写 1 字节；
-                // 否则返回 Ok 而 filled==0 会被调用方当成 EOF（e2e 实测：
-                // handler 传 remaining=1 的 ReadBuf，整帧进 out → 假 EOF →
-                // handler 退出 → RPC 提前终止，bd 1ymls trace 实锤）。
-                let n = s.len().min(buf.remaining());
-                buf.put_slice(&s[..n]);
-                out.extend_from_slice(&s[n..]);
-            } else {
-                out.extend_from_slice(s);
-            }
-            produced = true;
-        }
-    }
-    Ok(produced)
+    /// 对端压缩算法（当前传输层不协商 `grpc-encoding`，恒 None；解码器保留
+    /// 同一路径以对齐 `decode_*_frame_ref` 的压缩语义）。
+    encoding: Option<crate::CompressionEncoding>,
+    /// 跨 chunk 残留的未完成帧字节（只收残余；正常单 chunk 帧不经过这里）。
+    acc: BytesMut,
+    /// 已解出 payload 块，等待两视图消费。
+    pending: VecDeque<Bytes>,
 }
 
-/// 干净 END_STREAM 处累积缓冲必须恰好落在帧边界：残留字节 = 半截帧。
-///
-/// GH #511：Go 侧 `HunkReaderWriter.Read` 只把 `io.EOF` 当正常结束，半截 message
-/// 由 grpc-go 帧层报 `io.ErrUnexpectedEOF` 一路传到 reader——截断请求不得被折成
-/// 干净半关（否则 dispatcher 会把被截断的上传当成功半关闭 finalize）。
-fn ensure_frame_boundary(acc: &[u8], pos: usize) -> io::Result<()> {
-    if pos < acc.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("grpc: truncated frame at stream end ({} trailing bytes)", acc.len() - pos),
-        ));
+impl HunkDecoder {
+    fn new(multi_mode: bool) -> Self {
+        Self { multi_mode, encoding: None, acc: BytesMut::new(), pending: VecDeque::new() }
     }
-    Ok(())
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// 一次性取走全部已解 payload，包成 `Buffer::from_bytes_frozen`（零拷贝）。
+    fn drain_pending_buffers(&mut self) -> MultiBuffer {
+        let mut buffers = Vec::with_capacity(self.pending.len());
+        for data in self.pending.drain(..) {
+            buffers.push(Buffer::from_bytes_frozen(data));
+        }
+        MultiBuffer::from_buffers(buffers)
+    }
+
+    /// 喂入一块 h2 DATA 字节流，解出所有完整帧追加入 `pending`；返回是否解出帧。
+    fn push_chunk(&mut self, chunk: &Bytes) -> Result<bool, crate::error::GrpcError> {
+        let mut produced = false;
+        let mut off = 0usize;
+        while off < chunk.len() || !self.acc.is_empty() {
+            if self.acc.is_empty() {
+                let avail = &chunk[off..];
+                match crate::encoding::frame_total_len(avail)? {
+                    None => {
+                        // <5B 帧头：残余拷进 acc，等下一 chunk。
+                        self.acc.extend_from_slice(avail);
+                        off = chunk.len();
+                    },
+                    Some(total) if avail.len() >= total => {
+                        // 整帧在当前 chunk 内：零拷贝解出 payload。
+                        produced |= self.push_decoded(&avail[..total], chunk)?;
+                        off += total;
+                    },
+                    Some(_) => {
+                        // 帧跨 chunk 边界：前缀拷进 acc（必要拷贝）。
+                        self.acc.extend_from_slice(avail);
+                        off = chunk.len();
+                    },
+                }
+                continue;
+            }
+            // acc 里有未完成帧：补齐头部（若不足 5B）再补 payload，只拷缺失字节。
+            let total = match crate::encoding::frame_total_len(&self.acc)? {
+                Some(total) => total,
+                None => {
+                    let need = crate::encoding::FRAME_HEADER_LEN - self.acc.len();
+                    let take = need.min(chunk.len() - off);
+                    if take == 0 {
+                        break;
+                    }
+                    self.acc.extend_from_slice(&chunk[off..off + take]);
+                    off += take;
+                    if self.acc.len() < crate::encoding::FRAME_HEADER_LEN {
+                        break;
+                    }
+                    self.header_total()?
+                },
+            };
+            if self.acc.len() < total {
+                let need = total - self.acc.len();
+                let take = need.min(chunk.len() - off);
+                if take == 0 {
+                    break;
+                }
+                self.acc.extend_from_slice(&chunk[off..off + take]);
+                off += take;
+                if self.acc.len() < total {
+                    break;
+                }
+            }
+            debug_assert_eq!(self.acc.len(), total);
+            // 帧已齐：freeze 转移整帧所有权（零拷贝），再按 slice_ref 切 payload。
+            let frame_bytes = std::mem::take(&mut self.acc).freeze();
+            produced |= self.push_decoded(&frame_bytes, &frame_bytes)?;
+        }
+        Ok(produced)
+    }
+
+    /// `acc` 头部已满 5 字节时取整帧长度（调用方保证长度 ≥ 5）。
+    fn header_total(&self) -> Result<usize, crate::error::GrpcError> {
+        debug_assert!(self.acc.len() >= crate::encoding::FRAME_HEADER_LEN);
+        crate::encoding::frame_total_len(&self.acc)?.ok_or_else(|| {
+            crate::error::GrpcError::ProtocolError("grpc frame: header vanished".into())
+        })
+    }
+
+    /// 解一帧恰好完整的 frame 字节（不完整返回错误，正常不会发生）。
+    fn push_decoded(
+        &mut self,
+        frame: &[u8],
+        source: &Bytes,
+    ) -> Result<bool, crate::error::GrpcError> {
+        let mut pushed = false;
+        if self.multi_mode {
+            let (_, datas) = crate::encoding::decode_multi_hunk_frame_ref(frame, self.encoding)?
+                .ok_or_else(|| {
+                    crate::error::GrpcError::ProtocolError("grpc frame: incomplete frame".into())
+                })?;
+            for data in datas {
+                self.pending.push_back(hunk_data_to_bytes(data, source));
+                pushed = true;
+            }
+        } else {
+            let (_, data) = crate::encoding::decode_hunk_frame_ref(frame, self.encoding)?
+                .ok_or_else(|| {
+                    crate::error::GrpcError::ProtocolError("grpc frame: incomplete frame".into())
+                })?;
+            self.pending.push_back(hunk_data_to_bytes(data, source));
+            pushed = true;
+        }
+        Ok(pushed)
+    }
+
+    /// 干净 END_STREAM 处必须恰好落在帧边界：残留字节 = 半截帧（GH #511）。
+    fn ensure_boundary(&self) -> io::Result<()> {
+        if self.acc.is_empty() {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("grpc: truncated frame at stream end ({} trailing bytes)", self.acc.len()),
+        ))
+    }
+}
+
+/// 借用帧载荷 → `Bytes`：未压缩帧从源 `Bytes` 零拷贝切片，压缩帧解压产物
+/// `Bytes::from(Vec)` 接管分配（无再拷贝）。
+fn hunk_data_to_bytes(data: crate::encoding::HunkData<'_>, source: &Bytes) -> Bytes {
+    match data {
+        crate::encoding::HunkData::Borrowed(slice) => source.slice_ref(slice),
+        crate::encoding::HunkData::Owned(data) => Bytes::from(data),
+    }
+}
+
+/// 从已解 payload 队列向 `ReadBuf` 直写（尾块留队列，`Bytes::slice` 零拷贝）。
+fn fill_pending(decoder: &mut HunkDecoder, buf: &mut ReadBuf<'_>) {
+    while let Some(front) = decoder.pending.pop_front() {
+        if front.is_empty() {
+            continue;
+        }
+        let n = front.len().min(buf.remaining());
+        buf.put_slice(&front[..n]);
+        if n < front.len() {
+            decoder.pending.push_front(front.slice(n..));
+            break;
+        }
+    }
 }
 
 /// io::Error 不可 Clone：终态错误复发时按 kind+message 重建。poll 在 Err 后被
@@ -1387,10 +1505,188 @@ fn err_again(err: &io::Error) -> io::Error {
     io::Error::new(err.kind(), err.to_string())
 }
 
-/// 存终态错误并返回可转发副本（io::Error 不可 Clone，双向各一份）。
-fn stash_err(slot: &mut Option<io::Error>, e: io::Error) -> io::Error {
-    *slot = Some(e);
-    err_again(slot.as_ref().expect("stored one line above"))
+/// 终态错误槽（读写两腿 + frozen 读腿共享）：首错胜出，后续 poll 复发同错误。
+type ErrSlot = Arc<Mutex<Option<io::Error>>>;
+
+/// 读当前终态错误副本（无错误 → None）。
+fn check_err(slot: &ErrSlot) -> Option<io::Error> {
+    lock_or_recover(slot).as_ref().map(err_again)
+}
+
+/// 存终态错误并返回可转发副本；已存在时保留首错（io::Error 不可 Clone）。
+fn store_err(slot: &ErrSlot, e: io::Error) -> io::Error {
+    let (copy, _) = store_first_err(slot, e);
+    copy
+}
+
+/// 存终态错误：返回（错误副本, 是否本次首错）。
+fn store_first_err(slot: &ErrSlot, e: io::Error) -> (io::Error, bool) {
+    let mut guard = lock_or_recover(slot);
+    let first = guard.is_none();
+    if first {
+        *guard = Some(e);
+    }
+    (err_again(guard.as_ref().expect("err stored one line above")), first)
+}
+
+/// client 侧读状态（AsyncRead 拷贝视图与 frozen 零拷贝视图共享）：
+/// 响应头状态机 + hunk 解帧器 + 已解 payload 队列。
+///
+/// 两视图共享同一状态（frozen_reader 文档契约：取走后 AsyncRead 侧仍保有完整
+/// 功能）。锁只在本状态上短持，读腿绝不持锁等待 h2 Pending。
+struct GunConnClientRead {
+    /// 未决响应头；poll 出 head 并校验后填 `recv`。
+    resp: Option<client::ResponseFuture>,
+    recv: Option<h2::RecvStream>,
+    /// 响应头校验产物：Trailers-Only（grpc-status 在 HEADERS）。
+    trailers_only: bool,
+    /// 下行已 EOF（END_STREAM + trailers 校验完），后续 poll 恒 EOF。
+    rx_done: bool,
+    decoder: HunkDecoder,
+}
+
+/// client 侧共享状态：读状态 + 终态错误槽（读写两腿 + frozen 读腿）。
+struct GunConnClientShared {
+    read: Mutex<GunConnClientRead>,
+    /// 终态错误（head 校验失败 / h2 错误 / send 失败）：后续 poll 复发同错误。
+    err: ErrSlot,
+    /// 请求模式（写编码用，构造后不变）。
+    multi_mode: bool,
+}
+
+impl GunConnClientRead {
+    /// 响应头解析至 `recv` 就绪（原 down 泵 await resp_fut 的 poll 形态）。
+    fn ensure_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.recv.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        let mut resp_fut = self.resp.take().expect("recv None implies resp Some");
+        match Pin::new(&mut resp_fut).poll(cx) {
+            Poll::Pending => {
+                self.resp = Some(resp_fut);
+                Poll::Pending
+            },
+            // 对端 RST / 连接错误——h2 把 RST 折进 ResponseFuture 错误。
+            Poll::Ready(Err(e)) => Poll::Ready(Err(io_err(e))),
+            Poll::Ready(Ok(resp)) => match validate_head(&resp) {
+                Ok(trailers_only) => {
+                    self.trailers_only = trailers_only;
+                    self.recv = Some(resp.into_body());
+                    Poll::Ready(Ok(()))
+                },
+                Err(e) => Poll::Ready(Err(e)),
+            },
+        }
+    }
+
+    /// 拉一块 h2 DATA 直到解出帧 / 干净 EOF / Pending。
+    /// `Ok(true)` = 有新 payload（或空 hunk 产出标记），`Ok(false)` = 干净 EOF。
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        loop {
+            let poll = { self.recv.as_mut().expect("head ensured").poll_data(cx) };
+            match poll {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    {
+                        let recv = self.recv.as_mut().expect("head ensured");
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
+                    let produced = match self.decoder.push_chunk(&chunk) {
+                        Ok(p) => p,
+                        Err(e) => return Poll::Ready(Err(io_err(e))),
+                    };
+                    if produced || self.decoder.has_pending() {
+                        return Poll::Ready(Ok(true));
+                    }
+                    // 半帧：继续等下一 chunk。
+                },
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io_err(e))),
+                Poll::Ready(None) => {
+                    // GH #511：END_STREAM 处残留 = 截断帧 → 传输错误（不是干净半关）。
+                    self.decoder.ensure_boundary()?;
+                    // bd #505：非 Trailers-Only 必须从 trailing HEADERS 取到合法
+                    // grpc-status——服务端失败不能再被当成干净 EOF。
+                    if !self.trailers_only {
+                        let poll = { self.recv.as_mut().expect("head ensured").poll_trailers(cx) };
+                        match poll {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Ok(Some(trailers))) => {
+                                validate_grpc_status(&trailers)?;
+                            },
+                            Poll::Ready(Ok(None)) => {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "grpc: missing grpc-status trailer",
+                                )));
+                            },
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(io_err(e))),
+                        }
+                    }
+                    self.rx_done = true;
+                    return Poll::Ready(Ok(false));
+                },
+            }
+        }
+    }
+
+    /// AsyncRead 拷贝视图：优先服务已解 payload，不足再拉 h2 chunk。
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.rx_done {
+            return Poll::Ready(Ok(()));
+        }
+        std::task::ready!(self.ensure_head(cx))?;
+        if self.decoder.has_pending() {
+            fill_pending(&mut self.decoder, buf);
+            return Poll::Ready(Ok(()));
+        }
+        let produced = std::task::ready!(self.poll_chunk(cx))?;
+        if produced {
+            fill_pending(&mut self.decoder, buf);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// frozen 零拷贝视图：直接交出已解 payload 的 `Bytes` 切片。
+    fn poll_multi_buffer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<MultiBuffer>> {
+        if self.rx_done {
+            return Poll::Ready(Ok(MultiBuffer::new()));
+        }
+        std::task::ready!(self.ensure_head(cx))?;
+        if self.decoder.has_pending() {
+            return Poll::Ready(Ok(self.decoder.drain_pending_buffers()));
+        }
+        let produced = std::task::ready!(self.poll_chunk(cx))?;
+        if produced {
+            Poll::Ready(Ok(self.decoder.drain_pending_buffers()))
+        } else {
+            Poll::Ready(Ok(MultiBuffer::new()))
+        }
+    }
+}
+
+/// 9d7a：响应头校验（原 down 泵逻辑逐字保留）。Go grpc-go client 行为：
+/// 非 200 → errMalformedHeader；缺 content-type → "malformed header: missing
+/// HTTP content-type"。缺此校验 = CF challenge/404 HTML 被当帧头静默截断
+/// （B 类节点排障黑洞）。返回 trailers_only（bd #505：grpc-status 在 HEADERS）。
+fn validate_head(resp: &http::Response<h2::RecvStream>) -> io::Result<bool> {
+    if resp.status() != http::StatusCode::OK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("grpc: server returned non-200 status: {}", resp.status()),
+        ));
+    }
+    let resp_ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !resp_ct.starts_with("application/grpc") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("grpc: malformed response: missing or wrong content-type (got {resp_ct:?})"),
+        ));
+    }
+    let trailers_only = resp.headers().contains_key("grpc-status");
+    if trailers_only {
+        validate_grpc_status(resp.headers())?;
+    }
+    Ok(trailers_only)
 }
 
 /// client 侧 GunConn 直驱适配器（bd 1ymls）：AsyncRead+AsyncWrite 直接挂在 h2
@@ -1406,75 +1702,17 @@ fn stash_err(slot: &mut Option<io::Error>, e: io::Error) -> io::Error {
 /// - 错误：终态错误存入 `err` 从 poll 路径直达 relayer——原 cancel_rx「读优先 返错不降级 EOF」语义由
 ///   err 检查承担（bd 29mq2 同族）；写路径失败同样入 err（原 up 泵 Err 经 try_join 连带杀掉 down
 ///   半边）。
+/// - 零拷贝读腿：`frozen_reader()` 与 AsyncRead 共享读状态，payload 直接是 h2 `Bytes` 切片（省去
+///   chunk→acc 与 acc→ReadBuf 两次拷贝）。
 /// - 池化（GH #479）：`_shared` 锚定共享连接生命周期，drop 本 stream 只结束 自己的流。
 struct GunConnClient {
     send: h2::SendStream<Bytes>,
-    /// 未决响应头；poll 出 head 并校验后置 None 并填 `recv`。
-    resp: Option<client::ResponseFuture>,
-    recv: Option<h2::RecvStream>,
-    /// 终态错误（head 校验失败 / h2 错误 / send 失败）：后续 poll 复发同错误。
-    err: Option<io::Error>,
     /// 上行 END_STREAM 已发（shutdown/Drop 一次性）。
     up_done: bool,
-    /// 下行已 EOF（END_STREAM + trailers 校验完），后续 poll 恒 EOF。
-    rx_done: bool,
-    /// 响应头校验产物：Trailers-Only（grpc-status 在 HEADERS）。
-    trailers_only: bool,
-    acc: Vec<u8>,
-    pos: usize,
-    out: Vec<u8>,
-    multi_mode: bool,
+    shared: Arc<GunConnClientShared>,
     /// 池化路径持有共享 h2 连接的生命周期锚：drop 本 stream 不会关闭连接；
     /// 最后一个持有者 drop 时 `SharedH2` 才 abort 驱动、释放 TCP fd。
     _shared: Option<Arc<SharedH2>>,
-}
-
-impl GunConnClient {
-    /// 9d7a：响应头校验（原 down 泵逻辑逐字保留）。Go grpc-go client 行为：
-    /// 非 200 → errMalformedHeader；缺 content-type → "malformed header: missing
-    /// HTTP content-type"。缺此校验 = CF challenge/404 HTML 被当帧头静默截断
-    /// （B 类节点排障黑洞）。返回 trailers_only（bd #505：grpc-status 在 HEADERS）。
-    fn validate_head(resp: &http::Response<h2::RecvStream>) -> io::Result<bool> {
-        if resp.status() != http::StatusCode::OK {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("grpc: server returned non-200 status: {}", resp.status()),
-            ));
-        }
-        let resp_ct =
-            resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
-        if !resp_ct.starts_with("application/grpc") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "grpc: malformed response: missing or wrong content-type (got {resp_ct:?})"
-                ),
-            ));
-        }
-        let trailers_only = resp.headers().contains_key("grpc-status");
-        if trailers_only {
-            validate_grpc_status(resp.headers())?;
-        }
-        Ok(trailers_only)
-    }
-
-    /// 已缓冲下行数据（out 残余 + acc 完整帧）写进 `buf`。返回是否产出字节。
-    fn serve(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<bool> {
-        if !self.out.is_empty() {
-            let n = self.out.len().min(buf.remaining());
-            buf.put_slice(&self.out[..n]);
-            self.out.drain(..n);
-            return Ok(true);
-        }
-        let produced =
-            decode_frames_into(&self.acc, &mut self.pos, buf, &mut self.out, self.multi_mode)?;
-        // chunk 消费完：一次性前移（每 h2 chunk 一次 memmove，原实现每帧一次）。
-        if self.pos > 0 {
-            self.acc.drain(..self.pos);
-            self.pos = 0;
-        }
-        Ok(produced)
-    }
 }
 
 impl AsyncRead for GunConnClient {
@@ -1485,103 +1723,14 @@ impl AsyncRead for GunConnClient {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         // 终态错误优先于一切（原 cancel_rx：读优先返错，不降级 EOF）。
-        if let Some(e) = &this.err {
-            return Poll::Ready(Err(err_again(e)));
+        if let Some(e) = check_err(&this.shared.err) {
+            return Poll::Ready(Err(e));
         }
-        if this.rx_done {
-            return Poll::Ready(Ok(()));
-        }
-        // ① 响应头状态机（原 down 泵 await resp_fut 的 poll 形态）。
-        if this.recv.is_none() {
-            let mut resp_fut = this.resp.take().expect("recv None implies resp Some");
-            match Pin::new(&mut resp_fut).poll(cx) {
-                Poll::Pending => {
-                    this.resp = Some(resp_fut);
-                    return Poll::Pending;
-                },
-                Poll::Ready(Ok(resp)) => match Self::validate_head(&resp) {
-                    Ok(trailers_only) => {
-                        this.trailers_only = trailers_only;
-                        this.recv = Some(resp.into_body());
-                    },
-                    Err(e) => {
-                        return Poll::Ready(Err(stash_err(&mut this.err, e)));
-                    },
-                },
-                // 对端 RST / 连接错误——h2 把 RST 折进 ResponseFuture 错误。
-                Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(stash_err(&mut this.err, io_err(e))));
-                },
-            }
-        }
-        // ② 已缓冲数据优先服务，不足才 poll h2（每 pass 短借用 recv，臂内再进
-        // serve/acc）。
-        match this.serve(buf) {
-            Ok(true) => return Poll::Ready(Ok(())),
-            Ok(false) => {},
-            Err(e) => {
-                return Poll::Ready(Err(stash_err(&mut this.err, e)));
-            },
-        }
-        loop {
-            let poll = { this.recv.as_mut().expect("recv resolved above").poll_data(cx) };
-            match poll {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => {
-                    {
-                        let recv = this.recv.as_mut().expect("recv resolved above");
-                        let _ = recv.flow_control().release_capacity(chunk.len());
-                    }
-                    this.acc.extend_from_slice(&chunk);
-                    let produced = match this.serve(buf) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            return Poll::Ready(Err(stash_err(&mut this.err, e)));
-                        },
-                    };
-                    if produced {
-                        return Poll::Ready(Ok(()));
-                    }
-                    // 半帧：继续等下一 chunk。
-                },
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(stash_err(&mut this.err, io_err(e))));
-                },
-                Poll::Ready(None) => {
-                    // GH #511：END_STREAM 处残留 = 截断帧 → 传输错误（不是干净半关）。
-                    if let Err(e) = ensure_frame_boundary(&this.acc, this.pos) {
-                        return Poll::Ready(Err(stash_err(&mut this.err, e)));
-                    }
-                    // bd #505：非 Trailers-Only 必须从 trailing HEADERS 取到合法
-                    // grpc-status——服务端失败不能再被当成干净 EOF。
-                    if !this.trailers_only {
-                        let poll =
-                            { this.recv.as_mut().expect("recv resolved above").poll_trailers(cx) };
-                        match poll {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Ok(Some(trailers))) => {
-                                if let Err(e) = validate_grpc_status(&trailers) {
-                                    return Poll::Ready(Err(stash_err(&mut this.err, e)));
-                                }
-                            },
-                            Poll::Ready(Ok(None)) => {
-                                return Poll::Ready(Err(stash_err(
-                                    &mut this.err,
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "grpc: missing grpc-status trailer",
-                                    ),
-                                )));
-                            },
-                            Poll::Ready(Err(e)) => {
-                                return Poll::Ready(Err(stash_err(&mut this.err, io_err(e))));
-                            },
-                        }
-                    }
-                    this.rx_done = true;
-                    return Poll::Ready(Ok(()));
-                },
-            }
+        let res = lock_or_recover(&this.shared.read).poll_read(cx, buf);
+        match res {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(store_err(&this.shared.err, e))),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -1593,30 +1742,26 @@ impl AsyncWrite for GunConnClient {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if let Some(e) = &this.err {
-            return Poll::Ready(Err(err_again(e)));
+        if let Some(e) = check_err(&this.shared.err) {
+            return Poll::Ready(Err(e));
         }
         // 每次写 = 一个完整 gun 帧 + 一个 DATA 帧（原 duplex 形态被 64KB 内部
         // 缓冲拆段，每方向翻倍——bd 1ymls 主修项）。send_data 进 h2 发送缓冲
         // 即返回（原泵同模式），conn driver 按窗推送。
-        let frame = if this.multi_mode {
+        let frame = if this.shared.multi_mode {
             crate::encoding::encode_multi_hunk_frame(&[buf])
         } else {
             crate::encoding::encode_hunk_frame(buf)
         };
         match this.send.send_data(Bytes::from(frame), false) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(e) => {
-                // 流已 RST/连接挂 = 终态：err 缓存同样从读路径可见（原 up 泵
-                // Err 经 try_join 连带终止 down）。
-                Poll::Ready(Err(stash_err(&mut this.err, io_err(e))))
-            },
+            // 流已 RST/连接挂 = 终态：err 缓存同样从读路径可见（原 up 泵
+            // Err 经 try_join 连带终止 down）。
+            Err(e) => Poll::Ready(Err(store_err(&this.shared.err, io_err(e)))),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // send_data 已进 h2 发送缓冲，conn driver 任务负责推送（原 duplex flush
-        // 同为无操作语义）。
         Poll::Ready(Ok(()))
     }
 
@@ -1652,6 +1797,193 @@ impl Connection for GunConnClient {
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         Ok(None)
     }
+
+    fn frozen_reader(&mut self) -> Option<Box<dyn xray_buf::io::Reader>> {
+        Some(Box::new(GunConnClientReader { shared: Arc::clone(&self.shared) }))
+    }
+}
+
+/// client 侧 frozen 零拷贝读腿：payload 直接是 h2 DATA 块的 `Bytes` 切片
+/// （`Buffer::from_bytes_frozen`），与 [`GunConnClient`] 共享响应头/trailers/
+/// 截断状态机；AsyncRead 侧仍可继续使用同一底层流。
+struct GunConnClientReader {
+    shared: Arc<GunConnClientShared>,
+}
+
+impl xray_buf::io::Reader for GunConnClientReader {
+    fn read_multi_buffer(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
+        Box::pin(std::future::poll_fn(|cx| self.poll_read_multi_buffer(cx)))
+    }
+
+    fn poll_read_multi_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<xray_buf::io::Result<MultiBuffer>> {
+        if let Some(e) = check_err(&self.shared.err) {
+            return Poll::Ready(Err(xray_buf::io::classify_io_error(e, true)));
+        }
+        let res = lock_or_recover(&self.shared.read).poll_multi_buffer(cx);
+        match res {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(xray_buf::io::classify_io_error(
+                store_err(&self.shared.err, e),
+                true,
+            ))),
+            Poll::Ready(Ok(mb)) => Poll::Ready(Ok(mb)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// server 侧读状态（AsyncRead 拷贝视图与 frozen 零拷贝视图共享）。
+struct GunConnServerRead {
+    recv: h2::RecvStream,
+    decoder: HunkDecoder,
+    rx_done: bool,
+}
+
+/// server 侧写状态：SendStream + 终态 trailers 记账（正常收尾/失败/错误路径共用）。
+struct GunConnServerSend {
+    stream: h2::SendStream<Bytes>,
+    /// 终态 trailers 已处理（0 或 13，无论发送成败）——Drop 兜底只走一次。
+    trailers_done: bool,
+}
+
+/// server 侧共享状态：读/写各自独立锁（读热路径不占写锁），终态错误槽首错
+/// 胜出；`remote`/`multi_mode` 构造后不变。
+struct GunConnServerShared {
+    send: Mutex<GunConnServerSend>,
+    read: Mutex<GunConnServerRead>,
+    err: ErrSlot,
+    /// H13：trust-gated 源地址（XFF 采纳或真实 peer；warn 日志用）。
+    remote: SocketAddr,
+    multi_mode: bool,
+}
+
+impl GunConnServerShared {
+    /// 终态失败：尽力回 grpc-status 13 + warn 留痕（bd 29mq2）+ 缓存错误。
+    /// 首错胜出（并发双绑只触发一次）；返回错误副本。
+    fn fail(&self, e: io::Error) -> io::Error {
+        let (err, first) = store_first_err(&self.err, e);
+        if !first {
+            return err;
+        }
+        let mut send = lock_or_recover(&self.send);
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+        let message = grpc_message_header(&err);
+        if let Ok(msg) = http::HeaderValue::from_str(&message) {
+            trailers.insert("grpc-message", msg);
+        }
+        let warn_text = err.to_string();
+        let sent = send.stream.send_trailers(trailers);
+        let status = match sent {
+            Ok(()) => "sent".to_string(),
+            Err(te) => format!("not sent ({te})"),
+        };
+        crate::LOG.warn(format!(
+            "grpc server stream pump failed (peer={} multi={}): {warn_text} — grpc-status 13 {status}",
+            self.remote, self.multi_mode
+        ));
+        send.trailers_done = true;
+        err
+    }
+
+    /// 正常终止：trailers grpc-status 0（bd #505）。失败态/已处理则不动。
+    fn finish_ok(&self) {
+        let err = lock_or_recover(&self.err);
+        if err.is_some() {
+            return;
+        }
+        let mut send = lock_or_recover(&self.send);
+        if !send.trailers_done {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let _ = send.stream.send_trailers(trailers);
+            send.trailers_done = true;
+        }
+    }
+
+    /// 写一个完整 gun 帧（encode + send_data；send 锁只护 h2 帧入队）。
+    fn write_frame(&self, buf: &[u8]) -> io::Result<usize> {
+        let frame = if self.multi_mode {
+            crate::encoding::encode_multi_hunk_frame(&[buf])
+        } else {
+            crate::encoding::encode_hunk_frame(buf)
+        };
+        let sent = {
+            let mut send = lock_or_recover(&self.send);
+            send.stream.send_data(Bytes::from(frame), false)
+        };
+        match sent {
+            Ok(()) => Ok(buf.len()),
+            // client 已 RST/连接挂 = 终态失败面（bd 29mq2）。
+            Err(e) => Err(self.fail(io_err(e))),
+        }
+    }
+}
+
+impl GunConnServerRead {
+    /// 拉一块 h2 DATA 直到解出帧 / 干净 EOF / Pending。
+    /// `Ok(true)` = 有新 payload（或空 hunk 产出标记），`Ok(false)` = 干净 EOF。
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        loop {
+            match self.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let _ = self.recv.flow_control().release_capacity(chunk.len());
+                    let produced = match self.decoder.push_chunk(&chunk) {
+                        Ok(p) => p,
+                        Err(e) => return Poll::Ready(Err(io_err(e))),
+                    };
+                    if produced || self.decoder.has_pending() {
+                        return Poll::Ready(Ok(true));
+                    }
+                    // 半帧：继续等下一 chunk。
+                },
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io_err(e))),
+                Poll::Ready(None) => {
+                    // GH #511：END_STREAM 处残留 = 截断帧 → 传输错误（不是干净半关）。
+                    self.decoder.ensure_boundary()?;
+                    self.rx_done = true;
+                    return Poll::Ready(Ok(false));
+                },
+            }
+        }
+    }
+
+    /// AsyncRead 拷贝视图：优先服务已解 payload，不足再拉 h2 chunk。
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.rx_done {
+            return Poll::Ready(Ok(()));
+        }
+        if self.decoder.has_pending() {
+            fill_pending(&mut self.decoder, buf);
+            return Poll::Ready(Ok(()));
+        }
+        let produced = std::task::ready!(self.poll_chunk(cx))?;
+        if produced {
+            fill_pending(&mut self.decoder, buf);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// frozen 零拷贝视图：直接交出已解 payload 的 `Bytes` 切片。
+    fn poll_multi_buffer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<MultiBuffer>> {
+        if self.rx_done {
+            return Poll::Ready(Ok(MultiBuffer::new()));
+        }
+        if self.decoder.has_pending() {
+            return Poll::Ready(Ok(self.decoder.drain_pending_buffers()));
+        }
+        let produced = std::task::ready!(self.poll_chunk(cx))?;
+        if produced {
+            Poll::Ready(Ok(self.decoder.drain_pending_buffers()))
+        } else {
+            Poll::Ready(Ok(MultiBuffer::new()))
+        }
+    }
 }
 
 /// server 侧 GunConn 直驱适配器（bd 1ymls）：无 duplex 无流泵任务（Go hub.go
@@ -1669,74 +2001,10 @@ impl Connection for GunConnClient {
 ///   peer/mode）+ 尽力回 gRPC status 13（流已关则同一行 说明）+ 错误从 poll 路径直达 relayer（原
 ///   cancel_rx「读优先返错」同语义）。 原 r 泵 BrokenPipe 容忍分支随 duplex
 ///   消失（无中间写层：handler 不 poll 即无写，无失败面）。
+/// - 零拷贝读腿：`frozen_reader()` 与 AsyncRead 共享状态，payload 直接是 h2 `Bytes`
+///   切片（省去两次拷贝）。
 struct GunConnServer {
-    send: h2::SendStream<Bytes>,
-    recv: h2::RecvStream,
-    /// 终态错误：后续 poll 复发同错误（bd 29mq2）。
-    err: Option<io::Error>,
-    /// 终态 trailers 已处理（0 或 13，无论发送成败）——Drop 兜底只走一次。
-    trailers_done: bool,
-    acc: Vec<u8>,
-    pos: usize,
-    out: Vec<u8>,
-    multi_mode: bool,
-    /// H13：trust-gated 源地址（XFF 采纳或真实 peer；warn 日志用）。
-    remote: SocketAddr,
-}
-
-impl GunConnServer {
-    /// 终态失败：尽力回 grpc-status 13 + warn 留痕（bd 29mq2）+ 缓存错误。
-    /// 返回给调用方转发的错误副本。
-    fn fail(&mut self, e: io::Error) -> io::Error {
-        if self.err.is_none() {
-            let mut trailers = http::HeaderMap::new();
-            trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
-            let message = grpc_message_header(&e);
-            if let Ok(msg) = http::HeaderValue::from_str(&message) {
-                trailers.insert("grpc-message", msg);
-            }
-            let warn_text = e.to_string();
-            let sent = self.send.send_trailers(trailers);
-            let status = match sent {
-                Ok(()) => "sent".to_string(),
-                Err(te) => format!("not sent ({te})"),
-            };
-            crate::LOG.warn(format!(
-                "grpc server stream pump failed (peer={} multi={}): {warn_text} — grpc-status 13 {status}",
-                self.remote, self.multi_mode
-            ));
-            self.trailers_done = true;
-            self.err = Some(e);
-        }
-        err_again(self.err.as_ref().expect("err set above"))
-    }
-
-    /// 正常终止：trailers grpc-status 0（bd #505）。失败态/已处理则不动。
-    fn finish_ok(&mut self) {
-        if !self.trailers_done && self.err.is_none() {
-            let mut trailers = http::HeaderMap::new();
-            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-            let _ = self.send.send_trailers(trailers);
-            self.trailers_done = true;
-        }
-    }
-
-    /// 已缓冲上行数据（out 残余 + acc 完整帧）写进 `buf`。同 [`GunConnClient::serve`]。
-    fn serve(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<bool> {
-        if !self.out.is_empty() {
-            let n = self.out.len().min(buf.remaining());
-            buf.put_slice(&self.out[..n]);
-            self.out.drain(..n);
-            return Ok(true);
-        }
-        let produced =
-            decode_frames_into(&self.acc, &mut self.pos, buf, &mut self.out, self.multi_mode)?;
-        if self.pos > 0 {
-            self.acc.drain(..self.pos);
-            self.pos = 0;
-        }
-        Ok(produced)
-    }
+    shared: Arc<GunConnServerShared>,
 }
 
 impl AsyncRead for GunConnServer {
@@ -1747,41 +2015,14 @@ impl AsyncRead for GunConnServer {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         // 终态错误优先于一切（bd 29mq2：读优先返错，不降级 EOF）。
-        if let Some(e) = &this.err {
-            return Poll::Ready(Err(err_again(e)));
+        if let Some(e) = check_err(&this.shared.err) {
+            return Poll::Ready(Err(e));
         }
-        match this.serve(buf) {
-            Ok(true) => return Poll::Ready(Ok(())),
-            Ok(false) => {},
-            Err(e) => return Poll::Ready(Err(this.fail(e))),
-        }
-        loop {
-            let poll = { this.recv.poll_data(cx) };
-            match poll {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => {
-                    let _ = this.recv.flow_control().release_capacity(chunk.len());
-                    this.acc.extend_from_slice(&chunk);
-                    let produced = match this.serve(buf) {
-                        Ok(p) => p,
-                        Err(e) => return Poll::Ready(Err(this.fail(e))),
-                    };
-                    if produced {
-                        return Poll::Ready(Ok(()));
-                    }
-                    // 半帧：继续等下一 chunk。
-                },
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(this.fail(io_err(e)))),
-                Poll::Ready(None) => {
-                    // GH #511：END_STREAM 处残留 = 截断帧 → 传输错误（不是干净半关）。
-                    if let Err(e) = ensure_frame_boundary(&this.acc, this.pos) {
-                        return Poll::Ready(Err(this.fail(e)));
-                    }
-                    // 干净 END_STREAM = 上游半关：给 handler 读端 EOF（原
-                    // wr.shutdown 同语义）。幂等：重复 poll 恒 EOF。
-                    return Poll::Ready(Ok(()));
-                },
-            }
+        let res = lock_or_recover(&this.shared.read).poll_read(cx, buf);
+        match res {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(this.shared.fail(e))),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -1793,30 +2034,20 @@ impl AsyncWrite for GunConnServer {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if let Some(e) = &this.err {
-            return Poll::Ready(Err(err_again(e)));
+        if let Some(e) = check_err(&this.shared.err) {
+            return Poll::Ready(Err(e));
         }
-        // 每次写 = 一个完整 gun 帧 + 一个 DATA 帧（bd 1ymls 主修项，同 client）。
-        let frame = if this.multi_mode {
-            crate::encoding::encode_multi_hunk_frame(&[buf])
-        } else {
-            crate::encoding::encode_hunk_frame(buf)
-        };
-        match this.send.send_data(Bytes::from(frame), false) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            // client 已 RST/连接挂 = 终态失败面（bd 29mq2）。
-            Err(e) => Poll::Ready(Err(this.fail(io_err(e)))),
-        }
+        Poll::Ready(this.shared.write_frame(buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // handler 下行半关 = RPC 正常终止（bd #505：Go Close → status OK）。
         // 发送失败忽略：连接已挂，失败从读路径必现；恒 Ok 对齐原 duplex 形态。
-        self.finish_ok();
+        self.shared.finish_ok();
         Poll::Ready(Ok(()))
     }
 }
@@ -1826,17 +2057,53 @@ impl Drop for GunConnServer {
         // 原形态 drop → duplex 断 → s 泵读 EOF → outcome Ok → trailers 0：
         // handler 半关/整体丢弃都按正常终止收尾（bd #505）。失败态已处理过
         // 13 则不重发。
-        self.finish_ok();
+        self.shared.finish_ok();
     }
 }
 
 impl Connection for GunConnServer {
     fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
-        Ok(Some(self.remote))
+        Ok(Some(self.shared.remote))
     }
 
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         Ok(None)
+    }
+
+    fn frozen_reader(&mut self) -> Option<Box<dyn xray_buf::io::Reader>> {
+        Some(Box::new(GunConnServerReader { shared: Arc::clone(&self.shared) }))
+    }
+}
+
+/// server 侧 frozen 零拷贝读腿：payload 直接是 h2 DATA 块的 `Bytes` 切片
+/// （`Buffer::from_bytes_frozen`），与 [`GunConnServer`] 共享截断/错误/trailers
+/// 状态机；AsyncRead 侧仍可继续使用同一底层流。
+struct GunConnServerReader {
+    shared: Arc<GunConnServerShared>,
+}
+
+impl xray_buf::io::Reader for GunConnServerReader {
+    fn read_multi_buffer(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
+        Box::pin(std::future::poll_fn(|cx| self.poll_read_multi_buffer(cx)))
+    }
+
+    fn poll_read_multi_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<xray_buf::io::Result<MultiBuffer>> {
+        if let Some(e) = check_err(&self.shared.err) {
+            return Poll::Ready(Err(xray_buf::io::classify_io_error(e, true)));
+        }
+        let res = lock_or_recover(&self.shared.read).poll_multi_buffer(cx);
+        match res {
+            Poll::Ready(Err(e)) => {
+                Poll::Ready(Err(xray_buf::io::classify_io_error(self.shared.fail(e), true)))
+            },
+            Poll::Ready(Ok(mb)) => Poll::Ready(Ok(mb)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -1939,6 +2206,7 @@ pub(crate) mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+    use xray_buf::io::Reader as _;
 
     use super::*;
 
@@ -1953,6 +2221,484 @@ pub(crate) mod tests {
     /// 池化/清池测试统一先取此锁再 dial/清池（串行 + 开头清死池项）；
     /// 非池化测试不受影响照常并行。
     pub(crate) static POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // ===== bd 1ymls 续：零拷贝读腿（HunkDecoder + frozen_reader）=====
+
+    /// 单 chunk 整帧：payload 直接是 h2 chunk 的 Bytes 切片（零拷贝），经
+    /// `Buffer::from_bytes_frozen` 后指针仍落在源 chunk 内。
+    #[test]
+    fn hunk_decoder_single_frame_is_zero_copy() {
+        let chunk = Bytes::from(crate::encoding::encode_hunk_frame(b"hello-zero-copy"));
+        let base = chunk.as_ptr() as usize;
+        let mut decoder = HunkDecoder::new(false);
+        assert!(decoder.push_chunk(&chunk).unwrap());
+        assert_eq!(decoder.pending.len(), 1);
+        let mb = decoder.drain_pending_buffers();
+        let buf = mb.iter().next().expect("one payload buffer");
+        assert_eq!(buf.bytes(), b"hello-zero-copy");
+        let p = buf.bytes().as_ptr() as usize;
+        assert!(
+            p >= base && p + buf.len() <= base + chunk.len(),
+            "payload must be a zero-copy slice of the h2 chunk"
+        );
+    }
+
+    /// 跨 chunk 帧：任意切分点（帧头内/载荷内/两帧之间）都被重建且帧序不变。
+    #[test]
+    fn hunk_decoder_cross_chunk_any_split_point() {
+        let mut wire = crate::encoding::encode_hunk_frame(b"alpha");
+        wire.extend_from_slice(&crate::encoding::encode_hunk_frame(b"beta-cross"));
+        for cut in 0..=wire.len() {
+            let mut decoder = HunkDecoder::new(false);
+            let mut out = Vec::new();
+            for part in [&wire[..cut], &wire[cut..]] {
+                let chunk = Bytes::copy_from_slice(part);
+                decoder.push_chunk(&chunk).unwrap();
+                let mb = decoder.drain_pending_buffers();
+                for buf in mb.iter() {
+                    out.push(buf.bytes().to_vec());
+                }
+            }
+            assert_eq!(out, vec![b"alpha".to_vec(), b"beta-cross".to_vec()], "cut={cut}");
+            assert!(decoder.ensure_boundary().is_ok(), "cut={cut} residual");
+        }
+    }
+
+    /// multiMode：一帧多元素按序进入 pending，每元素都是源 chunk 的零拷贝切片；
+    /// 跨 chunk 切分同样重建。
+    #[test]
+    fn hunk_decoder_multi_mode_zero_copy_and_cross_chunk() {
+        let frame = crate::encoding::encode_multi_hunk_frame(&[b"one", b"two", b"three"]);
+        let chunk = Bytes::from(frame.clone());
+        let base = chunk.as_ptr() as usize;
+        let mut decoder = HunkDecoder::new(true);
+        assert!(decoder.push_chunk(&chunk).unwrap());
+        let mb = decoder.drain_pending_buffers();
+        let got: Vec<&Buffer> = mb.iter().collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].bytes(), b"one");
+        assert_eq!(got[1].bytes(), b"two");
+        assert_eq!(got[2].bytes(), b"three");
+        for buf in &got {
+            let p = buf.bytes().as_ptr() as usize;
+            assert!(p >= base && p + buf.len() <= base + chunk.len());
+        }
+
+        // 在载荷中段切两半：acc 拼帧后 freeze，payload 仍是零拷贝切片。
+        let cut = 5 + 4;
+        let c1 = Bytes::copy_from_slice(&frame[..cut]);
+        let c2 = Bytes::copy_from_slice(&frame[cut..]);
+        let mut decoder = HunkDecoder::new(true);
+        assert!(!decoder.push_chunk(&c1).unwrap());
+        assert!(decoder.push_chunk(&c2).unwrap());
+        let mb = decoder.drain_pending_buffers();
+        let got: Vec<Vec<u8>> = mb.iter().map(|b| b.bytes().to_vec()).collect();
+        assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+    }
+
+    /// gzip 帧：解压产物是 Owned（必要拷贝）→ `Bytes::from(Vec)` 无再拷贝；
+    /// 跨 chunk 拼接在解压前完成。
+    #[test]
+    fn hunk_decoder_gzip_owned_payload() {
+        use std::io::Write as _;
+
+        use flate2::write::GzEncoder;
+
+        let original = b"gzip-decompressed-payload";
+        let payload = crate::encoding::Hunk::new(original.to_vec()).encode_to_vec();
+        let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut frame = vec![0x01u8];
+        frame.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&compressed);
+
+        let c1 = Bytes::copy_from_slice(&frame[..7]);
+        let c2 = Bytes::copy_from_slice(&frame[7..]);
+        let mut decoder = HunkDecoder::new(false);
+        decoder.encoding = Some(crate::CompressionEncoding::Gzip);
+        let p1 = decoder.push_chunk(&c1).unwrap();
+        let p2 = decoder.push_chunk(&c2).unwrap();
+        assert!(!p1 && p2);
+        let mb = decoder.drain_pending_buffers();
+        let buf = mb.iter().next().expect("one payload buffer");
+        assert_eq!(buf.bytes(), original);
+        // 解压产物不是源 chunk 的切片（新分配所有权）。
+        let base = c1.as_ptr() as usize;
+        let p = buf.bytes().as_ptr() as usize;
+        assert!(p < base || p >= base + c1.len());
+    }
+
+    /// 非法 compressed flag 在帧头到齐、payload 尚未到时就拒（语义同
+    /// `frame_decode_rejects_illegal_flag_before_payload_arrives`）；
+    /// compressed=1 未协商编码同 `decode_hunk_frame_ref` 文案。
+    #[test]
+    fn hunk_decoder_flag_errors_before_payload() {
+        let mut decoder = HunkDecoder::new(false);
+        let err =
+            decoder.push_chunk(&Bytes::from_static(&[0x02, 0x00, 0x00, 0x00, 0x04])).unwrap_err();
+        assert!(format!("{err}").contains("unexpected compressed flag 2"), "{err}");
+
+        let mut decoder = HunkDecoder::new(false);
+        let err =
+            decoder.push_chunk(&Bytes::from_static(&[0x01, 0x00, 0x00, 0x00, 0x00])).unwrap_err();
+        assert!(format!("{err}").contains("compressed flag set with identity"), "{err}");
+
+        // 截断帧：END_STREAM 前残留字节 → GH #511 错误。
+        let mut decoder = HunkDecoder::new(false);
+        decoder.push_chunk(&Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a])).unwrap();
+        let err = decoder.ensure_boundary().unwrap_err();
+        assert!(err.to_string().contains("truncated frame"), "{err}");
+    }
+
+    /// frozen 测试脚手架：建一条 `dial_h2` 连接，服务端响应由 `serve` 驱动。
+    async fn dial_h2_with_server<F>(cfg: Config, serve: F) -> Box<dyn Connection>
+    where
+        F: FnOnce(server::SendResponse<Bytes>) + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dialer = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            dial_h2(tcp, test_uri("/GunService/Tun", "", "http"), None, &cfg).await
+        });
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        let mut h2s = server::handshake(server_tcp).await.unwrap();
+        let (_req, respond) = h2s.accept().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            serve(respond);
+            while let Some(Ok(_)) = h2s.accept().await {}
+        });
+        dialer.await.unwrap().expect("dial returns conn")
+    }
+
+    /// 客户端一个 DATA chunk 读完整帧 + 跨 chunk 拆帧（帧头拆在 3B/2B）：
+    /// frozen 读腿按序还原 payload，并在 trailers 0 后 EOF。
+    #[tokio::test]
+    async fn frozen_reader_client_single_and_cross_chunk_payloads() {
+        let f1 = crate::encoding::encode_hunk_frame(b"onepiece");
+        let f2 = crate::encoding::encode_hunk_frame(b"cross-boundary");
+        let mut chunk1 = f1;
+        chunk1.extend_from_slice(&f2[..3]);
+        let chunk2 = f2[3..].to_vec();
+        let mut conn = dial_h2_with_server(Config::default(), move |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(Bytes::from(chunk1), false).ok();
+            sr.send_data(Bytes::from(chunk2), false).ok();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            sr.send_trailers(trailers).ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("grpc client frozen_reader");
+        let mut got = Vec::new();
+        loop {
+            let mb = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+                .await
+                .expect("frozen read must not hang")
+                .expect("frozen read ok");
+            if mb.is_empty() {
+                break;
+            }
+            for buf in mb.iter() {
+                got.extend_from_slice(buf.bytes());
+            }
+        }
+        assert_eq!(got, b"onepiececross-boundary");
+    }
+
+    /// multiMode：frozen 读腿按元素边界交 Buffer（每元素一个 Buffer）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    async fn frozen_reader_client_multi_mode_elements() {
+        let mut cfg = Config::default();
+        cfg.multi_mode = true;
+        let frame = crate::encoding::encode_multi_hunk_frame(&[b"one", b"two"]);
+        let chunk1 = Bytes::copy_from_slice(&frame[..6]);
+        let chunk2 = Bytes::copy_from_slice(&frame[6..]);
+        let mut conn = dial_h2_with_server(cfg, move |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(chunk1, false).ok();
+            sr.send_data(chunk2, false).ok();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            sr.send_trailers(trailers).ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("grpc client frozen_reader");
+        let mut elements = Vec::new();
+        loop {
+            let mb = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+                .await
+                .expect("frozen read must not hang")
+                .expect("frozen read ok");
+            if mb.is_empty() {
+                break;
+            }
+            for buf in mb.iter() {
+                if !buf.is_empty() {
+                    elements.push(buf.bytes().to_vec());
+                }
+            }
+        }
+        assert_eq!(elements, vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    /// 两视图共享底层流：AsyncRead 先读前缀，frozen 读剩余与 EOF（frozen_reader
+    /// 文档契约）。
+    #[tokio::test]
+    async fn frozen_reader_shares_state_with_async_read() {
+        let frame = crate::encoding::encode_hunk_frame(b"shared-view");
+        let mut conn = dial_h2_with_server(Config::default(), move |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(Bytes::from(frame), false).ok();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            sr.send_trailers(trailers).ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("grpc client frozen_reader");
+        let mut head = [0u8; 6];
+        tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut head))
+            .await
+            .expect("async read must not hang")
+            .expect("async read prefix");
+        assert_eq!(&head, b"shared");
+        let mb = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("frozen read must not hang")
+            .expect("frozen read tail");
+        let tail: Vec<u8> = mb.iter().flat_map(|b| b.bytes().to_vec()).collect();
+        assert_eq!(tail, b"-view");
+        let eof = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("frozen EOF must not hang")
+            .expect("frozen EOF ok");
+        assert!(eof.is_empty());
+        let mut tail = [0u8; 4];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut tail))
+            .await
+            .expect("async EOF must not hang")
+            .expect("async EOF ok");
+        assert_eq!(n, 0);
+    }
+
+    /// frozen 读腿头/trailers 校验与 AsyncRead 逐条对齐：非 200、Trailers-Only
+    /// status 13、trailing status 13 都要浮出 Err（bd #505）。
+    #[tokio::test]
+    async fn frozen_reader_client_validates_head_and_trailers() {
+        // ① 非 200 响应头
+        let mut conn = dial_h2_with_server(Config::default(), |mut respond| {
+            let resp = http::Response::builder()
+                .status(404)
+                .header("content-type", "text/html")
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(resp, true);
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("frozen");
+        let err = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect_err("404 must be Err");
+        assert!(err.to_string().contains("non-200"), "unexpected: {err}");
+        drop(reader);
+        drop(conn);
+
+        // ② Trailers-Only grpc-status 13 → validate_head Err
+        let mut conn = dial_h2_with_server(Config::default(), |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "13")
+                .header("grpc-message", "boom")
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(resp, true);
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("frozen");
+        let err = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect_err("status 13 must be Err");
+        assert!(err.to_string().contains("status 13"), "unexpected: {err}");
+        drop(reader);
+        drop(conn);
+
+        // ③ 正常数据 + trailing grpc-status 13 → 数据读完后 EOF 处 Err
+        let frame = crate::encoding::encode_hunk_frame(b"x");
+        let mut conn = dial_h2_with_server(Config::default(), move |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(Bytes::from(frame), false).ok();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+            sr.send_trailers(trailers).ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("frozen");
+        let mb = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect("data read ok");
+        let data: Vec<u8> = mb.iter().flat_map(|b| b.bytes().to_vec()).collect();
+        assert_eq!(data, b"x");
+        let err = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect_err("status 13 trailer must be Err");
+        assert!(err.to_string().contains("status 13"), "unexpected: {err}");
+    }
+
+    /// frozen 读腿错误面：GH #511 截断帧 / 非法 compressed flag / 压缩未协商。
+    #[tokio::test]
+    async fn frozen_reader_client_rejects_truncated_and_compressed_frames() {
+        // ① END_STREAM 处半截帧
+        let mut conn = dial_h2_with_server(Config::default(), |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02]), false)
+                .ok();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            sr.send_trailers(trailers).ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("frozen");
+        let err = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect_err("truncated frame must be Err");
+        assert!(err.to_string().contains("truncated frame"), "unexpected: {err}");
+        drop(reader);
+        drop(conn);
+
+        // ② compressed flag=2（非法）在帧头到齐时即拒
+        let mut conn = dial_h2_with_server(Config::default(), |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(
+                Bytes::from_static(&[0x02, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, b'h', b'i']),
+                true,
+            )
+            .ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("frozen");
+        let err = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect_err("flag 2 must be Err");
+        assert!(err.to_string().contains("unexpected compressed flag 2"), "unexpected: {err}");
+        drop(reader);
+        drop(conn);
+
+        // ③ compressed=1 但传输层未协商 grpc-encoding → Decompression 错误
+        let mut conn = dial_h2_with_server(Config::default(), |mut respond| {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut sr = respond.send_response(resp, false).unwrap();
+            sr.send_data(Bytes::from_static(&[0x01, 0x00, 0x00, 0x00, 0x00]), true).ok();
+        })
+        .await;
+        let mut reader = conn.frozen_reader().expect("frozen");
+        let err = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+            .await
+            .expect("must not hang")
+            .expect_err("compressed without encoding must be Err");
+        assert!(err.to_string().contains("compressed flag set with identity"), "unexpected: {err}");
+    }
+
+    /// server 侧 GunConnServer frozen_reader：handler 经零拷贝读腿收客户端帧。
+    #[tokio::test]
+    async fn frozen_reader_server_reads_client_frames() {
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({"serviceName": "MySvc"})),
+            ..StreamSettings::tcp()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let handler: ConnHandler = Arc::new(move |mut conn| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut reader = conn.frozen_reader().expect("grpc server frozen_reader");
+                let mut got = Vec::new();
+                loop {
+                    let mb = reader.read_multi_buffer().await.expect("frozen read");
+                    if mb.is_empty() {
+                        break;
+                    }
+                    for buf in mb.iter() {
+                        got.extend_from_slice(buf.bytes());
+                    }
+                }
+                let _ = tx.send(got).await;
+            });
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_req, conn) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/MySvc/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut stream) = send_req.send_request(req, false).unwrap();
+        tokio::spawn(async move {
+            let _ = resp_fut.await;
+        });
+        stream
+            .send_data(Bytes::from(crate::encoding::encode_hunk_frame(b"server-frozen")), true)
+            .unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("server frozen read must not hang")
+            .expect("handler reported");
+        assert_eq!(got, b"server-frozen");
+        drop(stream);
+        listener.close().expect("close");
+    }
 
     /// bd 1ymls：GunConn 直驱两端数据面（真实 listen + dial 装配，dial 走池化
     /// 路径），echo handler 下 16KB ping-pong。listen 系列单测的客户端与 dial
