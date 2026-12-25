@@ -458,6 +458,10 @@ mod tests {
     /// Tcpmask round-trip（o54c，Go grpc/dialer.go:129-135 + hub.go:123-125）：
     /// dial 与 hub 双端配置 fragment mask 后 e2e echo 收发。
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "刻意跨 await 持锁：池串行化正要求独占到测试结束（防并行 close_shared_clients 误杀本测 driver）"
+    )]
     async fn grpc_dial_hub_tcpmask_roundtrip() {
         use std::net::Ipv4Addr;
 
@@ -504,6 +508,12 @@ mod tests {
             Port::new(addr.port()),
             Network::TCP,
         );
+        // 池化 dial 与全局清池（close_shared_clients）跨测试互斥，防并行时
+        // 他测清池 abort 本测 driver → broken pipe（见 transport::POOL_TEST_LOCK）。
+        let _pool = crate::transport::tests::POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::transport::close_shared_clients();
         let mut conn = dial_grpc(&dest, &Default::default(), &settings).await.expect("dial_grpc");
 
         conn.write_all(b"hello-grpc-tcpmask").await.expect("write");
