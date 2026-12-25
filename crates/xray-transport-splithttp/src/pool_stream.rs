@@ -7,14 +7,15 @@
 //!
 //! 这里改为池化：块从池借出、装进 `Bytes::from_owner`，帧被 hyper 释放后由池句柄
 //! Drop 归还——稳态零分配。帧粒度与原实现一致（一次 `poll_read` 一帧），块大小由
-//! 调用方指定（上行 = pipe 缓冲 64 KiB；下行自 C3 起改走 mpsc 直推 `Bytes`，不再
-//! 经本件，见 `hub/dl_stream.rs`）。块池实体是 udf `ObjectPool`
+//! 调用方指定（上行 = pipe 缓冲 64 KiB）。下行帧（`hub/dl_stream.rs`）自 bd gbtw0
+//! 起也经本件的 `acquire_pooled_block`/`freeze_pooled_block` 借同一 64 KiB class
+//! 块（不再 `Bytes::copy_from_slice` 每帧新分配）。块池实体是 udf `ObjectPool`
 //! （2026-11-03 迁移，见 `PoolStream` 文档）。
 //!
-//! **进程级共享池（bd kw2si）**：同 chunk 全进程唯一一份 `ObjectPool`（上行
-//! `UPLINK_CHUNK` 64 KiB；下行原 `DUPLEX_BUF` 同值，C3 后仅上行消费）⇒ 池为
-//! 进程级常量上界，预算 [`POOL_BYTE_BUDGET`] 不变。并发借还线程安全由池自身保证
-//! （分片 + 片锁），测试用 `PoolStream::with_pool` 注入独立池隔离读数。
+//! **进程级共享池（bd kw2si）**：同 chunk 全进程唯一一份 `ObjectPool`（生产 chunk
+//! 仅 `UPLINK_CHUNK` 64 KiB：上行读流与下行帧共用）⇒ 池为进程级常量上界，预算
+//! [`POOL_BYTE_BUDGET`] 不变。并发借还线程安全由池自身保证（分片 + 片锁），
+//! 测试用 `PoolStream::with_pool` 注入独立池隔离读数。
 //!
 //! 留主仓（方向件：依赖 `bytes::Bytes::from_owner`）——池化读流只服务 h2 body
 //! 这一网络方向，`bytes` 属方向件非 udf 依赖纪律，不上浮。
@@ -195,7 +196,8 @@ fn build_chunk_pool(chunk: usize) -> Arc<ObjectPool<Vec<u8>>> {
     ))
 }
 
-/// 进程级共享池取口（每 chunk 一份）：生产路径 [`PoolStream::new`] 的唯一入口。
+/// 进程级共享池取口（每 chunk 一份）：生产路径 [`PoolStream::new`]/[`downlink_pool`]
+/// 的唯一入口。
 ///
 /// 借出**永不阻塞、永不失败**（池空即 factory 新造，宇宙满即降级直构交付），
 /// 共享不引入单流独占饿死；N 流并发 > 池宇宙时的代价是降级直构的性能差异
@@ -283,32 +285,7 @@ impl<R> PoolStream<R> {
 
     /// 借一块（`'static` 句柄：归还点是任意 worker 线程的引用计数归零）。
     fn take_block(&self) -> Owned<Vec<u8>> {
-        self.warn_if_universe_saturated();
-        self.pool.acquire_owned()
-    }
-
-    /// 宇宙饱和可见性（fail-visible，bd vktyw）：udf 池在宇宙满时静默走「降级直构」，
-    /// 只记 `degraded` 计数、生产侧无人读 ⇒ 退化成旧行为而无人知。这里每
-    /// `SAMPLE_EVERY_TAKES` 次借出抽样读一次 metrics（8 片锁，非热路径量级），
-    /// 首次发现降级即 WARN 一次（进程级一次，不刷屏）。
-    fn warn_if_universe_saturated(&self) {
-        static TAKES: AtomicU64 = AtomicU64::new(0);
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        const SAMPLE_EVERY_TAKES: u64 = 4096;
-        if TAKES.fetch_add(1, Ordering::Relaxed) % SAMPLE_EVERY_TAKES != 0
-            || WARNED.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        let m = self.pool.metrics();
-        if m.degraded > 0 {
-            WARNED.store(true, Ordering::Relaxed);
-            crate::LOG.warn(format!(
-                "splithttp block pool universe={} 满：degraded={} constructed={} idle={} \
-                 —— 在飞块数超记账上界，退回逐帧直构（bd vktyw）",
-                m.core.max, m.degraded, m.constructed, m.core.idle
-            ));
-        }
+        acquire_pooled_block(&self.pool)
     }
 
     /// 池内空闲块数（测试观测用）。
@@ -316,6 +293,54 @@ impl<R> PoolStream<R> {
     fn idle_blocks(&self) -> usize {
         self.pool.metrics().core.idle
     }
+}
+
+/// 下行帧共享池取口（64 KiB class，与上行读流同池）：每连接构造期取一次。
+pub(crate) fn downlink_pool() -> Arc<ObjectPool<Vec<u8>>> {
+    shared_pool(UPLINK_CHUNK)
+}
+
+/// 借一块共享池块（借出永不阻塞、永不失败；归还点是 `Bytes` 最后一个引用释放）。
+pub(crate) fn acquire_pooled_block(pool: &Arc<ObjectPool<Vec<u8>>>) -> Owned<Vec<u8>> {
+    warn_if_universe_saturated(pool);
+    pool.acquire_owned()
+}
+
+/// 冻结池块前 `len` 字节为 `Bytes`：最后一个引用释放 ⇒ 按 `[..len]` 清零并回池
+/// （归还实现在 [`PooledBuf::drop`]）。
+pub(crate) fn freeze_pooled_block(block: Owned<Vec<u8>>, len: usize) -> Bytes {
+    debug_assert!(len <= block.len(), "pooled frame len 超出块容量");
+    Bytes::from_owner(PooledBuf { data: block, len })
+}
+
+/// 宇宙饱和可见性（fail-visible，bd vktyw）：udf 池在宇宙满时静默走「降级直构」，
+/// 只记 `degraded` 计数、生产侧无人读 ⇒ 退化成旧行为而无人知。这里每
+/// `SAMPLE_EVERY_TAKES` 次借出抽样读一次 metrics（8 片锁，非热路径量级），
+/// 首次发现降级即 WARN 一次（进程级一次，不刷屏）。
+pub(crate) fn warn_if_universe_saturated(pool: &Arc<ObjectPool<Vec<u8>>>) {
+    static TAKES: AtomicU64 = AtomicU64::new(0);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    const SAMPLE_EVERY_TAKES: u64 = 4096;
+    if TAKES.fetch_add(1, Ordering::Relaxed) % SAMPLE_EVERY_TAKES != 0
+        || WARNED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let m = pool.metrics();
+    if m.degraded > 0 {
+        WARNED.store(true, Ordering::Relaxed);
+        crate::LOG.warn(format!(
+            "splithttp block pool universe={} 满：degraded={} constructed={} idle={} \
+             —— 在飞块数超记账上界，退回逐帧直构（bd vktyw）",
+            m.core.max, m.degraded, m.constructed, m.core.idle
+        ));
+    }
+}
+
+/// 独立池（测试隔离）：形状与生产 [`shared_pool`] 完全一致（同走 [`build_chunk_pool`]）。
+#[cfg(test)]
+pub(crate) fn isolated_pool_for_tests(chunk: usize) -> Arc<ObjectPool<Vec<u8>>> {
+    build_chunk_pool(chunk)
 }
 
 impl<R: AsyncRead + Unpin> Stream for PoolStream<R> {

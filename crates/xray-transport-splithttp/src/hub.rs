@@ -129,6 +129,21 @@ impl AsyncWrite for ServerConn {
         Pin::new(&mut *self.writer).poll_write(cx, buf)
     }
 
+    /// 向量写转发：`MpscDownlinkWriter` 以此把 `write_multi_buffer` 批（8×8KiB）聚成
+    /// 单帧 ≤64 KiB（bd e02mh）。`tokio::io::split` 在 split 时缓存本标志，协议侧
+    /// `SequentialWriter` 据此选 vectored 批写路径。
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.writer).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.writer.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.writer).poll_flush(cx)
     }
@@ -154,6 +169,46 @@ impl Connection for ServerConn {
 pub trait HubConnHandler: Send + Sync {
     /// 接收新连接。dispatcher 在此方法返回后开始读写 ServerConn。
     fn add_conn(&self, conn: ServerConn);
+}
+
+#[cfg(test)]
+mod vectored_tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    /// bd e02mh 接线锚点：协议层经 `Box<dyn Connection>` → `split` 读到的
+    /// `is_write_vectored()` 必须为真，且一次向量批写落在单条池化帧里（否则
+    /// `SequentialWriter` 退回逐 8KiB `write_all`，聚合失效）。
+    #[tokio::test]
+    async fn server_conn_forwards_vectored_writes_as_single_frame() {
+        use bytes::Bytes;
+        use hyper::body::Frame;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let (close, _guard) = ServerConnCloseSignal::new();
+        let mut conn = ServerConn {
+            reader: Box::new(tokio::io::empty()),
+            writer: Box::new(crate::hub::dl_stream::MpscDownlinkWriter::new(tx)),
+            remote_addr: "127.0.0.1:1".parse().expect("addr"),
+            local_addr: "127.0.0.1:2".parse().expect("addr"),
+            close_signal: close,
+        };
+        assert!(conn.is_write_vectored(), "ServerConn 必须转发 vectored capability");
+
+        let a = [0xAAu8; 8 * 1024];
+        let b = [0xBBu8; 8 * 1024];
+        let slices = [io::IoSlice::new(&a), io::IoSlice::new(&b)];
+        let n = conn.write_vectored(&slices).await.expect("vectored write");
+        assert_eq!(n, 16 * 1024);
+        conn.shutdown().await.expect("shutdown");
+
+        let frame = rx.recv().await.expect("frame").expect("io ok").into_data().expect("data");
+        assert_eq!(frame.len(), 16 * 1024);
+        assert!(frame[..8 * 1024].iter().all(|&x| x == 0xAA));
+        assert!(frame[8 * 1024..].iter().all(|&x| x == 0xBB));
+        assert!(rx.recv().await.is_none(), "同一批只产一帧");
+    }
 }
 
 #[cfg(test)]
