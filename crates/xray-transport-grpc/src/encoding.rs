@@ -303,16 +303,16 @@ struct FrameEnvelope<'a> {
     payload: &'a [u8],
 }
 
-/// 解析 gRPC frame 信封（1B compressed flag + 4B BE length），Hunk / MultiHunk
-/// 解码器共用。
+/// 解析并校验 gRPC frame 信封头（1B compressed flag + 4B BE length），返回整帧
+/// 总字节数（头 + payload）。
 ///
 /// flag 只接受 0（未压缩）/ 1（压缩），与 Go grpc-go `checkRecvPayload` 一致：
-/// 其余值报 `received unexpected payload format`。Go 是读完 payload 才拒，
-/// 这里在等待 payload 之前就拒（长度上限检查先于 flag 检查，同 Go）。
+/// 其余值报 `received unexpected payload format`。长度上限检查先于 flag 检查
+/// （同 Go）；头未满 5 字节时不做任何校验（`Ok(None)`）。
 ///
-/// # 返回
-/// - `Ok(None)`：缓冲区不足一个完整 frame，需要继续读
-fn parse_frame_envelope(buf: &[u8]) -> Result<Option<FrameEnvelope<'_>>> {
+/// 增量解帧（[`crate::transport`] 的零拷贝读腿）用本函数在 payload 到齐前就
+/// 拒掉超限长度/非法 flag，语义与 [`parse_frame_envelope`] 完全一致。
+pub(crate) fn frame_total_len(buf: &[u8]) -> Result<Option<usize>> {
     let Some(header) = buf.get(..FRAME_HEADER_LEN) else {
         return Ok(None);
     };
@@ -331,10 +331,26 @@ fn parse_frame_envelope(buf: &[u8]) -> Result<Option<FrameEnvelope<'_>>> {
     let frame_end = FRAME_HEADER_LEN
         .checked_add(payload_len)
         .ok_or_else(|| GrpcError::ProtocolError("grpc frame: length overflow".into()))?;
-    let Some(payload) = buf.get(FRAME_HEADER_LEN..frame_end) else {
+    Ok(Some(frame_end))
+}
+
+/// 解析 gRPC frame 信封（1B compressed flag + 4B BE length），Hunk / MultiHunk
+/// 解码器共用。校验顺序与错误信息见 [`frame_total_len`]。
+///
+/// # 返回
+/// - `Ok(None)`：缓冲区不足一个完整 frame，需要继续读
+fn parse_frame_envelope(buf: &[u8]) -> Result<Option<FrameEnvelope<'_>>> {
+    let Some(frame_end) = frame_total_len(buf)? else {
         return Ok(None);
     };
-    Ok(Some(FrameEnvelope { frame_end, compressed: flag == 1, payload }))
+    if buf.len() < frame_end {
+        return Ok(None);
+    }
+    Ok(Some(FrameEnvelope {
+        frame_end,
+        compressed: buf[0] == 1,
+        payload: &buf[FRAME_HEADER_LEN..frame_end],
+    }))
 }
 
 /// 解析一个完整的 gRPC frame。
