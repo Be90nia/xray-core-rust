@@ -110,6 +110,14 @@ impl DispatchHandler for BlackholeHandler {
                 if let Err(e) = response.write_to(&mut writer).await {
                     log.warn(format!("blackhole write response tag={tag} error={e}"));
                 }
+                // bd lqvkk：写端可能套写聚合壳（socks/mixed 入站响应写端
+                // AggWriter，预算 32KiB 攒批）——poll_write Ok ≠ 到 wire，
+                // 响应积压须显式推净；下方 1s settle 只对写穿型 writer 有效，
+                // drop 会把未下发积压一起丢掉（geoip:private block 403 不达
+                // 客户端，integration_routing_geoip_private_blocks 实锤）。
+                if let Err(e) = writer.flush_pending().await {
+                    log.warn(format!("blackhole flush response tag={tag} error={e}"));
+                }
                 // ponytail: Go sleep 1s 让客户端把响应读走，再开始 drain
                 tokio::time::sleep(RESPONSE_SETTLE).await;
             }

@@ -13,7 +13,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use xray_buf::{
     buffer::Buffer,
     io::{Error, Reader, Result, Writer},
@@ -22,10 +22,7 @@ use xray_buf::{
 use xray_crypto::aead::AeadCipher;
 
 use crate::{
-    encoding::{
-        ChunkNonceGenerator,
-        body_chunk::{SizeParser, read_size_field_or_eof_async},
-    },
+    encoding::{ChunkNonceGenerator, body_chunk::SizeParser},
     inbound::server::BodyCipher,
 };
 
@@ -40,7 +37,11 @@ pub(crate) struct ChunkReader<R> {
     nonce_gen: ChunkNonceGenerator,
     size_parser: Box<dyn SizeParser + Send>,
     global_padding: bool,
-    size_field: Vec<u8>,
+    /// 已收未解帧的 wire 字节（跨帧缓冲）：一次 read 吃下聚合写的多帧，
+    /// 后续帧从缓冲内切、零额外 read——读侧 2 read/帧（size 2B 独立读 +
+    /// payload 8KiB 读）收敛到 ≤1 read/帧（bd lqvkk）。与 vless
+    /// `ChunkStreamReader`（持 `BufferedReader`）同构形态。
+    pending: Vec<u8>,
 }
 
 impl<R> ChunkReader<R> {
@@ -57,8 +58,35 @@ impl<R> ChunkReader<R> {
             nonce_gen: ChunkNonceGenerator::new(&iv, 12),
             size_parser,
             global_padding,
-            size_field: Vec::with_capacity(18),
+            pending: Vec::new(),
         }
+    }
+}
+
+impl<R: AsyncRead + Unpin + Send> ChunkReader<R> {
+    /// 从 stream 补读直到 `pending.len() >= at_least`。
+    ///
+    /// 返回 `false` = 在缓冲为空时撞 EOF（chunk 边界干净 EOF，交空
+    /// MultiBuffer，对齐 `SingleReader`）；缓冲非空时撞 EOF = 对端截断，
+    /// 必须上报（GH #537）。
+    async fn fill_at_least(&mut self, at_least: usize) -> Result<bool> {
+        use tokio::io::AsyncReadExt as _;
+        while self.pending.len() < at_least {
+            if self.pending.capacity() == 0 {
+                // 首次：预留一窗聚合读量（readv 8×8KiB 同档），避免热路径 realloc。
+                self.pending.reserve(64 * 1024);
+            }
+            let n = self.stream.read_buf(&mut self.pending).await.map_err(Error::ReadIo)?;
+            if n == 0 {
+                if self.pending.is_empty() {
+                    return Ok(false);
+                }
+                return Err(Error::ReadError(
+                    "truncated vmess chunk stream: early eof mid-frame".into(),
+                ));
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -67,15 +95,11 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<MultiBuffer>> + Send + '_>> {
         Box::pin(async move {
-            // 1. size 字段（Plain/Shake=2B，AuthenticatedLength=18B）
-            let sb = self.size_parser.size_bytes();
-            self.size_field.resize(sb, 0);
+            // 1. size 域（Plain/Shake=2B，AuthenticatedLength=18B）：缓冲不足补读。
             // 0 字节 = chunk 边界干净 EOF（交空 MultiBuffer，对齐 `SingleReader`）；
             // 半截 = 截断，必须上报（GH #537）。
-            if !read_size_field_or_eof_async(&mut self.stream, &mut self.size_field)
-                .await
-                .map_err(Error::ReadIo)?
-            {
+            let sb = self.size_parser.size_bytes();
+            if self.pending.len() < sb && !self.fill_at_least(sb).await? {
                 return Ok(MultiBuffer::new());
             }
             // SHAKE128 流消费顺序：next_padding_len → decode（与 encode 侧对称）
@@ -86,19 +110,30 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
             };
             // 认证失败/长度不足必须上报，不得折成 size 0（0 = 已认证的终止信号）
             let total =
-                usize::from(self.size_parser.decode(&self.size_field).map_err(Error::ReadIo)?);
+                usize::from(self.size_parser.decode(&self.pending[..sb]).map_err(Error::ReadIo)?);
             if total == 0 {
+                self.pending.drain(..sb);
                 return Ok(MultiBuffer::new());
             }
+            let frame_len = sb + total;
+            // 2. 整帧（size 域 + ct‖tag‖padding）进缓冲——不足补读，帧切读零额外
+            // syscall；padding 字节随帧消费，独立 read 消失。
+            if self.pending.len() < frame_len && !self.fill_at_least(frame_len).await? {
+                return Err(Error::ReadError("truncated vmess chunk body".into()));
+            }
             let ct_len = total.saturating_sub(padding);
-            // 2. 密文（含 tag）直落池化块 → 原地解密 → 明文即该块数据区（0 遍 memcpy）
+            // 3. 密文（含 tag）拷进池化块 → 原地解密 → 明文即该块数据区。
+            // 拷贝 ≤8KiB/帧，换来 size+payload 两读并一读（syscall 2.0µs ≫ memcpy）。
             let mut buf = Buffer::new_pooled(ct_len.max(1));
             if buf.free() < ct_len {
                 return Err(Error::ReadError(format!(
                     "vmess chunk ciphertext {ct_len} exceeds pooled buffer"
                 )));
             }
-            buf.read_exact_from(&mut self.stream, ct_len).await.map_err(Error::ReadIo)?;
+            // write_from（append 语义）填充：空池块 `as_mut()` 是零长切片，
+            // 直接 `as_mut()[..ct_len]` 切片写会越界（roundtrip e2e 实锤）。
+            let written = buf.write_from(&self.pending[sb..sb + ct_len]);
+            debug_assert_eq!(written, ct_len, "pooled buffer must fit ct_len after free() check");
             let nonce = self.nonce_gen.next_ref();
             let plaintext_len =
                 match self.cipher.open_in_place(nonce, &[], &mut buf.as_mut()[..ct_len]) {
@@ -113,15 +148,13 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
                 };
             if plaintext_len == 0 {
                 // 终止 chunk（seal([])）→ 请求 body 结束
+                self.pending.drain(..frame_len);
                 return Ok(MultiBuffer::new());
             }
             buf.resize(plaintext_len);
-            // 3. 跳过明文后的 padding 字节（wire 布局：[size][ct‖tag][padding]）
-            if padding > 0 {
-                let mut pad = [0u8; 64];
-                let n = padding.min(pad.len());
-                self.stream.read_exact(&mut pad[..n]).await.map_err(Error::ReadIo)?;
-            }
+            // padding 字节（wire 布局 [size][ct‖tag][padding]）已随整帧进缓冲，
+            // 消费整帧即跳过——独立 read 消失。
+            self.pending.drain(..frame_len);
             Ok(MultiBuffer::from_buffer(buf))
         })
     }
@@ -251,6 +284,14 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         self.stream.write_all(&self.batch).await.map_err(|e| Error::WriteError(e.to_string()))?;
         self.batch.clear();
         Ok(())
+    }
+
+    /// 排空底层写缓冲到 wire（bd lqvkk：响应写端套写聚合壳/BufWriter 型内层
+    /// 时，`poll_write` Ok ≠ 已到 wire——响应泵每批写后调用，否则串行因果
+    /// 链死锁：cli 等响应不发新请求，泵挂在读上无人再驱动 flush）。
+    pub(crate) async fn flush_wire(&mut self) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        self.stream.flush().await.map_err(|e| Error::WriteError(e.to_string()))
     }
 
     /// 错误路径收尾：不写终止 chunk（只有干净 EOF 才允许补终止），只关底层。

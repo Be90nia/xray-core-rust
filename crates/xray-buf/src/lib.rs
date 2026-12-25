@@ -15,4 +15,5 @@ pub mod multi;
 pub mod pipe;
 pub mod reader;
 pub mod readv;
+pub mod writeagg;
 pub mod writer;

@@ -2412,6 +2412,22 @@ impl DispatchHandler for DialBridge {
                         }
                     }
                     let _ = &inbound; // 非 Linux：元数据仅参与判定日志
+                    // 写聚合（bd lqvkk）：非 splice 桥的 wire 写攒批到 32KiB/次
+                    // （对齐 sing-box 形态；splice 桥内核零拷贝，聚合不参与）。
+                    // 读腿 readv dup 与 is_raw_tcp 信号经聚合壳转发保持。
+                    // env 门 XRAY_WRITE_AGG=0 关闭（对照测量）。
+                    // **mux carrier（dest=v1.mux.cool）排除**：mux 帧调度器/worker
+                    // 泵的写腿 flush 交互与壳不兼容（vless_mux 死锁缺口，矩阵
+                    // 实锤 no_data）——carrier 连接不聚合（Go mux 载体，走
+                    // 自身帧批 #1093），收益腿全部是普通流。
+                    let remote = if matches!(
+                        dest.address(),
+                        xray_common::net::address::Address::Domain(d) if d == "v1.mux.cool"
+                    ) {
+                        remote
+                    } else {
+                        xray_transport::writeagg::wrap_conn(remote)
+                    };
                     if let Err(e) = bridge_link_with_stream_full(link, remote, &policy).await {
                         tracing::warn!(tag = %tag, "bridge ended: {e}");
                     }

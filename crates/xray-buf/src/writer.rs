@@ -36,17 +36,6 @@ impl SequentialWriter {
     pub fn into_inner(self) -> Box<dyn AsyncWrite + Unpin + Send> {
         self.inner
     }
-
-    /// 写裸字节（非 vectored sink 的聚合交付口）：单次 `write_all`。
-    ///
-    /// 与 [`write_sequential`] 逐块写等价，区别是调用方自持字节缓冲
-    /// （可常驻复用），本层不再包装 [`Buffer`]——聚合写不需要块语义。
-    async fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.inner.write_all(data).await.map_err(|e| io::classify_io_error(e, false))
-    }
 }
 
 impl Writer for SequentialWriter {
@@ -68,6 +57,13 @@ impl Writer for SequentialWriter {
             }
             res
         })
+    }
+
+    /// 推净下游缓冲链（bd lqvkk 写聚合）：SequentialWriter 无自身缓冲，但
+    /// 内层可能是写聚合壳/BufWriter 型（poll_write Ok ≠ 已到 wire）——
+    /// `flush_pending` 语义 = 排空所有下游缓冲，包装链上必须转发内层 flush。
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async move { self.inner.flush().await })
     }
 
     /// 排空 + 半关闭底层 AsyncWrite（poll_shutdown：TLS 层=flush sendable_tls
@@ -332,101 +328,26 @@ impl Writer for BufferedWriter {
         self.writer.shutdown()
     }
 
+    /// 自身内部缓冲非空 || 内层聚合积压（bd lqvkk：包装链转发不能吞内层状态；
+    /// mux session.output = BufferedWriter(入站 socks AggWriter) 直通写）。
+    fn has_pending(&self) -> bool {
+        self.buffer.as_ref().is_some_and(|b| !b.is_empty()) || self.writer.has_pending()
+    }
+
+    /// 先排自身缓冲，再转发内层聚合积压推净（泵回合边界 flush 链）。
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            self.flush().await.map_err(std::io::Error::from)?;
+            self.writer.flush_pending().await
+        })
+    }
+
     fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
         Box::pin(async move {
             // Go Close：先 Flush 再 Close 下层；flush 失败不下发 shutdown。
             self.flush().await.map_err(std::io::Error::from)?;
             self.writer.shutdown_flush().await
         })
-    }
-}
-
-// ========== CoalescingWriter ==========
-
-/// 聚合写常驻缓冲上限：单批字节超过此值时按块分次写出（字节序不变）。
-///
-/// 常规下行批 = readv 聚合读 8×8KB = 64KB（`readv.rs` MAX_READV=8 ×
-/// DEFAULT_SIZE），远低于上限——上限只兜住异常大批，避免常驻缓冲无界增长。
-const MAX_COALESCE: usize = 256 * 1024;
-
-/// 整批聚合写入器（F2 服务端 TLS 写聚合）。
-///
-/// 底层不支持 vectored（TLS 层 `is_write_vectored()==false`）时，把一次
-/// [`Writer::write_multi_buffer`] 的全部缓冲拼接为**单次** `write_all` 交付：
-/// 8×8KB → 1×64KB，TLS 层产出 4×16KB record 而非 8×8KB，消除逐 record 的
-/// 加密/排队/系统调用固定开销（harness btls 142→228 MB/s）。聚合边界 =
-/// 单次 write_multi_buffer 调用：不跨调用积压、零交互延迟增量；单缓冲与
-/// vectored-capable sink（裸 TCP sendmsg）直通内层，零拷贝零行为变化。
-///
-/// 拼接目标 = **常驻缓冲**（`buf` 字段，跨批复用 clear+extend）：不每批
-/// 新鲜分配 Vec、不走 `Buffer::from_vec`（Frozen 永不回池），下行每字节
-/// 零新增堆分配。批内字节超上限（256KB）时按块分次写出（字节序不变）；
-/// 单块本身超限时直写该块（不拷贝）。
-///
-/// 仅服务端 flow=""（非 vision）装配启用——vision 帧写批边界语义保持原样。
-pub struct CoalescingWriter {
-    inner: SequentialWriter,
-    /// 构造时快照 sink 能力：vectored-capable（裸 TCP）直通内层 iovec 聚合。
-    vectored: bool,
-    /// 常驻聚合缓冲：跨批复用（clear + extend），容量按批高水位增长。
-    buf: Vec<u8>,
-}
-
-impl CoalescingWriter {
-    /// 创建新的 CoalescingWriter
-    pub fn new(w: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        let vectored = w.is_write_vectored();
-        Self { inner: SequentialWriter::new(w), vectored, buf: Vec::new() }
-    }
-}
-
-impl Writer for CoalescingWriter {
-    fn write_multi_buffer(
-        &mut self,
-        mb: MultiBuffer,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async move {
-            let buffers = mb.into_buffers();
-            if self.vectored || buffers.len() <= 1 {
-                return self.inner.write_multi_buffer(MultiBuffer::from_buffers(buffers)).await;
-            }
-            // 聚合路径：拼进常驻缓冲（clear + extend），零新鲜分配。
-            for mut buf in buffers {
-                if buf.len() > MAX_COALESCE {
-                    // 单块超限：直写该块（不拷贝、不撑常驻缓冲），先前已聚合的
-                    // 部分先刷出，保证字节序。
-                    if !self.buf.is_empty() {
-                        self.inner.write_bytes(&self.buf).await?;
-                        self.buf.clear();
-                    }
-                    self.inner.write_bytes(buf.bytes()).await?;
-                    buf.release();
-                    continue;
-                }
-                if self.buf.len() + buf.len() > MAX_COALESCE {
-                    // 常驻缓冲放不下这一块：先刷出已有部分（字节序不变）。
-                    self.inner.write_bytes(&self.buf).await?;
-                    self.buf.clear();
-                }
-                self.buf.extend_from_slice(buf.bytes());
-                buf.release();
-            }
-            if !self.buf.is_empty() {
-                self.inner.write_bytes(&self.buf).await?;
-                self.buf.clear();
-            }
-            Ok(())
-        })
-    }
-
-    fn shutdown(&self) {
-        // 转发内层（同 BufferedWriter：pipe.Writer 覆写 EOF 通知不被吞）。
-        self.inner.shutdown()
-    }
-
-    fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
-        // bd VISIONMAC：桥收尾必须排空 TLS 层滞留尾巴，转发 poll_shutdown。
-        self.inner.shutdown_flush()
     }
 }
 
@@ -471,6 +392,60 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+
+    /// 非 vectored sink（TLS 层形态）：记录单次 poll_write 调用数与全部
+    /// 落盘字节（BufferedWriter/聚合写测试共用）。
+    struct NonVectoredMock {
+        data: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        write_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        shutdown_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl NonVectoredMock {
+        fn new() -> (Self, Self) {
+            fn counters() -> (
+                std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            ) {
+                Default::default()
+            }
+            let (write_calls, shutdown_calls) = counters();
+            let data: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
+            (
+                Self {
+                    data: data.clone(),
+                    write_calls: write_calls.clone(),
+                    shutdown_calls: shutdown_calls.clone(),
+                },
+                Self { data, write_calls, shutdown_calls },
+            )
+        }
+    }
+
+    impl AsyncWrite for NonVectoredMock {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.write_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            false
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.shutdown_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test]
     async fn test_sequential_writer_basic() {
@@ -787,159 +762,5 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         assert_eq!(*probe.data.lock(), b"aaabbbccc".as_slice(), "部分写必须从断点续写且保序");
         assert_eq!(probe.vectored_calls.load(Relaxed), 3);
-    }
-
-    /// F2 CoalescingWriter 测试用非 vectored sink（TLS 层形态）：记录单次
-    /// poll_write 调用数与全部落盘字节。
-    struct NonVectoredMock {
-        data: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        write_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        shutdown_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl NonVectoredMock {
-        fn new() -> (Self, Self) {
-            fn counters() -> (
-                std::sync::Arc<std::sync::atomic::AtomicUsize>,
-                std::sync::Arc<std::sync::atomic::AtomicUsize>,
-            ) {
-                Default::default()
-            }
-            let (write_calls, shutdown_calls) = counters();
-            let data: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
-            (
-                Self {
-                    data: data.clone(),
-                    write_calls: write_calls.clone(),
-                    shutdown_calls: shutdown_calls.clone(),
-                },
-                Self { data, write_calls, shutdown_calls },
-            )
-        }
-    }
-
-    impl AsyncWrite for NonVectoredMock {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            self.write_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.data.lock().unwrap().extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
-        }
-
-        fn is_write_vectored(&self) -> bool {
-            false
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            self.shutdown_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[tokio::test]
-    async fn test_coalescing_writer_non_vectored_single_write() {
-        // F2：非 vectored sink 上 3 块必须拼成**单次** write_all（8×8KB →
-        // 1×64KB → TLS 层 4×16KB record，替代 8×8KB record）。
-        let (mock, probe) = NonVectoredMock::new();
-        let mut writer = CoalescingWriter::new(mock);
-
-        let mut mb = MultiBuffer::new();
-        mb.push(Buffer::from_vec(b"aaa".to_vec()));
-        mb.push(Buffer::from_vec(b"bbb".to_vec()));
-        mb.push(Buffer::from_vec(b"cc".to_vec()));
-        writer.write_multi_buffer(mb).await.expect("write failed");
-
-        use std::sync::atomic::Ordering::Relaxed;
-        assert_eq!(*probe.data.lock().unwrap(), b"aaabbbcc".as_slice(), "聚合写必须保序拼接全部块");
-        assert_eq!(probe.write_calls.load(Relaxed), 1, "3 块应拼成单次 write_all");
-    }
-
-    #[tokio::test]
-    async fn test_coalescing_writer_single_buffer_passthrough() {
-        // 单缓冲直通：同样一次 write_all，不引入拷贝路径行为差异。
-        let (mock, probe) = NonVectoredMock::new();
-        let mut writer = CoalescingWriter::new(mock);
-
-        let mb = MultiBuffer::from_buffer(Buffer::from_vec(b"hello".to_vec()));
-        writer.write_multi_buffer(mb).await.expect("write failed");
-
-        use std::sync::atomic::Ordering::Relaxed;
-        assert_eq!(*probe.data.lock().unwrap(), b"hello".as_slice());
-        assert_eq!(probe.write_calls.load(Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn test_coalescing_writer_shutdown_flush_reaches_sink() {
-        // bd VISIONMAC：桥收尾排空必须穿透包装层到达 sink（poll_shutdown）。
-        let (mock, probe) = NonVectoredMock::new();
-        let mut writer = CoalescingWriter::new(mock);
-
-        let mb = MultiBuffer::from_buffer(Buffer::from_vec(b"tail".to_vec()));
-        writer.write_multi_buffer(mb).await.expect("write failed");
-        writer.shutdown_flush().await.expect("shutdown failed");
-
-        use std::sync::atomic::Ordering::Relaxed;
-        assert_eq!(*probe.data.lock().unwrap(), b"tail".as_slice(), "收尾前数据必须已落盘");
-        assert_eq!(probe.shutdown_calls.load(Relaxed), 1, "shutdown_flush 必须转发到 sink");
-    }
-    /// F2 分配回归（bd ledtg）：第二批不得新分配常驻缓冲——容量不变即证明
-    /// 复用（原先每批 `Vec::with_capacity` + `Buffer::from_vec` 新鲜分配）。
-    #[tokio::test]
-    async fn test_coalescing_writer_reuses_resident_buffer() {
-        let (mock, probe) = NonVectoredMock::new();
-        let mut writer = CoalescingWriter::new(mock);
-
-        let batch = |tag: &[u8]| -> MultiBuffer {
-            let mut mb = MultiBuffer::new();
-            mb.push(Buffer::from_vec(tag.to_vec()));
-            mb.push(Buffer::from_vec(b"second".to_vec()));
-            mb.push(Buffer::from_vec(b"third".to_vec()));
-            mb
-        };
-
-        writer.write_multi_buffer(batch(b"first")).await.expect("write failed");
-        let cap_after_first = writer.buf.capacity();
-        assert!(cap_after_first > 0, "首批必须撑起常驻缓冲");
-
-        writer.write_multi_buffer(batch(b"again")).await.expect("write failed");
-        assert_eq!(
-            writer.buf.capacity(),
-            cap_after_first,
-            "第二批不得新分配常驻缓冲（容量应保持高水位）"
-        );
-
-        assert_eq!(
-            *probe.data.lock().unwrap(),
-            b"firstsecondthirdagainsecondthird".as_slice(),
-            "跨批字节序必须保序"
-        );
-    }
-
-    /// 超大批降级：单块超上限时直写、批内总量超上限时分块写出，字节序不变。
-    #[tokio::test]
-    async fn test_coalescing_writer_large_batch_order_preserved() {
-        let (mock, probe) = NonVectoredMock::new();
-        let mut writer = CoalescingWriter::new(mock);
-
-        // 单块 300KB > MAX_COALESCE(256KB) → 直写不拷贝。
-        let big = vec![0xABu8; 300 * 1024];
-        let mut mb = MultiBuffer::new();
-        mb.push(Buffer::from_vec(b"head".to_vec()));
-        mb.push(Buffer::from_vec(big.clone()));
-        mb.push(Buffer::from_vec(b"tail".to_vec()));
-        writer.write_multi_buffer(mb).await.expect("write failed");
-
-        let data = probe.data.lock().unwrap().clone();
-        assert!(data.starts_with(b"head"), "批首字节必须在最前");
-        assert!(data.ends_with(b"tail"), "批尾字节必须在最后");
-        assert_eq!(data.len(), 4 + big.len() + 4, "字节数必须守恒");
-        assert!(data[4..4 + big.len()].iter().all(|&b| b == 0xAB), "大块内容必须原样");
     }
 }

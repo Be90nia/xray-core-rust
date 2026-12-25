@@ -284,6 +284,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     // sm80④：policy Timeouts.Handshake（Go server.go::Process SetReadDeadline）
     handshake_timeout: std::time::Duration,
 ) -> std::io::Result<()> {
+    // 写聚合（bd lqvkk）：整流包一层——响应帧写进积压攒批（预算 32KiB），
+    // 读腿回合边界（请求读将 Pending 前）非阻塞推积压，串行因果链不断。
+    // env 门 XRAY_WRITE_AGG=0 关闭（对照测量）。
+    let stream = xray_buf::writeagg::maybe_wrap_stream(stream);
     let (mut stream_r, mut stream_w) = tokio::io::split(stream);
 
     // 1. decode VMess 请求头（async：先读 16B auth_id → AEAD 解密 → 解析）
@@ -534,6 +538,13 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             match r.read_multi_buffer().await {
                 Ok(mb) if !mb.is_empty() => {
                     if let Err(e) = w.write_multi_buffer(mb).await {
+                        break Err(std::io::Error::from(e));
+                    }
+                    // bd lqvkk：每批写后 flush 到 wire——响应写端套写聚合壳
+                    // （handle_connection 入口整流 wrap）时 poll_write Ok 只是
+                    // 进积压，须显式推净；cli 等响应不发新请求，泵挂在读上
+                    // 无人再驱动 flush ⇒ 死锁（matrix vmess 0 吞吐实锤）。
+                    if let Err(e) = w.flush_wire().await {
                         break Err(std::io::Error::from(e));
                     }
                 },

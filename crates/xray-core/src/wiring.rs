@@ -975,8 +975,20 @@ async fn relay_pump(
         let mut write_failed = false;
         loop {
             let mb = tokio::select! {
+                biased;
                 () = stops.down.notified() => break,
                 mb = dn_r.read_multi_buffer() => mb,
+                // 泵回合边界（bd lqvkk 写聚合）：pipe 无货且写聚合器有积压
+                // → 推积压。biased 读优先：有货继续攒（预算满由聚合器自推），
+                // 无货立刻保进度——「攒满才发」是 bd 7choj 锁步根因，禁回退。
+                res = writer.flush_pending(), if writer.has_pending() => {
+                    if let Err(e) = res {
+                        tracing::warn!(tag = %tag, error = %e, "relay pipe downlink pending flush failed");
+                        write_failed = true;
+                        break;
+                    }
+                    continue;
+                },
             };
             match mb {
                 Ok(mb) if !mb.is_empty() => {

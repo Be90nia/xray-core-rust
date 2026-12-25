@@ -188,6 +188,23 @@ pub trait Writer: Send {
         self.shutdown();
         Box::pin(std::future::ready(Ok(())))
     }
+
+    /// 写聚合器是否有未下发积压（`writeagg::AggWriter` 覆写）。
+    ///
+    /// 泵回合边界的 flush 判据：读腿无货（Pending）且积压非空 → 推积压，
+    /// 避免「攒预算才发」在串行因果链上退化为死等（bd 7choj 锁步同型）。
+    /// 默认 false：无聚合的 Writer 恒无积压。
+    fn has_pending(&self) -> bool {
+        false
+    }
+
+    /// 推净写聚合积压（`writeagg::AggWriter` 覆写；其他实现恒 Ready）。
+    ///
+    /// 只推 [`Self::has_pending`] 报告的聚合缓冲，不触底层 TLS 内部缓冲
+    /// （那是 [`Self::shutdown_flush`] 的职责）。
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 // ========== Box<dyn> 实现 ==========
@@ -242,6 +259,14 @@ impl Writer for Box<dyn Writer> {
     fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
         (**self).shutdown_flush()
     }
+
+    fn has_pending(&self) -> bool {
+        (**self).has_pending()
+    }
+
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        (**self).flush_pending()
+    }
 }
 
 // ========== TimeoutReader trait ==========
@@ -273,14 +298,6 @@ pub fn new_reader_with_capacity(
     capacity: usize,
 ) -> Box<dyn Reader> {
     Box::new(crate::reader::SingleReader::with_capacity(r, capacity))
-}
-
-/// 将 tokio AsyncWrite 包装为整批聚合 Writer（F2 服务端 TLS 写聚合）。
-///
-/// 仅非 vision 服务端装配启用；底层 vectored-capable（裸 TCP）或单缓冲写入
-/// 直通 [`crate::writer::SequentialWriter`]，行为与 [`new_writer`] 一致。
-pub fn new_coalescing_writer(w: impl AsyncWrite + Unpin + Send + 'static) -> Box<dyn Writer> {
-    Box::new(crate::writer::CoalescingWriter::new(w))
 }
 
 /// 将 TCP 读半部包装为 Reader，按 `xray.buf.readv` 闸门选择实现。

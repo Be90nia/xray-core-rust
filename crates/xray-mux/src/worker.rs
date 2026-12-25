@@ -1021,8 +1021,13 @@ impl ServerWorker {
                 // 泵拉取粒度退化；direct 下块边界与 set_udp 逐 buffer 附着原样
                 // 保留（pipe 保 MultiBuffer 结构，XUDP 逐包目标 #123 不受影响；
                 // session.output 无并发写者，无 txhn 插隔面）。
-                let failed =
-                    writer.write_multi_buffer_direct(data).await.err().map(|e| e.to_string());
+                // bd lqvkk：同 client handle_status_keep——session.output 写腿
+                // 可能是入站响应写端 AggWriter（socks/mixed 入站上的 mux server），
+                // 每批写后推净聚合积压（泵回合边界），否则回程滞留。
+                let failed = match writer.write_multi_buffer_direct(data).await {
+                    Ok(()) => writer.flush_pending().await.err().map(|e| e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     writer.shutdown();
