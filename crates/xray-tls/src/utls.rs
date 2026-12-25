@@ -90,6 +90,26 @@ pub struct Conn<S> {
     dirty: bool,
 }
 
+impl<S: Connection + Unpin> Conn<S> {
+    /// poll_write/poll_write_vectored 成功后的 eager flush。
+    ///
+    /// tokio-rustls 0.26 是 BufWriter 语义：poll_write Ok(n) 只保证
+    /// 数据进入 rustls session 缓冲，write_io Pending（底层窗口满）时
+    /// 尾部 TLS record 滞留缓冲，须 poll_flush 才落底层。上层 pump
+    /// （bridge write_all 循环）不 flush——若尾 chunk 滞留后上层转入
+    /// 等响应，滞留永不发出，对端凑不齐请求 → 双向死锁。此处尽力
+    /// flush；Pending 时不得上传（上层会把 Pending 视为 0 进展而重发
+    /// 整段 buf，内层已接受的数据被重复加密），记 dirty 留给读侧推进。
+    fn flush_after_write(&mut self, cx: &mut Context<'_>, n: usize) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => self.dirty = false,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => self.dirty = true,
+        }
+        Poll::Ready(Ok(n))
+    }
+}
+
 impl<S> Conn<S> {
     /// 返回协商出的 ALPN 协议（如 `b"h2"`）。未协商返回 `None`。
     #[must_use]
@@ -145,19 +165,22 @@ impl<S: Connection + Unpin> AsyncWrite for Conn<S> {
         // 站点归因（z02z8）：rustls 逐写 record 封装分配（4y9ns 嫌疑面）。
         let _site = alloc_site::enter(alloc_site::TLS_WRITE);
         let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
-        // tokio-rustls 0.26 是 BufWriter 语义：poll_write Ok(n) 只保证
-        // 数据进入 rustls session 缓冲，write_io Pending（底层窗口满）时
-        // 尾部 TLS record 滞留缓冲，须 poll_flush 才落底层。上层 pump
-        // （bridge write_all 循环）不 flush——若尾 chunk 滞留后上层转入
-        // 等响应，滞留永不发出，对端凑不齐请求 → 双向死锁。此处尽力
-        // flush；Pending 时不得上传（上层会把 Pending 视为 0 进展而重发
-        // 整段 buf，内层已接受的数据被重复加密），记 dirty 留给读侧推进。
-        match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Ready(Ok(())) => self.dirty = false,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => self.dirty = true,
-        }
-        Poll::Ready(Ok(n))
+        self.flush_after_write(cx, n)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        // 站点归因（z02z8）：vectored 同样走 rustls record 封装分配。
+        let _site = alloc_site::enter(alloc_site::TLS_WRITE);
+        let n = ready!(Pin::new(&mut self.inner).poll_write_vectored(cx, bufs))?;
+        self.flush_after_write(cx, n)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -243,6 +266,18 @@ pub struct ServerConn<S> {
     dirty: bool,
 }
 
+impl<S: Connection + Unpin> ServerConn<S> {
+    /// poll_write/poll_write_vectored 成功后的 eager flush（语义同 [`Conn`]）。
+    fn flush_after_write(&mut self, cx: &mut Context<'_>, n: usize) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => self.dirty = false,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => self.dirty = true,
+        }
+        Poll::Ready(Ok(n))
+    }
+}
+
 impl<S> ServerConn<S> {
     /// 返回协商出的 ALPN 协议。未协商返回 `None`。
     #[must_use]
@@ -285,12 +320,21 @@ impl<S: Connection + Unpin> AsyncWrite for ServerConn<S> {
         // 同 Conn::poll_write：尽力冲净 session 滞留，Pending 记 dirty。
         let _site = alloc_site::enter(alloc_site::TLS_WRITE);
         let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
-        match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Ready(Ok(())) => self.dirty = false,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => self.dirty = true,
-        }
-        Poll::Ready(Ok(n))
+        self.flush_after_write(cx, n)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let _site = alloc_site::enter(alloc_site::TLS_WRITE);
+        let n = ready!(Pin::new(&mut self.inner).poll_write_vectored(cx, bufs))?;
+        self.flush_after_write(cx, n)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -347,8 +391,20 @@ impl<S: Connection + Unpin> AsyncWrite for UConn<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // 站点归因由 BtlsConn::poll_write 标记（TLS_WRITE）。
+        // 站点归因由 BtlsConn::poll_write* 标记（TLS_WRITE）。
         Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1071,5 +1127,160 @@ mod tests {
             err.to_string().contains("certificate verification failed"),
             "expected verification error, got: {err}"
         );
+    }
+
+    // ============================================================
+    // vectored 写转发（票 1ymls：h2 FramedWrite 依赖）
+    // ============================================================
+
+    /// 单连接 TLS 服务端：读满 `expect_len` 后回 `reply`，返回 (addr, cert_der, task)。
+    async fn spawn_receive_tls_server(
+        expect_len: usize,
+        reply: &'static [u8],
+    ) -> (std::net::SocketAddr, Vec<u8>, tokio::task::JoinHandle<Vec<u8>>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = cert_params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![rustls_pki_types::CertificateDer::from(cert_der.clone())], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：TLS mock 每连接应答任务")]
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(TcpConnection::new(stream)).await.unwrap();
+            let mut got = vec![0u8; expect_len];
+            tls.read_exact(&mut got).await.unwrap();
+            tls.write_all(reply).await.unwrap();
+            tls.shutdown().await.unwrap();
+            got
+        });
+        (addr, cert_der, task)
+    }
+
+    /// 3 段 vectored 切片循环写完 payload（9B 头 + 7176B + 余），覆盖部分写。
+    async fn write_all_vectored<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) {
+        let mut pos = 0;
+        while pos < payload.len() {
+            let rest = &payload[pos..];
+            let first = rest.len().min(9);
+            let (a, tail) = rest.split_at(first);
+            let (b, c) = tail.split_at(tail.len().min(7176));
+            let bufs =
+                [std::io::IoSlice::new(a), std::io::IoSlice::new(b), std::io::IoSlice::new(c)];
+            let n = w.write_vectored(&bufs).await.expect("write_vectored ok");
+            assert!(n > 0, "write_vectored 必须取得进展（n={n}）");
+            pos += n;
+        }
+    }
+
+    /// rustls 客户端包装转发 vectored：3 段切片按序送达、>16KiB record 分片正确，
+    /// eager flush 保证不显式 flush 也能收到对端应答（同 poll_write 语义）。
+    #[tokio::test]
+    async fn client_vectored_write_preserves_order_and_flushes() {
+        let payload: Vec<u8> = (0..60_000).map(|i| (i % 251) as u8).collect();
+        let (addr, cert_der, server_task) = spawn_receive_tls_server(payload.len(), b"ok").await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = client(TcpConnection::new(tcp), "localhost", trusted_config(cert_der))
+            .await
+            .expect("handshake ok");
+        assert!(conn.is_write_vectored(), "Conn 必须转发 rustls 的 vectored 能力");
+        write_all_vectored(&mut conn, &payload).await;
+        let mut reply = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(10), conn.read_exact(&mut reply))
+            .await
+            .expect("eager flush: 对端应答不得滞留")
+            .expect("read reply ok");
+        assert_eq!(&reply, b"ok");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), server_task)
+            .await
+            .expect("server task done")
+            .expect("server task ok");
+        assert_eq!(got, payload, "vectored 切片字节序必须与 payload 一致");
+    }
+
+    /// 同构点：ServerConn（rustls 服务端包装）同样转发 vectored。
+    #[tokio::test]
+    async fn server_conn_vectored_write_preserves_order_and_flushes() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = cert_params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+        let server_config = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls_pki_types::CertificateDer::from(cert_der.clone())],
+                    key,
+                )
+                .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..60_000).map(|i| (i % 251) as u8).collect();
+        let expect = payload.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：TLS 服务端 accept 任务")]
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut s = server(TcpConnection::new(tcp), server_config).await.unwrap();
+            assert!(s.is_write_vectored(), "ServerConn 必须转发 rustls 的 vectored 能力");
+            write_all_vectored(&mut s, &expect).await;
+            s.shutdown().await.unwrap();
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut c = client(TcpConnection::new(tcp), "localhost", trusted_config(cert_der))
+            .await
+            .expect("handshake ok");
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(10), c.read_exact(&mut got))
+            .await
+            .expect("eager flush: 服务端 vectored 写不得滞留")
+            .expect("read ok");
+        assert_eq!(got, payload, "vectored 切片字节序必须与 payload 一致");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server_task)
+            .await
+            .expect("server task done")
+            .expect("server task ok");
+    }
+
+    /// 同构点：btls（UConn/BtlsConn）同样转发 vectored（SslStream 支持），
+    /// 字节序与 eager flush 语义与 rustls 路径一致。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn u_client_btls_vectored_write_preserves_order_and_flushes() {
+        let payload: Vec<u8> = (0..60_000).map(|i| (i % 251) as u8).collect();
+        let (addr, _cert_der, server_task) = spawn_receive_tls_server(payload.len(), b"ok").await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let insecure_json = serde_json::json!({ "allowInsecure": true });
+        let mut u = u_client(
+            TcpConnection::new(tcp),
+            "localhost",
+            default_client_config(),
+            Fingerprint::Random,
+            None,
+            Some(&insecure_json),
+        )
+        .await
+        .expect("allowInsecure must accept self-signed cert");
+        assert!(u.is_write_vectored(), "UConn 必须转发 btls 的 vectored 能力");
+        write_all_vectored(&mut u, &payload).await;
+        let mut reply = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(10), u.read_exact(&mut reply))
+            .await
+            .expect("eager flush: 对端应答不得滞留")
+            .expect("read reply ok");
+        assert_eq!(&reply, b"ok");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), server_task)
+            .await
+            .expect("server task done")
+            .expect("server task ok");
+        assert_eq!(got, payload, "vectored 切片字节序必须与 payload 一致");
     }
 }
