@@ -445,7 +445,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> SSStream<C> {
 
     /// 最近一次 [`Self::seal_chunk_in_place`] 产出的 **size 段**（密文 2B + tag）。
     ///
-    /// 直挂连接用它作两段写的第一段（与旧泵 `write_two_segments(&write_buf, body)` 同序）。
+    /// 直挂连接把它拷进暂存区预留的帧头槽，与密文+tag 拼成连续整帧单次写出。
     pub(crate) fn sealed_size_chunk(&self) -> &[u8] {
         &self.write_buf
     }

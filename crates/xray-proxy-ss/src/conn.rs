@@ -8,8 +8,9 @@
 //! 新实现（本文件）：直接实现 `AsyncRead`/`AsyncWrite`：
 //! - **读半**：wire 字节直落 `BytesMut` spare 区 → `SSStream::try_open_chunk` 原地解密 →
 //!   交付调用方（**零中转拷贝**）；
-//! - **写半**：明文进 64KiB 暂存 → `SSStream::seal_chunk_in_place` **原地 seal** →
-//!   `[sealed_size][ciphertext+tag]` 两段向量写直落 wire。
+//! - **写半**：明文进 64KiB 暂存（帧头预留 `2 + tag_size` 字节）→ `SSStream::seal_chunk_in_place`
+//!   **原地 seal**，sealed size 段填进预留区 → `[sealed_size][ciphertext+tag]`
+//!   整帧一段连续内存**单次**写落 wire。
 //!
 //! 两个方向由 bridge 的上行/下行两个任务**各自独立**驱动（不再有单任务 `select!`
 //! 串行推进），读写的 `&mut` 互斥由 `tokio::io::split` 的轮询级锁保证。
@@ -61,12 +62,10 @@ enum Out {
         /// `head` 已写字节数。
         done: usize,
     },
-    /// 常规 chunk：`head` = sealed size 段（2B+tag），`stage` = 密文+tag 载荷。
+    /// 常规 chunk：整帧（`[sealed_size][ciphertext][tag]`）已在 `stage` 连续就位。
     Chunk {
-        /// size 段已写字节数。
-        head_done: usize,
-        /// 载荷已写字节数。
-        body_done: usize,
+        /// 整帧已写字节数。
+        done: usize,
     },
 }
 
@@ -84,11 +83,14 @@ pub struct SsStreamConn<C> {
     plain: Bytes,
     /// 下行：未解帧的 wire 字节（`split_to` 切帧为 O(1)）。
     pending: BytesMut,
-    /// 上行：明文暂存（seal 时原地覆写为密文；落线完成后 `clear` 复用）。
+    /// 上行：明文暂存（起始预留 `head_room` 字节帧头槽；seal 时原地覆写为密文，
+    /// 落线完成后由 [`Self::reset_stage`] 复位复用）。
     stage: Buffer,
     /// 上行：暂存区内的明文字节数。
     staged: usize,
-    /// 上行：待落线的头部字节（sealed size 段；SS-2022 请求头时为整块）。
+    /// 上行：暂存区起始帧头预留字节数（`2 + tag_size`：sealed size 段定长）。
+    head_room: usize,
+    /// 上行：待落线的头部字节（SS-2022 请求/响应头；常规 chunk 帧头进 `stage` 预留槽）。
     head: Vec<u8>,
     /// 上行：待落线状态。
     out: Out,
@@ -103,22 +105,42 @@ impl<C: AsyncRead + AsyncWrite + Unpin> SsStreamConn<C> {
     /// 否则双向等死锁）。`poll_shutdown` 保留兜底。
     #[must_use]
     pub fn new(stream: SSStream<C>) -> Self {
-        Self {
+        let head_room = 2 + stream.tag_size();
+        let mut me = Self {
             ss: stream,
             plain: Bytes::new(),
             pending: BytesMut::new(),
             stage: Buffer::new_pooled(STAGE_SIZE),
             staged: 0,
+            head_room,
             head: Vec::new(),
             out: Out::Idle,
-        }
+        };
+        me.reset_stage();
+        me
     }
 
-    /// 单 chunk 明文载荷上限（暂存容量 - tag 空间，且 ≤ 互通安全上限
+    /// 复位暂存区为空并重建帧头预留区（`head_room` 字节）。
+    ///
+    /// `Buffer` 无起始偏移 setter：先写占位字节再 `advance` 把读游标钉在预留区之后，
+    /// 后续明文从预留区末尾追加，seal 后 `prepend_head` 即得整帧连续一段。
+    fn reset_stage(&mut self) {
+        let head_room = self.head_room;
+        self.stage.clear();
+        self.head.clear();
+        self.head.resize(head_room, 0);
+        let n = self.stage.write_from(&self.head);
+        debug_assert_eq!(n, head_room, "暂存块容量不足以容纳帧头预留区");
+        self.stage.advance(head_room);
+        self.head.clear();
+    }
+
+    /// 单 chunk 明文载荷上限（暂存容量 - 帧头预留 - tag 空间，且 ≤ 互通安全上限
     /// [`SSStream::wire_chunk_payload_cap`]：Go legacy 读侧 uint16 回绕线）。
     fn up_cap(&self) -> usize {
         self.stage
             .capacity()
+            .saturating_sub(self.head_room)
             .saturating_sub(self.ss.tag_size())
             .min(self.ss.wire_chunk_payload_cap())
     }
@@ -141,30 +163,35 @@ impl<C: AsyncRead + AsyncWrite + Unpin> SsStreamConn<C> {
             self.take_header(&wire, used);
         } else {
             self.ss.seal_chunk_in_place(&mut self.stage)?;
+            // 整帧连续：sealed size 段填进暂存区预留的帧头槽，[sealed_size][密文][tag]
+            // 落在一段连续内存上（Windows loopback 多段 send 成本按段数走，bd 7choj）。
             self.head.clear();
             self.head.extend_from_slice(self.ss.sealed_size_chunk());
-            self.out = Out::Chunk { head_done: 0, body_done: 0 };
+            let head_len = self.head.len();
+            self.stage.prepend_head(head_len);
+            self.stage.as_mut()[..head_len].copy_from_slice(&self.head);
+            self.out = Out::Chunk { done: 0 };
             self.staged = 0;
         }
         Ok(())
     }
 
     /// 登记一个待落线的头部单元（SS-2022 请求/响应头）：头部进 `head`，被并入
-    /// 头部的 `used` 字节从暂存区消费。
+    /// 头部的 `used` 字节从暂存区消费；余量前移复位并重建帧头预留区。
     fn take_header(&mut self, wire: &[u8], used: usize) {
-        self.head.clear();
-        self.head.extend_from_slice(wire);
         if used > 0 {
             self.stage.advance(used);
             self.staged -= used;
             // 余量前移复位：`Buffer` 的 `advance` 不回卷起点，留着会让后续写入
             // 按 `capacity - end` 算空间 → 少算 `used` 字节。首写一次性拷贝。
             let rest = self.stage.bytes().to_vec();
-            self.stage.clear();
+            self.reset_stage();
             if !rest.is_empty() {
                 self.stage.write_from(&rest);
             }
         }
+        self.head.clear();
+        self.head.extend_from_slice(wire);
         self.out = Out::Header { done: 0 };
     }
 
@@ -179,14 +206,13 @@ impl<C: AsyncRead + AsyncWrite + Unpin> SsStreamConn<C> {
                         self.out = Out::Idle;
                         continue;
                     }
-                    let n = match Self::poll_write_bytes(
-                        self.ss.get_mut(),
-                        cx,
-                        &[&self.head[done..]],
-                    ) {
-                        Poll::Ready(Ok(n)) => n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
+                    let n = {
+                        let (ss, head) = (&mut self.ss, &self.head);
+                        match Pin::new(ss.get_mut()).poll_write(cx, &head[done..]) {
+                            Poll::Ready(Ok(n)) => n,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => return Poll::Pending,
+                        }
                     };
                     if n == 0 {
                         return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
@@ -205,43 +231,34 @@ impl<C: AsyncRead + AsyncWrite + Unpin> SsStreamConn<C> {
                         }
                     }
                 },
-                Out::Chunk { head_done, body_done } => {
-                    let head_len = self.head.len();
-                    let body_len = self.stage.len();
-                    let head_rest = &self.head[head_done..];
-                    let body_rest = &self.stage.bytes()[body_done..];
-                    if head_rest.is_empty() && body_rest.is_empty() {
+                Out::Chunk { done } => {
+                    let total = self.stage.len();
+                    if done >= total {
                         self.out = Out::Idle;
+                        self.staged = 0;
+                        self.reset_stage();
                         continue;
                     }
-                    let n = match Self::poll_write_bytes(
-                        self.ss.get_mut(),
-                        cx,
-                        &[head_rest, body_rest],
-                    ) {
-                        Poll::Ready(Ok(n)) => n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
+                    let n = {
+                        let (ss, stage) = (&mut self.ss, &self.stage);
+                        match Pin::new(ss.get_mut()).poll_write(cx, &stage.bytes()[done..]) {
+                            Poll::Ready(Ok(n)) => n,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => return Poll::Pending,
+                        }
                     };
                     if n == 0 {
                         return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                     }
-                    let mut head_done = head_done;
-                    let mut body_done = body_done;
-                    let mut left = n;
-                    if left <= head_rest.len() {
-                        head_done += left;
-                    } else {
-                        left -= head_rest.len();
-                        head_done = head_len;
-                        body_done += left;
-                    }
-                    self.out = Out::Chunk { head_done, body_done };
-                    if head_done >= head_len && body_done >= body_len {
+                    let Out::Chunk { done } = &mut self.out else {
+                        unreachable!("out 态在 poll 内不变");
+                    };
+                    *done += n;
+                    if *done >= total {
                         self.out = Out::Idle;
                         // 落线完成 → 暂存区复位（池化块复用，零新分配）。
-                        self.stage.clear();
                         self.staged = 0;
+                        self.reset_stage();
                         match self.poll_flush_inner(cx) {
                             Poll::Ready(Ok(())) => {},
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -251,35 +268,6 @@ impl<C: AsyncRead + AsyncWrite + Unpin> SsStreamConn<C> {
                 },
             }
         }
-    }
-
-    /// 顺序写若干段（首段写完才写次段，wire 字节序不变）。
-    ///
-    /// 返回本次实际写出的字节数（部分写由调用方推进偏移量）；**一个字节都没写出且
-    /// 底层未就绪 → `Pending`**（否则调用方会空转）。
-    fn poll_write_bytes(
-        inner: &mut C,
-        cx: &mut Context<'_>,
-        segs: &[&[u8]],
-    ) -> Poll<io::Result<usize>> {
-        let mut written = 0usize;
-        for seg in segs {
-            if seg.is_empty() {
-                continue;
-            }
-            match Pin::new(&mut *inner).poll_write(cx, seg) {
-                Poll::Ready(Ok(n)) => {
-                    written += n;
-                    if n < seg.len() {
-                        return Poll::Ready(Ok(written));
-                    }
-                },
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending if written == 0 => return Poll::Pending,
-                Poll::Pending => return Poll::Ready(Ok(written)),
-            }
-        }
-        Poll::Ready(Ok(written))
     }
 
     /// flush 底层连接（TLS 记录上线；裸 TCP 为空操作）。
@@ -957,5 +945,247 @@ mod tests {
             1,
             "重复 flush/shutdown 不得补发请求头"
         );
+    }
+
+    /// 记录每次底层 `poll_write` 字节段的透传连接（单段写计数断言用）。
+    struct RecordingConn {
+        inner: DuplexStream,
+        writes: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncRead for RecordingConn {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for RecordingConn {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                Poll::Ready(Ok(n)) => {
+                    if n > 0 {
+                        self.writes.lock().expect("writes lock").push(buf[..n].to_vec());
+                    }
+                    Poll::Ready(Ok(n))
+                },
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Connection for RecordingConn {
+        fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+
+        fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+    }
+
+    /// 每次 `poll_write` 最多接受 `limit` 字节的透传连接（强制部分写状态机）。
+    struct TrickleConn {
+        inner: DuplexStream,
+        limit: usize,
+    }
+
+    impl AsyncRead for TrickleConn {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TrickleConn {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let n = buf.len().min(self.limit);
+            Pin::new(&mut self.inner).poll_write(cx, &buf[..n])
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Connection for TrickleConn {
+        fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+
+        fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+    }
+
+    /// 常规 chunk 整帧单次写出：头（sealed size 18B）+ 密文 + tag 拼成连续一段，
+    /// 底层只看到 1 次 `poll_write`（对齐 Go 单帧单写 / bd 7choj：Windows loopback
+    /// 多段 send 成本按段数走），且对端逐字节解出明文。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunk_frame_emitted_as_single_write_and_decodes() {
+        let account = make_account();
+        let iv: Vec<u8> = (0..account.cipher.iv_size()).map(|_| rand::random()).collect();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut stream = SSStream::new_client(
+            Box::new(RecordingConn { inner: client_io, writes: std::sync::Arc::clone(&writes) })
+                as Box<dyn Connection>,
+            &account,
+            &iv,
+        )
+        .expect("client stream");
+        stream.write_chunk(&FIRST_FRAME).await.expect("首帧");
+        stream.flush().await.expect("flush 首帧");
+        writes.lock().expect("writes lock").clear();
+
+        let mut conn = SsStreamConn::new(stream);
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        conn.write_all(&payload).await.expect("write");
+        conn.flush().await.expect("flush");
+
+        let captured = writes.lock().expect("writes lock").clone();
+        assert_eq!(captured.len(), 1, "整帧必须单次写出，实际 {} 次", captured.len());
+        // aes-256-gcm：sealed_size(2+16) + ciphertext + tag(16)
+        assert_eq!(captured[0].len(), 18 + payload.len() + 16, "单次写字节数 = 帧头 + 密文 + tag");
+
+        let mut server = SSStream::new_client(TestConn(server_io), &account, &iv).expect("server");
+        assert_eq!(server.read_chunk().await.expect("read").expect("first"), FIRST_FRAME);
+        let got = server.read_chunk().await.expect("read").expect("body");
+        assert_eq!(got, payload, "单写整帧必须逐字节解出原明文");
+    }
+
+    /// 部分写状态机：底层每次只接受 7B 且 duplex 仅 4KiB（强制 Pending 重入）时，
+    /// 多块（小帧 + 大帧）仍逐字节还原。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partial_writes_reassemble_multi_chunk_payloads() {
+        let account = make_account();
+        let iv: Vec<u8> = (0..account.cipher.iv_size()).map(|_| rand::random()).collect();
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let mut stream = SSStream::new_client(
+            Box::new(TrickleConn { inner: client_io, limit: 7 }) as Box<dyn Connection>,
+            &account,
+            &iv,
+        )
+        .expect("client stream");
+        stream.write_chunk(&FIRST_FRAME).await.expect("首帧");
+        stream.flush().await.expect("flush 首帧");
+
+        let mut conn = SsStreamConn::new(stream);
+        let frames: Vec<Vec<u8>> = vec![
+            b"small".to_vec(),
+            (0..60_000u32).map(|i| (i % 251) as u8).collect(),
+            vec![0xA5; 37],
+        ];
+        let mut server = SSStream::new_client(TestConn(server_io), &account, &iv).expect("server");
+        let serve = tokio::spawn(async move {
+            assert_eq!(server.read_chunk().await.expect("read").expect("first"), FIRST_FRAME);
+            let mut got = Vec::new();
+            while let Some(plain) = server.read_chunk().await.expect("read chunk") {
+                got.push(plain);
+            }
+            got
+        });
+
+        for frame in &frames {
+            conn.write_all(frame).await.expect("write");
+            conn.flush().await.expect("flush");
+        }
+        conn.shutdown().await.expect("shutdown");
+        let got = serve.await.expect("server join");
+        assert_eq!(got, frames, "部分写下多块大小帧逐字节还原");
+    }
+
+    /// SS-2022 首写（头+首段）后，常规 body chunk 同样整帧单次写出，且真实入站
+    /// 解码逐字节一致。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ss2022_body_chunk_emitted_as_single_write() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut conn =
+            conn_2022(RecordingConn { inner: client_io, writes: std::sync::Arc::clone(&writes) })
+                .await;
+        conn.write_all(b"first-payload").await.expect("write first");
+        conn.flush().await.expect("flush first");
+        assert_eq!(writes.lock().expect("writes lock").len(), 1, "请求头+首段单次写出");
+        writes.lock().expect("writes lock").clear();
+
+        let second = vec![0x3Cu8; 2048];
+        conn.write_all(&second).await.expect("write second");
+        conn.flush().await.expect("flush second");
+        let captured = writes.lock().expect("writes lock").clone();
+        assert_eq!(captured.len(), 1, "2022 常规 chunk 整帧单次写出，实际 {} 次", captured.len());
+        assert_eq!(captured[0].len(), 18 + second.len() + 16, "整帧 = 帧头 + 密文 + tag");
+
+        let inbound = Ss2022Inbound::new("2022-blake3-aes-256-gcm", PSK_2022_B64, "u@x.com")
+            .expect("inbound");
+        let res = inbound.handle_conn(TestConn(server_io)).await.expect("2022 入站解码");
+        let mut stream = res.stream;
+        assert_eq!(stream.read_chunk().await.expect("read").expect("first"), b"first-payload");
+        assert_eq!(stream.read_chunk().await.expect("read").expect("second"), second);
+    }
+
+    /// SS-2022 部分写：请求头（长于 limit）与常规 chunk 都经多轮部分写推进后
+    /// 逐字节还原。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ss2022_partial_writes_reassemble_header_and_chunks() {
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let mut conn = conn_2022(TrickleConn { inner: client_io, limit: 5 }).await;
+        let inbound = Ss2022Inbound::new("2022-blake3-aes-256-gcm", PSK_2022_B64, "u@x.com")
+            .expect("inbound");
+        let server = xray_common::testing::spawn("ss2022-partial-writes", async move {
+            let res = inbound.handle_conn(TestConn(server_io)).await.expect("handshake");
+            let mut stream = res.stream;
+            let mut got = Vec::new();
+            while let Some(plain) = stream.read_chunk().await.expect("read chunk") {
+                got.push(plain);
+            }
+            got
+        });
+
+        let chunks: Vec<Vec<u8>> = vec![
+            b"head-and-first".to_vec(),
+            (0..4096u32).map(|i| (i % 251) as u8).collect(),
+            b"tail".to_vec(),
+        ];
+        for chunk in &chunks {
+            conn.write_all(chunk).await.expect("write");
+            conn.flush().await.expect("flush");
+        }
+        conn.shutdown().await.expect("shutdown");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("ss2022 partial roundtrip timed out")
+            .expect("server task join");
+        assert_eq!(got, chunks, "2022 部分写下头+多块逐字节还原");
     }
 }

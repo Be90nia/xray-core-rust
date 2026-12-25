@@ -391,16 +391,9 @@ pub fn make_ss_dial_fn_with_ctx(config: Arc<SsOutboundConfig>, ctx: Arc<PluginCo
                         })
                         .await
                         .map_err(|e| format!("failed to find an available destination: {e}"))?;
-                    // 写聚合（bd lqvkk）：帧 head+body 逐段 poll_write 进积压攒批
-                    // （预算 32KiB，2 write/帧 → 1 send/多帧），读腿回合边界
-                    // 非阻塞推积压。env 门 XRAY_WRITE_AGG=0 关闭（对照测量）。
-                    // **mux carrier（v1.mux.cool）排除**：carrier 不聚合（vless_mux
-                    // 死锁缺口；mux 走自身帧批 #1093）。
-                    let conn = if matches!(&target_addr, Address::Domain(d) if d == "v1.mux.cool") {
-                        conn
-                    } else {
-                        xray_transport::writeagg::wrap_conn(conn)
-                    };
+                    // 不套写聚合壳（bd lqvkk 的 AggStream）：SsStreamConn 已把每个 chunk
+                    // 拼成整帧单缓冲单次写（1 send/chunk），且逐 chunk 立刻 flush ⇒
+                    // 套壳只会多拷一遍密文、无跨 chunk 攒批收益。
 
                     // 2. 在该连接上跑 SS 协议握手 + 拨 target
                     let stream = if let Some(p) = &config.ss2022 {
