@@ -1932,7 +1932,7 @@ fn resolve_user_agent(ua: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use tokio::{
@@ -1942,12 +1942,31 @@ mod tests {
 
     use super::*;
 
+    /// 池化测试串行锁（PR #1094 打回修复）。
+    ///
+    /// `H2_CLIENTS` 是进程级 static：每个池化 dial 测试把 `SharedH2`（driver
+    /// spawn 在该测试自己的 runtime）放进同一张池；任何测试收尾的
+    /// `close_shared_clients()` 会 drain 全池并 abort **所有** driver——并行
+    /// 时误杀他测在用连接（write=inactive stream / read=broken pipe）。
+    /// 实证：WSL 20 核全量循环 19/20 挂（register.rs:514 broken pipe），
+    /// 基线 1e9373ab 同挂 = 既有债，本 PR 新增池化测试后 CI 上成为新受害者。
+    /// 池化/清池测试统一先取此锁再 dial/清池（串行 + 开头清死池项）；
+    /// 非池化测试不受影响照常并行。
+    pub(crate) static POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// bd 1ymls：GunConn 直驱两端数据面（真实 listen + dial 装配，dial 走池化
     /// 路径），echo handler 下 16KB ping-pong。listen 系列单测的客户端与 dial
     /// 系列的服务端都是裸 h2 直构——产品适配器的双向数据面此前零覆盖（e2e
     /// 才暴露），本测试补位。
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "刻意跨 await 持锁：池串行化正要求独占到测试结束（防并行 close_shared_clients 误杀本测 driver）"
+    )]
     async fn dial_listen_pingpong_16k_roundtrip() {
+        let _pool = POOL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 清掉并行前任留下的死池项（其 runtime 已结束，driver 已死）。
+        close_shared_clients();
         let settings = StreamSettings {
             protocol: "grpc".to_string(),
             transport_json: Some(serde_json::json!({})),
@@ -1995,6 +2014,7 @@ mod tests {
         assert_eq!(n, 0, "after server status-0 trailers the read side must EOF");
         drop(conn);
         listener.close().expect("close");
+        close_shared_clients();
     }
 
     /// dial() 的 URI 构造镜像（authority 空 → path-only；否则完整 URI）。
@@ -2115,7 +2135,12 @@ mod tests {
     /// 换 authority（不同池键）⇒ 第 2 条 TCP；drop 单个逻辑连接不关闭共享连接
     /// （再拨仍复用）；`close_shared_clients()` 后新拨号才建新连接。
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "刻意跨 await 持锁：池串行化正要求独占到测试结束（防并行 close_shared_clients 误杀本测 driver）"
+    )]
     async fn concurrent_dials_share_one_h2_connection() {
+        let _pool = POOL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use xray_common::net::{address::Address, port::Port};
