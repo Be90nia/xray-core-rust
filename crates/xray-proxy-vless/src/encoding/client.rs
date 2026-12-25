@@ -199,6 +199,21 @@ where
         Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        // bd 5juoi（y1yx 回归）：桥 `write_all_mb` 据此选 writev 聚合；本壳是
+        // 裸 TCP 出站的透明包装，漏转发会让它退化为逐 Buffer `write_all`。
+        // 能力判定完全交给内层（TLS 等非 vectored 包装仍上报 false）。
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
@@ -584,6 +599,29 @@ mod tests {
         let out = tokio::net::TcpStream::connect(lsn.local_addr().unwrap()).await.unwrap();
         let wrapped = ResponseHeaderReader::new(TcpConnection::new(out), VERSION);
         assert!(wrapped.is_raw_tcp(), "裸 TCP 内层必须转发为 true（readv 腿准入信号）");
+    }
+
+    /// bd 5juoi：`ResponseHeaderReader` 必须转发向量写能力（y1yx 回归）。桥
+    /// `write_all_mb` 据 `is_write_vectored` 选 writev 聚合；漏转发会让裸 TCP
+    /// 出站退化为逐 Buffer `write_all`（8KB/syscall）。
+    #[tokio::test]
+    async fn response_header_reader_forwards_write_vectored() {
+        use tokio::io::AsyncReadExt as _;
+        use xray_transport::connection::TcpConnection;
+
+        let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out = tokio::net::TcpStream::connect(lsn.local_addr().unwrap()).await.unwrap();
+        let (mut srv, _) = lsn.accept().await.unwrap();
+        let mut wrapped = ResponseHeaderReader::new(TcpConnection::new(out), VERSION);
+        assert!(wrapped.is_write_vectored(), "裸 TCP 内层必须转发为 true（writev 聚合准入）");
+        let written = wrapped
+            .write_vectored(&[io::IoSlice::new(b"AB"), io::IoSlice::new(b"CD")])
+            .await
+            .unwrap();
+        assert_eq!(written, 4, "poll_write_vectored 必须转发内层（默认实现只写首段）");
+        let mut got = [0u8; 4];
+        srv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ABCD");
     }
 
     /// 反例锁「转发而非恒 true」：非裸 TCP 内层（TLS 等不覆写 `is_raw_tcp`
