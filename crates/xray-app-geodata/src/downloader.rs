@@ -2014,15 +2014,22 @@ mod tests {
     }
 
     /// 监听 guard 按 owner token 摘除：释放一个只摘自己那条，不误伤另一个。
+    ///
+    /// 断言只看本测试自己的 owner token 条目，不用全局计数差值——同二进制
+    /// 其它并行测试（如 download_assets）也会注册/摘除 guard，全局 baseline
+    /// 在并发下不成立（bd 9ggr1，CI 三连败实证）。
     #[test]
     fn reload_listener_guard_removes_only_its_own_entry() {
-        let baseline = reload_listener_count();
         let first = register_reload_listener(Arc::new(|| Ok(())));
         let second = register_reload_listener(Arc::new(|| Ok(())));
-        assert_eq!(reload_listener_count(), baseline + 2);
+        let (fid, sid) = (first.id, second.id);
+        let contains = |id: u64| RELOAD_LISTENERS.lock().iter().any(|(eid, _)| *eid == id);
+        assert!(contains(fid), "first entry registered");
+        assert!(contains(sid), "second entry registered");
         drop(first);
-        assert_eq!(reload_listener_count(), baseline + 1, "first guard removes one entry");
+        assert!(!contains(fid), "first guard removes its own entry");
+        assert!(contains(sid), "unrelated entry untouched");
         drop(second);
-        assert_eq!(reload_listener_count(), baseline, "second guard returns to baseline");
+        assert!(!contains(sid), "second guard removes its own entry");
     }
 }
