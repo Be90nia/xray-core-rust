@@ -442,7 +442,8 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         },
     };
 
-    // 7. TCP：duplex pump + dispatch；UDP：chunk 即 packet（Go 非 cone 语义）
+    // 7. TCP：直挂 dispatch pipe（无中转层，背压 16KiB 同旧 duplex 形态）；
+    // UDP：chunk 即 packet（Go 非 cone 语义）
     // 会话 policy 层级：`ForLevel(request.User.Level)`（Go
     // `proxy/vmess/inbound/inbound.go:276`）——dispatcher 据此取 per-level
     // policy（buffer 上限 + connIdle）。VMess 无已认证前的 per-user 读点，
