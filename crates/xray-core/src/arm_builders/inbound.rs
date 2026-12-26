@@ -1172,6 +1172,10 @@ pub(crate) fn trojan_transport_on_conn(
         let handler = Arc::clone(&handler);
         let fb_policy = fallbacks.clone();
         let policy = udp_policy.clone();
+        // bd lqvkk 同族传号（bd o2uko）：transport hub 已终结 TLS/上传流并报告读
+        // 批窗口（httpupgrade/splithttp 64KiB；ws/grpc/纯 TCP 报 0 = 池化 8KiB
+        // 不变）——对齐 vless_transport_on_conn 传号语义。
+        let readbuf = conn.tls_readbuf_size();
         let (peer, local) = transport_conn_addrs(conn.as_ref(), fallback_addr);
         // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
         // 并发许可，停机随父 scope 级联取消；拒发 typed 由 ConnScope 分流件留痕。
@@ -1187,8 +1191,7 @@ pub(crate) fn trojan_transport_on_conn(
                 String::new(),
                 hs_timeout,
                 policy,
-                // transport 层 TLS 已终结（读批由 transport hub 决定）⇒ 0 = 池化 8KiB。
-                0,
+                readbuf,
             )
             .await;
         });
@@ -1458,6 +1461,10 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
                 .spawn_conn(async move {
                     let _ctx = task_ctx;
                     let (peer, local) = transport_conn_addrs(conn.as_ref(), uds_fallback_addr());
+                    // 同 trojan_transport_on_conn 传号（bd o2uko）：UDS 裸流无
+                    // TLS 层 ⇒ tls_readbuf_size() 返回 0 = 池化 8KiB（预期缺省，
+                    // 不强给默认值）；传号语义与 TCP 路径单一。
+                    let readbuf = conn.tls_readbuf_size();
                     xray_proxy_trojan::serve_trojan_conn(
                         conn,
                         validator,
@@ -1469,8 +1476,7 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
                         String::new(),
                         hs_timeout,
                         policy,
-                        // UDS 裸流无 TLS 层 ⇒ 0 = 池化 8KiB。
-                        0,
+                        readbuf,
                     )
                     .await;
                 })
@@ -2202,6 +2208,8 @@ mod readbuf_wiring_tests {
     //! 本连接 `options` 供下游按报告容量建读器。
     //! 负向对照：删掉闭包里 `options.tls_readbuf_size = conn.tls_readbuf_size()`
     //! 第一条断言必红（8192 ≠ 16384）。
+    //! bd o2uko trojan 同族：`serve_trojan_conn` 的 `readbuf` 形参必须接收
+    //! `conn.tls_readbuf_size()`；删掉闭包传号行后 trojan 断言必红。
     use std::time::Duration;
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -2349,5 +2357,72 @@ mod readbuf_wiring_tests {
             "transport 报告的 64KiB 读窗必须经 options 到达读器（缺接线则 8192）"
         );
         assert_eq!(first_batch(0).await, 8 * 1024, "无读窗信号必须保持池化 8KiB 批粒度");
+    }
+
+    /// trojan 同族（bd o2uko）：trojan 握手 wire（key+CRLF+cmd+addr+port+CRLF）
+    /// + 16KiB+512 payload，经 trojan_transport_on_conn 装配后下发首批字节数。
+    async fn trojan_first_batch(readbuf: usize) -> usize {
+        let password = "password";
+        let ib = BuiltInbound {
+            entry: BuiltEntry {
+                kind: "trojan".into(),
+                data: format!(r#"{{"clients":[{{"password":"{password}"}}]}}"#).into_bytes(),
+            },
+            tag: "trojan-readwin".into(),
+            ports: vec![0],
+            listen: Some("127.0.0.1".into()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        };
+        let ohm = Arc::new(SimpleOhm::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ohm.set_default(Arc::new(FirstBatch(tx)) as Arc<dyn DispatchHandler>);
+        let validator = Arc::new(xray_proxy_trojan::Validator::new());
+        validator
+            .add(xray_proxy_trojan::MemoryUser::new(
+                "user@example.com",
+                0,
+                xray_proxy_trojan::MemoryAccount::new(password.to_string()),
+            ))
+            .expect("validator add");
+        let plugin_ctx = Arc::new(xray_frame::PluginContext::for_plugin("trojan-readwin"));
+        let on_conn = trojan_transport_on_conn(
+            &ib,
+            &ohm,
+            &None,
+            &xray_transport::dialer::StreamSettings::default(),
+            validator,
+            None,
+            "127.0.0.1:443".parse().expect("fallback addr"),
+            "127.0.0.1:8443",
+            &plugin_ctx,
+        )
+        .expect("trojan transport on_conn");
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&xray_proxy_trojan::hex_sha224(password));
+        wire.extend_from_slice(&xray_proxy_trojan::CRLF);
+        wire.push(xray_proxy_trojan::COMMAND_TCP);
+        wire.push(xray_proxy_trojan::addr_type::IPV4);
+        wire.extend_from_slice(&[127, 0, 0, 1]);
+        wire.extend_from_slice(&443u16.to_be_bytes());
+        wire.extend_from_slice(&xray_proxy_trojan::CRLF);
+        wire.extend(std::iter::repeat_n(0x5Au8, 16 * 1024 + 512));
+
+        on_conn(Box::new(RecordSource { data: wire, pos: 0, readbuf }) as Box<dyn Connection>);
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("spawned conn task must dispatch")
+            .expect("handler must report first batch")
+    }
+
+    #[tokio::test]
+    async fn trojan_transport_conn_readbuf_wires_into_first_batch() {
+        assert_eq!(
+            trojan_first_batch(64 * 1024).await,
+            16 * 1024,
+            "transport 报告的 64KiB 读窗必须经 serve_trojan_conn readbuf 到达读器（缺接线则 8192）"
+        );
+        assert_eq!(trojan_first_batch(0).await, 8 * 1024, "无读窗信号必须保持池化 8KiB 批粒度");
     }
 }
