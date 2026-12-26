@@ -13,6 +13,7 @@ use std::{
     collections::VecDeque,
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -38,6 +39,11 @@ use crate::encryption::{
 /// 同步：xtls_padding 的 cap = BUF_SIZE-21-content_len，content 超过该值会
 /// 使 cap 变负。
 const MAX_PADDING_CONTENT: usize = 2027;
+/// 稳态写聚合预算（bd 7prg4 修法 A，对齐 `writeagg::WRITE_AGG_BUDGET`）：
+/// server 端响应写端（消费泵 relay_pump 无批尾 flush）branch 2 直透改攒批的
+/// 上限。稳态上游 mb ~12.3KB（TCP 段节奏），2-3 条合并一批 → TLS 2×16KiB
+/// record，record/单元 1.33→~0.7，send 减半，下游 TCP 段/泵 hop 唤醒级联截断。
+const STEADY_AGG_BUDGET: usize = 32 * 1024;
 /// 内层裸 TCP 克隆入口（vision splice 用）。
 ///
 /// 生产链内层是 `Box<dyn Connection>`（实现 [`Connection`]，穿透到最底层
@@ -132,6 +138,26 @@ pub struct VisionConn<C> {
     /// 角色标记（new=client / new_server=server）：写侧 TLS 过滤按角色选
     /// 流量状态（client 过滤下行 / server 过滤上行）。
     is_server: bool,
+    /// 稳态写聚合闸（bd 7prg4 修法 A）。开启时 branch 2 inner 直写把批收进
+    /// [`STEADY_AGG_BUDGET`] 预算积压；关闭时直透（逐字保持改前行为）。
+    ///
+    /// 只在 server 端响应写端开启（装配面显式 [`Self::with_steady_agg`]）：
+    /// 消费泵 relay_pump 用 `Writer::write_multi_buffer` 无批尾 flush，积压
+    /// 跨批存活才有聚合收益，排空由 ①预算满自推 ②泵回合 flush 臂
+    /// （`VisionWriteHalf` 的 `has_pending`/`flush_pending`）③读腿回合边界
+    /// 非阻塞推 ④收尾 `shutdown_flush` 四路驱动。客户端不开启：bridge 写腿
+    /// `write_all_mb` 每批恒 flush → 攒批当场被打回，只剩 memcpy 纯负收益；
+    /// Mux carrier 场景帧批语义独立（#1093），显式不开。
+    steady_agg: bool,
+    /// 稳态写聚合积压 + 排空游标（仅 [`Self::steady_agg`] 且 branch 2 inner
+    /// 直写场景写入）。**不变量（构造保证，raw 直写分支 debug_assert 表达）**：
+    /// 非空 ⇒ `!uplink_padding` 且 `raw_fallback.is_none()`——积压只产自
+    /// branch 2 inner 分支；DIRECT/END 提交闸全部发生在 padding 相位
+    /// （branch 3 分帧的尾帧 gate），padding 关闭后 branch 3 不可达 ⇒ 积压与
+    /// commit 闸/DIRECT 裸写构造上无交集（#1098 红线：DIRECT 裸写通道与
+    /// 聚合积压乱序不兼容——本设计按构造排除，不靠注释）。
+    steady_pending: Vec<u8>,
+    steady_sent: usize,
     /// raw 写入起步闸：arm 后首个 raw 写延迟 RAW_WRITE_ARM_DELAY，等对端
     /// 读完 DIRECT 帧（其 rustls 的同 recv 过读会把紧随的 raw 字节当隧道
     /// 记录解密 → BadRecordMac fatal alert → 双端皆死，macOS #08 实测）。
@@ -234,7 +260,18 @@ where
             rest: Vec::new(),
             rest_sent: 0,
             splice_directives: None,
+            steady_agg: false,
+            steady_pending: Vec::new(),
+            steady_sent: 0,
         }
+    }
+
+    /// 开启稳态写聚合（bd 7prg4 修法 A）：branch 2 inner 直写收 32KiB 预算
+    /// 积压。仅 server 端响应写端装配面调用（见 `steady_agg` 字段注释）。
+    #[must_use]
+    pub fn with_steady_agg(mut self, on: bool) -> Self {
+        self.steady_agg = on;
+        self
     }
 
     /// 注入账户级 padding seed（对应 Go `MemoryAccount.Testseed`，经
@@ -318,6 +355,9 @@ where
             rest: Vec::new(),
             rest_sent: 0,
             splice_directives: None,
+            steady_agg: false,
+            steady_pending: Vec::new(),
+            steady_sent: 0,
         }
     }
 
@@ -361,6 +401,18 @@ where
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // 读腿回合边界兜底（AggStream R3 同形，bd 7prg4）：非阻塞推稳态写积压，
+        // 推不净不挡读（写事件已由 inner waker 注册，后续触发器续推）。推遇
+        // Err 不在此上抛——写错误由写路径（下次 poll_write_steady 排空/shutdown）
+        // 原样传播，读腿只负责给积压一个被推的机会。steady_agg 关闭时积压
+        // 恒空，本段 no-op。
+        if this.steady_sent < this.steady_pending.len() {
+            match this.drain_steady(cx, false) {
+                Poll::Ready(Ok(())) => {},
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {},
+            }
+        }
         loop {
             // 1. pending 优先返回
             if this.downlink_pending_pos < this.downlink_pending.len() {
@@ -589,7 +641,21 @@ where
                     }
                     this.raw_write_gate = None;
                 }
+                // 不变量断言（字段注释）：稳态积压只产自本函数 inner 直写分支；
+                // raw_fallback 激活仅发生在 padding 相位 commit（arm_splice_raw），
+                // 此后 branch 3 不可达 ⇒ 走 raw 直写时积压必空——聚合与 DIRECT
+                // 裸写通道按构造互斥（#1098 红线），非注释约定。
+                debug_assert!(
+                    this.steady_sent >= this.steady_pending.len(),
+                    "steady backlog must be empty before raw splice writes"
+                );
                 return Pin::new(raw).poll_write_vectored(cx, bufs);
+            }
+            // 稳态写聚合（bd 7prg4 修法 A）：steady_agg 装配面（server 响应写端，
+            // 消费泵无批尾 flush）→ 收 32KiB 预算积压跨批合并；其余（客户端：
+            // bridge 写腿 write_all_mb 每批恒 flush，攒批当场被打回）直透保持改前行为。
+            if this.steady_agg {
+                return this.poll_write_steady(cx, bufs);
             }
             return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         }
@@ -742,6 +808,10 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
+        // 稳态写积压（bd 7prg4）：同 GH #29 语义——flush 必须覆盖聚合件自己
+        // 缓冲的数据（客户端 write_all_mb 恒 flush 场景即主排空路径；
+        // steady_agg 关闭时积压恒空 no-op）。
+        std::task::ready!(this.drain_steady(cx, true))?;
         if let Some(raw) = this.raw_fallback.as_mut() {
             return Pin::new(raw).poll_flush(cx);
         }
@@ -758,6 +828,9 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
+        // 稳态写积压（bd 7prg4）：半关闭前排空聚合缓冲，否则尾批随断链蒸发
+        // （bd VISIONMAC 截断同型）。
+        std::task::ready!(this.drain_steady(cx, true))?;
         if let Some(raw) = this.raw_fallback.as_mut() {
             // splice 后对端已拆外层 TLS：半关闭通知必须走裸 TCP（inner 的
             // TLS close_notify 会被对端当 raw bytes 转发污染下游流）。
@@ -882,6 +955,75 @@ where
         Poll::Ready(Ok(()))
     }
 
+    /// 稳态写聚合入口（branch 2 inner 直写且 [`Self::steady_agg`]）：收批进
+    /// 积压，预算满当场排空。恒 `Ready(Ok(total))`（`AggWriter` 同语义：字节
+    /// 已被本件收下，caller 不再重递；上线时机由四路排空触发器驱动——①预算
+    /// 满自推（此处）②泵回合 flush 臂 ③读腿回合边界非阻塞推 ④收尾
+    /// shutdown）。排空中途 Pending 的字节留在积压里，由 waker 唤醒后的
+    /// 下一路触发器续传（电平语义，不丢）。
+    fn poll_write_steady(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let total: usize = bufs.iter().map(|s| s.len()).sum();
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        // 预算判定（AggWriter 同形，bd lqvkk）：旧积压 + 本批 ≥ 预算才排旧；
+        // 否则积压续攒（2-3 条 12.3KB mb 合并成一次 inner 写的主路径）。
+        let backlog = self.steady_pending.len() - self.steady_sent;
+        let need_drain = backlog >= STEADY_AGG_BUDGET || backlog + total >= STEADY_AGG_BUDGET;
+        if need_drain && backlog > 0 {
+            // Pending = 本批未收下，caller 按契约重递同一批；积压游标留驻续传。
+            std::task::ready!(self.drain_steady(cx, true))?;
+        }
+        // 收批合并（memcpy ≈0.5-1µs/批，VisionTailFix 已证拷贝远便宜于唤醒税）。
+        if self.steady_pending.capacity() == 0 {
+            self.steady_pending.reserve(STEADY_AGG_BUDGET);
+        }
+        for s in bufs {
+            self.steady_pending.extend_from_slice(s);
+        }
+        // 收后积压 ≥ 预算（异常大批兜底）：当场排，不依赖泵臂（臂只是尾批
+        // 兜底）。Pending 时字节已收下 → 照常 `Ok(total)`，积压等 waker 唤醒
+        // 后的下一路触发器续传（电平语义，不丢）。
+        if self.steady_pending.len() - self.steady_sent >= STEADY_AGG_BUDGET {
+            match self.drain_steady(cx, true) {
+                Poll::Ready(Ok(())) | Poll::Pending => {},
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            }
+        }
+        Poll::Ready(Ok(total))
+    }
+
+    /// 排空稳态积压到 inner。`blocking=true`：Pending 原样返回（数据留积压，
+    /// 游标续传）；`blocking=false`（读腿回合边界兜底）：推不动就停，不挡读。
+    /// 错误路径（Err）一律上抛——错误留在积压里也会由下一次写路径排空时
+    /// 传播，不静默丢弃。
+    fn drain_steady(&mut self, cx: &mut Context<'_>, blocking: bool) -> Poll<io::Result<()>> {
+        while self.steady_sent < self.steady_pending.len() {
+            let sent = self.steady_sent;
+            match Pin::new(&mut self.inner).poll_write(cx, &self.steady_pending[sent..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "inner conn accepted 0 steady bytes",
+                    )));
+                },
+                Poll::Ready(Ok(n)) => self.steady_sent += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending if blocking => return Poll::Pending,
+                Poll::Pending => break,
+            }
+        }
+        if self.steady_sent >= self.steady_pending.len() && !self.steady_pending.is_empty() {
+            self.steady_pending.clear();
+            self.steady_sent = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+
     /// 批次收尾：排空 pending 帧 → 过提交闸 → 直写 rest → 复位批次总量。
     fn poll_finish_batch(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.poll_drain_pending(cx) {
@@ -965,6 +1107,181 @@ where
                     self.raw_tcp.take().or_else(|| self.inner.inner_raw_tcp_clone());
             }
         }
+    }
+}
+
+/// 读写半共享的 VisionConn 宿主。锁形态 = `Arc<std::sync::Mutex<…>>`，与
+/// `tokio::io::split` 内部完全同形（每次 poll 取锁、临界区 = 单次 poll 不跨
+/// await）——只做一层锁，不叠层（bd 32u7q：join 再 split 叠第二把锁是实测
+/// 教训）。自研 split 的唯一目的：写半能同步回答 [`xray_buf::io::Writer::
+/// has_pending`]（tokio 的 `WriteHalf` 不暴露内部状态，泵 flush 臂会失明）。
+type VisionShared<C> = std::sync::Arc<std::sync::Mutex<VisionConn<C>>>;
+
+/// 取锁辅助：poison 时恢复内部值（单 task 顺序 poll 无跨线程不变量破坏，
+/// 同 tokio split `with_lock` 的 poison 处理）。
+fn lock_vision<C>(shared: &VisionShared<C>) -> std::sync::MutexGuard<'_, VisionConn<C>> {
+    shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// VisionConn 读半（[`VisionConn::into_split`] 产物）：稳态写积压的读腿
+/// 回合边界兜底推（R3）由 [`VisionConn::poll_read`] 自带，本壳纯转发。
+pub struct VisionReadHalf<C> {
+    inner: VisionShared<C>,
+}
+
+/// VisionConn 写半（[`VisionConn::into_split`] 产物）：实现
+/// [`xray_buf::io::Writer`]，把稳态聚合积压暴露给消费泵的 flush 臂
+/// （`res = writer.flush_pending(), if writer.has_pending()`，wiring.rs
+/// relay_pump down 腿同形）。
+pub struct VisionWriteHalf<C> {
+    inner: VisionShared<C>,
+}
+
+impl<C> VisionConn<C>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    /// 拆成共享同一状态机的读写半（server inbound vision 装配面用：Link
+    /// 需要 reader/writer 分离，而写聚合积压必须被写半同步观测）。
+    #[must_use]
+    pub fn into_split(self) -> (VisionReadHalf<C>, VisionWriteHalf<C>) {
+        let inner = std::sync::Arc::new(std::sync::Mutex::new(self));
+        (VisionReadHalf { inner: Arc::clone(&inner) }, VisionWriteHalf { inner })
+    }
+}
+
+impl<C> AsyncRead for VisionReadHalf<C>
+where
+    C: AsyncRead + AsyncWrite + Unpin + InnerRawClone,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut guard = lock_vision(&this.inner);
+        Pin::new(&mut *guard).poll_read(cx, buf)
+    }
+}
+
+impl<C> AsyncWrite for VisionWriteHalf<C>
+where
+    C: AsyncRead + AsyncWrite + Unpin + InnerRawClone,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut guard = lock_vision(&this.inner);
+        Pin::new(&mut *guard).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut guard = lock_vision(&this.inner);
+        Pin::new(&mut *guard).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        lock_vision(&self.inner).is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut guard = lock_vision(&this.inner);
+        Pin::new(&mut *guard).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut guard = lock_vision(&this.inner);
+        Pin::new(&mut *guard).poll_shutdown(cx)
+    }
+}
+
+impl<C> xray_buf::io::Writer for VisionWriteHalf<C>
+where
+    C: AsyncRead + AsyncWrite + Unpin + InnerRawClone + Send + 'static,
+{
+    fn write_multi_buffer(
+        &mut self,
+        mb: xray_buf::multi::MultiBuffer,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + '_>> {
+        // 逐 buffer 写尽（SequentialWriter write_sequential 的锁内 poll 形态）；
+        // guard 每 poll 重取（不跨 await 持锁），buffer 池化释放在锁外做。
+        let mut buffers = mb.into_buffers();
+        let mut idx = 0usize;
+        let mut pos = 0usize;
+        Box::pin(std::future::poll_fn(move |cx| {
+            loop {
+                let Some(buf) = buffers.get_mut(idx) else {
+                    return Poll::Ready(Ok(()));
+                };
+                let data = &buf.bytes()[pos..];
+                if data.is_empty() {
+                    buf.release();
+                    idx += 1;
+                    pos = 0;
+                    continue;
+                }
+                let mut guard = lock_vision(&self.inner);
+                match Pin::new(&mut *guard).poll_write(cx, data) {
+                    Poll::Ready(Ok(n)) => {
+                        pos += n;
+                        if pos >= buf.bytes().len() {
+                            drop(guard);
+                            buf.release();
+                            idx += 1;
+                            pos = 0;
+                        }
+                    },
+                    Poll::Ready(Err(e)) => {
+                        return Poll::Ready(Err(xray_buf::io::classify_io_error(e, false)));
+                    },
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }))
+    }
+
+    fn shutdown(&self) {
+        // 对齐 SequentialWriter：EOF 信号交给 Link 收尾链（pipe.Writer close），
+        // 本壳无自身缓冲可关。
+    }
+
+    /// 排空 + 半关闭写向（VisionConn::poll_shutdown 内含稳态积压排空）。
+    fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(std::future::poll_fn(move |cx| {
+            let mut guard = lock_vision(&self.inner);
+            Pin::new(&mut *guard).poll_shutdown(cx)
+        }))
+    }
+
+    /// 稳态聚合积压是否未净（泵回合边界 flush 判据）。锁忙 = 另一半正持锁
+    /// poll（临界区单次 poll，瞬态）——保守报有货：漏报在「读臂 Pending 挂
+    /// waker、对端等尾批上线」的串行因果链上是死锁（bd 7choj 同型），臂空推
+    /// 一次的成本远低于死锁。
+    fn has_pending(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(guard) => guard.steady_sent < guard.steady_pending.len(),
+            Err(_) => true,
+        }
+    }
+
+    /// 推净稳态聚合积压（VisionConn::poll_flush 内含 drain_steady → inner
+    /// flush；raw 直写场景积压构造为空，flush 原样转发）。
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(std::future::poll_fn(move |cx| {
+            let mut guard = lock_vision(&self.inner);
+            Pin::new(&mut *guard).poll_flush(cx)
+        }))
     }
 }
 
@@ -1060,6 +1377,199 @@ mod tests {
         (VisionConn::new(common_a, uuid.clone()), VisionConn::new(common_b, uuid.clone()))
     }
 
+    /// 稳态聚合测试 inner：记录每次 poll_write 的批长；可编程让下一次写
+    /// Pending（背压路径）。读端恒 0 字节（测试只关心写计数）。
+    struct SteadySim {
+        writes: Vec<usize>,
+        pending_next: bool,
+    }
+
+    impl AsyncRead for SteadySim {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for SteadySim {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.pending_next {
+                this.pending_next = false;
+                // 背压一次后立即恢复可写：Pending 必须注册 waker，否则 caller
+                // （真实 socket 会注册，mock 不注册）等不到唤醒 = 测试挂死。
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.writes.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl InnerRawClone for SteadySim {}
+
+    /// 稳态聚合 conn（END commit 后形态：padding 已关、无 raw 通道）。直置
+    /// 稳态形态（同 crate 测试面访问私有字段；走真实 commit 闸的端到端覆盖在
+    /// reg_end_commit_* / reg_direct_switch_* 套件）。
+    fn make_steady_conn(pending_next: bool) -> VisionConn<SteadySim> {
+        let mut conn =
+            VisionConn::new(SteadySim { writes: Vec::new(), pending_next }, vec![0xABu8; 16])
+                .with_steady_agg(true);
+        conn.uplink_padding = false;
+        conn
+    }
+
+    #[tokio::test]
+    async fn steady_agg_coalesces_small_writes_within_budget() {
+        let mut conn = make_steady_conn(false);
+        // 3×12KiB：第一条收进积压（12<32 不排），第二条收（24<32 不排），
+        // 第三条触发先排旧（24KB 一次 inner 写）再收 → 净 inner 写 1 次。
+        let chunk = vec![0u8; 12 * 1024];
+        for _ in 0..3 {
+            conn.write_all(&chunk).await.unwrap();
+        }
+        let total = 3 * chunk.len();
+        conn.flush().await.unwrap();
+        let sim = &conn.inner;
+        assert_eq!(sim.writes, vec![24 * 1024, 12 * 1024]);
+        assert_eq!(total, 36 * 1024);
+        assert_eq!(
+            sim.writes.iter().sum::<usize>(),
+            36 * 1024,
+            "coalesced batch must carry every accepted byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn steady_agg_client_passthrough_keeps_batch_shape() {
+        // steady_agg 关闭（client 装配）：逐批直透，批形与写调用一一对应。
+        let mut conn = VisionConn::new(
+            SteadySim { writes: Vec::new(), pending_next: false },
+            vec![0xABu8; 16],
+        );
+        conn.uplink_padding = false;
+        let chunk = vec![0u8; 12 * 1024];
+        for _ in 0..3 {
+            conn.write_all(&chunk).await.unwrap();
+        }
+        let sim = &conn.inner;
+        assert_eq!(sim.writes, vec![12 * 1024; 3], "passthrough must not merge");
+    }
+
+    #[tokio::test]
+    async fn steady_agg_padding_phase_frames_untouched() {
+        // padding 相位（branch 3 可达，uplink_padding 保持默认 true）：聚合闸
+        // 即使开着也够不着——分帧路径逐帧直写，帧数 = 分帧结果，绝不被合并。
+        let mut conn = VisionConn::new(
+            SteadySim { writes: Vec::new(), pending_next: false },
+            vec![0xABu8; 16],
+        )
+        .with_steady_agg(true);
+        let chunk = vec![0u8; 3 * 1024];
+        conn.write_all(&chunk).await.unwrap();
+        conn.flush().await.unwrap();
+        assert_eq!(
+            conn.inner.writes.len(),
+            2,
+            "3KiB payload pads into 2 frames, not 1 merged write"
+        );
+    }
+
+    #[tokio::test]
+    async fn steady_agg_flush_pending_drains_backlog() {
+        let mut conn = make_steady_conn(false);
+        let chunk = vec![0u8; 12 * 1024];
+        conn.write_all(&chunk).await.unwrap();
+        assert!(conn.inner.writes.is_empty(), "sub-budget write stays in backlog");
+        conn.flush().await.unwrap();
+        assert_eq!(conn.inner.writes, vec![12 * 1024], "flush drains the backlog whole");
+    }
+
+    #[tokio::test]
+    async fn steady_agg_budget_full_drains_inline() {
+        let mut conn = make_steady_conn(false);
+        // 单批 40KiB ≥ 预算：收进后当场排（不依赖泵臂），逐字节交付。
+        let chunk = vec![0u8; 40 * 1024];
+        conn.write_all(&chunk).await.unwrap();
+        let sim = &conn.inner;
+        assert_eq!(sim.writes, vec![40 * 1024], "over-budget batch drains inline");
+    }
+
+    #[tokio::test]
+    async fn steady_agg_read_boundary_kicks_backlog() {
+        // 首次 inner 写背压：积压留驻（游标续传），poll_read 的回合边界非阻塞
+        // 推（R3）把积压送上线——串行因果链的保命路径。
+        let mut conn = make_steady_conn(true);
+        let chunk = vec![0u8; 12 * 1024];
+        conn.write_all(&chunk).await.unwrap();
+        conn.flush().await.unwrap();
+        {
+            let sim = &conn.inner;
+            assert_eq!(sim.writes, vec![12 * 1024], "first drain attempt hits backlog");
+        }
+        // 读回合：R3 非阻塞推排净余量（本次 mock 已恢复 Ready）。
+        let mut buf = [0u8; 64];
+        let _ = conn.read(&mut buf).await;
+        assert!(
+            conn.inner.writes.iter().sum::<usize>() >= 12 * 1024,
+            "read boundary kicked the backlog"
+        );
+    }
+
+    #[tokio::test]
+    async fn steady_agg_writer_half_pump_arm_contract() {
+        // into_split 产物写半：Writer 形态的 has_pending/flush_pending/
+        // shutdown_flush 必须真转发积压状态（relay_pump flush 臂契约）。
+        let conn = make_steady_conn(false);
+        let (_rh, mut wh) = conn.into_split();
+        use xray_buf::io::Writer as _;
+        assert!(!wh.has_pending());
+        let mb =
+            xray_buf::multi::MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(vec![
+                0u8;
+                12 * 1024
+            ]));
+        wh.write_multi_buffer(mb).await.unwrap();
+        assert!(wh.has_pending(), "pump arm must see the backlog");
+        wh.flush_pending().await.unwrap();
+        assert!(!wh.has_pending(), "flush_pending drains it");
+    }
+
+    #[tokio::test]
+    async fn steady_agg_shutdown_flush_delivers_tail() {
+        // 收尾路径：尾批 < 预算攒在积压 → shutdown_flush 必须交付（对端停在
+        // 半条响应上的 bd VISIONMAC 截断同型防御）。
+        let conn = make_steady_conn(false);
+        let (_rh, mut wh) = conn.into_split();
+        use xray_buf::io::Writer as _;
+        let mb =
+            xray_buf::multi::MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(vec![
+                7u8;
+                5 * 1024
+            ]));
+        wh.write_multi_buffer(mb).await.unwrap();
+        assert!(wh.has_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(2), wh.shutdown_flush())
+            .await
+            .expect("shutdown flush must not hang")
+            .unwrap();
+        let _ = wh;
+    }
     #[tokio::test]
     async fn round_trip_basic() {
         let (mut a, mut b) = make_pair();

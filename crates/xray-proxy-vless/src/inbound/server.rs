@@ -904,31 +904,36 @@ where
     let enc = splice_directives.is_some();
     let link = match (vision_uuid, raw_tcp, enc) {
         (Some(uuid), Some(raw), false) => {
-            let stream: Box<dyn VlessStream> = Box::new(
-                VisionConn::new_server(tokio::io::join(reader, write_half), uuid, raw)
-                    .with_padding_seed(seed),
-            );
-            let (rh, wh) = tokio::io::split(stream);
+            // bd 7prg4 修法 A：vision 臂响应写端稳态聚合。写半用 VisionConn
+            // 自研 split（VisionWriteHalf 实现 Writer::has_pending/flush_pending
+            // ——tokio split 的 WriteHalf 不暴露内部状态，relay_pump 的泵回合
+            // flush 臂会失明）；锁形态与 tokio split 同层（Arc<std::sync::Mutex>
+            // ，每次 poll 取锁，不叠层）。steady_agg=true：branch 2 inner 直写
+            // 收 32KiB 预算积压（消费泵 relay_pump 无批尾 flush，攒批跨批存活）。
+            let stream = VisionConn::new_server(tokio::io::join(reader, write_half), uuid, raw)
+                .with_padding_seed(seed)
+                .with_steady_agg(true);
+            let (rh, wh) = stream.into_split();
             // bd 3qcfi：读批窗口按入站报告容量建（VisionConn 内读上限 16KiB 封顶）。
-            Link::new(new_reader_with_capacity(rh, readbuf), new_writer(wh))
+            Link::new(new_reader_with_capacity(rh, readbuf), Box::new(wh))
         },
         (Some(uuid), Some(_), true) => {
-            let stream: Box<dyn VlessStream> = Box::new(
+            let stream =
                 VisionConn::new_server_no_splice(tokio::io::join(reader, write_half), uuid)
                     .with_padding_seed(seed)
                     .with_splice_directives(
                         splice_directives.expect("enc arm implies directives present"),
-                    ),
-            );
-            let (rh, wh) = tokio::io::split(stream);
-            Link::new(new_reader_with_capacity(rh, readbuf), new_writer(wh))
+                    )
+                    .with_steady_agg(true);
+            let (rh, wh) = stream.into_split();
+            Link::new(new_reader_with_capacity(rh, readbuf), Box::new(wh))
         },
         (Some(uuid), None, _) => {
-            let stream: Box<dyn VlessStream> = Box::new(
-                VisionConn::new(tokio::io::join(reader, write_half), uuid).with_padding_seed(seed),
-            );
-            let (rh, wh) = tokio::io::split(stream);
-            Link::new(new_reader_with_capacity(rh, readbuf), new_writer(wh))
+            let stream = VisionConn::new(tokio::io::join(reader, write_half), uuid)
+                .with_padding_seed(seed)
+                .with_steady_agg(true);
+            let (rh, wh) = stream.into_split();
+            Link::new(new_reader_with_capacity(rh, readbuf), Box::new(wh))
         },
         // F2 服务端写聚合（bd lqvkk 由 writeagg::AggWriter 承接，跨调用预算
         // 32KiB 聚合为 F2 单调用拼接的超集）：仅 flow=""（非 vision）TCP 分派
