@@ -768,16 +768,19 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods, reason = "测试计时锚点")]
     fn watchdog_extension_defers_fire() {
+        // 余量对齐 CI 负载（run 51893651623）：arm→extend_to 之间主线程被调度延迟
+        // 超过旧目标（原 50ms）时，看门狗按契约在旧目标合法触发 ⇒ 断言误红。
+        // 旧目标放大到 300ms 后，>300ms 的 arm→extend 停顿不再现实。
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = fired.clone();
         let base = Instant::now();
-        let wd = Watchdog::arm(base + Duration::from_millis(50), move || {
+        let wd = Watchdog::arm(base + Duration::from_millis(300), move || {
             flag.store(true, Ordering::Relaxed);
         });
-        wd.extend_to(base + Duration::from_millis(500));
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!fired.load(Ordering::Relaxed), "延长后不得在旧目标点触发");
+        wd.extend_to(base + Duration::from_millis(1200));
         std::thread::sleep(Duration::from_millis(600));
+        assert!(!fired.load(Ordering::Relaxed), "延长后不得在旧目标点触发");
+        std::thread::sleep(Duration::from_millis(900));
         assert!(fired.load(Ordering::Relaxed), "新目标点必须触发");
     }
 
