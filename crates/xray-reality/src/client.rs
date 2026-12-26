@@ -156,6 +156,15 @@ impl<S: Connection> Connection for RealityTlsStream<S> {
             RealityTlsStream::Rustls(t) => t.get_ref().0.raw_tcp_clone(),
         }
     }
+
+    fn tls_readbuf_size(&self) -> usize {
+        // bd lqvkk：btls SSL_read 单 record ⇒ 16KiB；watfaq-rustls 多 record
+        // 批量解密 ⇒ 64KiB（同 InboundTlsStream::readbuf_size）。
+        match self {
+            RealityTlsStream::Btls(c) => c.tls_readbuf_size(),
+            RealityTlsStream::Rustls(_) => 64 * 1024,
+        }
+    }
 }
 
 /// REALITY session_id 明文里的协议版本。

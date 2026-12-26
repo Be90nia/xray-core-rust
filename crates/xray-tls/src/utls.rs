@@ -358,6 +358,12 @@ impl<S: Connection + Unpin> Connection for ServerConn<S> {
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         self.inner.get_ref().0.local_addr()
     }
+
+    fn tls_readbuf_size(&self) -> usize {
+        // bd lqvkk：rustls 服务端 read_tls 同样多 record 批量解密（同客户端 Conn）
+        // ⇒ 64KiB；httpupgrade/splithttp 等 transport 入站经本包装后才由 R1b 传号。
+        64 * 1024
+    }
 }
 
 // ============================================================

@@ -691,6 +691,20 @@ impl AsyncWrite for EncRetryConn {
         Pin::new(&mut *self.get_mut().inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        // bd 3qcfi：vision_enc 出站最外层是 EncRetryConn(VisionConn(...))，
+        // 不转发则 bridge write_all_mb 逐 Buffer 写（整批判定被拆两次进入）。
+        Pin::new(&mut *self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
     }
@@ -1530,6 +1544,93 @@ mod tests {
         let err = rc.read_exact(&mut buf2).await.expect_err("second rejection must surface");
         assert!(is_ticket_rejected(&err));
         assert_eq!(dials.load(Ordering::SeqCst), 2, "只重试一次");
+    }
+
+    /// bd 3qcfi：ENC 重试壳转发 vectored 写（vision_enc 出站最外层是
+    /// EncRetryConn(VisionConn(...))；不转发则 bridge write_all_mb 逐 Buffer
+    /// poll_write，vision 整批判定被拆两次进入）。
+    /// 负向对照：删掉 AsyncWrite 的 is_write_vectored/poll_write_vectored 转发 →
+    /// 标志断言与 batched 断言必红（回退逐片 poll_write）。
+    #[tokio::test]
+    async fn enc_retry_conn_forwards_vectored_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::AsyncWriteExt as _;
+
+        struct VectoredConn {
+            batched: Arc<AtomicUsize>,
+            scalar: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for VectoredConn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for VectoredConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.scalar.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.batched.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(Ok(bufs.iter().map(|b| b.len()).sum()))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Connection for VectoredConn {
+            fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        let batched = Arc::new(AtomicUsize::new(0));
+        let scalar = Arc::new(AtomicUsize::new(0));
+        let inner: Box<dyn Connection> =
+            Box::new(VectoredConn { batched: Arc::clone(&batched), scalar: Arc::clone(&scalar) });
+        let establish: EstablishFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err::<Box<dyn Connection>, String>("unused".to_string()) })
+        });
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(443));
+        let mut rc = EncRetryConn::new(inner, establish, dest);
+        assert!(rc.is_write_vectored(), "外层必须转发 is_write_vectored");
+
+        let a = [0xAAu8; 8 * 1024];
+        let b = [0xBBu8; 8 * 1024];
+        let n = rc
+            .write_vectored(&[io::IoSlice::new(&a), io::IoSlice::new(&b)])
+            .await
+            .expect("vectored write");
+        assert_eq!(n, 16 * 1024);
+        assert_eq!(batched.load(Ordering::SeqCst), 1, "同一批必须一次 vectored 下发");
+        assert_eq!(scalar.load(Ordering::SeqCst), 0, "不得回退逐片 poll_write");
     }
 
     /// 空壳连接 stub：池操作不触碰 IO。

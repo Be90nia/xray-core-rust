@@ -209,6 +209,11 @@ async fn btls_read_window_covers_one_full_record() {
         cap >= 16 * 1024,
         "btls 读窗口 {cap}B 不足单 record 明文上限 16KiB ⇒ 桥层会把每个 record 劈成两次 poll"
     );
+    assert_eq!(
+        server.tls_readbuf_size(),
+        64 * 1024,
+        "rustls 服务端读窗口必须 64KiB（transport 入站经 utls::server 包装后传号）"
+    );
 
     // 服务端单次 write_all(16KiB) 恰好一条满窗 record；客户端按报告窗口一次交付。
     let payload: Vec<u8> = (0u8..=255).cycle().take(16 * 1024).collect();

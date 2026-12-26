@@ -119,6 +119,19 @@ pub enum RealityTlsStream<C> {
     Btls(xray_tls::btls_server::BtlsServerStream<PrefixedReader<C>>),
 }
 
+impl<C: AsyncRead + AsyncWrite + Unpin> RealityTlsStream<C> {
+    /// 明文「一批交付」所需的读窗口（bd lqvkk）：rustls 多 record 批量解密
+    /// ⇒ 64KiB；btls `SSL_read` 单 record ⇒ 16KiB（同 `InboundTlsStream::readbuf_size`）。
+    #[must_use]
+    pub fn readbuf_size(&self) -> usize {
+        match self {
+            Self::Rustls(_) => 64 * 1024,
+            #[cfg(not(target_os = "ios"))]
+            Self::Btls(_) => 16 * 1024,
+        }
+    }
+}
+
 impl<C: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<C> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -1400,16 +1413,35 @@ mod tests {
     /// rustls 路径：分片 ClientHello 仍完成 REALITY 验证 + full TLS 握手。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_tls_handshake_succeeds_with_fragmented_client_hello() {
+        use xray_transport::connection::Connection as _;
+
         for split_at in [1usize, 40] {
             let (client_result, server_result) =
                 fragmented_client_hello_loopback(split_at, false, None).await;
             match server_result {
-                Ok(RealityServerOutcome::Verified { .. }) => {},
+                Ok(RealityServerOutcome::Verified { tls, .. }) => {
+                    // bd lqvkk：服务端 rustls 读窗 64KiB（serve_reality_vless 写 options）
+                    assert_eq!(tls.readbuf_size(), 64 * 1024, "服务端 rustls 读窗必须 64KiB");
+                },
                 Ok(_) => panic!("split {split_at}: server returned Invalid"),
                 Err(e) => panic!("split {split_at}: server error: {e:?}"),
             }
             match client_result {
-                Ok(Ok(_)) => {},
+                Ok(Ok(stream)) => {
+                    // bd lqvkk：客户端 chrome 指纹走 btls（单 record 16KiB），
+                    // RealityConnection 转发同一读窗。
+                    assert_eq!(
+                        stream.tls_readbuf_size(),
+                        16 * 1024,
+                        "客户端 btls 读窗必须 16KiB（不转发则 0）"
+                    );
+                    let wrapped = crate::register::RealityConnection::new(stream);
+                    assert_eq!(
+                        wrapped.tls_readbuf_size(),
+                        16 * 1024,
+                        "RealityConnection 必须转发读窗"
+                    );
+                },
                 Ok(Err(e)) => panic!("split {split_at}: client u_client failed: {e:?}"),
                 Err(_) => panic!("split {split_at}: client handshake timeout"),
             }
@@ -1428,6 +1460,8 @@ mod tests {
         match server_result {
             Ok(RealityServerOutcome::Verified { tls, .. }) => {
                 assert!(matches!(tls, RealityTlsStream::Btls(_)));
+                // bd lqvkk：btls 服务端 SSL_read 单 record ⇒ 16KiB 读窗
+                assert_eq!(tls.readbuf_size(), 16 * 1024, "服务端 btls 读窗必须 16KiB");
             },
             Ok(_) => panic!("server returned Invalid (mldsa65 signing hook must not fail)"),
             Err(e) => panic!("server error: {e:?}"),

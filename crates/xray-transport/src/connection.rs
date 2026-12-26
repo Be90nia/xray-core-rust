@@ -87,13 +87,14 @@ pub trait Connection: AsyncRead + AsyncWrite + Send + Sync + Unpin {
         false
     }
 
-    /// rustls 客户端 TLS 流的大读缓冲信号（F3）。
+    /// 读批窗口信号（F3）：调用方读缓冲该多大才能让内层一批交付整 record/chunk。
     ///
-    /// rustls `read_tls` 每次 recv 吃满内部缓冲、多 record 批量解密，调用方
-    /// 读缓冲放大到 64KB 减少 poll 往返（harness chain 148→332 MB/s）；
-    /// btls `SSL_read` 单 record 语义零收益，保持缺省 0（池化 8KB 不变）。
-    /// 包装层（vision/VisionConn、reality 等）**不转发**即天然保持读批边界
-    /// 语义（VISIONMAC IsCompleteRecord 依赖批边界，红线）。
+    /// rustls `read_tls` 每次 recv 吃满内部缓冲、多 record 批量解密 ⇒ 64KB
+    /// （harness chain 148→332 MB/s）；btls `SSL_read` 单 record ⇒ 16KB；
+    /// HTTP 上传流/SS 整 chunk 等各自报告其一批容量。缺省 0 = 池化 8KB。
+    /// 只影响**读**缓冲容量：包装层（VisionConn/Reality/transport）应转发内层
+    /// 信号，使一条读腿不再把 16KB record 劈成两次 8KB 读。VISIONMAC 写批
+    /// 红线在写侧整批状态机（`IsCompleteRecord`），与本读窗口无关。
     fn tls_readbuf_size(&self) -> usize {
         0
     }

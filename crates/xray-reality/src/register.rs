@@ -388,6 +388,11 @@ impl<S: Connection> Connection for RealityConnection<S> {
         // 穿透到 REALITY TLS 流继续克隆裸 TCP（vision splice 用）。
         self.inner.raw_tcp_clone()
     }
+
+    fn tls_readbuf_size(&self) -> usize {
+        // bd lqvkk：REALITY 包装层转发读批窗口，桥层不退回 8KiB 缺省。
+        self.inner.tls_readbuf_size()
+    }
 }
 
 #[cfg(test)]
