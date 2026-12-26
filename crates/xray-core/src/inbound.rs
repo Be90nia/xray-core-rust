@@ -5824,6 +5824,10 @@ pub(crate) async fn serve_reality_trojan(
             };
             match outcome {
                 Ok(RealityServerOutcome::Verified { tls, .. }) => {
+                    // bd 7prg4 / bd 2bw8f 对齐：trojan+reality 的 TLS 层在此终结
+                    // （非 transport hub）⇒ 读批窗口随 TLS 后端上报（rustls 64K /
+                    // btls 16K）；此前硬编码 0 = 池化 8KiB，每个 16K record 劈两批。
+                    let readbuf = tls.readbuf_size();
                     // Go hub.go:106-120：authConfig.Server 套在 reality 解包之后
                     // （伪装头消费在 TLS 隧道内、协议层之前）。
                     let io =
@@ -5839,6 +5843,7 @@ pub(crate) async fn serve_reality_trojan(
                         String::new(),
                         handshake_timeout,
                         policy,
+                        readbuf,
                     )
                     .await;
                 },

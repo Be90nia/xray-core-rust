@@ -593,6 +593,10 @@ pub async fn serve_trojan_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     handshake_timeout: std::time::Duration,
     // GH #582：同 serve_trojan——UDP relay 按认证用户 level 取 ConnectionIdle。
     policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
+    // 入站 TLS 读批窗口（bd 7prg4）：reality 分支传 `RealityTlsStream::readbuf_size()`
+    // （rustls 64K / btls 16K，对齐 serve_reality_vless）；transport/UDS 分支
+    // TLS 已由 transport 层终结（读批由 transport hub 决定）⇒ 0 = 池化 8KiB。
+    readbuf: usize,
 ) {
     let recorder = RecordingStream { inner: stream, buf: Vec::with_capacity(256) };
     handle_trojan_connection(
@@ -605,8 +609,7 @@ pub async fn serve_trojan_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         tls_name,
         tls_alpn,
         handshake_timeout,
-        // transport 层已终结 TLS（读批由 transport hub 决定）⇒ 池化 8KiB。
-        0,
+        readbuf,
         policy,
     )
     .await;

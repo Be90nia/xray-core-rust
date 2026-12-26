@@ -1187,6 +1187,8 @@ pub(crate) fn trojan_transport_on_conn(
                 String::new(),
                 hs_timeout,
                 policy,
+                // transport 层 TLS 已终结（读批由 transport hub 决定）⇒ 0 = 池化 8KiB。
+                0,
             )
             .await;
         });
@@ -1467,6 +1469,8 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
                         String::new(),
                         hs_timeout,
                         policy,
+                        // UDS 裸流无 TLS 层 ⇒ 0 = 池化 8KiB。
+                        0,
                     )
                     .await;
                 })
