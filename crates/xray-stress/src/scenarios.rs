@@ -303,10 +303,15 @@ pub async fn s4_mixed(
 ///
 /// 资源断言（父任务在风暴期间采样）：fd 相对风暴早段基线的峰值增量超界即
 /// `record_violation` ⇒ run 判红。fd 采不到的平台（Windows）跳过该断言。
+///
+/// `delay_ms`：每轮间隔。原硬编码 2ms = 500 conn/s/worker，是全部场景里最大的
+/// 动态端口消耗方；Windows 动态端口预算小时（本机实测仅 13977 个）TIME_WAIT 堆积
+/// 会顶穿预算触发 10048（bd fgnd6）——调用方按全局建连速率预算换算后传入。
 #[allow(clippy::disallowed_methods, reason = "压测计时循环；Clock 端口注入待 bd 39hko")]
 pub async fn halfopen_storm(
     proto_port: u16,
     concurrency: usize,
+    delay_ms: u64,
     deadline: Instant,
     stats: StatsHandle,
 ) {
@@ -330,7 +335,7 @@ pub async fn halfopen_storm(
                         let _ = sock.write_all(PARTIAL_HELLO).await;
                         stats.record_ok(PARTIAL_HELLO.len() as u64, 0, ms(started));
                         drop(sock);
-                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     },
                     Err(e) => {
                         stats.record_fail();
