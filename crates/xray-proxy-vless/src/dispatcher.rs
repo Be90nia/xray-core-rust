@@ -513,9 +513,13 @@ async fn establish_conn(
         .as_ref()
         .map(|_| std::sync::Arc::new(crate::encryption::SpliceDirectives::default()));
     if let Some(client) = enc_client {
+        // 读批窗口（bd 64wlg）：ENC 层下面就是传输连接（TLS 等）；握手泛型不约束
+        // Connection，装箱前先取号交 CommonConn，经 EncryptionConn::tls_readbuf_size
+        // → EncConnectionAdapter → 桥层读器按窗建（缺省 0 = 池化 8KiB）。
+        let readbuf = conn.tls_readbuf_size();
         let mut enc_conn = match Budget::tokio()
             .deadline(handshake_timeout)
-            .timeout(client.handshake(conn))
+            .timeout(client.handshake_with_readbuf(conn, readbuf))
             .await
         {
             Ok(Ok(c)) => c,
