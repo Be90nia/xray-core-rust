@@ -126,33 +126,42 @@ impl Listener {
         let cmd = segments[0].command();
         let id = ConnectionId::new(src, conv);
 
-        let mut inner = self.inner.lock();
-        let existing = inner.sessions.get(&id).cloned();
-
-        let conn = match existing {
-            Some(c) => c,
-            None => {
-                // 新会话：Terminate 包直接丢弃（对应 Go 逻辑）
-                if cmd == Command::Terminate {
-                    return false;
-                }
-                let local = self.hub.local_addr();
-                let writer = Arc::new(ListenerWriter::new(
-                    id.clone(),
-                    Arc::clone(&self.hub),
-                    self.self_weak.clone(),
-                ));
-                let closer = writer.clone();
-                let meta = ConnMetadata { conv, local_addr: local, remote_addr: Some(src) };
-                let new_conn =
-                    Arc::new(Connection::new(meta, writer, closer, Arc::clone(&self.config)));
-                self.add_conn.add_conn(Arc::clone(&new_conn));
-                inner.sessions.insert(id, Arc::clone(&new_conn));
-                new_conn
-            },
+        let (conn, created) = {
+            let mut inner = self.inner.lock();
+            // close 已 drain 会话表：迟到的收包不得复活会话（否则表项无人终止，
+            // 且与关闭路径竞争）。
+            if inner.closed {
+                return false;
+            }
+            match inner.sessions.get(&id).cloned() {
+                Some(c) => (c, false),
+                None => {
+                    // 新会话：Terminate 包直接丢弃（对应 Go 逻辑）
+                    if cmd == Command::Terminate {
+                        return false;
+                    }
+                    let local = self.hub.local_addr();
+                    let writer = Arc::new(ListenerWriter::new(
+                        id.clone(),
+                        Arc::clone(&self.hub),
+                        self.self_weak.clone(),
+                    ));
+                    let closer = writer.clone();
+                    let meta = ConnMetadata { conv, local_addr: local, remote_addr: Some(src) };
+                    let new_conn =
+                        Arc::new(Connection::new(meta, writer, closer, Arc::clone(&self.config)));
+                    inner.sessions.insert(id, Arc::clone(&new_conn));
+                    (new_conn, true)
+                },
+            }
         };
-        drop(inner);
 
+        if created {
+            // add_conn 在锁外调用：handler 可能同步 close/terminate 新连接
+            // （→ ListenerWriter::close → Listener::remove），持锁回调会重入同一
+            // 不可重入 Mutex 自死锁。
+            self.add_conn.add_conn(Arc::clone(&conn));
+        }
         conn.input(segments);
         true
     }
@@ -171,8 +180,14 @@ impl Listener {
 
     /// 移除会话（对应 Go `Listener.Remove`）。
     pub fn remove(&self, id: &ConnectionId) {
-        let mut inner = self.inner.lock();
-        inner.sessions.remove(id);
+        // 表项 drop 必须在锁外：它可能是最后一份 Arc<Connection>，其 Drop →
+        // ConnectionInner::drop → ListenerWriter::close → Listener::remove 会
+        // 重入本表同一 Mutex（parking_lot 不可重入）= 自死锁。
+        let removed = {
+            let mut inner = self.inner.lock();
+            inner.sessions.remove(id)
+        };
+        drop(removed);
     }
 
     /// 活跃会话数（对应 Go `Listener.ActiveConnections`）。
@@ -525,5 +540,40 @@ mod tests {
     fn handle_one_packet_returns_false_when_hub_empty() {
         let (listener, _, _) = make_listener();
         assert!(!listener.handle_one_packet());
+    }
+
+    /// 回归：close 之后迟到的收包不得新建会话（closed 标志曾被写入但无人读取）。
+    #[tokio::test]
+    async fn on_receive_after_close_creates_no_session() {
+        let (listener, _, handler) = make_listener();
+        let src = "127.0.0.1:8080".parse().unwrap();
+        listener.close().unwrap();
+        assert!(!listener.on_receive(&make_data_packet(42, 0), src));
+        assert_eq!(handler.count.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.active_connections(), 0);
+    }
+
+    /// 回归：sessions 表项持最后一份 Arc<Connection> 时，remove 在锁内 drop 会触发
+    /// ConnectionInner::drop → ListenerWriter::close → Listener::remove 重入同一
+    /// Mutex 自死锁（mask_roundtrip teardown 挂死根因）。隔离线程 + 超时把它变成
+    /// 可判红断言而不是挂测试进程。
+    #[tokio::test]
+    async fn remove_last_connection_ref_does_not_self_deadlock() {
+        let (listener, _, handler) = make_listener();
+        let src = "127.0.0.1:8080".parse().unwrap();
+        listener.on_receive(&make_data_packet(42, 0), src);
+        handler.conns.lock().clear(); // 仅剩 sessions 表一份强引用
+        let id = ConnectionId::new(src, 42);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let l = Arc::clone(&listener);
+        #[allow(clippy::disallowed_methods, reason = "测试：隔离线程 + 超时捕获旧实现的自死锁")]
+        let handle = std::thread::spawn(move || {
+            l.remove(&id);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("remove must not self-deadlock when dropping the last Arc<Connection>");
+        handle.join().unwrap();
+        assert_eq!(listener.active_connections(), 0);
     }
 }
