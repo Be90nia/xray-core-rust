@@ -129,12 +129,17 @@ pub struct LeakVerdict {
     pub suspect: bool,
 }
 
-/// RSS 泄漏判定：基线 = 前 10% 样本均值，斜率百分比 > `threshold_pct_per_h` → SUSPECT。
+/// RSS 泄漏判定：基线 = 前 10% 样本均值，稳态斜率 > `threshold_mb_per_h`（绝对值）→ SUSPECT。
 ///
+/// bd he2fd：判定锚定**绝对斜率**（MB/h），不用相对基线百分比——小基线进程（~20MB）
+/// 的个位数 MB/h 爬坡会被百分比口径放大成数百 %/h 假阳（s16 实测 5.47 MB/h = 28%/h、
+/// s18 40.9 MB/h = 205%/h 皆假阳；同数据 tools/check_stress_leak.py 按 20 MB/min
+/// 绝对口径判 PASS）。默认阈值 1200 MB/h = 20 MB/min，与该脚本 `--rss-slope-max` 同锚；
+/// 百分比仍随 `slope_pct_per_h` 输出供参考。
 /// 斜率只对尾半段（`samples[n/2..]`，RSS 稳态后）拟合：启动爬坡段会污染全段拟合产生
 /// 假阳（bd 2f8o：macOS 6h 跑前 20% 爬坡 → 全段 5.00/6.27 %/h 假阳，尾段实际平台化）。
 /// 样本不足以劈半（n≤2，尾段不足 2 个）时退回全段。
-pub fn judge_leak(samples: &[(f64, f64)], threshold_pct_per_h: f64) -> Option<LeakVerdict> {
+pub fn judge_leak(samples: &[(f64, f64)], threshold_mb_per_h: f64) -> Option<LeakVerdict> {
     let n = samples.len();
     let tail = &samples[n / 2..];
     let fit: &[(f64, f64)] = if tail.len() >= 2 { tail } else { samples };
@@ -154,7 +159,7 @@ pub fn judge_leak(samples: &[(f64, f64)], threshold_pct_per_h: f64) -> Option<Le
         peak_mb,
         first_mb,
         last_mb,
-        suspect: slope_pct_per_h > threshold_pct_per_h,
+        suspect: slope_mb_per_h > threshold_mb_per_h,
     })
 }
 
@@ -177,7 +182,7 @@ pub fn render_summary(
     run_id: &str,
     duration: Duration,
     leak: Option<&LeakVerdict>,
-    leak_threshold_pct: f64,
+    leak_threshold_mb_h: f64,
     scenarios: &[ScenarioStats],
     throughput: &[(f64, f64)],
     throughput_label: &str,
@@ -191,14 +196,15 @@ pub fn render_summary(
     match leak {
         Some(v) => {
             md.push_str(&format!(
-                "- baseline (first 10%): {:.1} MB\n- first / last / peak: {:.1} / {:.1} / {:.1} MB\n- tail-half slope (steady-state fit): {:.2} MB/h ({:.2} %/h of baseline)\n- leak threshold: {:.1} %/h\n- verdict: **{}**\n\n",
+                "- baseline (first 10%): {:.1} MB\n- first / last / peak: {:.1} / {:.1} / {:.1} MB\n- tail-half slope (steady-state fit): {:.2} MB/h ({:.2} %/h of baseline)\n- leak threshold: {:.0} MB/h ({:.1} MB/min, = tools/check_stress_leak.py --rss-slope-max)\n- verdict: **{}**\n\n",
                 v.baseline_mb,
                 v.first_mb,
                 v.last_mb,
                 v.peak_mb,
                 v.slope_mb_per_h,
                 v.slope_pct_per_h,
-                leak_threshold_pct,
+                leak_threshold_mb_h,
+                leak_threshold_mb_h / 60.0,
                 if v.suspect { "SUSPECT — RSS 线性增长超阈值" } else { "OK — 未检出线性泄漏" }
             ));
         },
@@ -310,13 +316,23 @@ mod tests {
 
     #[test]
     fn leak_suspect_above_threshold() {
-        // 基线 100MB，每小时涨 10MB = 10%/h > 5%/h → SUSPECT
+        // 斜率 10 MB/h > 阈值 5 MB/h → SUSPECT（绝对口径，bd he2fd）
         let s: Vec<(f64, f64)> =
             (0..10).map(|i| (i as f64 * 3600.0, 100.0 + i as f64 * 10.0)).collect();
         let v = judge_leak(&s, 5.0).unwrap();
-        assert!(v.suspect, "slope_pct={}", v.slope_pct_per_h);
+        assert!(v.suspect, "slope={} MB/h", v.slope_mb_per_h);
         assert!(approx(v.peak_mb, 190.0, 1e-9));
         assert!(approx(v.baseline_mb, 100.0, 1.0));
+    }
+
+    #[test]
+    fn leak_small_baseline_slow_crawl_not_suspect() {
+        // bd he2fd 回归锚：小基线（~20MB）+ 5.5 MB/h 爬坡 = s16 实测形态（28%/h）。
+        // %/h 口径曾判假阳 SUSPECT；绝对口径 1200 MB/h 下必须 OK。
+        let s: Vec<(f64, f64)> =
+            (0..36).map(|i| (i as f64 * 60.0, 19.0 + i as f64 * 0.09)).collect();
+        let v = judge_leak(&s, 1200.0).unwrap();
+        assert!(!v.suspect, "slope={:.2} MB/h ({:.1} %/h)", v.slope_mb_per_h, v.slope_pct_per_h);
     }
 
     #[test]
@@ -326,6 +342,11 @@ mod tests {
             (0..10).map(|i| (i as f64 * 3600.0, 100.0 + (i % 2) as f64)).collect();
         let v = judge_leak(&s, 5.0).unwrap();
         assert!(!v.suspect);
+        // 斜率在阈值内但百分比超阈（小基线）也必须非 SUSPECT（bd he2fd：百分比仅供参考）
+        let small: Vec<(f64, f64)> =
+            (0..10).map(|i| (i as f64 * 3600.0, 5.0 + (i % 2) as f64)).collect();
+        let v = judge_leak(&small, 5.0).unwrap();
+        assert!(!v.suspect, "slope={}", v.slope_mb_per_h);
     }
 
     #[test]
@@ -338,8 +359,8 @@ mod tests {
                 (i as f64 * 60.0, rss)
             })
             .collect();
-        let v = judge_leak(&s, 5.0).unwrap();
-        assert!(!v.suspect, "slope_pct={}", v.slope_pct_per_h);
+        let v = judge_leak(&s, 1200.0).unwrap();
+        assert!(!v.suspect, "slope={}", v.slope_mb_per_h);
     }
 
     #[test]

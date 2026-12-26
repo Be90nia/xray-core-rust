@@ -10,6 +10,7 @@
 | 性能 | `loopback_alloc_bench.py` | alloc/MB + loopback 吞吐基线采样（DEBT-023 钩子）；`--topo` 选 vless-xhttp-reality / ss2022-tcp / vmess-tls-ws，`--ab` 同窗交错 A/B，`--frames` 帧粒度 |
 | 性能 | `pgo_workload.py` | PGO 训练数据（profile 优化）|
 | 依赖 | `check_stress_leak.py` | 压测泄漏检查（s9/s10 战役工具）|
+| 压测 | `misc_module_stress.py` | dokodemo/blackhole 长跑数据面压测；异常按类型+消息分类进 summary.json（bd nak77），`XRAY_BIN` 选二进制 |
 | 构建 | `inject_btls_cache.py` / `inject_btls_post_handshake.py` | btls-sys 冷编产物注入（绕 OMP 冷编坑）|
 | 构建 | `setup_boringssl_reality.py` | REALITY 符号打补丁（5 符号）|
 | 调试 | `xhttp_strace.sh` / `xhttp_tcpctl.sh` / `xhttp_tcpnotls.sh` | xhttp 协议族调试钩子|

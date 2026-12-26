@@ -204,7 +204,7 @@ impl Sampler {
     pub fn maybe_checkpoint(
         &mut self,
         duration: Duration,
-        leak_threshold_pct: f64,
+        leak_threshold_mb_h: f64,
         throughput_label: &str,
     ) -> std::io::Result<bool> {
         if self.last_checkpoint.elapsed() < self.checkpoint_every {
@@ -212,12 +212,12 @@ impl Sampler {
         }
         self.last_checkpoint = Instant::now();
         let snapshots: Vec<_> = self.stats.iter().map(|h| h.snapshot()).collect();
-        let leak = crate::report::judge_leak(&self.samples_rss, leak_threshold_pct);
+        let leak = crate::report::judge_leak(&self.samples_rss, leak_threshold_mb_h);
         let md = render_summary(
             &format!("{}-checkpoint", self.run_id),
             duration,
             leak.as_ref(),
-            leak_threshold_pct,
+            leak_threshold_mb_h,
             &snapshots,
             &self.samples_throughput,
             throughput_label,
@@ -231,16 +231,16 @@ impl Sampler {
     pub fn write_final_summary(
         &self,
         duration: Duration,
-        leak_threshold_pct: f64,
+        leak_threshold_mb_h: f64,
         throughput_label: &str,
     ) -> std::io::Result<std::path::PathBuf> {
         let snapshots: Vec<_> = self.stats.iter().map(|h| h.snapshot()).collect();
-        let leak = crate::report::judge_leak(&self.samples_rss, leak_threshold_pct);
+        let leak = crate::report::judge_leak(&self.samples_rss, leak_threshold_mb_h);
         let md = render_summary(
             &self.run_id,
             duration,
             leak.as_ref(),
-            leak_threshold_pct,
+            leak_threshold_mb_h,
             &snapshots,
             &self.samples_throughput,
             throughput_label,
