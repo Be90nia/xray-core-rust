@@ -63,7 +63,7 @@ fn multi_thread_release_under_concurrent_sweep_stays_within_bound() {
             thread::spawn(|| {
                 // 先整批借、再整批还：单块「借-还」回环被 TLS LIFO 全额吸收，块根本
                 // 进不了分片 ⇒ 上界断言空转。整批借出后 TLS 只收得下 1 块，余量必落分片。
-                let bufs: Vec<_> = (0..BLOCKS_PER_THREAD).map(|_| alloc(TIER_SIZES[4])).collect();
+                let bufs: Vec<_> = (0..BLOCKS_PER_THREAD).map(|_| alloc(TIER_SIZES[5])).collect();
                 for b in bufs {
                     release(b);
                     // 归还途中即查：收缩与归还交错时，聚合常留在**任一时刻**都不得

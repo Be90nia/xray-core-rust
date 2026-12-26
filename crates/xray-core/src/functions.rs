@@ -3590,8 +3590,27 @@ mod tests {
     }
 
     /// SOCKS5 → Trojan → Freedom → echo 全链路
-    #[tokio::test]
-    async fn integration_socks_through_trojan_to_echo() {
+    ///
+    /// bd 1i1q4：Windows debug 的 2MiB 默认测试线程栈装不下全链路装配调用链
+    /// （确定性栈溢出 0xc00000fd，干净基线同样复现）⇒ 整体搬 16MiB 栈线程跑。
+    /// 运行时形态与 `#[tokio::test]` 等价（current_thread + enable_all），
+    /// 测试体原样保留在下方 async fn，断言一字未动。
+    #[test]
+    fn integration_socks_through_trojan_to_echo() {
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("current-thread 测试运行时")
+                    .block_on(integration_socks_through_trojan_to_echo_chain())
+            })
+            .expect("spawn 16MiB 栈测试线程");
+        handle.join().expect("integration_socks_through_trojan_to_echo 测试线程 panic");
+    }
+
+    async fn integration_socks_through_trojan_to_echo_chain() {
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
         tokio::spawn(async move {
