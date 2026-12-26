@@ -14,7 +14,7 @@ use xray_common::{bitmask::Bitmask, net::destination::Destination};
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
     lanes::{Lane, LaneGate},
-    scheduler::{cadence, SessionKey},
+    scheduler::{SessionKey, cadence},
     session::{RegistrationToken, TransferType},
 };
 

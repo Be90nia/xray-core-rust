@@ -1375,8 +1375,8 @@ async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn 
 /// 非空时启动（3s 周期 eprintln 进程累计，进程角色由 log 文件区分）。
 pub(crate) mod cadence {
     use std::sync::{
-        atomic::{AtomicU64, Ordering},
         LazyLock, OnceLock,
+        atomic::{AtomicU64, Ordering},
     };
 
     /// 字节量直方图桶数：log2(bytes)，覆盖 1B..64MiB。
@@ -1416,6 +1416,12 @@ pub(crate) mod cadence {
 
     static LAST_WRITE_NS: AtomicU64 = AtomicU64::new(0);
     static LAST_PULL_NS: AtomicU64 = AtomicU64::new(0);
+    // 测量装置取单调原点（Instant）作时间轴，非业务时钟依赖（XRAY_MUX_CADENCE
+    // instrumentation-only，bd 5nzi5）。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "埋点装置（bd 5nzi5 cadence）：dump 时间轴取单调原点 Instant::now，非业务时钟语义；XRAY_MUX_CADENCE_DUMP=1 才激活"
+    )]
     static T0: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 
     fn now_ns() -> u64 {
@@ -1494,13 +1500,21 @@ pub(crate) mod cadence {
             if std::env::var_os("XRAY_MUX_CADENCE_DUMP").is_none() {
                 return;
             }
-            let _ = std::thread::Builder::new().name("mux-cadence".into()).spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                dump_now();
+            let _ = std::thread::Builder::new().name("mux-cadence".into()).spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    dump_now();
+                }
             });
         });
     }
 
+    // dump 走 stderr 是测量 harness 的解析契约（log 文件按角色分流后逐行抓
+    // mux-cadence 前缀），非业务日志面（XRAY_MUX_CADENCE_DUMP=1 才激活）。
+    #[allow(
+        clippy::print_stderr,
+        reason = "埋点装置（bd 5nzi5 cadence）：dump 走 stderr 是测量 harness 解析契约；XRAY_MUX_CADENCE_DUMP=1 才激活"
+    )]
     pub fn dump_now() {
         let t = (*T0).elapsed().as_secs_f64();
         eprintln!(

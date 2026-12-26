@@ -744,13 +744,13 @@ impl ClientWorker {
             }
         };
         let mut errored = matches!(first, First::Abort);
-    match first {
-        First::Payload(mb) => {
-            if !mb.is_empty() {
-                session.add_uplink_bytes(mb.len() as u64);
-                cadence::pump_pull(mb.len());
-            }
-            if let Err(e) = writer.write(mb).await {
+        match first {
+            First::Payload(mb) => {
+                if !mb.is_empty() {
+                    session.add_uplink_bytes(mb.len() as u64);
+                    cadence::pump_pull(mb.len());
+                }
+                if let Err(e) = writer.write(mb).await {
                     session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
                     errored = true;
                 }

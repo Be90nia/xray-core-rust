@@ -38,6 +38,14 @@ pub const SERVER_MONITOR_INTERVAL: Duration = Duration::from_secs(60);
 pub trait Dispatcher: Send + Sync {
     async fn dispatch(&self, dest: Destination) -> Result<Link, DispatchError>;
 
+    /// A1 子流直派（bd 5nzi5）：满足准入条件的 TCP 子流返回直连 Link（绕过
+    /// adapter pipe + dispatch 泵 + 桥 4 腿），由会话泵/帧循环内联读写。`Ok(None)`
+    /// 或 `Err` = 不支持/不满足 → 调用方回退 [`Self::dispatch`] 管道路径
+    /// （fail-open，红线 5：静默落回，不产生新错误面）。默认不支持。
+    async fn dispatch_direct(&self, _dest: Destination) -> Result<Option<Link>, DispatchError> {
+        Ok(None)
+    }
+
     /// Reverse-mux 带帧内 source/local 的 dispatch（txno④；Go server.go:166-174
     /// 覆写 ctx inbound 后 DispatchLink——Rust 无 ctx 对象，经本方法显式传参）。
     /// 默认丢弃元数据（普通 mux 服务端）；reverse bridge 侧适配器覆写透传。
@@ -85,6 +93,14 @@ impl DispatchHandlerAdapter {
 
 #[async_trait::async_trait]
 impl Dispatcher for DispatchHandlerAdapter {
+    async fn dispatch_direct(&self, dest: Destination) -> Result<Option<Link>, DispatchError> {
+        let Some(fut) = self.handler.dispatch_direct_raw(&dest, self.handler.tag()) else {
+            return Ok(None);
+        };
+        // 内层 None = Block 预检/dial 失败等异步不满足 → Ok(None) 回退管道。
+        Ok(fut.await.map(|l| Link { reader: l.reader, writer: l.writer }))
+    }
+
     async fn dispatch(&self, dest: Destination) -> Result<Link, DispatchError> {
         // 两个 pipe：pipe_a + pipe_b
         // DispatchHandler 写到 write_a → 我们从 read_a 读
@@ -352,11 +368,18 @@ impl ServerWorker {
         // dispatcher ctx（Go server.go:166-174 覆写 ctx inbound 等价）；普通
         // mux（未启用 read_source_and_local 或帧无元数据）走原路径。
         let link = if self.read_source_and_local && meta.source().is_some() {
+            // txno④：reverse-mux 子流不直派（BridgeWorker 侧适配器未实现直派口，
+            // 默认 Ok(None) 即回退管道，保持 reverse 语义零变化）。
             self.dispatcher
                 .dispatch_inbound(target.clone(), meta.source().cloned(), meta.local().cloned())
                 .await
         } else {
-            self.dispatcher.dispatch(target.clone()).await
+            // A1 直派先行（bd 5nzi5）：命中 = 直连 Link 绕过 pipe+桥；未命中/
+            // 失败一律回退既有管道路径，语义零变化（红线 5 fail-open）。
+            match self.dispatcher.dispatch_direct(target.clone()).await {
+                Ok(Some(link)) => Ok(link),
+                _ => self.dispatcher.dispatch(target.clone()).await,
+            }
         }
         .map_err(|e| ServerError::DispatchFailed(format!("dispatch to {}: {}", target, e)))?;
         // bd t0ls1：mux data 段对所有 UDP 会话都是裸载荷（client 侧
@@ -3884,6 +3907,398 @@ mod tests {
                 statuses.lock().clone(),
                 vec![SessionStatus::Keep.to_byte(), SessionStatus::End.to_byte()],
                 "old session emits Keep then End in order"
+            );
+        }
+    }
+
+    /// A1 子流直派（bd 5nzi5）：直派分叉 / 管道回退 / End 序 / 毒帧隔离 /
+    /// close 收敛的行为级测试。链路 = handle_normal_new（直派分叉点）→ 会话
+    /// 泵（回程批帧）→ carrier 写端（帧序记录）。
+    mod direct_dispatch_tests {
+        use std::{
+            future::Future,
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use parking_lot::Mutex as SyncMutex;
+        use tokio::sync::Mutex as AsyncMutex;
+        use xray_buf::{buffer::Buffer, multi::MultiBuffer, pipe, reader::BufferedReader};
+
+        use super::*;
+
+        fn tcp_target() -> Destination {
+            Destination::new(
+                Address::ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+                Port::new(8080),
+                Network::TCP,
+            )
+        }
+
+        fn keep_meta_with_data(sid: u16) -> FrameMetadata {
+            let mut option = xray_common::bitmask::Bitmask::default();
+            option.set(crate::frame::OPTION_DATA);
+            FrameMetadata::new(sid, SessionStatus::Keep, option)
+        }
+
+        type Slot = Arc<AsyncMutex<Option<Box<dyn Writer>>>>;
+        type Chunks = Arc<SyncMutex<Vec<Vec<u8>>>>;
+
+        async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if cond() {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
+        struct RecordingOutput(Chunks);
+
+        impl Writer for RecordingOutput {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                let chunks = Arc::clone(&self.0);
+                Box::pin(async move {
+                    let mut all = Vec::new();
+                    for buf in mb.iter() {
+                        all.extend_from_slice(buf.bytes());
+                    }
+                    chunks.lock().push(all);
+                    Ok(())
+                })
+            }
+        }
+
+        struct AlwaysFailingOutput;
+
+        impl Writer for AlwaysFailingOutput {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                Box::pin(async { Err(xray_buf::io::Error::WriteError("direct boom".to_string())) })
+            }
+        }
+
+        /// 直派 dispatcher：`decline=true` 时 dispatch_direct 返回 None（回退分支）；
+        /// 否则命中并返回预存的回程读端 + 记录型直派写端（可配置恒败）。
+        /// 管道路径（dispatch）恒可用并计数——回退分支的等价功能断言面。
+        struct DirectPickDispatcher {
+            decline: bool,
+            fail_direct_writer: bool,
+            direct_hits: Arc<AtomicUsize>,
+            fallback_hits: Arc<AtomicUsize>,
+            direct_uplink: Chunks,
+            direct_reader_slot: SyncMutex<Option<pipe::Reader>>,
+            fallback_uplink: Chunks,
+            fallback_keepers: SyncMutex<Vec<pipe::Writer>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Dispatcher for DirectPickDispatcher {
+            async fn dispatch_direct(
+                &self,
+                _dest: Destination,
+            ) -> Result<Option<Link>, DispatchError> {
+                if self.decline {
+                    return Ok(None);
+                }
+                self.direct_hits.fetch_add(1, Ordering::SeqCst);
+                let reader = self
+                    .direct_reader_slot
+                    .lock()
+                    .take()
+                    .expect("direct reader consumed once per test");
+                let writer: Box<dyn Writer> = if self.fail_direct_writer {
+                    Box::new(AlwaysFailingOutput)
+                } else {
+                    Box::new(RecordingOutput(Arc::clone(&self.direct_uplink)))
+                };
+                Ok(Some(Link { reader: Box::new(reader), writer }))
+            }
+
+            async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+                self.fallback_hits.fetch_add(1, Ordering::SeqCst);
+                let (ret_r, ret_w) = pipe::new();
+                self.fallback_keepers.lock().push(ret_w);
+                Ok(Link {
+                    reader: Box::new(ret_r),
+                    writer: Box::new(RecordingOutput(Arc::clone(&self.fallback_uplink))),
+                })
+            }
+        }
+
+        /// 读一条 carrier 帧：[2B meta 长度 + meta body]（read_from_bytes 输入
+        /// 契约 = 前缀 + body，writer.rs 帧测试同款）[+ 2B payload 长度 + payload]。
+        async fn read_frame(reader: &mut BufferedReader) -> (FrameMetadata, Vec<u8>) {
+            let mut head = [0u8; 2];
+            reader.read_exact_into_test(&mut head).await;
+            let meta_len = u16::from_be_bytes(head) as usize;
+            let mut meta_buf = vec![0u8; meta_len + 2];
+            meta_buf[..2].copy_from_slice(&head);
+            reader.read_exact_into_test(&mut meta_buf[2..]).await;
+            let (meta, _) =
+                FrameMetadata::read_from_bytes(&meta_buf).expect("parse carrier frame meta");
+            let payload = if meta.has_data() {
+                let mut size = [0u8; 2];
+                reader.read_exact_into_test(&mut size).await;
+                let n = u16::from_be_bytes(size) as usize;
+                let mut payload = vec![0u8; n];
+                reader.read_exact_into_test(&mut payload).await;
+                payload
+            } else {
+                Vec::new()
+            };
+            (meta, payload)
+        }
+
+        /// BufferedReader 上的测试专用精确读（read 返回 Ok(0) = 截断失败）。
+        trait ExactReadTest {
+            async fn read_exact_into_test(&mut self, dst: &mut [u8]);
+        }
+
+        impl ExactReadTest for BufferedReader {
+            async fn read_exact_into_test(&mut self, dst: &mut [u8]) {
+                let mut off = 0;
+                while off < dst.len() {
+                    let n = self.read(&mut dst[off..]).await.expect("carrier frame read");
+                    assert!(n > 0, "carrier frame truncated at offset {off}");
+                    off += n;
+                }
+            }
+        }
+
+        /// 验收：直派命中时 New 内联 data 直落直派写端（不经 pipe/桥），回程
+        /// 数据由会话泵批帧进 carrier，End 帧在最后一个数据帧之后落盘（帧序）。
+        #[tokio::test]
+        async fn direct_dispatch_streams_new_payload_then_keep_and_end() {
+            let direct_uplink: Chunks = Arc::new(SyncMutex::new(Vec::new()));
+            let direct_hits = Arc::new(AtomicUsize::new(0));
+            let fallback_hits = Arc::new(AtomicUsize::new(0));
+            let (backfill_r, mut backfill_w) = pipe::new();
+            let disp = Arc::new(DirectPickDispatcher {
+                decline: false,
+                fail_direct_writer: false,
+                direct_hits: Arc::clone(&direct_hits),
+                fallback_hits: Arc::clone(&fallback_hits),
+                direct_uplink: Arc::clone(&direct_uplink),
+                direct_reader_slot: SyncMutex::new(Some(backfill_r)),
+                fallback_uplink: Arc::new(SyncMutex::new(Vec::new())),
+                fallback_keepers: SyncMutex::new(Vec::new()),
+            });
+            let worker = Arc::new(ServerWorker::new(Arc::clone(&disp) as Arc<dyn Dispatcher>));
+            // carrier 写端 = pipe：读端阻塞读帧（数据未到挂等，天然免轮询）。
+            let (carrier_r, carrier_w) = pipe::new();
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(carrier_w))));
+
+            let meta = FrameMetadata::new_session(9, tcp_target());
+            worker
+                .handle_normal_new(
+                    &meta,
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"hello".to_vec())),
+                    &slot,
+                )
+                .await
+                .expect("normal new via direct dispatch");
+
+            assert_eq!(direct_hits.load(Ordering::SeqCst), 1, "direct path must be taken");
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "pipe path must not run");
+            wait_until("New inline data lands on direct writer", || {
+                !direct_uplink.lock().is_empty()
+            })
+            .await;
+            assert_eq!(direct_uplink.lock().concat(), b"hello", "New data goes to direct writer");
+
+            // 回程注入 → 泵批帧 → carrier Keep 帧。必须先等回程被消费（Keep 已
+            // 落 carrier 读端）再关会话，否则 done select 可能抢在 read 前退出、
+            // 回程丢失、首帧变 End（时序竞态）。
+            backfill_w
+                .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"pong".to_vec())))
+                .await
+                .expect("inject upstream response");
+            let mut reader = BufferedReader::new(Box::new(carrier_r));
+            let (keep_meta, keep_payload) =
+                tokio::time::timeout(Duration::from_secs(2), read_frame(&mut reader))
+                    .await
+                    .expect("keep frame must land within 2s");
+            assert_eq!(keep_meta.session_id(), 9);
+            assert_eq!(keep_meta.session_status(), SessionStatus::Keep);
+            assert_eq!(keep_payload, b"pong", "upstream response forwarded via pump");
+
+            // 会话 End：泵退出前写 End 帧（最后一个数据帧之后）。
+            let end_meta = FrameMetadata::new(9, SessionStatus::End, Default::default());
+            worker.handle_status_end(&end_meta).await.expect("status end");
+
+            let (end_frame_meta, end_payload) = read_frame(&mut reader).await;
+            assert_eq!(end_frame_meta.session_status(), SessionStatus::End);
+            assert_eq!(end_frame_meta.session_id(), 9);
+            assert!(end_payload.is_empty(), "End frame carries no payload");
+
+            // 泵已写完 End = 已走完 close 路径，会话从管理器摘除。
+            assert!(
+                worker.session_manager().get(9).await.is_none(),
+                "session must be removed after End-driven close"
+            );
+            drop(backfill_w);
+        }
+
+        /// 验收：直派声明不支持（None）→ 回退既有管道路径，功能等价（New
+        /// data 落管道写端），零直派命中。
+        #[tokio::test]
+        async fn declined_direct_dispatch_falls_back_to_pipe_path() {
+            let fallback_uplink: Chunks = Arc::new(SyncMutex::new(Vec::new()));
+            let direct_hits = Arc::new(AtomicUsize::new(0));
+            let fallback_hits = Arc::new(AtomicUsize::new(0));
+            let (unused_r, _unused_w) = pipe::new();
+            let disp = Arc::new(DirectPickDispatcher {
+                decline: true,
+                fail_direct_writer: false,
+                direct_hits: Arc::clone(&direct_hits),
+                fallback_hits: Arc::clone(&fallback_hits),
+                direct_uplink: Arc::new(SyncMutex::new(Vec::new())),
+                direct_reader_slot: SyncMutex::new(Some(unused_r)),
+                fallback_uplink: Arc::clone(&fallback_uplink),
+                fallback_keepers: SyncMutex::new(Vec::new()),
+            });
+            let worker = Arc::new(ServerWorker::new(Arc::clone(&disp) as Arc<dyn Dispatcher>));
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(pipe::new().1))));
+
+            let meta = FrameMetadata::new_session(8, tcp_target());
+            worker
+                .handle_normal_new(
+                    &meta,
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"hello".to_vec())),
+                    &slot,
+                )
+                .await
+                .expect("normal new via pipe fallback");
+
+            assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "direct path must not run");
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 1, "pipe path must run");
+            wait_until("fallback New data lands", || !fallback_uplink.lock().is_empty()).await;
+            assert_eq!(
+                fallback_uplink.lock().concat(),
+                b"hello",
+                "pipe fallback keeps New inline data semantics"
+            );
+        }
+
+        /// 验收：直派写端失败 = 会话局部终结失败（DestinationWrite + 关会话），
+        /// 不毒化 carrier，carrier 写端对无关会话继续可用（毒帧隔离，红线 3）。
+        #[tokio::test]
+        async fn direct_writer_failure_is_session_local_and_carrier_stays_healthy() {
+            let direct_hits = Arc::new(AtomicUsize::new(0));
+            let fallback_hits = Arc::new(AtomicUsize::new(0));
+            let (unused_r, _unused_w) = pipe::new();
+            let disp = Arc::new(DirectPickDispatcher {
+                decline: false,
+                fail_direct_writer: true,
+                direct_hits: Arc::clone(&direct_hits),
+                fallback_hits: Arc::clone(&fallback_hits),
+                direct_uplink: Arc::new(SyncMutex::new(Vec::new())),
+                direct_reader_slot: SyncMutex::new(Some(unused_r)),
+                fallback_uplink: Arc::new(SyncMutex::new(Vec::new())),
+                fallback_keepers: SyncMutex::new(Vec::new()),
+            });
+            let worker = Arc::new(ServerWorker::new(Arc::clone(&disp) as Arc<dyn Dispatcher>));
+            let (carrier_r, carrier_w) = pipe::new();
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(carrier_w))));
+
+            let meta = FrameMetadata::new_session(7, tcp_target());
+            worker
+                .handle_normal_new(&meta, MultiBuffer::new(), &slot)
+                .await
+                .expect("normal new via direct dispatch");
+
+            worker
+                .handle_status_keep(
+                    &keep_meta_with_data(7),
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())),
+                    &slot,
+                )
+                .await
+                .expect("destination failure is not a carrier error");
+
+            assert!(
+                worker.session_manager().get(7).await.is_none(),
+                "failed direct destination must close session"
+            );
+
+            // carrier 未毒化：未知会话 Keep 的收尸 End 帧正常落盘。
+            worker
+                .handle_status_keep(
+                    &keep_meta_with_data(77),
+                    MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())),
+                    &slot,
+                )
+                .await
+                .expect("carrier remains usable");
+            let mut reader = BufferedReader::new(Box::new(carrier_r));
+            let (end_meta, end_payload) = read_frame(&mut reader).await;
+            assert_eq!(end_meta.session_status(), SessionStatus::End);
+            assert_eq!(end_meta.session_id(), 77);
+            assert!(end_payload.is_empty());
+            let stats = worker.lanes.stats();
+            assert!(!stats.poisoned, "direct writer failure must not poison carrier");
+        }
+
+        /// 验收：直派会话读端永久挂起时 handle_status_end 关会话 → 泵 select
+        /// done 有界退出（挂起读被打断），End 帧落 carrier，close 收敛无泄漏
+        /// （红线 1）。
+        #[tokio::test]
+        async fn direct_session_close_interrupts_pending_read_bounded() {
+            let direct_hits = Arc::new(AtomicUsize::new(0));
+            let fallback_hits = Arc::new(AtomicUsize::new(0));
+            let (pending_r, _pending_w_keepalive) = pipe::new();
+            let disp = Arc::new(DirectPickDispatcher {
+                decline: false,
+                fail_direct_writer: false,
+                direct_hits: Arc::clone(&direct_hits),
+                fallback_hits: Arc::clone(&fallback_hits),
+                direct_uplink: Arc::new(SyncMutex::new(Vec::new())),
+                direct_reader_slot: SyncMutex::new(Some(pending_r)),
+                fallback_uplink: Arc::new(SyncMutex::new(Vec::new())),
+                fallback_keepers: SyncMutex::new(Vec::new()),
+            });
+            let worker = Arc::new(ServerWorker::new(Arc::clone(&disp) as Arc<dyn Dispatcher>));
+            let (carrier_r, carrier_w) = pipe::new();
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(carrier_w))));
+
+            let meta = FrameMetadata::new_session(11, tcp_target());
+            worker
+                .handle_normal_new(&meta, MultiBuffer::new(), &slot)
+                .await
+                .expect("normal new via direct dispatch");
+            assert_eq!(worker.session_manager().count(), 1, "session registered");
+
+            let end_meta = FrameMetadata::new(11, SessionStatus::End, Default::default());
+            let started = std::time::Instant::now();
+            worker.handle_status_end(&end_meta).await.expect("status end");
+
+            // 泵退出 = 挂起读被 done select 打断；End 帧落盘有界（阻塞读挂死
+            // 则本测试 30s 测试超时红）。
+            let mut reader = BufferedReader::new(Box::new(carrier_r));
+            let (end_frame_meta, end_payload) = read_frame(&mut reader).await;
+            assert_eq!(end_frame_meta.session_status(), SessionStatus::End);
+            assert_eq!(end_frame_meta.session_id(), 11);
+            assert!(end_payload.is_empty());
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "close convergence must be bounded, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                worker.session_manager().get(11).await.is_none(),
+                "session must be removed after close convergence"
             );
         }
     }

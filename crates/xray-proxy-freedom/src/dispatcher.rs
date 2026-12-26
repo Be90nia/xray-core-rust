@@ -13,6 +13,7 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use xray_app_dispatcher::default::DialFn;
+use xray_buf::io::{new_reader, new_reader_with_capacity, new_readv_reader_whole, new_writer};
 use xray_common::net::destination::Destination;
 use xray_transport::{
     connection::Connection, sockopt::SocketOptions, system_dialer::dial_system_with_retry_budget,
@@ -490,9 +491,131 @@ impl FreedomDispatchBridge {
     }
 }
 
+impl FreedomDispatchBridge {
+    /// A1 mux 子流直派拨号（bd 5nzi5）：TCP 目标 Block 预检通过后直接拨号，
+    /// 返回裸连接双半部（读腿 readv dup / TLS 读缓冲选择与
+    /// `bridge_link_with_stream_full` 同款优先级，写腿经 writeagg 聚合壳）。
+    ///
+    /// 与管道路径 [`DispatchHandler::dispatch_with_access`] TCP 分支的语义对齐：
+    /// - destinationOverride / finalRules Block 预检 / 入站默认规则：预检命中 Block → `None`
+    ///   回退管道（黑洞 drain+EOF 语义由管道完整重做，红线 5）；
+    /// - 拨号复用 [`DialBridge::dial_fn`]（targetStrategy/sendThrough/sockopt/ fragment/retry
+    ///   预算全在闭包内），域名目标 + 有规则时 POST_DIAL_RULES scope 包裹（post-dial 按实际远端 IP
+    ///   复查，黑洞连接直派成立）；
+    /// - UDP 目标 `None`（relay/XUDP 语义无裸 conn 形态）。
+    fn dial_raw_direct(
+        &self,
+        dest: &Destination,
+        inbound_tag: &str,
+    ) -> Option<PinFuture<Option<Link>>> {
+        if dest.network() != Network::TCP {
+            return None;
+        }
+        let default_rule = self
+            .inbound_rules
+            .get(inbound_tag)
+            .copied()
+            .map(crate::config::FinalRule::build_default_rule);
+        let check_dest =
+            crate::config::apply_destination_override(dest, self.destination_override.as_ref());
+        let domain_strategy =
+            xray_transport::sockopt::DomainStrategy::from_i32(self.domain_strategy);
+        let has_precheck_rules = default_rule.is_some() || !self.final_rules.is_empty();
+        let tcp_dial = self.tcp.dial_fn();
+        let final_rules = Arc::clone(&self.final_rules);
+        let dial_dest = dest.clone();
+        Some(Box::pin(async move {
+            // Block 预检（与 dispatch_with_access TCP 分支同判据；Go :294-337）：
+            // 直派无 link 可黑洞 → 命中即 None 回退管道。
+            let blocked = if check_dest.address().is_domain() {
+                if has_precheck_rules {
+                    // 无 DNS 上游查询身份（mux 子流非 DNS 链路）：预检解析照常。
+                    let domain = check_dest.address().as_domain().unwrap_or_default().to_string();
+                    match crate::config::resolve_ips_for_rules(
+                        &domain,
+                        check_dest.port().value(),
+                        domain_strategy,
+                    )
+                    .await
+                    {
+                        Ok(ips) => ips.iter().find_map(|ip| {
+                            let ip_dest = crate::config::destination_with_ip(&check_dest, *ip);
+                            crate::config::match_final_rules(
+                                final_rules.as_slice(),
+                                default_rule.as_ref(),
+                                &ip_dest,
+                            )
+                            .filter(|r| r.action == crate::config::RuleAction::Block)
+                        }),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                crate::config::match_final_rules(
+                    final_rules.as_slice(),
+                    default_rule.as_ref(),
+                    &check_dest,
+                )
+                .filter(|r| r.action == crate::config::RuleAction::Block)
+            };
+            if blocked.is_some() {
+                return None;
+            }
+            // 拨号（域名 + 有规则时 scope 快照：dial 闭包内 post-dial 复查消费）。
+            let dial_fut = tcp_dial(&dial_dest);
+            let conn = if check_dest.address().is_domain() && has_precheck_rules {
+                let snapshot = PostDialRules {
+                    rules: Arc::clone(&final_rules),
+                    default_rule: default_rule.clone(),
+                };
+                POST_DIAL_RULES.scope(snapshot, dial_fut).await
+            } else {
+                dial_fut.await
+            };
+            // dial 失败 → None 回退；管道路径重 dial 再失败时走既有 error 日志
+            // + rejected access 语义（此处不产生新错误面，红线 5）。
+            let Ok(remote) = conn else {
+                crate::FREEDOM_LOG.debug(format!(
+                    "freedom: mux direct dial failed, falling back to pipe path dest={dial_dest}"
+                ));
+                return None;
+            };
+            // 写聚合壳（bd lqvkk 装配点，与 DialBridge::dispatch 同款；mux carrier
+            // 排除不适用——直派目标是真实业务地址）。flush 由消费方逐批推净。
+            let mut remote = xray_transport::writeagg::wrap_conn(remote);
+            // 读腿选择（bridge_link_with_stream_full 同款优先级）：frozen > readv
+            // dup > split 读半。dup/frozen 必须在 split 前取。
+            let frozen = remote.frozen_reader();
+            let s_read_dup = (remote.is_raw_tcp() && xray_buf::readv::use_readv())
+                .then(|| remote.raw_tcp_clone())
+                .flatten()
+                .map(new_readv_reader_whole);
+            let tls_readbuf = remote.tls_readbuf_size();
+            let (s_read_half, s_write) = tokio::io::split(remote);
+            let reader: Box<dyn xray_buf::io::Reader> = match (frozen, s_read_dup, tls_readbuf) {
+                (Some(r), _, _) => r,
+                (None, Some(r), _) => r,
+                (None, None, 0) => new_reader(s_read_half),
+                (None, None, cap) => new_reader_with_capacity(s_read_half, cap),
+            };
+            Some(Link::new(reader, new_writer(s_write)))
+        }))
+    }
+}
+
 impl DispatchHandler for FreedomDispatchBridge {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    fn dispatch_direct_raw(
+        &self,
+        dest: &Destination,
+        inbound_tag: &str,
+    ) -> Option<PinFuture<Option<Link>>> {
+        self.dial_raw_direct(dest, inbound_tag)
     }
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
@@ -1855,5 +1978,132 @@ mod tests {
             udp.receive_buffer_size, 0,
             "bd r5j96：UDP 出站 receive_buffer_size 必须恒 0（保留 QUIC 8MB floor 语义）"
         );
+    }
+
+    // ---- A1 mux 子流直派（bd 5nzi5）----
+
+    /// 验收：UDP 目标同步门 → None（relay/XUDP 语义无裸 conn 形态，红线 4）。
+    #[test]
+    fn direct_raw_udp_dest_returns_none_sync() {
+        let bridge = FreedomDispatchBridge::from_bridge(
+            test_ctx(),
+            Arc::new(DialBridge::new("freedom-out", make_dial_fn())),
+        );
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(53), Network::UDP);
+        assert!(
+            bridge.dispatch_direct_raw(&dest, "in-tag").is_none(),
+            "UDP destination must gate direct dispatch off synchronously"
+        );
+    }
+
+    /// 验收：Block 预检命中 → future None（回退管道，黑洞 drain 语义由管道
+    /// 完整重做，红线 5）；目标永不被拨号。
+    #[tokio::test]
+    async fn direct_raw_block_rule_falls_back_without_dialing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = listener.local_addr().unwrap();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&conns);
+        xray_common::testing::spawn("direct-raw-block-rule-falls-back-accept", async move {
+            while let Ok((_, _)) = listener.accept().await {
+                conns_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let rule_cfg = crate::config::FinalRuleConfig::from_json(&serde_json::json!({
+            "action": "block", "ip": ["127.0.0.0/8"], "blockDelay": {"from": 0, "to": 0}
+        }))
+        .unwrap();
+        let bridge = FreedomDispatchBridge::from_bridge(
+            test_ctx(),
+            Arc::new(DialBridge::new("freedom-out", make_dial_fn())),
+        )
+        .with_final_rules(vec![crate::config::FinalRule::build(&rule_cfg).unwrap()]);
+
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(echo_addr.port()),
+            Network::TCP,
+        );
+        let fut = bridge
+            .dispatch_direct_raw(&dest, "in-tag")
+            .expect("TCP destination must enter async direct path");
+        assert!(fut.await.is_none(), "Block precheck hit must fall back to pipe path");
+        assert_eq!(
+            conns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "blocked target must never be dialed on the direct path"
+        );
+    }
+
+    /// 验收：直派 dial 真连接 → Some(Link)，写腿写出的字节到达 echo 且回显从
+    /// 读腿读回（数据面往返无损；写腿聚合壳由 flush 推净）。
+    #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
+    #[tokio::test]
+    async fn direct_raw_dials_target_and_round_trips() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = listener.local_addr().unwrap();
+        xray_common::testing::spawn("direct-raw-dials-target-echo", async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                xray_common::testing::spawn("direct-raw-dials-target-echo-conn", async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                });
+            }
+        });
+
+        let bridge = FreedomDispatchBridge::from_bridge(
+            test_ctx(),
+            Arc::new(DialBridge::new("freedom-out", make_dial_fn())),
+        );
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(echo_addr.port()),
+            Network::TCP,
+        );
+        let fut = bridge
+            .dispatch_direct_raw(&dest, "in-tag")
+            .expect("TCP destination must enter async direct path");
+        let link = fut.await.expect("direct dial must succeed for non-blocked target");
+
+        // 去程：写腿 → echo；回程：echo 回显 → 读腿。
+        let mut writer = link.writer;
+        let mut reader = link.reader;
+        let mut up = MultiBuffer::new();
+        up.merge_bytes(b"ping-direct");
+        writer.write_multi_buffer(up).await.expect("uplink write");
+        writer.flush_pending().await.expect("agg flush pushes through");
+
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while got.len() < b"ping-direct".len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "echo must return within deadline, got {got:?}"
+            );
+            let mb =
+                tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_multi_buffer())
+                    .await
+                    .expect("read must not hang")
+                    .expect("read ok");
+            if mb.is_empty() {
+                break;
+            }
+            for b in mb.iter() {
+                got.extend_from_slice(b.bytes());
+            }
+        }
+        assert_eq!(got, b"ping-direct", "echo round trip must be byte-exact");
+        writer.shutdown();
     }
 }
