@@ -3905,6 +3905,7 @@ mod tests {
                 &decoded,
                 &handler,
                 None,
+                None,
                 &access,
                 None,
                 readbuf,
