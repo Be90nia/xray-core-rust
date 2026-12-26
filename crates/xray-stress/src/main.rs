@@ -34,7 +34,7 @@ use xray_stress::{
     error::{Result, StressError},
     quic_loop,
     report::StatsHandle,
-    sampler::{Sampler, checkpoint_interval},
+    sampler::{CSV_HEADER, Sampler, checkpoint_interval},
     scenarios as sc, topology,
 };
 
@@ -72,6 +72,67 @@ struct Args {
     /// 供 tools/check_stress_leak.py 区分两者。窗口须 > 300s（connIdle）。
     #[arg(long, default_value_t = 0)]
     drain_secs: u64,
+    /// 分组调度组大小：选中场景数超过它时按组顺序跑（bd fgnd6：19 场景同进程
+    /// 并发挤兑 Windows 动态端口预算 → WSAEADDRINUSE 10048 风暴；实证安全拆分 =
+    /// Group A(17) + s16 + s18，各组独立装配/探针/summary）。0 = 关闭分组。
+    #[arg(long, default_value_t = 17)]
+    group_size: usize,
+    /// 组间冷却秒数：等上一组的 TIME_WAIT / UDP associate 释放后再起下一组。
+    #[arg(long, default_value_t = 30)]
+    group_cooldown_secs: u64,
+    /// 子进程组索引（由 spawn_group_children 传给自身，父进程不感知；隐藏）。
+    #[arg(long, hide = true)]
+    group_index: Option<usize>,
+    /// 全组端口消耗预算（端口/s）：超预算时自动放大 s1/s18/s19 短连接与 s16 风暴
+    /// 的每轮间隔。bd fgnd6：每轮 roundtrip 在**同一进程**的动态端口池里消耗
+    /// [`ROUND_TRIP_PORTS`] = 3 个端口（harness→socks 1 + xray 客户端→proto 1 +
+    /// 服务端 freedom→echo 1），全部落 TIME_WAIT；本机动态端口仅 13977 个、
+    /// TIME_WAIT 未设（按 Windows 默认 120s 保守口径）：90 端口/s × 120s =
+    /// 10800 < 13977 ✓。CI 已扩容端口范围且 s1-delay-ms 300 本就 ≈27 轮/s
+    /// （≈81 端口/s）≈ 默认预算，现行为不受约束；本地全速跑可显式传 0 关闭。
+    /// （前两轮复跑教训：只按 harness 轮次算速率、不折算每轮 3 端口，120 轮/s =
+    /// 360 端口/s 照样爆 10048。）
+    #[arg(long, default_value_t = 90)]
+    port_rate_budget: usize,
+}
+
+/// 每轮 roundtrip 在进程动态端口池消耗的端口数（bd fgnd6 复跑实证按 harness 轮次
+/// 算预算仍爆后钉死折算）：短连接 worker 本体 1 + xray 客户端协议链 1 +
+/// 服务端 freedom 1。s16 半开风暴直连 proto 端口，每轮只耗 1 个。
+const ROUND_TRIP_PORTS: u64 = 3;
+
+/// 端口速率预算换算：`workers` 个每轮消耗 `ports_per_round` 端口的 worker 压在
+/// `budget` 端口/s 内，每轮间隔 = max(base, ceil(workers×ports×1000/budget)) 毫秒；
+/// budget=0 关闭预算。
+fn effective_delay_ms(base_ms: u64, workers: usize, ports_per_round: u64, budget: usize) -> u64 {
+    if budget == 0 || workers == 0 {
+        return base_ms;
+    }
+    let need = (workers as u64 * ports_per_round * 1000).div_ceil(budget as u64);
+    base_ms.max(need)
+}
+
+/// 本组「每轮一连接」的短连接 worker 总数（bd fgnd6 速率预算的分母）。
+/// 只算吃 TCP 动态端口预算的：S1 风暴 / S4 短连接半 / 每条协议链（含 s18 的
+/// associate 控制面）/ s19 每链路；S2/S3/S16/S17 不计（长连接、UDP QUIC、
+/// 风暴与慢读各自单独换算——S16 用同预算按自身 worker 数换算）。
+fn count_short_workers(selected: &[Scenario], concurrency: usize) -> usize {
+    let mut n = 0usize;
+    if selected.contains(&Scenario::S1) {
+        n += concurrency;
+    }
+    if selected.contains(&Scenario::S4) {
+        n += (concurrency / 4).max(2);
+    }
+    for &(sc, _) in PROTOCOL_SCENARIOS {
+        if selected.contains(&sc) {
+            n += concurrency;
+        }
+    }
+    if selected.contains(&Scenario::S19) {
+        n += 26 * (concurrency / 8).max(1);
+    }
+    n
 }
 
 #[allow(
@@ -102,28 +163,168 @@ fn main() -> Result<()> {
     let scenarios = parse_scenarios(&args.scenarios)?;
     let duration = Duration::from_secs(args.duration);
     let interval = Duration::from_secs(args.sample_interval);
+
+    // 子进程模式（--group-index）：scenarios 已是父裁剪好的组列表，直接单组执行。
+    // out_dir 由父指向 gN 子目录。
+    if let Some(idx) = args.group_index {
+        println!(
+            "[xray-stress] run={run_id} child group {} duration={}s concurrency={} s2_conns={} scenarios={:?} drain={}s out={}",
+            idx + 1,
+            args.duration,
+            args.concurrency,
+            args.s2_conns,
+            scenarios,
+            args.drain_secs,
+            args.out_dir.display()
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let res = runtime.block_on(run_group(
+            &args,
+            run_id,
+            scenarios,
+            duration,
+            interval,
+            &args.out_dir,
+        ));
+        runtime.shutdown_timeout(Duration::from_secs(3));
+        return res;
+    }
+
+    let groups = group_scenarios(scenarios, args.group_size);
     println!(
-        "[xray-stress] run={run_id} duration={}s concurrency={} s2_conns={} scenarios={:?} drain={}s out={}",
+        "[xray-stress] run={run_id} duration={}s concurrency={} s2_conns={} scenarios={} group(s) drain={}s out={}",
         args.duration,
         args.concurrency,
         args.s2_conns,
-        scenarios,
+        groups.len(),
         args.drain_secs,
         args.out_dir.display()
     );
+    if groups.len() > 1 {
+        for (i, g) in groups.iter().enumerate() {
+            println!("[xray-stress]   g{}: {:?}", i + 1, g);
+        }
+        return spawn_group_children(&args, &groups);
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(run(args, run_id, scenarios, duration, interval))?;
+    let res = runtime.block_on(run_group(
+        &args,
+        run_id,
+        groups.into_iter().next().expect("groups non-empty"),
+        duration,
+        interval,
+        &args.out_dir,
+    ));
     runtime.shutdown_timeout(Duration::from_secs(3));
+    res
+}
+
+/// 多组编排（bd fgnd6）：每组一个**子进程**（spawn 自身 + --group-index）。
+///
+/// 先做的同进程顺序分组被复跑证伪：g1（17 场景组）在本机动态端口预算（13977 个）
+/// 下爆 10048 风暴之外，后续独组 s18 的 UDP 端态探针仍超时、且该组 RSS 以 200MB
+/// 起步——start_full 实例与内存不随组收尾释放，跨组残留污染下一组的采样与探针。
+/// 12-24 实证安全形态 = 三个**独立进程**跑 Group A + s16 + s18 全绿；本函数照此
+/// 形态固化：组间完全进程隔离 + 组间冷却（TIME_WAIT 释放）+ 末尾合并各组 CSV
+/// 保持 CI 门禁读根级 metrics.csv 的路径不变。
+fn spawn_group_children(args: &Args, groups: &[Vec<Scenario>]) -> Result<()> {
+    let exe =
+        std::env::current_exe().map_err(|e| StressError::Start(format!("current_exe: {e}")))?;
+    let mut total_failed = 0u64;
+    for (i, group) in groups.iter().enumerate() {
+        let out_dir = args.out_dir.join(format!("g{}", i + 1));
+        let flags: Vec<String> = group
+            .iter()
+            .map(|sc| {
+                format!(
+                    "s{}",
+                    ALL_SCENARIOS.iter().position(|s| s == sc).expect("scenario in table") + 1
+                )
+            })
+            .collect();
+        let status = std::process::Command::new(&exe)
+            .arg(format!("--duration={}", args.duration))
+            .arg(format!("--concurrency={}", args.concurrency))
+            .arg(format!("--s2-conns={}", args.s2_conns))
+            .arg(format!("--scenarios={}", flags.join(",")))
+            .arg(format!("--sample-interval={}", args.sample_interval))
+            .arg(format!("--out-dir={}", out_dir.display()))
+            .arg(format!("--leak-threshold={}", args.leak_threshold))
+            .arg(format!("--s1-delay-ms={}", args.s1_delay_ms))
+            .arg(format!("--drain-secs={}", args.drain_secs))
+            .arg(format!("--port-rate-budget={}", args.port_rate_budget))
+            .arg(format!("--group-index={i}"))
+            .status()
+            .map_err(|e| StressError::Start(format!("spawn self: {e}")))?;
+        if status.success() {
+            println!("[xray-stress] group {}/{} OK", i + 1, groups.len());
+        } else {
+            total_failed += 1;
+            eprintln!("[xray-stress] group {}/{} FAILED (exit {})", i + 1, groups.len(), status);
+        }
+        if i + 1 < groups.len() && args.group_cooldown_secs > 0 {
+            println!(
+                "[xray-stress] group cooldown: {}s (TIME_WAIT / UDP associate release)",
+                args.group_cooldown_secs
+            );
+            std::thread::sleep(Duration::from_secs(args.group_cooldown_secs));
+        }
+    }
+    merge_group_csvs(args, groups.len());
+    if total_failed > 0 {
+        return Err(StressError::RunFailed { count: total_failed });
+    }
     Ok(())
 }
 
-async fn run(
-    args: Args,
+/// 分组跑完后把各组 metrics.csv 拼回 `out_dir/metrics.csv`（每组前置一行 header）。
+/// CI windows 档跑的就是全 19 场景，泄漏门禁与功能断言读根级 `stress-out/metrics.csv`
+/// ——没有合并步骤，分组布局会让门禁读不到文件。每组前置 header 复用
+/// check_stress_leak.py「重复 header = 新 run，保留最后一个」的既有语义（判最后一组）；
+/// 功能断言按场景名聚合全部行，不受分组影响。
+fn merge_group_csvs(args: &Args, group_count: usize) {
+    let merged = args.out_dir.join("metrics.csv");
+    let mut out = match std::fs::File::create(&merged) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[xray-stress] merge group csv failed: {e}");
+            return;
+        },
+    };
+    use std::io::Write as _;
+    for i in 1..=group_count {
+        let path = args.out_dir.join(format!("g{i}")).join("metrics.csv");
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                // 组文件首行自带 header，剥掉后由这里统一前置（避免一行内出现两个 header 行）
+                match content.split_once('\n') {
+                    Some((_, rows)) => {
+                        let _ = writeln!(out, "{CSV_HEADER}");
+                        let _ = write!(out, "{rows}");
+                    },
+                    None => {
+                        eprintln!("[xray-stress] group {} csv empty: {}", i + 1, path.display())
+                    },
+                }
+            },
+            Err(e) => {
+                // 组在装配期就失败、没落到 sampler → CSV 不存在；组失败已在账本里
+                eprintln!("[xray-stress] group {} csv missing ({}): {e}", i + 1, path.display());
+            },
+        }
+    }
+    println!("[xray-stress] merged group csv: {}", merged.display());
+}
+
+/// 单组执行：装配该组场景的 infra → 负载 → 采样 → 端态探针 → summary。
+async fn run_group(
+    args: &Args,
     run_id: String,
     scenarios: Vec<Scenario>,
     duration: Duration,
     interval: Duration,
+    out_dir: &std::path::Path,
 ) -> Result<()> {
     let failures = Failures::default();
     #[allow(clippy::disallowed_methods, reason = "压测 run 时钟锚点；Clock 端口注入待 bd 39hko")]
@@ -234,6 +435,24 @@ async fn run(
     }
 
     // --- 场景 spawn ---
+    // bd fgnd6：按全组端口速率预算放大每轮间隔（超预算 = TIME_WAIT 顶穿动态端口 → 10048）
+    let short_workers = count_short_workers(&scenarios, args.concurrency);
+    let short_delay_ms = effective_delay_ms(
+        args.s1_delay_ms,
+        short_workers,
+        ROUND_TRIP_PORTS,
+        args.port_rate_budget,
+    );
+    if short_delay_ms != args.s1_delay_ms {
+        println!(
+            "[xray-stress] port-rate budget: {} short-burst workers × {} ports/round → per-round delay {}ms (base {}ms, budget {}/s)",
+            short_workers,
+            ROUND_TRIP_PORTS,
+            short_delay_ms,
+            args.s1_delay_ms,
+            args.port_rate_budget
+        );
+    }
     if let Some(port) = socks_port {
         if scenarios.contains(&Scenario::S1) {
             let h = StatsHandle::new("s1-short");
@@ -244,7 +463,7 @@ async fn run(
                 args.concurrency,
                 deadline,
                 h,
-                args.s1_delay_ms,
+                short_delay_ms,
             ));
         }
         if scenarios.contains(&Scenario::S2) {
@@ -263,7 +482,7 @@ async fn run(
         stats.push(h.clone());
         let short = (args.concurrency / 4).max(2);
         let long = (args.s2_conns / 2).max(1);
-        load.spawn(sc::s4_mixed(port, echo_port, short, long, deadline, h, args.s1_delay_ms));
+        load.spawn(sc::s4_mixed(port, echo_port, short, long, deadline, h, short_delay_ms));
     }
     for &(sc, port) in &protocol_links {
         let h = StatsHandle::new(sc.stats_name());
@@ -276,7 +495,7 @@ async fn run(
                 args.concurrency,
                 deadline,
                 h,
-                args.s1_delay_ms,
+                short_delay_ms,
             ));
         } else {
             load.spawn(sc::s1_short_burst(
@@ -285,14 +504,23 @@ async fn run(
                 args.concurrency,
                 deadline,
                 h,
-                args.s1_delay_ms,
+                short_delay_ms,
             ));
         }
     }
     if let (Some(port), true) = (tls_proto_port, scenarios.contains(&Scenario::S16)) {
         let h = StatsHandle::new("s16-halfopen");
         stats.push(h.clone());
-        load.spawn(sc::halfopen_storm(port, args.concurrency, deadline, h));
+        // s16 半开直连 proto 端口每轮只耗 1 个：ports_per_round = 1
+        let halfopen_delay_ms =
+            effective_delay_ms(2, args.concurrency.max(1), 1, args.port_rate_budget);
+        if halfopen_delay_ms != 2 {
+            println!(
+                "[xray-stress] port-rate budget: s16 halfopen → per-round delay {}ms (base 2ms)",
+                halfopen_delay_ms
+            );
+        }
+        load.spawn(sc::halfopen_storm(port, args.concurrency, halfopen_delay_ms, deadline, h));
     }
     if let (Some(port), true) = (tls_socks_port, scenarios.contains(&Scenario::S17)) {
         let h = StatsHandle::new("s17-slow-read");
@@ -310,14 +538,14 @@ async fn run(
             (args.concurrency / 8).max(1),
             deadline,
             h,
-            args.s1_delay_ms,
+            short_delay_ms,
         ));
     }
     println!("[xray-stress] {} scenario task groups running", stats.len());
 
     // --- 采样循环 ---
     let stats_for_assert = stats.clone();
-    let mut sampler = Sampler::new(&run_id, &args.out_dir, stats, checkpoint_interval(duration))?;
+    let mut sampler = Sampler::new(&run_id, out_dir, stats, checkpoint_interval(duration))?;
     let label = format!("scenarios={scenarios:?}");
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -701,6 +929,30 @@ fn parse_scenarios(s: &str) -> Result<Vec<Scenario>> {
     Ok(out)
 }
 
+/// 场景分组（bd fgnd6）：端口预算的实证安全拆分 = 大组 + s16/s18 各自单列。
+/// s16 半开风暴 ~500 conn/s/worker 是动态端口预算的最大消耗方（stress-all 双跑
+/// 实锤 10048 dial 风暴）；s18 UDP associate 依赖空闲 UDP 端口预算，共租下其
+/// 端态探针曾超时。其余场景按 `group_size` 顺序切块；`group_size == 0` 或场景数
+/// 不超过它时保持单组（CI 批次形态，metrics.csv 落原位供门禁读取）。
+fn group_scenarios(selected: Vec<Scenario>, group_size: usize) -> Vec<Vec<Scenario>> {
+    if group_size == 0 || selected.len() <= group_size {
+        return vec![selected];
+    }
+    let mut rest = Vec::new();
+    let mut pinned: Vec<Vec<Scenario>> = Vec::new();
+    for sc in selected {
+        if sc == Scenario::S16 || sc == Scenario::S18 {
+            pinned.push(vec![sc]);
+        } else {
+            rest.push(sc);
+        }
+    }
+    let mut groups: Vec<Vec<Scenario>> =
+        rest.chunks(group_size.max(1)).map(|c| c.to_vec()).collect();
+    groups.extend(pinned);
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +967,83 @@ mod tests {
         assert!(parse_scenarios("s20").is_err(), "越界编号必须拒");
         assert!(parse_scenarios("s0").is_err(), "s0 无对应场景");
         assert!(parse_scenarios("").is_err(), "空场景集必须拒");
+    }
+
+    /// bd fgnd6：实证安全拆分 = Group A(17) + s16 单列 + s18 单列，all(19) 必须照此分组。
+    #[test]
+    fn grouping_splits_all19_like_proven_split() {
+        let groups = group_scenarios(parse_scenarios("all").unwrap(), 17);
+        assert_eq!(groups.len(), 3, "groups={groups:?}");
+        assert_eq!(groups[0].len(), 17);
+        assert_eq!(groups[1], vec![Scenario::S16]);
+        assert_eq!(groups[2], vec![Scenario::S18]);
+        let flat: Vec<Scenario> = groups.concat();
+        assert_eq!(flat.len(), 19, "分组不得丢场景");
+    }
+
+    /// CI 批次形态（a/b/c 各 ≤7 个场景，含 s16/s18）：必须保持单组不拆，
+    /// metrics.csv 落原位——CI 泄漏门禁与功能断言读 stress-out/metrics.csv。
+    #[test]
+    fn grouping_keeps_ci_batches_single() {
+        for batch in ["s1,s2,s3,s4,s5,s6", "s7,s8,s9,s10,s11,s12", "s13,s14,s15,s16,s17,s18,s19"] {
+            let groups = group_scenarios(parse_scenarios(batch).unwrap(), 17);
+            assert_eq!(groups.len(), 1, "{batch} must stay single, got {groups:?}");
+        }
+    }
+
+    #[test]
+    fn grouping_disabled_with_zero() {
+        let groups = group_scenarios(parse_scenarios("all").unwrap(), 0);
+        assert_eq!(groups.len(), 1);
+    }
+
+    #[test]
+    fn grouping_chunks_remainder_and_pins_storm_scenarios() {
+        // 显式缩小组大小：余下场景按序切块，s16/s18 仍单列在尾部
+        let groups = group_scenarios(parse_scenarios("all").unwrap(), 6);
+        assert_eq!(groups.len(), 5, "17 rest → 6/6/5 + s16 + s18, got {groups:?}");
+        assert_eq!(groups[3], vec![Scenario::S16]);
+        assert_eq!(groups[4], vec![Scenario::S18]);
+        let flat: Vec<Scenario> = groups.concat();
+        assert_eq!(flat.len(), 19);
+    }
+
+    /// bd fgnd6 端口速率预算：换算公式（×3 折算）与分母计数。
+    #[test]
+    fn effective_delay_matches_workers_to_budget() {
+        assert_eq!(
+            effective_delay_ms(150, 76, ROUND_TRIP_PORTS, 90),
+            2534,
+            "ceil(76*3*1000/90)=2534"
+        );
+        assert_eq!(
+            effective_delay_ms(150, 2, ROUND_TRIP_PORTS, 90),
+            150,
+            "预算内保持 base（2*3*1000/90=67<150）"
+        );
+        assert_eq!(effective_delay_ms(150, 0, ROUND_TRIP_PORTS, 90), 150, "无 worker 用 base");
+        assert_eq!(effective_delay_ms(150, 76, ROUND_TRIP_PORTS, 0), 150, "budget=0 关闭预算");
+        assert_eq!(
+            effective_delay_ms(2, 4, 1, 90),
+            45,
+            "s16 独组形态（每轮 1 端口）ceil(4*1000/90)=45"
+        );
+    }
+
+    #[test]
+    fn short_worker_count_covers_budget_denominator() {
+        // all @ conc4：S1(4) + S4(max(4/4,2)=2) + 12 协议链×4 + s19 26×1 = 80
+        assert_eq!(count_short_workers(&parse_scenarios("all").unwrap(), 4), 80);
+        // CI 批次 c（s13-s15,s17,s19 + s16/s18 不入分母？s18 在协议链表内要计）
+        // s13,s14,s15,s16,s17,s18,s19 @ conc8：链路 s13/s14/s15/s18 各 8 = 32 + s19 26×1 = 58
+        assert_eq!(
+            count_short_workers(&parse_scenarios("s13,s14,s15,s16,s17,s18,s19").unwrap(), 8),
+            58
+        );
+        // 单场景 s7 @ conc4：仅协议链 4
+        assert_eq!(count_short_workers(&parse_scenarios("s7").unwrap(), 4), 4);
+        // 纯长连接/风暴/UDP-QUIC 场景不计
+        assert_eq!(count_short_workers(&parse_scenarios("s2,s3,s16,s17").unwrap(), 8), 0);
     }
 
     /// 新增场景的统计名必须在表里（否则 summary/metrics 出现 "unknown" 行）。
