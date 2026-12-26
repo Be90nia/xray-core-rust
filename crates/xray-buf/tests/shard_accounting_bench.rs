@@ -72,7 +72,7 @@ mod control {
     const TLS_MAX: usize = 8;
     const SHARD_MAX: usize = 64;
     const SIZE: usize = 8192;
-    const TIER_SIZES: [usize; 5] = [2048, 8192, 32768, 65536, 131072];
+    const TIER_SIZES: [usize; 6] = [2048, 8192, 16384, 32768, 65536, 131072];
 
     static SHARD_INDEX: AtomicUsize = AtomicUsize::new(0);
     static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
@@ -88,8 +88,8 @@ mod control {
     ];
 
     thread_local! {
-        static TLS: RefCell<[Vec<BytesMut>; 5]> = const {
-            RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()])
+        static TLS: RefCell<[Vec<BytesMut>; 6]> = const {
+            RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()])
         };
     }
 

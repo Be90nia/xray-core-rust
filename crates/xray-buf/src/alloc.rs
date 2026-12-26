@@ -6,9 +6,10 @@
 //! # 分层策略
 //! - Tier 0: 2KB   (2048 bytes)
 //! - Tier 1: 8KB   (8192 bytes) — 默认缓冲区大小
-//! - Tier 2: 32KB  (32768 bytes)
-//! - Tier 3: 64KB  (65536 bytes) — k16um：消除「要 64KB 拿 128KB」的 2x 档位错配
-//! - Tier 4: 128KB (131072 bytes)
+//! - Tier 2: 16KB  (16384 bytes) — btls 16KiB TLS record 读窗精确档（bd vwl63）
+//! - Tier 3: 32KB  (32768 bytes)
+//! - Tier 4: 64KB  (65536 bytes) — k16um：消除「要 64KB 拿 128KB」的 2x 档位错配
+//! - Tier 5: 128KB (131072 bytes)
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,7 +23,10 @@ use parking_lot::Mutex;
 pub const DEFAULT_SIZE: usize = 8192;
 
 /// 缓冲区分层大小
-pub const TIER_SIZES: [usize; 5] = [2048, 8192, 32768, 65536, 131072];
+pub const TIER_SIZES: [usize; 6] = [2048, 8192, 16384, 32768, 65536, 131072];
+
+/// 分层档数（层容器数组长度随它走，加档只改 [`TIER_SIZES`]）。
+const TIER_COUNT: usize = TIER_SIZES.len();
 
 /// TLS 每层最大缓存数量
 pub const TLS_MAX_PER_TIER: usize = 8;
@@ -31,7 +35,7 @@ pub const TLS_MAX_PER_TIER: usize = 8;
 pub const SHARD_COUNT: usize = 8;
 
 /// 全局池每分片每层上限：超出直接丢弃，防高水位无限堆积。
-/// 8 分片 × 64 块：tier0 上限 1MB、tier3 上限 32MB、tier4 上限 64MB。
+/// 8 分片 × 64 块：2K 层 1MB、64K 层 32MB、128K 层 64MB。
 /// **总字节仍由 [`SHARD_POOL_BYTE_BUDGET`] 统收**（跨层跨分片的合计上界，8 MB；
 /// TLS 线程缓存不计入该账，见该常量文档）。
 pub const SHARD_MAX_PER_TIER: usize = 64;
@@ -100,10 +104,10 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
 }
 
-/// 全局池分片：每个分片包含 5 个层的 Vec<BytesMut>，外加本分片**常驻字节记账**
-/// （借还都在本分片锁内 ⇒ 普通加减，见 [`SHARD_BYTE_BUDGET`] 的 why 注释）。
+/// 全局池分片：每个分片每层一个 Vec<BytesMut>（层数 = [`TIER_COUNT`]），外加
+/// 本分片**常驻字节记账**（借还都在本分片锁内 ⇒ 普通加减，见 [`SHARD_BYTE_BUDGET`] 的 why 注释）。
 struct Shard {
-    tiers: [Vec<BytesMut>; 5],
+    tiers: [Vec<BytesMut>; TIER_COUNT],
     /// 本分片池内块的字节合计（只统计经 `release` 入池的标准容量块）。
     bytes: usize,
     /// 本分片上次清扫时间（unix ms）。**分片级独立时戳**（GH #480）：一个全局
@@ -113,11 +117,7 @@ struct Shard {
 
 impl Shard {
     const fn new() -> Self {
-        Self {
-            tiers: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            bytes: 0,
-            last_sweep_ms: 0,
-        }
+        Self { tiers: [const { Vec::new() }; TIER_COUNT], bytes: 0, last_sweep_ms: 0 }
     }
 }
 
@@ -165,8 +165,8 @@ static SHARD_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// TLS 缓存：每层维护一个 Vec<BytesMut>，最多 TLS_MAX_PER_TIER 个
-    static TLS_CACHE: RefCell<[Vec<BytesMut>; 5]> = const {
-        RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()])
+    static TLS_CACHE: RefCell<[Vec<BytesMut>; TIER_COUNT]> = const {
+        RefCell::new([const { Vec::new() }; TIER_COUNT])
     };
     /// 本线程 TLS 缓存的字节合计（配额见 [`TLS_BYTE_BUDGET`]）：thread_local 计数
     /// ⇒ 读写都是线程私有，无原子、无共享。
@@ -429,14 +429,17 @@ mod tests {
         assert_eq!(select_tier(2048), Some(0));
         assert_eq!(select_tier(2049), Some(1));
         assert_eq!(select_tier(8192), Some(1));
+        // bd vwl63：16KB 精确档（btls 16KiB 读窗不再 2× 落 32KB）
         assert_eq!(select_tier(10000), Some(2));
-        assert_eq!(select_tier(32768), Some(2));
+        assert_eq!(select_tier(16384), Some(2));
+        assert_eq!(select_tier(16385), Some(3));
+        assert_eq!(select_tier(32768), Some(3));
         // k16um：64KB 精确档（原 50000/131072 都落 128KB 层）
-        assert_eq!(select_tier(32769), Some(3));
-        assert_eq!(select_tier(65536), Some(3));
-        assert_eq!(select_tier(50000), Some(3));
-        assert_eq!(select_tier(65537), Some(4));
-        assert_eq!(select_tier(131072), Some(4));
+        assert_eq!(select_tier(32769), Some(4));
+        assert_eq!(select_tier(65536), Some(4));
+        assert_eq!(select_tier(50000), Some(4));
+        assert_eq!(select_tier(65537), Some(5));
+        assert_eq!(select_tier(131072), Some(5));
         assert_eq!(select_tier(200000), None);
     }
 
@@ -710,7 +713,7 @@ mod tests {
 
         // 64 KiB × 200 = 12.8 MB > 预算（按件上限 8 分片 × 64 块 = 32 MB 装得下，
         // 故只有字节上界能拒收 ⇒ 本用例钉的是字节面）。
-        let bufs: Vec<_> = (0..200).map(|_| alloc(TIER_SIZES[3])).collect();
+        let bufs: Vec<_> = (0..200).map(|_| alloc(TIER_SIZES[4])).collect();
         for b in bufs {
             release(b);
         }
@@ -734,8 +737,8 @@ mod tests {
         );
 
         // 上界生效后热路径照常复用（不因拒收打崩）。
-        let again = alloc(TIER_SIZES[3]);
-        assert_eq!(again.capacity(), TIER_SIZES[3], "上界生效后仍须拿到足额块");
+        let again = alloc(TIER_SIZES[4]);
+        assert_eq!(again.capacity(), TIER_SIZES[4], "上界生效后仍须拿到足额块");
         release(again);
     }
 
@@ -750,7 +753,7 @@ mod tests {
         let dropped_before = DROPPED_OVER_BUDGET.load(Ordering::Relaxed);
         // 128 KiB 预算 / 64 KiB 层 = 至多 2 块进 TLS（件上限 8 不再是有效边界）。
         for _ in 0..TLS_MAX_PER_TIER {
-            release(alloc(TIER_SIZES[3]));
+            release(alloc(TIER_SIZES[4]));
         }
         let tls_bytes = TLS_CACHE_BYTES.get();
         assert!(
@@ -781,15 +784,15 @@ mod tests {
 
         // 3 块 64 KiB：TLS 预算 128 KiB 收前 2 块，第 3 块落分片（远低于分片
         // 字节预算 ⇒ 零丢弃）。
-        let bufs: Vec<_> = (0..3).map(|_| alloc(TIER_SIZES[3])).collect();
+        let bufs: Vec<_> = (0..3).map(|_| alloc(TIER_SIZES[4])).collect();
         for b in bufs {
             release(b);
         }
 
         let s = stats();
-        assert_eq!(s.tls_bytes, 2 * TIER_SIZES[3] as u64, "本线程 TLS 收 2 块（128 KiB 预算内）");
+        assert_eq!(s.tls_bytes, 2 * TIER_SIZES[4] as u64, "本线程 TLS 收 2 块（128 KiB 预算内）");
         assert!(
-            s.shard_bytes >= resident_before + TIER_SIZES[3] as u64,
+            s.shard_bytes >= resident_before + TIER_SIZES[4] as u64,
             "第 3 块必须落分片（resident {} ≥ {} + 64 KiB）",
             s.shard_bytes,
             resident_before
@@ -822,7 +825,7 @@ mod tests {
             .map(|_| {
                 std::thread::spawn(|| {
                     for _ in 0..BLOCKS {
-                        release(alloc(TIER_SIZES[4]));
+                        release(alloc(TIER_SIZES[5]));
                     }
                     TLS_CACHE_BYTES.with(|b| b.get())
                 })
@@ -850,5 +853,17 @@ mod tests {
         assert_eq!(s.tls_bytes, 0, "主线程未归还，TLS 读数应为 0");
         clear();
         assert_eq!(stats().shard_bytes, 0, "clear 后分片常驻归零");
+    }
+
+    /// bd vwl63：16K 精确档。btls 读窗（`TLS_RECORD_READBUF` = 16 KiB）此前
+    /// 2× 落 32K 档，加档后精确命中；相邻尺寸按「最小足以覆盖」向上取层。
+    #[test]
+    fn select_tier_hits_exact_16k_tier() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        assert_eq!(alloc(16 * 1024).capacity(), 16 * 1024, "16KiB 读窗必须精确命中 16K 档");
+        assert_eq!(alloc(8193).capacity(), 16 * 1024, "8193 向上取进 16K 档");
+        assert_eq!(alloc(16 * 1024 + 1).capacity(), 32 * 1024, "16385 向上取进 32K 档");
+        clear();
     }
 }
