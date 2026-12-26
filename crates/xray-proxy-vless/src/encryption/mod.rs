@@ -131,6 +131,14 @@ pub trait EncryptionConn:
     /// 默认 no-op：只有需要停止改写的层（[`CommonConn`](common_conn::CommonConn) 的
     /// ENC 帧化）承接。非 ENC 组合不安装 ⇒ 行为与安装前逐字节一致。
     fn set_splice_directives(&mut self, _directives: std::sync::Arc<SpliceDirectives>) {}
+
+    /// 读批窗口（同 `xray_transport::connection::Connection::tls_readbuf_size`）：
+    /// 外层桥层读器按此容量建（缺省 0 = 池化 8KiB）。ENC record 明文 ≤16KiB，
+    /// 窗口经 [`CommonConn`](common_conn::CommonConn) 批内合并多条已缓存 record 填满读缓冲（bd
+    /// 64wlg）； 包装层（`EncConnectionAdapter`/`EncRetryConn`/`VisionConn`）应转发。
+    fn tls_readbuf_size(&self) -> usize {
+        0
+    }
 }
 /// 0-RTT 票据被服务端拒绝（会话过期/清失，server miss 回噪声，Go server.go:210-222）
 /// 的专用错误消息。`CommonConn` 检测到后清空缓存并以此消息返回；dispatcher 的
@@ -467,6 +475,24 @@ impl ClientInstance {
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
     {
+        self.handshake_with_readbuf(conn, 0).await
+    }
+
+    /// 同 [`ClientInstance::handshake`]，附带内层连接的读批窗口
+    /// （`xray_transport::connection::Connection::tls_readbuf_size`）。
+    ///
+    /// 握手的泛型内层 `C` 未约束为 `Connection`（测试用 DuplexStream 等），
+    /// 因此由调用方（dispatcher 装箱前已知 `Box<dyn Connection>`）取号传入；
+    /// `CommonConn` 保存并经 [`EncryptionConn::tls_readbuf_size`] 交给桥层读器
+    /// （bd 64wlg）。`0` = 缺省池化 8KiB。
+    pub async fn handshake_with_readbuf<C>(
+        &self,
+        conn: C,
+        readbuf_size: usize,
+    ) -> Result<Box<dyn EncryptionConn>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+    {
         use ml_kem::kem::TryDecapsulate;
         use rand_core::RngCore;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -545,13 +571,15 @@ impl ClientInstance {
                             16,
                             united_key.clone(),
                         );
-                        let conn_wrapper = crate::encryption::common_conn::CommonConn::new_zero_rtt(
-                            xor_conn,
-                            aead,
-                            united_key,
-                            use_aes,
-                            Some(Arc::clone(&self.cache)),
-                        );
+                        let conn_wrapper =
+                            crate::encryption::common_conn::CommonConn::new_zero_rtt(
+                                xor_conn,
+                                aead,
+                                united_key,
+                                use_aes,
+                                Some(Arc::clone(&self.cache)),
+                            )
+                            .with_inner_readbuf(readbuf_size);
                         return Ok(Box::new(conn_wrapper));
                     }
                     let conn_wrapper = crate::encryption::common_conn::CommonConn::new_zero_rtt(
@@ -560,7 +588,8 @@ impl ClientInstance {
                         united_key,
                         use_aes,
                         Some(Arc::clone(&self.cache)),
-                    );
+                    )
+                    .with_inner_readbuf(readbuf_size);
                     return Ok(Box::new(conn_wrapper));
                 }
             }
@@ -717,12 +746,14 @@ impl ClientInstance {
             );
             let conn_wrapper = crate::encryption::common_conn::CommonConn::new(
                 xor_conn, aead, peer_aead, use_aes, united_key,
-            );
+            )
+            .with_inner_readbuf(readbuf_size);
             Ok(Box::new(conn_wrapper))
         } else {
             let conn_wrapper = crate::encryption::common_conn::CommonConn::new(
                 conn, aead, peer_aead, use_aes, united_key,
-            );
+            )
+            .with_inner_readbuf(readbuf_size);
             Ok(Box::new(conn_wrapper))
         }
     }
@@ -1666,6 +1697,54 @@ mod tests {
         let mut buf2 = [0u8; 10];
         client_conn.read_exact(&mut buf2).await.unwrap();
         assert_eq!(&buf2, b"s2c-world!");
+    }
+
+    /// bd 64wlg：`handshake_with_readbuf` 把内层连接的读窗带进握手产物
+    /// （`EncryptionConn::tls_readbuf_size`，xor_mode 0/2 两条构造路径）；缺省
+    /// `handshake` 仍为 0（池化 8KiB）。
+    /// 负向对照：删掉构造点的 `.with_inner_readbuf(..)` → 64KiB 断言必红。
+    #[tokio::test]
+    async fn handshake_with_readbuf_carries_inner_window() {
+        for xor_mode in [0u32, 2] {
+            let mut rng = rand::rng();
+            let mut x_priv = [0u8; 32];
+            rng.fill_bytes(&mut x_priv);
+            let x_pub =
+                x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(x_priv)).to_bytes();
+            let mut got = None;
+            for _ in 0..32 {
+                let mut client = ClientInstance::new();
+                client.init(vec![x_pub.to_vec()], xor_mode, 0, "").unwrap();
+                let mut server = ServerInstance::new();
+                server.init(vec![x_priv.to_vec()], xor_mode, 0, 0, "", test_ctx()).unwrap();
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (c, s) = tokio::join!(
+                    client.handshake_with_readbuf(client_io, 64 * 1024),
+                    server.handshake(server_io)
+                );
+                if let (Ok(c), Ok(_s)) = (c, s) {
+                    got = Some(c);
+                    break;
+                }
+            }
+            let c = got.expect("handshake failed after 32 attempts");
+            assert_eq!(
+                c.tls_readbuf_size(),
+                64 * 1024,
+                "handshake_with_readbuf 必须把内层读窗带进 CommonConn（xor_mode={xor_mode}）"
+            );
+        }
+
+        // 缺省 handshake（无窗口）= 0：桥层保持池化 8KiB。
+        let mut rng = rand::rng();
+        let mut x_priv = [0u8; 32];
+        rng.fill_bytes(&mut x_priv);
+        let x_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(x_priv)).to_bytes();
+        let (client_conn, _) = handshake_with_retry(&[x_pub.to_vec()], &[x_priv.to_vec()], 0)
+            .await
+            .expect("handshake failed after 32 attempts");
+        assert_eq!(client_conn.tls_readbuf_size(), 0, "缺省 handshake 窗口 = 0");
     }
 
     /// X25519 + ML-KEM-768 双密钥对（xor_mode=1）：完整 2 段 relay chain + XOR 互通。

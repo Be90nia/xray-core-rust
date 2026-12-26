@@ -27,8 +27,14 @@ use crate::{
     error::{Result, VlessError},
 };
 
-/// 单段明文上限（对齐 Go `CommonConn` 的 8192）。
-const MAX_SEGMENT: usize = 8192;
+/// 单段明文上限（16KiB 读窗整批一条 record，bd 64wlg）。
+///
+/// Go `CommonConn.Write` 按 8192 切段，但其 `DecodeHeader` 接受载荷
+/// `17..=16640`（本段 16384 + 16B tag = 16400 在范围内）⇒ 16KiB 段与 Go 互通。
+/// 外层读窗（客户端 btls 16KiB / 服务端 rustls 64KiB）下，一条 record 即一整批
+/// 16KiB 明文：客户端 btls 一次 `SSL_read` 只给一条 TLS record 时，也能在
+/// record 完整后整批交付（免两条 8KiB record 跨 wakeup 各成 8KiB 批）。
+const MAX_SEGMENT: usize = 16 * 1024;
 
 /// `加密连接：包装底层 `C`，实现 `EncryptionConn`。`
 ///
@@ -65,6 +71,9 @@ pub struct CommonConn<C> {
     /// DIRECT 之后的明文透传指令（vision 翻转、本层消费，bd tgf3v）。
     /// `None` = 未安装（非 ENC 组合 / 未包装 vision）⇒ 行为与安装前逐字节一致。
     splice: Option<std::sync::Arc<super::SpliceDirectives>>,
+    /// 内层连接报告的读批窗口（握手时由调用方传入；0 = 池化 8KiB 缺省）。
+    /// 经 [`super::EncryptionConn::tls_readbuf_size`] 交给桥层读器（bd 64wlg）。
+    inner_readbuf: usize,
 }
 
 impl<C> CommonConn<C> {
@@ -76,6 +85,30 @@ impl<C> CommonConn<C> {
     #[allow(dead_code)] // 对称 accessor：inner_conn() 已接线，mut 版为 passthrough 场景预留
     pub(crate) fn inner_conn_mut(&mut self) -> &mut C {
         &mut self.conn
+    }
+
+    /// 记录内层连接的读批窗口（握手期调用；泛型内层 `C` 不约束 `Connection`，
+    /// 窗口由调用方在装箱前取号传入，bd 64wlg）。
+    pub(crate) fn with_inner_readbuf(mut self, size: usize) -> Self {
+        self.inner_readbuf = size;
+        self
+    }
+
+    /// `raw_buf` 未消费窗口内下一条完整 record 的明文长度
+    /// （头合法、密文+tag 齐全；`None` = 无完整 record）。
+    fn raw_buf_next_plaintext_len(&self) -> Option<usize> {
+        let avail = self.raw_buf.len() - self.raw_pos;
+        if avail < TLS_RECORD_HEADER_LEN {
+            return None;
+        }
+        let base = self.raw_pos;
+        let header: [u8; TLS_RECORD_HEADER_LEN] =
+            self.raw_buf[base..base + TLS_RECORD_HEADER_LEN].try_into().expect("header slice len");
+        let len = decode_tls_record_header(&header).ok()? as usize;
+        if avail < TLS_RECORD_HEADER_LEN + len {
+            return None;
+        }
+        len.checked_sub(TAG_LEN)
     }
 }
 
@@ -102,6 +135,7 @@ where
             write_pending: None,
             closed: false,
             splice: None,
+            inner_readbuf: 0,
         }
     }
 
@@ -130,6 +164,7 @@ where
             write_pending: None,
             closed: false,
             splice: None,
+            inner_readbuf: 0,
         }
     }
 
@@ -160,6 +195,7 @@ where
             write_pending: None,
             closed: false,
             splice: None,
+            inner_readbuf: 0,
         }
     }
 }
@@ -174,6 +210,9 @@ where
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // 本次 poll 是否已向调用方交付过明文字节：已交付后不得以 Pending/新错误
+        // 收场（AsyncRead 契约下会丢失已写 ReadBuf 的字节）。
+        let mut wrote = false;
         loop {
             // 0-RTT（Go common.go:84-93）：下行 AEAD 未建立时先读 server 首发的
             // 16B 随机数，以其为 context 建立（恰好 16B，不属于任何 record）。
@@ -214,10 +253,29 @@ where
                 let avail = &this.decrypted[this.decrypted_pos..];
                 let n = avail.len().min(buf.remaining());
                 buf.put_slice(&avail[..n]);
+                if n > 0 {
+                    wrote = true;
+                }
                 this.decrypted_pos += n;
-                if this.decrypted_pos >= this.decrypted.len() {
+                let drained = this.decrypted_pos >= this.decrypted.len();
+                if drained {
                     this.decrypted.clear();
                     this.decrypted_pos = 0;
+                }
+                // 同批合并多 record（bd 64wlg）：调用方读窗（桥层 SingleReader 容量）
+                // 大于单条 record 明文时继续填满缓冲。
+                // - 下一条完整 record 能整条装下 → 同 poll 继续解出；
+                // - 装不下整条 → 立即交付（不拆半条 record 泄进 tiny 暂存缓冲）；
+                // - raw_buf 无完整 record 且缓冲仍有空间 → 回 step 2/3 同 poll 再读 内层（btls
+                //   `SSL_read` 一次只给一条 TLS record，不重试就永远 8KiB 一批）；内层 Pending 时由
+                //   step 3 凭 `wrote` 返回已读明文。
+                if drained && !this.splice.as_ref().is_some_and(|d| d.raw_read()) {
+                    match this.raw_buf_next_plaintext_len() {
+                        Some(next) if next <= buf.remaining() => continue,
+                        Some(_) => return Poll::Ready(Ok(())),
+                        None if buf.remaining() > 0 => continue,
+                        None => return Poll::Ready(Ok(())),
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -247,6 +305,11 @@ where
                 let len = match decode_tls_record_header(&header) {
                     Ok(l) => l,
                     Err(e) => {
+                        if wrote {
+                            // 已交付明文：坏头错误/票据失效留到下一次 poll 上报
+                            // （本次不改票据缓存、不丢已读字节）。
+                            return Poll::Ready(Ok(()));
+                        }
                         // 0-RTT 票据失效（Go server.go:210-222 session miss → 回噪声）：
                         // 噪声的 [16..21] 不是合法 record header。比对 united_key 前缀
                         // 64B 与缓存 pfs_key 确认本连接确用缓存票据建立，清空三缓存让
@@ -335,6 +398,10 @@ where
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
                     if n == 0 {
+                        if wrote {
+                            // 已交付明文：EOF 语义（干净 EOF / 截断 record）留到下一次 poll。
+                            return Poll::Ready(Ok(()));
+                        }
                         // EOF：raw_buf 残留 = 不完整 record
                         if this.raw_pos == this.raw_buf.len() {
                             return Poll::Ready(Ok(())); // 干净 EOF
@@ -347,9 +414,129 @@ where
                     // SAFETY: poll_read 契约保证 filled 前缀已被底层实现写入（初始化）
                     unsafe { this.raw_buf.set_len(this.raw_buf.len() + n) };
                 },
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    if wrote {
+                        // 已交付明文：错误留到下一次 poll 重现（不丢已读字节）。
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(e));
+                },
+                Poll::Pending => {
+                    if wrote {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
+                },
             }
+        }
+    }
+}
+
+impl<C> CommonConn<C>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    /// `poll_write` / `poll_write_vectored` 共用：把切片批合并成一段明文
+    /// （≤ [`MAX_SEGMENT`]）封成一条 record 发完（bd 64wlg）。
+    fn poll_write_slices(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            if self.closed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "write on closed CommonConn",
+                )));
+            }
+
+            // 1. 先发完 pending（发送窗口 = 常驻 write_buf 的已发送偏移起）
+            if let Some((sent, plain_len)) = self.write_pending.take() {
+                match Pin::new(&mut self.conn).poll_write(cx, &self.write_buf[sent..]) {
+                    // AsyncWrite 协议：非空 buf 的 Ok(0) = 写入器无法再接受数据。
+                    // 裸 Pending 此处没有 waker 注册（底层返回的是 Ready），
+                    // 返回它会丢唤醒——部分写入 + 跨缓冲窗口时即死锁。
+                    Poll::Ready(Ok(0)) => {
+                        self.write_pending = Some((sent, plain_len));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "inner conn accepted 0 bytes",
+                        )));
+                    },
+                    Poll::Ready(Ok(n)) => {
+                        let new_sent = sent + n;
+                        if new_sent >= self.write_buf.len() {
+                            return Poll::Ready(Ok(plain_len));
+                        }
+                        self.write_pending = Some((new_sent, plain_len));
+                        // 底层刚返回 Ready（部分写入）：立即重试剩余字节。
+                        // 若在此返回 Pending，没有任何 poll 注册过 waker，
+                        // 上层不再被唤醒 → 剩余字节滞留 → 对端凑不齐 record
+                        // → 跨缓冲窗口流式死锁。
+                        continue;
+                    },
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    // 唯一合法的 Pending 出口：底层本次确实 Pending，
+                    // 已用当前 cx 注册 waker。
+                    Poll::Pending => {
+                        self.write_pending = Some((sent, plain_len));
+                        return Poll::Pending;
+                    },
+                }
+            }
+
+            // 2'. DIRECT 之后：payload 直写 **ENC 之上** 的连接（Go VisionWriter 切
+            //     `buf.NewWriter(UnwrapRawConn(conn))` 的等价形态，proxy/proxy.go:346-350）。
+            //     能走到这里说明 in-flight 帧已在步骤 1 发完——vision 只在自家 DIRECT 帧
+            //     flush 确认后才翻转写位，故帧边界不会被打断。
+            if self.splice.as_ref().is_some_and(|d| d.raw_write()) {
+                return Pin::new(&mut self.conn).poll_write_vectored(cx, bufs);
+            }
+
+            // 2. 构造新段（全部写入常驻 write_buf 复用，零堆分配——Go 池化等价物）
+            let total: usize = bufs.iter().map(|b| b.len()).sum();
+            let n = total.min(MAX_SEGMENT);
+            if n == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            let mut header = [0u8; TLS_RECORD_HEADER_LEN];
+            let payload_len = u16::try_from(n + TAG_LEN).expect("segment + tag fits in u16");
+            write_tls_record_header(&mut header, payload_len);
+
+            // nonce 达 MaxNonce：本记录仍以旧 AEAD（回绕 nonce 0）加密，封完后以完整
+            // wire 记录（header||密文||tag）为 context 换新（Go common.go:61-68）。
+            let rotate = self.aead.is_max();
+
+            self.write_buf.clear();
+            // 首写前缀（Go common.go:69-72）：server 0-RTT 的 16B 明文随机数
+            // 与首个 record 同次写出，随后清空（后续写不含前缀）。
+            if let Some(pre) = self.pre_write.take() {
+                self.write_buf.extend_from_slice(&pre);
+            }
+            self.write_buf.extend_from_slice(&header);
+            let hdr_end = self.write_buf.len();
+            let mut copied = 0usize;
+            for b in bufs {
+                if copied == n {
+                    break;
+                }
+                let take = (n - copied).min(b.len());
+                self.write_buf.extend_from_slice(&b[..take]);
+                copied += take;
+            }
+            let tag = self
+                .aead
+                .seal_in_place(None, &mut self.write_buf[hdr_end..], &header)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.write_buf.extend_from_slice(&tag);
+            if rotate {
+                // rec_start 跳过 PreWrite 前缀：Go 的 NewAEAD context 只含本 record。
+                let rec_start = hdr_end - TLS_RECORD_HEADER_LEN;
+                self.aead = Aead::new(&self.write_buf[rec_start..], &self.united_key, self.use_aes);
+            }
+            self.write_pending = Some((0, n));
+            // continue → 下次迭代进入“发 pending”分支
         }
     }
 }
@@ -363,94 +550,21 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        loop {
-            if this.closed {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "write on closed CommonConn",
-                )));
-            }
+        self.get_mut().poll_write_slices(cx, &[io::IoSlice::new(buf)])
+    }
 
-            // 1. 先发完 pending（发送窗口 = 常驻 write_buf 的已发送偏移起）
-            if let Some((sent, plain_len)) = this.write_pending.take() {
-                match Pin::new(&mut this.conn).poll_write(cx, &this.write_buf[sent..]) {
-                    // AsyncWrite 协议：非空 buf 的 Ok(0) = 写入器无法再接受数据。
-                    // 裸 Pending 此处没有 waker 注册（底层返回的是 Ready），
-                    // 返回它会丢唤醒——部分写入 + 跨缓冲窗口时即死锁。
-                    Poll::Ready(Ok(0)) => {
-                        this.write_pending = Some((sent, plain_len));
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "inner conn accepted 0 bytes",
-                        )));
-                    },
-                    Poll::Ready(Ok(n)) => {
-                        let new_sent = sent + n;
-                        if new_sent >= this.write_buf.len() {
-                            return Poll::Ready(Ok(plain_len));
-                        }
-                        this.write_pending = Some((new_sent, plain_len));
-                        // 底层刚返回 Ready（部分写入）：立即重试剩余字节。
-                        // 若在此返回 Pending，没有任何 poll 注册过 waker，
-                        // 上层不再被唤醒 → 剩余字节滞留 → 对端凑不齐 record
-                        // → 跨缓冲窗口流式死锁。
-                        continue;
-                    },
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    // 唯一合法的 Pending 出口：底层本次确实 Pending，
-                    // 已用当前 cx 注册 waker。
-                    Poll::Pending => {
-                        this.write_pending = Some((sent, plain_len));
-                        return Poll::Pending;
-                    },
-                }
-            }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_slices(cx, bufs)
+    }
 
-            // 2'. DIRECT 之后：payload 直写 **ENC 之上** 的连接（Go VisionWriter 切
-            //     `buf.NewWriter(UnwrapRawConn(conn))` 的等价形态，proxy/proxy.go:346-350）。
-            //     能走到这里说明 in-flight 帧已在步骤 1 发完——vision 只在自家 DIRECT 帧
-            //     flush 确认后才翻转写位，故帧边界不会被打断。
-            if this.splice.as_ref().is_some_and(|d| d.raw_write()) {
-                return Pin::new(&mut this.conn).poll_write(cx, buf);
-            }
-
-            // 2. 构造新段（全部写入常驻 write_buf 复用，零堆分配——Go 池化等价物）
-            let n = buf.len().min(MAX_SEGMENT);
-            if n == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            let data = &buf[..n];
-            let mut header = [0u8; TLS_RECORD_HEADER_LEN];
-            let payload_len = u16::try_from(n + TAG_LEN).expect("segment + tag fits in u16");
-            write_tls_record_header(&mut header, payload_len);
-
-            // nonce 达 MaxNonce：本记录仍以旧 AEAD（回绕 nonce 0）加密，封完后以完整
-            // wire 记录（header||密文||tag）为 context 换新（Go common.go:61-68）。
-            let rotate = this.aead.is_max();
-
-            this.write_buf.clear();
-            // 首写前缀（Go common.go:69-72）：server 0-RTT 的 16B 明文随机数
-            // 与首个 record 同次写出，随后清空（后续写不含前缀）。
-            if let Some(pre) = this.pre_write.take() {
-                this.write_buf.extend_from_slice(&pre);
-            }
-            this.write_buf.extend_from_slice(&header);
-            let hdr_end = this.write_buf.len();
-            this.write_buf.extend_from_slice(data);
-            let tag = this
-                .aead
-                .seal_in_place(None, &mut this.write_buf[hdr_end..], &header)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            this.write_buf.extend_from_slice(&tag);
-            if rotate {
-                // rec_start 跳过 PreWrite 前缀：Go 的 NewAEAD context 只含本 record。
-                let rec_start = hdr_end - TLS_RECORD_HEADER_LEN;
-                this.aead = Aead::new(&this.write_buf[rec_start..], &this.united_key, this.use_aes);
-            }
-            this.write_pending = Some((0, n));
-            // continue → 下次迭代进入“发 pending”分支
-        }
+    fn is_write_vectored(&self) -> bool {
+        // 整批（≤MAX_SEGMENT）合并成一条 ENC record（bd 64wlg）：桥 write_all_mb
+        // 据此走 vectored 路径，2×8KiB 批不再拆成两条 8KiB record。
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -477,6 +591,10 @@ where
             self.conn.shutdown().await.map_err(VlessError::from)?;
             Ok(())
         })
+    }
+
+    fn tls_readbuf_size(&self) -> usize {
+        self.inner_readbuf
     }
 }
 
@@ -765,5 +883,156 @@ mod tests {
         let mut buf3 = [0u8; 4];
         conn_b.read_exact(&mut buf3).await.unwrap();
         assert_eq!(&buf3, b"post");
+    }
+
+    /// 模拟 btls `SSL_read`：一次 poll_read 最多交付一条 ENC record 的 wire 字节
+    /// （8213B），即便底层缓冲里已有下一条 —— 逼出 CommonConn 同 poll 重试读。
+    struct OneRecordPerPoll {
+        inner: tokio::io::DuplexStream,
+    }
+
+    impl tokio::io::AsyncRead for OneRecordPerPoll {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let limit = (TLS_RECORD_HEADER_LEN + MAX_SEGMENT + TAG_LEN).min(buf.remaining());
+            if limit == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let mut tmp = vec![0u8; limit];
+            let mut rb = ReadBuf::new(&mut tmp);
+            std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut rb))?;
+            buf.put_slice(rb.filled());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for OneRecordPerPoll {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// bd 64wlg：大读窗下一次 poll_read 合并多条 ENC record（两条 8KiB record →
+    /// 16KiB 一批）；内层模拟 btls 一次只交付一条 record（须同 poll 重试读）；
+    /// 8KiB 窗保持每条 8KiB 一批。
+    /// 负向对照：删掉同批合并/同 poll 重试 → 16KiB 读回调回落 8192 必红。
+    #[tokio::test]
+    async fn poll_read_batches_buffered_records_up_to_window() {
+        let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let (a_io, b_io) = tokio::io::duplex(64 * 1024);
+        let mut writer = CommonConn::new(
+            a_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let mut reader = CommonConn::new(
+            OneRecordPerPoll { inner: b_io },
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        // 分两次 8KiB 写 → 两条 8KiB record 全部压进 duplex（容量 64KiB），
+        // 再让读端一次 poll_read（单段上限 16KiB，需两次写才成两条 record）。
+        writer.write_all(&payload[..8 * 1024]).await.unwrap();
+        writer.write_all(&payload[8 * 1024..]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut big = vec![0u8; 16 * 1024];
+        let n = reader.read(&mut big).await.unwrap();
+        assert_eq!(n, 16 * 1024, "64KiB 读窗应一次交付两条 8KiB record（单条回落 8192）");
+        assert_eq!(&big[..n], &payload[..]);
+
+        // 8KiB 读窗：同样两条 record 分两次、每次 8KiB。
+        let (c_io, d_io) = tokio::io::duplex(64 * 1024);
+        let mut writer2 = CommonConn::new(
+            c_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let mut reader2 = CommonConn::new(
+            d_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        writer2.write_all(&payload[..8 * 1024]).await.unwrap();
+        writer2.write_all(&payload[8 * 1024..]).await.unwrap();
+        writer2.flush().await.unwrap();
+        let mut small = vec![0u8; 8 * 1024];
+        assert_eq!(reader2.read(&mut small).await.unwrap(), 8 * 1024, "8KiB 窗一批一条 record");
+        assert_eq!(reader2.read(&mut small).await.unwrap(), 8 * 1024, "下一条 record 下一批交付");
+
+        // 只缓存一条 record：立即交付 8KiB，不得为凑满 16KiB 等待内层（否则挂起）。
+        let (e_io, f_io) = tokio::io::duplex(64 * 1024);
+        let mut writer3 = CommonConn::new(
+            e_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let mut reader3 = CommonConn::new(
+            OneRecordPerPoll { inner: f_io },
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        writer3.write_all(&payload[..8 * 1024]).await.unwrap();
+        writer3.flush().await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), reader3.read(&mut big))
+            .await
+            .expect("单条 record 必须立即交付，不得等凑批挂起")
+            .unwrap();
+        assert_eq!(n, 8 * 1024);
+    }
+
+    /// bd 64wlg：内层读窗经 `with_inner_readbuf` 上报给 `EncryptionConn`
+    /// （缺省 `handshake` 不设 → 0 = 池化 8KiB）。
+    #[tokio::test]
+    async fn encryption_conn_reports_captured_readbuf() {
+        use crate::encryption::EncryptionConn as _;
+
+        let (io, _peer) = tokio::io::duplex(64);
+        let conn = CommonConn::new(
+            io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        )
+        .with_inner_readbuf(64 * 1024);
+        assert_eq!(conn.tls_readbuf_size(), 64 * 1024);
+
+        let (io0, _peer0) = tokio::io::duplex(64);
+        let conn0 = CommonConn::new(
+            io0,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        assert_eq!(conn0.tls_readbuf_size(), 0, "缺省 0 = 池化 8KiB");
     }
 }
