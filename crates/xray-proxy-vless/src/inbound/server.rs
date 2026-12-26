@@ -27,7 +27,7 @@ use tokio::{
     net::TcpStream,
 };
 use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
-use xray_buf::io::{new_reader, new_reader_with_capacity, new_writer};
+use xray_buf::io::{new_reader, new_reader_with_capacity, new_readv_reader_whole, new_writer};
 use xray_common::net::{destination::Destination, network::Network, port::Port};
 use xray_frame::{LogFacade, deadline::Budget};
 use xray_transport::{
@@ -225,10 +225,22 @@ pub async fn serve_vless(
                     },
                 }
             } else {
+                // 裸 TCP 读侧 readv（Go buf.NewReader：*net.TCPConn 实现
+                // syscall.Conn → ReadVReader 分支）：未配 header 伪装 / ENC /
+                // finalmask 时底层即明文 TcpStream，dup 一份读句柄交
+                // finish_tcp_dispatch 装配 ReadVReader；mask/header/ENC 改字节或
+                // 自持读层，对齐 Go 保持顺序读（SingleReader）。
+                let raw_read = if header.is_none()
+                    && options.as_ref().is_none_or(|o| o.decryption.is_none())
+                {
+                    stream.plain().and_then(xray_transport::connection::dup_tcp_stream)
+                } else {
+                    None
+                };
                 // Go hub.go:106-113：无 TLS 时伪装解包直接套在裸连接上。
                 let io =
                     xray_transport::headers::conn::maybe_wrap_server(stream, header.as_deref());
-                handle_connection_with_fallback(
+                handle_connection_with_fallback_inner(
                     io,
                     &handler,
                     &validator,
@@ -239,6 +251,7 @@ pub async fn serve_vless(
                     String::new(),
                     options,
                     None,
+                    raw_read,
                     &task_ctx,
                 )
                 .await
@@ -329,6 +342,34 @@ pub async fn handle_connection_with_fallback<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    handle_connection_with_fallback_inner(
+        stream, handler, validator, fallbacks, peer, local, tls_name, tls_alpn, options, raw_tcp,
+        None, plugin_ctx,
+    )
+    .await
+}
+
+/// [`handle_connection_with_fallback`] 主体；`raw_read` = 裸 TCP 读侧 dup 句柄
+/// （serve_vless 无 TLS 明文体注入；`finish_tcp_dispatch` 据此走 ReadVReader）。
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection_with_fallback_inner<S>(
+    stream: S,
+    handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
+    validator: &Arc<dyn Validator>,
+    fallbacks: Option<Arc<crate::inbound::handler::FallbackPolicy>>,
+    peer: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+    tls_name: String,
+    tls_alpn: String,
+    options: Option<VlessInboundOptions>,
+    raw_tcp: Option<TcpStream>,
+    raw_read: Option<TcpStream>,
+    // §3.5.6 ①类托管：UDP uplink 拆分任务的 spawn 归 arm ctx。
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
     use tokio::io::AsyncReadExt;
 
     /// 类型擦除连接（S 与 ENC 握手产物统一为 boxed trait object；ENC 产物是
@@ -385,6 +426,7 @@ where
             validator,
             options,
             raw_tcp,
+            raw_read,
             splice_directives,
             plugin_ctx,
         )
@@ -456,13 +498,32 @@ where
             local: local.to_string(),
             ..Default::default()
         };
+        // 预读余量 replay：readv 读的是 dup 句柄（共享 socket 内核缓冲，但已读进
+        // `first` 的字节不在其中）⇒ 余量非空时本连接退回顺序读。
+        let (remaining, inner_half) = reader.into_parts();
+        if !remaining.is_empty() {
+            return finish_vless_dispatch(
+                InitialedReader::new(remaining, inner_half),
+                write_half,
+                decoded,
+                handler,
+                options,
+                raw_tcp,
+                None,
+                access,
+                splice_directives,
+                plugin_ctx,
+            )
+            .await;
+        }
         return finish_vless_dispatch(
-            reader,
+            inner_half,
             write_half,
             decoded,
             handler,
             options,
             raw_tcp,
+            raw_read,
             access,
             splice_directives,
             plugin_ctx,
@@ -594,6 +655,7 @@ async fn finish_vless_dispatch<R, W>(
     handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
     options: Option<VlessInboundOptions>,
     raw_tcp: Option<TcpStream>,
+    raw_read: Option<TcpStream>,
     access: xray_app_dispatcher::AccessContext,
     splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
     plugin_ctx: &Arc<xray_frame::PluginContext>,
@@ -653,6 +715,7 @@ where
             handler,
             options,
             raw_tcp,
+            raw_read,
             access,
             splice_directives,
             plugin_ctx,
@@ -667,6 +730,7 @@ where
         handler,
         options,
         raw_tcp,
+        raw_read,
         access,
         splice_directives,
         plugin_ctx,
@@ -686,6 +750,7 @@ async fn finish_vless_command<R, W>(
     handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
     options: Option<VlessInboundOptions>,
     raw_tcp: Option<TcpStream>,
+    raw_read: Option<TcpStream>,
     access: xray_app_dispatcher::AccessContext,
     splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
     plugin_ctx: &Arc<xray_frame::PluginContext>,
@@ -741,6 +806,7 @@ where
                     &decoded,
                     handler,
                     raw_tcp,
+                    raw_read,
                     &access,
                     splice_directives,
                     // bd 2bw8f：入站 TLS 读批窗口（TLS 分支逐连接填，缺省 0 = 8KiB）。
@@ -795,6 +861,7 @@ async fn finish_tcp_dispatch<R, W>(
     decoded: &crate::encoding::server::DecodedRequest,
     handler: &Arc<dyn xray_app_dispatcher::DispatchHandler>,
     raw_tcp: Option<TcpStream>,
+    raw_read: Option<TcpStream>,
     access: &xray_app_dispatcher::AccessContext,
     splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
     // 入站 TLS 读批窗口（bd 2bw8f）：16KiB record 一批交付；0 = 池化 8KiB。
@@ -870,8 +937,15 @@ where
         // 不依赖本臂自推；users-form 回程 2B 根因在出站壳 frozen_reader 未
         // 转发（a4ff9817 已修），与本臂无关。
         (None, _, _) => Link::new(
-            // bd 2bw8f：按入站 TLS 报告容量建读器（0 = 池化 8KiB 不变）。
-            new_reader_with_capacity(reader, readbuf),
+            // 裸 TCP 读侧对齐 Go buf.NewReader（TCPConn → ReadVReader 分支）；
+            // readbuf 只用于 TLS 读批窗口：TLS 路径不注入 raw_read，二者互斥。
+            match raw_read {
+                Some(tcp) => new_readv_reader_whole(tcp),
+                // bd 2bw8f：按入站 TLS 报告容量建读器（0 = 池化 8KiB 不变）。
+                None => new_reader_with_capacity(reader, readbuf),
+            },
+            // F2 服务端写聚合（bd lqvkk 由 writeagg::AggWriter 承接）：非 vision
+            // TCP 分派写端走 writeagg 装配（#1098 语义），读侧 readv 保持本票语义。
             xray_buf::writeagg::maybe_wrap_writer(write_half),
         ),
     };
@@ -1134,7 +1208,8 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     // 公开入口（xray-core REALITY 路直调）：ENC 握手不在此处发生，故不建 DIRECT
     // 透传指令（该路 ENC 握手缺口见 bd tgf3v 报告残留）。生产 tcp/tls 路经
     // `handle_connection_with_fallback` → `handle_connection_inner` 注入。
-    handle_connection_inner(stream, handler, validator, options, raw_tcp, None, plugin_ctx).await
+    handle_connection_inner(stream, handler, validator, options, raw_tcp, None, None, plugin_ctx)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)] // 内层在公开入口基础上多一个 ENC 透传指令
@@ -1144,6 +1219,7 @@ async fn handle_connection_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
     validator: &Arc<dyn Validator>,
     options: Option<VlessInboundOptions>,
     raw_tcp: Option<TcpStream>,
+    raw_read: Option<TcpStream>,
     splice_directives: Option<std::sync::Arc<crate::encryption::SpliceDirectives>>,
     // §3.5.6 ①类托管：UDP uplink 拆分任务的 spawn 归 arm ctx。
     plugin_ctx: &Arc<xray_frame::PluginContext>,
@@ -1185,6 +1261,7 @@ async fn handle_connection_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
         handler,
         options,
         raw_tcp,
+        raw_read,
         access,
         splice_directives,
         plugin_ctx,
@@ -1431,6 +1508,313 @@ mod tests {
         let got = reader.await.unwrap();
         assert_eq!(got.len(), LEN, "回显长度必须一致（无截断）");
         assert!(got == payload, "回显字节必须逐字节一致（无错序/损坏）");
+    }
+
+    /// 读侧 readv 行为：raw TCP 派发建出的读器必须多缓冲聚合读（ReadVReader），
+    /// 且多批量载荷逐字节守恒、半关闭后以空批（EOF）收尾。
+    ///
+    /// 负向对照：把 raw_read 传 None（回退 SingleReader）时 `multi_batch` 必为
+    /// false（每批恒 1 buffer、≤8KiB）→ 断言红。
+    #[tokio::test]
+    async fn raw_tcp_read_side_aggregates_multiple_buffers_and_sees_eof() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct Collect {
+            got: Arc<parking_lot::Mutex<Vec<u8>>>,
+            multi_batch: Arc<AtomicBool>,
+            eof_seen: Arc<AtomicBool>,
+        }
+
+        impl xray_app_dispatcher::DispatchHandler for Collect {
+            fn tag(&self) -> &str {
+                "collect"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                mut link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                let got = Arc::clone(&self.got);
+                let multi_batch = Arc::clone(&self.multi_batch);
+                let eof_seen = Arc::clone(&self.eof_seen);
+                Box::pin(async move {
+                    loop {
+                        let mb = link.reader.read_multi_buffer().await.expect("read ok");
+                        if mb.is_empty() {
+                            eof_seen.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        if mb.buffer_count() > 1 {
+                            multi_batch.store(true, Ordering::SeqCst);
+                        }
+                        got.lock().extend_from_slice(&mb.to_vec());
+                    }
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..96 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let client = xray_common::testing::spawn("vless-readv-client", async move {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.write_all(&payload).await.unwrap();
+            sock.shutdown().await.unwrap();
+            // 等对端读到 EOF 关闭连接（避免 client 端提前 drop 影响发送缓冲）。
+            let mut buf = [0u8; 1];
+            let _ = sock.read(&mut buf).await;
+        });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        // 让客户端先把 64KiB+ 灌进内核接收队列：ensure readv 首次扩容后即见多缓冲在队。
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let raw_read =
+            xray_transport::connection::dup_tcp_stream(&server_stream).expect("dup raw tcp");
+        let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let multi_batch = Arc::new(AtomicBool::new(false));
+        let eof_seen = Arc::new(AtomicBool::new(false));
+        let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = Arc::new(Collect {
+            got: Arc::clone(&got),
+            multi_batch: Arc::clone(&multi_batch),
+            eof_seen: Arc::clone(&eof_seen),
+        });
+        let decoded = crate::encoding::server::DecodedRequest {
+            address: Some(Address::from_ipv4_bytes([127, 0, 0, 1])),
+            port: Some(443),
+            ..Default::default()
+        };
+        let access = xray_app_dispatcher::AccessContext::default();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            finish_tcp_dispatch(
+                server_stream,
+                tokio::io::sink(),
+                &decoded,
+                &handler,
+                None,
+                Some(raw_read),
+                &access,
+                None,
+                0,
+            ),
+        )
+        .await
+        .expect("dispatch timeout")
+        .expect("dispatch ok");
+
+        let got = got.lock().clone();
+        assert_eq!(got.len(), expected.len(), "字节守恒");
+        assert!(got == expected, "内容逐字节一致");
+        assert!(
+            multi_batch.load(Ordering::SeqCst),
+            "readv 必须聚合多缓冲（SingleReader 恒单缓冲）"
+        );
+        assert!(eof_seen.load(Ordering::SeqCst), "对端 FIN 必须表现为空批 EOF");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client).await;
+    }
+
+    /// 裸 TCP 入站全链路：请求头与载荷合并同包、分块部分写、半关闭 EOF，逐字节守恒。
+    #[tokio::test]
+    async fn vless_inbound_raw_tcp_coalesced_header_payload_and_half_close() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("vless-raw-coalesce-echo", async move {
+            let (mut sock, _) = echo_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()))
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let (uuid, validator) = make_validator_with_user();
+        let vless_listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        let ohm_clone = Arc::clone(&ohm);
+        let validator_clone = Arc::clone(&validator);
+        xray_common::testing::spawn("vless-raw-coalesce-serve", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                None,
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+        let addons = empty_addons();
+        let dest_addr = Address::from_ipv4_bytes([127, 0, 0, 1]);
+        let mut wire = Vec::new();
+        encode_request_header(
+            &mut wire,
+            VERSION,
+            &uuid,
+            VlessCommand::Tcp,
+            Some(&dest_addr),
+            Some(echo_port),
+            &addons,
+        )
+        .await
+        .unwrap();
+        let payload: Vec<u8> = (0..48 * 1024u32).map(|i| (i % 251) as u8).collect();
+        // 请求头 + 载荷同一 write 下发：decode 只读走头，余量留在 socket 供 readv 读。
+        wire.extend_from_slice(&payload);
+        client.write_all(&wire).await.unwrap();
+
+        let _resp_addons = decode_response_header(&mut client, VERSION).await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_exact(&mut got))
+            .await
+            .expect("coalesced echo timeout")
+            .unwrap();
+        assert!(got == payload, "头+载荷同包不得丢字节（readv 接管读侧）");
+
+        // 分块写（部分读：每块远小于 8KiB 读块）+ 每块回显。
+        for chunk in [&b"first-part"[..], &b"second-part"[..], &b"third"[..]] {
+            client.write_all(chunk).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let mut echoed = vec![0u8; chunk.len()];
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read_exact(&mut echoed))
+                .await
+                .expect("chunk echo timeout")
+                .unwrap();
+            assert_eq!(echoed, chunk, "分块部分读回显错位");
+        }
+
+        // 半关闭：echo 侧读到 EOF 后关闭 → 客户端读侧必须以 EOF 收尾。
+        client.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut tail))
+            .await
+            .expect("half-close EOF timeout")
+            .unwrap();
+        assert!(tail.is_empty(), "半关闭后不得再有载荷字节");
+    }
+
+    /// 配 fallbacks 时的裸 TCP 读侧：
+    /// - 头单独先到（预读余量为空）→ readv 接管读侧；
+    /// - 头+载荷同包（预读余量非空）→ 余量 replay 后顺序读；
+    /// 两条路径都不得丢字节。
+    #[tokio::test]
+    async fn vless_fallback_pre_read_paths_preserve_bytes() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("vless-fallback-preload-echo", async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                });
+            }
+        });
+
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()))
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let (uuid, validator) = make_validator_with_user();
+        let vless_listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        let ohm_clone = Arc::clone(&ohm);
+        let validator_clone = Arc::clone(&validator);
+        xray_common::testing::spawn("vless-fallback-preload-serve", async move {
+            let _ = serve_vless(
+                vless_listener,
+                ohm_clone,
+                validator_clone,
+                None,
+                Some(Arc::new(crate::inbound::handler::FallbackPolicy::new())),
+                None,
+                test_plugin_ctx(),
+            )
+            .await;
+        });
+
+        let addons = empty_addons();
+        let dest_addr = Address::from_ipv4_bytes([127, 0, 0, 1]);
+
+        // 连接 1：只发头 → 预读余量空 → readv 路径。
+        let mut c1 = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+        encode_request_header(
+            &mut c1,
+            VERSION,
+            &uuid,
+            VlessCommand::Tcp,
+            Some(&dest_addr),
+            Some(echo_port),
+            &addons,
+        )
+        .await
+        .unwrap();
+        let _ = decode_response_header(&mut c1, VERSION).await.unwrap();
+        let p1: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 251) as u8).collect();
+        c1.write_all(&p1).await.unwrap();
+        let mut g1 = vec![0u8; p1.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(5), c1.read_exact(&mut g1))
+            .await
+            .expect("fallback readv echo timeout")
+            .unwrap();
+        assert!(g1 == p1, "预读余量为空时 readv 路径不得丢字节");
+
+        // 连接 2：头+载荷同一 write → 预读余量非空 → replay 路径。
+        let mut c2 = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+        let mut wire = Vec::new();
+        encode_request_header(
+            &mut wire,
+            VERSION,
+            &uuid,
+            VlessCommand::Tcp,
+            Some(&dest_addr),
+            Some(echo_port),
+            &addons,
+        )
+        .await
+        .unwrap();
+        let p2: Vec<u8> = (0..16 * 1024u32).map(|i| (i % 251) as u8).collect();
+        wire.extend_from_slice(&p2);
+        c2.write_all(&wire).await.unwrap();
+        let _ = decode_response_header(&mut c2, VERSION).await.unwrap();
+        let mut g2 = vec![0u8; p2.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(5), c2.read_exact(&mut g2))
+            .await
+            .expect("fallback replay echo timeout")
+            .unwrap();
+        assert!(g2 == p2, "预读余量 replay 路径不得丢字节");
     }
 
     /// 无效用户（validator 中不存在）→ 连接被关闭，client 收到 EOF 或 decode 错误。
@@ -3433,6 +3817,7 @@ mod tests {
                 tokio::io::sink(),
                 &decoded,
                 &handler,
+                None,
                 None,
                 &access,
                 None,

@@ -978,6 +978,53 @@ mod tests {
         assert_eq!(total, TOTAL, "短读全程字节守恒");
     }
 
+    /// EAGAIN/挂起就绪（readable 返回 Pending → 唤醒后重试）+ 部分读 + EOF：
+    /// 读端先于写端就绪挂起，晚到的小块先交付、随后的大块按当前策略聚合，
+    /// 最后 FIN 产出空 MultiBuffer；全程字节守恒。
+    #[tokio::test]
+    async fn pending_read_wakes_on_late_write_then_partial_then_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        use tokio::io::AsyncWriteExt;
+        let writer = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // 读端先挂起（readable Pending），50ms 后才来首块 100B（部分读）。
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            s.write_all(&[0x11u8; 100]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            // 再来一块 2×8KiB+：填满首缓冲后进 readv 多缓冲。
+            s.write_all(&vec![0x22u8; 17 * 1024]).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rd, _wr) = sock.into_split();
+        let mut reader = ReadVReader::new(rd);
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_multi())
+            .await
+            .expect("pending read timeout")
+            .expect("read ok");
+        assert_eq!(first.len(), 100, "晚到首块按实收交付（部分读）");
+        assert_eq!(first.buffer_count(), 1);
+        assert!(first.iter().all(|b| b.bytes().iter().all(|&x| x == 0x11)));
+
+        let mut rest = Vec::new();
+        loop {
+            let mb = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_multi())
+                .await
+                .expect("read timeout")
+                .expect("read ok");
+            if mb.is_empty() {
+                break;
+            }
+            rest.extend_from_slice(&mb.to_vec());
+        }
+        writer.await.unwrap();
+        assert_eq!(rest.len(), 17 * 1024, "后续读字节守恒");
+        assert!(rest.iter().all(|&b| b == 0x22), "内容一致");
+    }
+
     /// 16KiB 请求-响应稳态：2 缓冲轮只填满 1 个 8KiB 后不得降回 1 缓冲，
     /// 否则每个 16KiB 突发都被拆成两次 8KiB 读（下游 MuxWriter 只能逐帧写）。
     #[tokio::test]
