@@ -56,8 +56,10 @@ struct Args {
     /// 输出目录（metrics.csv + summary.md）。
     #[arg(long, default_value = "stress-out")]
     out_dir: std::path::PathBuf,
-    /// 泄漏判定阈值：RSS 线性增长超过基线的 X %/h 记 SUSPECT。
-    #[arg(long, default_value_t = 5.0)]
+    /// 泄漏判定阈值：RSS 稳态斜率 > X MB/h 判 SUSPECT（bd he2fd：绝对口径，
+    /// 默认 1200 MB/h = 20 MB/min，与 tools/check_stress_leak.py --rss-slope-max 同锚；
+    /// 旧 %/h 口径在小基线进程上放大斜率造成假阳）。
+    #[arg(long, default_value_t = 1200.0)]
     leak_threshold: f64,
     /// S2 长连接条数。
     #[arg(long, default_value_t = 4)]
@@ -466,7 +468,7 @@ async fn run(
     if let Some(v) = xray_stress::report::judge_leak(rss, args.leak_threshold) {
         if v.suspect {
             println!(
-                "[xray-stress] WARNING: leak SUSPECT — slope {:.2} MB/h ({:.2} %/h > {:.1} %/h)",
+                "[xray-stress] WARNING: leak SUSPECT — slope {:.2} MB/h ({:.2} %/h > {:.0} MB/h)",
                 v.slope_mb_per_h, v.slope_pct_per_h, args.leak_threshold
             );
         }
