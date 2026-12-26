@@ -97,6 +97,7 @@ async fn trojan_udp_response_frame_allocs() {
         String::new(),
         xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
         None,
+        0,
     );
 
     let flow = async {
