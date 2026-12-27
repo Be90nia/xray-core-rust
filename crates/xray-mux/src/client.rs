@@ -14,7 +14,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use tokio::{
@@ -232,11 +232,22 @@ impl ClientManager {
 ///
 /// 对应 Go 版本 `IncrementalWorkerPicker`。
 /// 维护 Worker 列表，优先使用已有可用 Worker，
-/// 不可用时通过 Factory 创建新 Worker。
+/// 不可用时通过 Factory 创建新 Worker；在建拨号经 `dial_slot` 串行化
+/// （single-flight，Go `Pool.Admit` 的 `p.opening` 同构，bd yxjbo）：
+/// 同一时刻至多 1 条在建 carrier。
 pub struct IncrementalWorkerPicker {
     factory: Arc<dyn ClientWorkerFactory>,
     /// Arc 化：周期清理 task 持 `Weak` 引用，picker drop 后 task 自行退出（无孤儿）。
     workers: Arc<Mutex<Vec<Arc<ClientWorker>>>>,
+    /// 在建拨号槽（bd yxjbo R1）：槽占用者独占 `factory.create()`；判定在
+    /// workers 锁内（try_lock 非阻塞）、等待在锁外——禁持锁跨 I/O（GH #140
+    /// ingress 纪律 #4 同源）。守卫 RAII 释放覆盖拨号者 future 取消，队首
+    /// 等待者接管重试。
+    dial_slot: Mutex<()>,
+    /// GH #676 兜底计数（bd yxjbo 设计红线 7.3）：拨号完成时二次查命中既有
+    /// 可用 worker 而被 close 的猜测 carrier 数。single-flight 下稳态应为 0
+    /// （仅会话在拨号途中结束释放容量时 >0）；yxjbo 打点门消费。
+    wasted_dials: AtomicUsize,
     cleanup_started: AtomicBool,
     /// B6（bd t975）：清理 task 唯一托管口（坑约束 5）。scope 随 picker drop
     /// 兜底 abort；task 本身持 `Weak`，正常路径先于 scope 退出。
@@ -249,6 +260,8 @@ impl IncrementalWorkerPicker {
         Self {
             factory,
             workers: Arc::new(Mutex::new(Vec::new())),
+            dial_slot: Mutex::new(()),
+            wasted_dials: AtomicUsize::new(0),
             cleanup_started: AtomicBool::new(false),
             fx: ComponentScope::new("xray_mux::picker"),
         }
@@ -256,14 +269,24 @@ impl IncrementalWorkerPicker {
 
     /// 内部选择逻辑：查找可用 Worker 或创建新 Worker。
     ///
-    /// 对应 Go 版本 `pickInternal`。
+    /// 对应 Go 版本 `pickInternal` + `Pool.Admit`（bd yxjbo R1，在建拨号
+    /// single-flight）：找不到可用 Worker 时先竞争在建拨号槽 `dial_slot`——
+    /// 拿到槽者独占 `factory.create()`，其余调用者锁外排队等槽释放，醒来
+    /// 回环重扫复用。并发首波 K 子流的物理拨号从 K 条收紧为
+    /// ceil(K/concurrency)，浪费握手归零；同一时刻至多 1 条在建 carrier
+    /// （Go `p.opening` 同构）。
     ///
-    /// 防止 `drop(workers) → factory.create() → re-acquire` 期间的并发穿透：
-    /// 重新加锁后必须二次检查 find_available，否则 N 个并发任务会
-    /// 创建 N 个 Worker 而非共享 1 个（Go 源码也是同一约束，靠 mutex 串行化）。
+    /// 槽守卫 RAII 释放覆盖拨号者取消：拨号 future 被 drop（Go 侧 ctx 取消
+    /// 同位）即释放槽位，队首等待者接管重试——失败不吞错、等待者不永等
+    /// （设计红线 7.4）。重新加锁后的二次检查保留：拨号途中既有 worker 可能
+    /// 释放容量（会话结束），此刻优先复用并 close 猜测新建的 carrier
+    /// （GH #676，计入 `wasted_dials`）。
+    ///
+    /// 与 Go 的实现差异（红线 7.5）：等待原语用 tokio Mutex 槽位而非
+    /// opening chan + 广播——互斥语义等价；RAII 释放覆盖 drop 取消（Go 靠
+    /// ctx.Err 闭环）；顺次唤醒，免 Go 广播的整波重扫惊群。
     pub async fn pick_internal(&self) -> Option<Arc<ClientWorker>> {
-        // 第一次加锁：找可用 Worker；找不到时 drop 锁再创建（避免长 factory.create 持锁）。
-        {
+        loop {
             let mut workers = self.workers.lock().await;
             if let Some(idx) = Self::find_available(&workers) {
                 let len = workers.len();
@@ -274,38 +297,56 @@ impl IncrementalWorkerPicker {
             }
             // 清理已关闭的 Worker
             workers.retain(|w| !w.is_closed());
-        } // 锁在这里 drop
+            // 在建拨号槽竞争（bd yxjbo R1）：try_lock 非阻塞，锁内判定、
+            // 锁外等待（锁临界区内零 await，红线 7.1）。
+            let _slot = match self.dial_slot.try_lock() {
+                Ok(slot) => slot,
+                Err(_) => {
+                    // 已有在建拨号：锁外等槽释放（Go 等待者阻塞在 p.opening 上），
+                    // 醒来回环重扫；拨号失败/取消时槽由 RAII 释放，队首等待者
+                    // 接管重试——失败不吞错、等待者不永等（红线 7.4）。
+                    drop(workers);
+                    let _guard = self.dial_slot.lock().await;
+                    continue;
+                },
+            };
+            // 本调用者独占发起拨号（Go `p.opening = make(chan struct{})`）；
+            // 槽守卫持至收尾返回——在建窗口内其余 pick 一律排队，future 被
+            // drop 时守卫随之释放（取消无残留）。
+            drop(workers);
 
-        // 锁外创建（factory.create 可能耗时：DNS / TCP 拨号）。
-        let worker = self.factory.create().await;
-        let mut workers = self.workers.lock().await;
-        // 二次检查：并发穿透保护——其他任务可能在我们创建期间也
-        // 创建了 worker 并 push 进列表；此刻优先复用现有可用 worker。
-        if let Some(idx) = Self::find_available(&workers) {
-            let len = workers.len();
-            if idx != len - 1 {
-                workers.swap(idx, len - 1);
+            // 锁外创建（factory.create 可能耗时：DNS / TCP 拨号）。
+            let worker = self.factory.create().await;
+
+            let mut workers = self.workers.lock().await;
+            // 二次检查：拨号途中既有 worker 可能释放容量（会话结束），此刻
+            // 优先复用现有可用 worker；猜测新建的这条 carrier 显式 close 并
+            // 计数（GH #676：连接已建即浪费，必须触发 carrier 任务收尾防泄漏）。
+            if let Some(idx) = Self::find_available(&workers) {
+                let len = workers.len();
+                if idx != len - 1 {
+                    workers.swap(idx, len - 1);
+                }
+                self.wasted_dials.fetch_add(1, Ordering::Relaxed);
+                worker.close();
+                return Some(workers[len - 1].clone());
             }
-            // GH #676：本次新建的猜测 worker 不入表，必须显式 close 触发
-            // carrier 任务收尾，否则连接/任务泄漏到空闲监视超时。
-            worker.close();
-            return Some(workers[len - 1].clone());
-        }
-        // 真的没有可用 worker → push 本次创建的结果
-        workers.push(worker.clone());
-        // 首次创建 Worker 时启动周期清理任务（Go client.go:109-122
-        // `cleanupTask` Periodic 30s，PICKER_CLEANUP_INTERVAL 对齐）。
-        // compare_exchange 保证仅 spawn 一次；修复前只 store 无 reader
-        // ——cleanup_started 是死代码，关闭 Worker 永不清理（bd me7k）。
-        if self
-            .cleanup_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            self.spawn_cleanup_task();
-        }
+            // 真的没有可用 worker → push 本次创建的结果
+            workers.push(worker.clone());
+            // 首次创建 Worker 时启动周期清理任务（Go client.go:109-122
+            // `cleanupTask` Periodic 30s，PICKER_CLEANUP_INTERVAL 对齐）。
+            // compare_exchange 保证仅 spawn 一次；修复前只 store 无 reader
+            // ——cleanup_started 是死代码，关闭 Worker 永不清理（bd me7k）。
+            if self
+                .cleanup_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.spawn_cleanup_task();
+            }
 
-        Some(worker)
+            return Some(worker);
+        }
     }
 
     /// 查找可用的 Worker 索引。
@@ -358,6 +399,15 @@ impl IncrementalWorkerPicker {
     /// 获取 Worker 数量。
     pub async fn worker_count(&self) -> usize {
         self.workers.lock().await.len()
+    }
+
+    /// 被猜测 close 的 carrier 计数（GH #676 兜底路径，bd yxjbo 红线 7.3）。
+    ///
+    /// single-flight 稳态应为 0；>0 表示拨号途中既有 worker 释放了容量（会话
+    /// 结束），二次查命中后猜测新建的 carrier 被 close 收尾。
+    #[must_use]
+    pub fn wasted_dial_count(&self) -> usize {
+        self.wasted_dials.load(Ordering::Relaxed)
     }
 }
 
@@ -1652,7 +1702,8 @@ mod tests {
     }
 
     /// 慢 factory：create 期间人为通知+等待——让并发 pick_internal 有窗口期
-    /// 进入 race 区域，验证二次检查生效。Notify 不可 clone，外层用 Arc 包装。
+    /// 进入 race 区域，验证在建拨号串行化（single-flight）生效。
+    /// Notify 不可 clone，外层用 Arc 包装。
     struct SlowFactory {
         strategy: ClientStrategy,
         create_started: Arc<tokio::sync::Notify>,
@@ -1667,8 +1718,8 @@ mod tests {
         }
     }
 
-    /// 并发 pick_internal：N 个 task 同时调，期望 worker_count 远小于 N
-    /// （无二次检查 = N 个 worker，无 race 防护 = N；二次检查生效 = 1-2）。
+    /// 并发 pick_internal（R1 single-flight）：N 个 task 同时调，首个独占在
+    /// 建拨号、其余锁外排队，醒来复扫复用 → worker_count 恰为 1（bd yxjbo）。
     #[tokio::test]
     async fn test_incremental_picker_concurrent_pick_does_not_penetrate() {
         let strategy = ClientStrategy::default();
@@ -1691,112 +1742,310 @@ mod tests {
             }));
         }
 
-        // 等一小段时间让 N 个 task 全部阻塞在 SlowFactory::create 内。
+        // 等一小段时间让首个 task 阻塞在 SlowFactory::create 内、其余排队等
+        // 在建拨号槽。
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         can_finish.notify_waiters();
         for h in handles {
             let _ = h.await;
         }
         let count = picker.worker_count().await;
-        assert!(
-            count <= 2,
-            "concurrent pick_internal must not create > 2 workers (N={N}, got {count})"
-        );
-        assert!(count >= 1, "must have created at least 1 worker");
+        assert_eq!(count, 1, "single-flight must serialize to one dial (N={N}, got {count})");
     }
 
-    /// GH #676：并发首建时后到的调用方复查命中既有 worker，必须显式 close
-    /// 自己猜测新建的 worker（carrier 任务随之退出），只保留被选中的一条。
+    /// GH #676 兜底路径（R1 后唯一触发形态，bd yxjbo 设计红线 7.3）：拨号在飞
+    /// 期间既有 worker 释放容量（会话结束）→ 拨号完成时二次查命中 → 猜测新建
+    /// 的 carrier 不入表、显式 close 收尾并计入浪费。single-flight 稳态波次下
+    /// 此计数应为 0（契约①钉死），本测钉死 >0 时的收尾行为。
     #[tokio::test]
-    async fn concurrent_pick_closes_speculative_workers() {
-        use std::sync::Mutex as StdMutex;
-
-        /// 挂住的 carrier 并记录活跃条数：worker.close 中断管道后 dispatch 退出。
-        #[derive(Debug)]
-        struct TrackingUnderlying {
-            active: Arc<AtomicUsize>,
-        }
-        impl xray_app_dispatcher::DispatchHandler for TrackingUnderlying {
-            fn tag(&self) -> &str {
-                "tracking"
-            }
-
-            fn dispatch(
-                &self,
-                _dest: &Destination,
-                link: xray_transport::link::Link,
-            ) -> xray_app_dispatcher::default::PinFuture<()> {
-                let active = Arc::clone(&self.active);
-                Box::pin(async move {
-                    struct Guard(Arc<AtomicUsize>);
-                    impl Drop for Guard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    }
-                    active.fetch_add(1, Ordering::SeqCst);
-                    let _guard = Guard(active);
-                    let mut reader = BufferedReader::new(link.reader);
-                    while let Ok(mb) = reader.read_multi_buffer().await {
-                        if mb.is_empty() {
-                            break;
-                        }
-                    }
-                })
-            }
-        }
-
-        struct RacingFactory {
+    async fn speculative_worker_closed_when_capacity_frees_mid_dial() {
+        /// 首次 create 直通，其后挂住拨号（人工 widen 在建窗口）。
+        struct GateAfterFirstFactory {
             inner: DialingWorkerFactory,
-            barrier: Arc<tokio::sync::Barrier>,
-            created: Arc<StdMutex<Vec<Arc<ClientWorker>>>>,
+            creates: Arc<AtomicUsize>,
+            gate: Arc<tokio::sync::Notify>,
         }
         #[async_trait::async_trait]
-        impl ClientWorkerFactory for RacingFactory {
+        impl ClientWorkerFactory for GateAfterFirstFactory {
             async fn create(&self) -> Arc<ClientWorker> {
-                self.barrier.wait().await;
-                let worker = self.inner.create().await;
-                self.created.lock().expect("created ledger").push(Arc::clone(&worker));
-                worker
+                let n = self.creates.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    // notify_one 存许可：等待者未及注册也不丢唤醒。
+                    self.gate.notified().await;
+                }
+                self.inner.create().await
             }
         }
 
-        const N: usize = 4;
-        let active = Arc::new(AtomicUsize::new(0));
-        let created = Arc::new(StdMutex::new(Vec::new()));
-        let factory = Arc::new(RacingFactory {
-            inner: DialingWorkerFactory::new(
-                Arc::new(TrackingUnderlying { active: Arc::clone(&active) }),
-                ClientStrategy::default(),
-            ),
-            barrier: Arc::new(tokio::sync::Barrier::new(N)),
-            created: Arc::clone(&created),
+        let strategy = ClientStrategy { max_concurrency: 1, max_connection: 0 };
+        let creates = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let factory = Arc::new(GateAfterFirstFactory {
+            inner: DialingWorkerFactory::new(Arc::new(HangingUnderlying), strategy.clone()),
+            creates: Arc::clone(&creates),
+            gate: Arc::clone(&gate),
         });
         let picker = Arc::new(IncrementalWorkerPicker::new(factory));
 
-        let mut handles = Vec::new();
-        for _ in 0..N {
-            let picker = Arc::clone(&picker);
-            #[allow(clippy::disallowed_methods, reason = "测试：并发 picker 竞争任务")]
-            handles.push(tokio::spawn(async move { picker.pick_internal().await }));
-        }
-        for h in handles {
-            h.await.expect("pick task").expect("worker picked");
-        }
+        // W0：首建（直通），占满容量（C=1）。
+        let w0 = picker.pick_internal().await.expect("bootstrap worker");
+        let held = w0.admit_session().await.expect("fill capacity");
+        assert!(w0.is_full(), "C=1 with one active session must be full");
 
-        let workers = created.lock().expect("created ledger").clone();
-        assert_eq!(workers.len(), N, "all callers raced through factory.create");
-        let closed = workers.iter().filter(|w| w.is_closed()).count();
-        assert_eq!(closed, N - 1, "speculative workers must be closed; only picked one stays open");
-        assert_eq!(picker.worker_count().await, 1, "only the selected worker is inserted");
-        // 被 close 的 worker 的 carrier 任务必须退出（TrackingUnderlying 读管道收 EOF）。
+        // 在建拨号（第二次 create，挂住）：W0 满 → pick 必然走拨号。
+        let dial = {
+            let picker = Arc::clone(&picker);
+            #[allow(clippy::disallowed_methods, reason = "测试：在建拨号任务")]
+            tokio::spawn(async move { picker.pick_internal().await })
+        };
         tokio::time::timeout(Duration::from_secs(2), async {
-            while active.load(Ordering::SeqCst) != 1 {
+            while creates.load(Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("speculative carrier tasks must finish after close");
+        .expect("dial must be in flight");
+
+        // 拨号途中 W0 释放容量：会话结束 → is_full 翻假。
+        held.close().await;
+
+        // 放行拨号：二次查命中 W0 → 猜测 carrier 被 close（GH #676 计数 +1）。
+        gate.notify_one();
+        let picked = tokio::time::timeout(Duration::from_secs(2), dial)
+            .await
+            .expect("dial task join")
+            .expect("pick task join")
+            .expect("worker picked");
+        assert_eq!(creates.load(Ordering::SeqCst), 2, "bootstrap + one gated dial");
+        assert!(Arc::ptr_eq(&picked, &w0), "second check must reuse the freed existing worker");
+        assert_eq!(
+            picker.wasted_dial_count(),
+            1,
+            "guess-closed speculative carrier must be counted (red line 7.3)"
+        );
+        assert_eq!(picker.worker_count().await, 1, "speculative worker must not be inserted");
+    }
+
+    // ========== bd yxjbo R1：在建拨号 single-flight 契约 ==========
+
+    /// R1 契约①：同目标 K=8 并发子流（concurrency=2）→ 物理拨号恰为
+    /// ceil(8/2)=4、浪费 == 0。
+    ///
+    /// 子流语义对齐 `dispatch_via_picker`：pick → admit，容量触顶回环重 pick。
+    /// 确定性论证：第 n 条拨号仅在既有 n-1 条 carrier 全满（(n-1)*C 条活跃
+    /// 会话）时发生 → 拨号数恰为 ceil(K/C)；测试期会话只增不关 → 拨号途中
+    /// 不会出现可用 worker → 二次查永不命中 → 浪费恒 0。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_subflows_dial_exactly_ceil_k_over_concurrency() {
+        use std::sync::atomic::AtomicBool;
+
+        let strategy = ClientStrategy { max_concurrency: 2, max_connection: 0 };
+        let creates = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(CountingFactory {
+            inner: DialingWorkerFactory::new(Arc::new(HangingUnderlying), strategy.clone()),
+            creates: Arc::clone(&creates),
+        });
+        let picker = Arc::new(IncrementalWorkerPicker::new(factory));
+
+        const K: usize = 8;
+        const C: usize = 2;
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..K {
+            let picker = Arc::clone(&picker);
+            let acquired = Arc::clone(&acquired);
+            let released = Arc::clone(&released);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发子流任务")]
+            handles.push(tokio::spawn(async move {
+                let session = loop {
+                    let worker = picker.pick_internal().await.expect("worker available");
+                    match worker.admit_session().await {
+                        Ok(s) => break s,
+                        Err(_) => continue, // 容量触顶 → 回环重 pick（对齐重试环）
+                    }
+                };
+                acquired.fetch_add(1, Ordering::SeqCst);
+                // 持会话到断言完成：活跃会话撑住 carrier 占用（拨号计数前提）。
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                drop(session);
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while acquired.load(Ordering::SeqCst) < K {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all subflows must acquire sessions");
+
+        assert_eq!(
+            creates.load(Ordering::SeqCst),
+            K.div_ceil(C),
+            "physical dials must be exactly ceil(K/concurrency)"
+        );
+        assert_eq!(
+            picker.wasted_dial_count(),
+            0,
+            "no carrier may be guess-closed while sessions only accumulate"
+        );
+
+        released.store(true, Ordering::SeqCst);
+        for h in handles {
+            h.await.expect("subflow task join");
+        }
+    }
+
+    /// R1 契约②：不同目标（不同 picker 实例）互不串——A 的在建拨号挂住时，
+    /// B 的子流独立完成；single-flight 按实例隔离（Go 一个 handler 一个 Pool，
+    /// client.go NewClient 同构）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn independent_pickers_do_not_serialize_each_other() {
+        /// 拨号在 gate 放行前挂住（人工 widen A 的在建窗口）。
+        struct GatedFactory {
+            inner: DialingWorkerFactory,
+            creates: Arc<AtomicUsize>,
+            gate: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ClientWorkerFactory for GatedFactory {
+            async fn create(&self) -> Arc<ClientWorker> {
+                self.creates.fetch_add(1, Ordering::SeqCst);
+                // notify_one 存许可：等待者未及注册也不丢唤醒。
+                self.gate.notified().await;
+                self.inner.create().await
+            }
+        }
+
+        let strategy = ClientStrategy::default();
+        let a_creates = Arc::new(AtomicUsize::new(0));
+        let a_gate = Arc::new(tokio::sync::Notify::new());
+        let picker_a = Arc::new(IncrementalWorkerPicker::new(Arc::new(GatedFactory {
+            inner: DialingWorkerFactory::new(Arc::new(HangingUnderlying), strategy.clone()),
+            creates: Arc::clone(&a_creates),
+            gate: Arc::clone(&a_gate),
+        })));
+
+        let b_creates = Arc::new(AtomicUsize::new(0));
+        let picker_b = Arc::new(IncrementalWorkerPicker::new(Arc::new(CountingFactory {
+            inner: DialingWorkerFactory::new(Arc::new(HangingUnderlying), strategy.clone()),
+            creates: Arc::clone(&b_creates),
+        })));
+
+        // A：4 并发子流，首个滞留在 A 的在建拨号窗口内、其余排队。
+        let mut a_handles = Vec::new();
+        for _ in 0..4 {
+            let picker = Arc::clone(&picker_a);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发子流任务")]
+            a_handles.push(tokio::spawn(async move { picker.pick_internal().await }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while a_creates.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("A dial must start");
+
+        // B：4 并发子流在 A 拨号仍挂住时全部完成（互不串的直接证据）。
+        let mut b_handles = Vec::new();
+        for _ in 0..4 {
+            let picker = Arc::clone(&picker_b);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发子流任务")]
+            b_handles.push(tokio::spawn(async move { picker.pick_internal().await }));
+        }
+        let b_results = tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut out = Vec::new();
+            for h in b_handles {
+                out.push(h.await.expect("B pick task").expect("B worker"));
+            }
+            out
+        })
+        .await
+        .expect("B subflows must complete while A dial is in flight");
+        assert!(b_results.iter().all(|w| !w.is_closed()));
+        assert_eq!(b_creates.load(Ordering::SeqCst), 1, "B stays single-flight");
+        assert_eq!(a_creates.load(Ordering::SeqCst), 1, "A has exactly one in-flight dial");
+
+        // 放行 A：等待者醒来复扫复用，4 个 pick 全部成功且不再拨号。
+        a_gate.notify_one();
+        let a_results = tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut out = Vec::new();
+            for h in a_handles {
+                out.push(h.await.expect("A pick task").expect("A worker"));
+            }
+            out
+        })
+        .await
+        .expect("A waiters must wake after the dial completes");
+        assert!(a_results.iter().all(|w| !w.is_closed()));
+        assert_eq!(a_creates.load(Ordering::SeqCst), 1, "A stays single-flight after wake");
+        assert_eq!(picker_a.wasted_dial_count(), 0, "no guess-close on plain first wave");
+    }
+
+    /// R1 契约③：拨号失败 → 槽位 RAII 释放（清 pending）、队首等待者接管重试
+    /// 成功、等待者不死等；失败 carrier 关闭态返回给拨号者自身调用方（A0 既有
+    /// 语义，消费方重试环处理）、不入复用面（find_available 跳过 closed，
+    /// miss 扫 retain 扫除）——无泄漏。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dial_failure_wakes_waiters_and_clears_pending() {
+        /// 首次 create 失败替身：worker 建立即关闭（carrier 断开同型）。
+        struct FailOnceFactory {
+            inner: DialingWorkerFactory,
+            creates: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl ClientWorkerFactory for FailOnceFactory {
+            async fn create(&self) -> Arc<ClientWorker> {
+                let n = self.creates.fetch_add(1, Ordering::SeqCst);
+                let worker = self.inner.create().await;
+                if n == 0 {
+                    worker.close();
+                }
+                worker
+            }
+        }
+
+        let creates = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(FailOnceFactory {
+            inner: DialingWorkerFactory::new(
+                Arc::new(HangingUnderlying),
+                ClientStrategy::default(),
+            ),
+            creates: Arc::clone(&creates),
+        });
+        let picker = Arc::new(IncrementalWorkerPicker::new(factory));
+
+        const K: usize = 4;
+        let mut handles = Vec::new();
+        for _ in 0..K {
+            let picker = Arc::clone(&picker);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发子流任务")]
+            handles.push(tokio::spawn(async move { picker.pick_internal().await }));
+        }
+        let results = tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut out = Vec::new();
+            for h in handles {
+                out.push(h.await.expect("pick task").expect("worker picked"));
+            }
+            out
+        })
+        .await
+        .expect("waiters must not hang on a failed dial");
+
+        assert_eq!(creates.load(Ordering::SeqCst), 2, "failed dial + one takeover retry");
+        assert_eq!(picker.wasted_dial_count(), 0, "failed carrier is returned, not guess-closed");
+        let usable = results.iter().filter(|w| !w.is_closed()).count();
+        assert_eq!(usable, K - 1, "only the failing dialer sees the closed carrier");
+        assert_eq!(picker.worker_count().await, 1, "closed carrier must not linger in the list");
+
+        // pending 已清：后续 pick 复用接管者建好的 worker，不再触发拨号。
+        let again = picker.pick_internal().await.expect("worker available");
+        assert!(!again.is_closed(), "follow-up pick must land on the takeover worker");
+        assert_eq!(creates.load(Ordering::SeqCst), 2, "follow-up pick must reuse, not dial");
     }
 
     #[test]

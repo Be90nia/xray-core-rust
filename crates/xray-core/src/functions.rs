@@ -6541,8 +6541,9 @@ mod tests {
         let client_port = cports[0];
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        // 5. 3 个并发客户端连接 → mux 出站（首个 dispatch bootstrap worker， pick_internal 持锁跨
-        //    create，后续全部复用同一 worker/carrier）
+        // 5. 3 个并发客户端连接 → mux 出站（首个 dispatch bootstrap worker；R1 在建拨号
+        //    single-flight（Go Pool.Admit 同构，bd yxjbo）：并发首波共享一条在建 carrier，
+        //    等待者建连完成后复扫复用同一 worker/carrier）
         let echo_ip = match echo_addr.ip() {
             std::net::IpAddr::V4(v) => v.octets(),
             _ => unreachable!(),
