@@ -24,3 +24,8 @@ pub mod writer;
 
 mod lanes;
 mod scheduler;
+
+// A1 直派归因诊断计数（DIRECT_*）由 xray-core wiring 侧打点消费（bd 5nzi5），
+// instrumentation-only 的最小 re-export，不构成 scheduler 本体的稳定 API 面。
+#[doc(hidden)]
+pub use scheduler::cadence;

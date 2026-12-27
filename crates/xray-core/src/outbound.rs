@@ -987,6 +987,10 @@ impl DispatchHandler for SystemDnsScopeHandler {
         self.inner.tag()
     }
 
+    fn handler_kind(&self) -> &'static str {
+        self.inner.handler_kind()
+    }
+
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
         let inner = Arc::clone(&self.inner);
         let dest = dest.clone();
@@ -1004,6 +1008,26 @@ impl DispatchHandler for SystemDnsScopeHandler {
         self.scope_dial(Box::pin(
             async move { inner.dispatch_with_access(&dest, link, access).await },
         ))
+    }
+
+    /// A1 直派（bd 5nzi5）：转发到内层 dial 型出站，拨号与本 wrapper 的 dispatch
+    /// future 同权威语义（实例 SYSTEM_DNS_CLIENT / TUN_OUTBOUND_IFACE 作用域内；
+    /// 外层已 scope 时沿用外层值，双包幂等）。
+    fn dispatch_direct_raw(
+        &self,
+        dest: &Destination,
+        inbound_tag: &str,
+    ) -> Option<PinFuture<Option<Link>>> {
+        let fut = self.inner.dispatch_direct_raw(dest, inbound_tag)?;
+        let client = self.effective_client();
+        let policy = self.effective_iface_policy();
+        Some(Box::pin(async move {
+            xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                .scope(policy, async move {
+                    xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(client, fut).await
+                })
+                .await
+        }))
     }
 }
 

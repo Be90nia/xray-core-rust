@@ -14,10 +14,11 @@ use std::{collections::HashMap, future::Future, net::IpAddr, path::Path, pin::Pi
 
 use xray_app_dispatcher::{
     DispatchHandler, DispatcherError,
+    admission::DispatchLinkPermit,
     default::{
-        AccessContext, DefaultDispatcher, ExcludeDomainMatcher, ExcludeIpMatcher,
-        Route as DispRoute, RoutingContext as DispRoutingContext, RoutingRouter, SimpleOhm,
-        SniffingRequest,
+        AccessContext, AccessLogEntry, DefaultDispatcher, ExcludeDomainMatcher, ExcludeIpMatcher,
+        PinFuture, Route as DispRoute, RoutingContext as DispRoutingContext, RoutingRouter,
+        SimpleOhm, SniffingRequest,
     },
     maybe_wrap_reader, maybe_wrap_writer,
 };
@@ -611,6 +612,10 @@ impl std::fmt::Debug for MuxCarrierHandler {
 }
 
 impl DispatchHandler for MuxCarrierHandler {
+    fn handler_kind(&self) -> &'static str {
+        "mux-carrier"
+    }
+
     fn tag(&self) -> &str {
         self.inner.tag()
     }
@@ -699,6 +704,10 @@ impl std::fmt::Debug for InboundDispatchHandler {
 }
 
 impl DispatchHandler for InboundDispatchHandler {
+    fn handler_kind(&self) -> &'static str {
+        "inbound-dispatch"
+    }
+
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -729,6 +738,195 @@ impl DispatchHandler for InboundDispatchHandler {
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let access = AccessContext { inbound_tag: self.tag.clone(), ..access };
         self.dispatch_internal(dest, link, Some(access))
+    }
+
+    /// A1 mux 子流直派（bd 5nzi5）：嗅探关闭 + TCP 目标 + dial 型出站命中时，
+    /// 直接拨号返回裸连接双半部；其余一律 `None` 回退管道路径（fail-open，
+    /// 管道路径完整重做路由/计数/日志/黑洞语义，零行为变化）。
+    ///
+    /// 与管道路径的语义对齐清单：准入（GH #254，直派无 pipe → 0 字节预约，许可
+    /// 随连接读端 Drop 归还——不双记账，直派连接字节内存由 mux 会话既有预算
+    /// 承担）；路由决策（[`DefaultDispatcher::pick_direct_handler`]，完整
+    /// RoutingContext）；access log（accepted + detour，记录点在 dial 后——
+    /// 回退场景由管道路径单记，避免双记）；outbound 计数器直挂（ForSystem 门
+    /// 控）+ inbound 计数器包装（与私有 `dispatch_internal` 同位）；
+    /// dialerProxy 钩子随直派 future 下发（bd q1p5z 同款）。
+    fn dispatch_direct_raw(
+        &self,
+        dest: &Destination,
+        inbound_tag: &str,
+    ) -> Option<PinFuture<Option<Link>>> {
+        use xray_mux::cadence;
+        // 配置门（bd 5nzi5 一期收口）：直派默认关（env 显式开启）。直派激活会
+        // 打破 client mux worker 的 carrier 复用语义（每子流独立 carrier，
+        // integration_outbound_mux_tcp_via_* carrier_count 断言实锤），根因在
+        // client worker 池层未定位——门开合入前必须解决（票面跟踪）。
+        // 嗅探开启 → 管道（首包嗅探 + dest 覆盖 + 回灌的直派留二期）。
+        if std::env::var_os("XRAY_MUX_DIRECT").is_none() {
+            cadence::bump(&cadence::DIRECT_FALL_ROUTE);
+            return None;
+        }
+        cadence::bump(&cadence::DIRECT_CALLS);
+        if self.sniff.enabled {
+            cadence::bump(&cadence::DIRECT_FALL_SNIFF);
+            return None;
+        }
+        // UDP 门：XUDP 帧边界 / UDP relay / UDP443 / EndpointOverride 语义无裸
+        // conn 形态，全走管道（设计红线 4）。
+        if dest.network() != Network::TCP {
+            cadence::bump(&cadence::DIRECT_FALL_UDP);
+            return None;
+        }
+        let dispatcher = Arc::clone(&self.dispatcher);
+        let dest = dest.clone();
+        let inbound_tag = inbound_tag.to_string();
+        let tag = self.tag.clone();
+        let inbound_up = self.inbound_counter("uplink");
+        let inbound_dn = self.inbound_counter("downlink");
+        Some(Box::pin(async move {
+            // 准入（条数占位；字节预约 0 = 无 pipe）。拒绝 → 回退管道（红线 5
+            // 静默落回；管道路径既有 rejected 留痕）。
+            let permit = match dispatcher.link_budget().try_acquire(0) {
+                Some(p) => p,
+                None => {
+                    cadence::bump(&cadence::DIRECT_FALL_ADMIT);
+                    return None;
+                },
+            };
+            let access = AccessContext { inbound_tag, ..AccessContext::default() };
+            // 路由不接管（无路由可用 / 路由 tag 不存在 / 无兜底）→ 回退管道。
+            let (handler, detour) = match dispatcher.pick_direct_handler(&dest, &access).await {
+                Some(pick) => pick,
+                None => {
+                    cadence::bump(&cadence::DIRECT_FALL_ROUTE);
+                    return None;
+                },
+            };
+            // dial 型探测 + 拨号。None（Block/dial 失败）→ 回退，不产生新错误面。
+            let dial_fut = match handler.dispatch_direct_raw(&dest, &tag) {
+                Some(f) => f,
+                None => {
+                    cadence::bump(&cadence::DIRECT_FALL_NO_DIAL);
+                    tracing::warn!(
+                        handler_tag = handler.tag(),
+                        handler_kind = handler.handler_kind(),
+                        dest = %dest,
+                        "mux direct: routed handler has no dial capability, falling back to pipe path"
+                    );
+                    return None;
+                },
+            };
+            // dialerProxy 钩子随本连接作用域下发（bd q1p5z：多实例各取本表）。
+            // async 块统一两臂类型（scope 产物是不透明 TaskLocalFuture，无法与
+            // 裸 PinFuture 同臂 match）。
+            let hook = dispatcher.ohm.as_ref().and_then(|o| o.dialer_proxy_hook());
+            let link = async move {
+                match hook {
+                    Some(h) => {
+                        xray_transport::system_dialer::DIALER_PROXY.scope(Some(h), dial_fut).await
+                    },
+                    None => dial_fut.await,
+                }
+            }
+            .await;
+            let link = match link {
+                Some(l) => l,
+                None => {
+                    cadence::bump(&cadence::DIRECT_FALL_DIAL);
+                    return None;
+                },
+            };
+            // access log accepted（Go default.go:488-502 同款 accepted 形态；
+            // detour 串由 dispatcher crate 内 RoutePick::detour 拼好）。
+            if let Some(sink) = dispatcher.access_sink.as_ref() {
+                sink.record_access(&AccessLogEntry {
+                    from: access.from.clone(),
+                    to: dest.to_string(),
+                    status: "accepted",
+                    reason: String::new(),
+                    email: access.email.clone(),
+                    detour,
+                });
+            }
+            // outbound 计数器直挂（ForSystem 门控；sm80① 同 dispatch_link）。
+            let sys = dispatcher
+                .policy_manager
+                .as_ref()
+                .map_or_else(xray_features::policy::SystemStats::default, |pm| pm.for_system());
+            let out_tag = handler.tag().to_string();
+            let stats = dispatcher.stats.clone();
+            let out_up = if sys.outbound_uplink {
+                register_counter_opt(
+                    stats.as_ref(),
+                    &format!("outbound>>>{out_tag}>>>traffic>>>uplink"),
+                )
+            } else {
+                None
+            };
+            let out_dn = if sys.outbound_downlink {
+                register_counter_opt(
+                    stats.as_ref(),
+                    &format!("outbound>>>{out_tag}>>>traffic>>>downlink"),
+                )
+            } else {
+                None
+            };
+            // 包装顺序与管道路径同构：conn → out counter → inbound counter →
+            // permit guard（Drop 归还条数准入）。
+            let reader = maybe_wrap_reader(inbound_up, maybe_wrap_reader(out_up, link.reader));
+            let reader: Box<dyn xray_buf::io::Reader> =
+                Box::new(PermitGuardReader { inner: reader, _permit: permit });
+            let writer = maybe_wrap_writer(inbound_dn, maybe_wrap_writer(out_dn, link.writer));
+            Some(Link::new(reader, writer))
+        }))
+    }
+}
+
+/// A1 直派连接的准入许可守卫（bd 5nzi5）：包在回程读腿最外层，连接结束
+/// （mux 会话关 → 读端 drop）时 Drop 归还 [`DispatchLinkPermit`]。interrupt
+/// 转发保持（红线 1：会话 close 打断挂起读）。
+struct PermitGuardReader {
+    inner: Box<dyn xray_buf::io::Reader>,
+    _permit: DispatchLinkPermit,
+}
+
+impl xray_buf::io::Reader for PermitGuardReader {
+    fn read_multi_buffer(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<xray_buf::multi::MultiBuffer>> + Send + '_>>
+    {
+        self.inner.read_multi_buffer()
+    }
+
+    fn poll_read_multi_buffer(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<xray_buf::io::Result<xray_buf::multi::MultiBuffer>> {
+        self.inner.poll_read_multi_buffer(cx)
+    }
+
+    fn interrupt(&self) {
+        self.inner.interrupt();
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+/// 懒注册 counter（同 dispatcher crate `get_or_register_counter_opt` 形态：
+/// 注册失败 debug 留痕不吞错，该连接无计数）。
+fn register_counter_opt(
+    stats: Option<&Arc<dyn xray_features::stats::Manager>>,
+    name: &str,
+) -> Option<Arc<dyn xray_features::stats::Counter>> {
+    let m = stats?;
+    match xray_features::stats::get_or_register_counter(m.as_ref(), name) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::debug!("stats counter `{name}` unavailable: {e}");
+            None
+        },
     }
 }
 
@@ -3820,5 +4018,53 @@ mod tests {
             }
         }
         assert_eq!(down, b"down-payload");
+    }
+
+    // ---- A1 mux 子流直派门控（bd 5nzi5）----
+
+    fn direct_dispatch_dest(network: Network) -> Destination {
+        Destination::new(
+            Address::ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+            Port::new(8080),
+            network,
+        )
+    }
+
+    /// 验收：一期配置门——嗅探开启 → None（管道路径）；UDP 目标 → None
+    /// （XUDP/relay 语义无裸 conn 形态）。
+    #[test]
+    fn direct_raw_sync_gates_sniffing_and_udp() {
+        let sniff_on = SniffingRequest { enabled: true, ..SniffingRequest::default() };
+        let h_sniff =
+            InboundDispatchHandler::new(Arc::new(DefaultDispatcher::new()), sniff_on, "g-in");
+        assert!(
+            h_sniff.dispatch_direct_raw(&direct_dispatch_dest(Network::TCP), "g-in").is_none(),
+            "sniffing enabled must gate direct dispatch off"
+        );
+
+        let h = InboundDispatchHandler::new(
+            Arc::new(DefaultDispatcher::new()),
+            SniffingRequest::default(),
+            "g-in",
+        );
+        assert!(
+            h.dispatch_direct_raw(&direct_dispatch_dest(Network::UDP), "g-in").is_none(),
+            "UDP destination must gate direct dispatch off"
+        );
+    }
+
+    /// 验收：一期收口配置门（bd 5nzi5）——env 未显式开启（`XRAY_MUX_DIRECT`）
+    /// 时默认关：TCP+嗅探关也同步回 None（carrier 复用语义待解，票面跟踪）。
+    #[test]
+    fn direct_raw_default_gate_off_falls_back_sync() {
+        let h = InboundDispatchHandler::new(
+            Arc::new(DefaultDispatcher::new()),
+            SniffingRequest::default(),
+            "g-in",
+        );
+        assert!(
+            h.dispatch_direct_raw(&direct_dispatch_dest(Network::TCP), "g-in").is_none(),
+            "default gate must fall back to pipe path synchronously"
+        );
     }
 }

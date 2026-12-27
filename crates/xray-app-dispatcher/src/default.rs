@@ -418,6 +418,33 @@ pub trait DispatchHandler: Send + Sync + Debug {
     fn udp_session_owner(&self) -> Option<Arc<crate::udp_session::UdpSessionOwner>> {
         None
     }
+
+    /// A1 mux 子流直派拨号口（bd 5nzi5）：dial 型出站对 TCP 目标直接返回裸连接
+    /// 双半部，由 mux 会话泵/帧循环内联读写，绕过 pipe + 桥 4 腿（每 chunk 省
+    /// mpsc+pipe hop，结构性消除 carrier queue 回执 RT 的竞争面）。
+    ///
+    /// 契约（bd 5nzi5 设计 §3-A1 / §6 红线）：
+    /// - 外层 `None` = 同步判定不支持（非 dial 型 / UDP / Block 预检命中）→
+    ///   调用方回退既有管道路径，零行为变化；
+    /// - 内层 `None` = 异步判定不满足（dial 失败等）→ 同样回退（fail-open， 禁产生新错误面）；
+    /// - `Some(link)` 的 reader = 连接回程读腿、writer = 连接去程写腿，读腿
+    ///   中断语义由包装层（BufferedReader::interrupt）保证。
+    ///
+    /// 默认 `None`：非 dial 型出站（代理链 / mux outbound / blackhole / XUDP）
+    /// 一律走既有管道路径。
+    fn dispatch_direct_raw(
+        &self,
+        _dest: &xray_common::net::destination::Destination,
+        _inbound_tag: &str,
+    ) -> Option<PinFuture<Option<xray_transport::link::Link>>> {
+        None
+    }
+
+    /// 诊断用 handler 类型标识（A1 直派归因，bd 5nzi5）：default "generic"，
+    /// 各生产实现覆写为稳定短名。非 API 契约面，禁做行为分叉。
+    fn handler_kind(&self) -> &'static str {
+        "generic"
+    }
 }
 
 /// 入站连接的 access 上下文（对应 Go ctx 中的 `log.AccessMessage` + `session.Inbound`，
@@ -1883,6 +1910,76 @@ impl DefaultDispatcher {
             })
         })
     }
+
+    /// A1 直派的路由决策胶水（bd 5nzi5）：仅做「路由/兜底 → 出站 handler 选择」，
+    /// 不拨号、不建 pipe、不 spawn。语义与 [`Self::dispatch_link`] 路由分支一致
+    /// （完整 RoutingContext 回填 + resolved 解析；嗅探关闭 → outcome 默认）。
+    ///
+    /// 返回 `None` = 直派不接管，调用方回退管道路径（无路由可用 / 路由 tag 不
+    /// 存在 / 无兜底 handler——三者管道路径各有既定 rejected/warn 语义）。
+    /// `detour` 串由私有 `RoutePick::detour` 在本 crate 内拼好返回（拼串纪律不外泄）。
+    pub async fn pick_direct_handler(
+        &self,
+        dest: &xray_common::net::destination::Destination,
+        access: &AccessContext,
+    ) -> Option<(Arc<dyn DispatchHandler>, String)> {
+        let ohm = self.ohm.as_ref()?;
+        // 与 dispatch_link 预检查同判据：无 router 且无 default = 必定失败。
+        if self.router.is_none() && ohm.get_default_handler().is_none() {
+            return None;
+        }
+        // 嗅探关闭（A1 一期门控）→ 结构化嗅探结果为默认值。
+        let mut ctx = build_routing_context(dest, &SniffOutcome::default());
+        // 路由上下文回填与 dispatch_link 路由分支逐字段对齐（c10t/GH #300 等同源）。
+        ctx = ctx.with_inbound_tag(access.inbound_tag.as_str());
+        if let Some(ip) = parse_from_ip(&access.from) {
+            ctx = ctx.with_source_ips(vec![ip]);
+        }
+        if let Some(port) = parse_from_port(&access.from) {
+            ctx = ctx.with_source_port(xray_common::net::port::Port::new(port));
+        }
+        if !access.email.is_empty() {
+            ctx = ctx.with_user(access.email.as_str());
+        }
+        if let Some(ip) = parse_from_ip(&access.local) {
+            ctx.local_ips = vec![ip];
+        }
+        if let Some(port) = parse_from_port(&access.local) {
+            ctx.local_port = xray_common::net::port::Port::new(port);
+        }
+        if access.vless_route != 0 {
+            ctx.vless_route = access.vless_route.to_string();
+        }
+        ctx.skip_dns_resolve = access.skip_dns_resolve;
+        if !access.attributes.is_empty() {
+            ctx.attributes = access.attributes.clone();
+        }
+        if !access.email.is_empty() {
+            ctx.user_level = Some(access.level);
+        }
+        if !access.inbound_name.is_empty() {
+            ctx.inbound_name = Some(access.inbound_name.clone());
+        }
+        ctx.original_target = Some(dest.to_string());
+        let (handler, pick) = if let Some(r) = &self.router {
+            match r.pick_route_resolved(&ctx).await {
+                Ok(route) => {
+                    // Go default.go:469-470 DO NOT CHANGE：路由 tag 不存在不得落
+                    // 默认出站——直派不接管，回退管道路径走既有 warn 语义。
+                    match ohm.select_handler(&route.outbound_tag) {
+                        Some(h) => (Some(h), RoutePick::RuleRoute),
+                        None => return None,
+                    }
+                },
+                Err(_) => (ohm.get_default_handler(), RoutePick::Default),
+            }
+        } else {
+            (ohm.get_default_handler(), RoutePick::Default)
+        };
+        let handler = handler?;
+        let detour = pick.detour(&access.inbound_tag, handler.tag());
+        Some((handler, detour))
+    }
 }
 
 // ========== CachedReader ==========
@@ -2228,6 +2325,14 @@ impl DialBridge {
     #[must_use]
     pub fn splice_admitted(&self) -> bool {
         self.splice_admitted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// dial 闭包只读句柄（A1 直派，bd 5nzi5）：`FreedomDispatchBridge` 复用同一
+    /// 拨号链（targetStrategy / sendThrough / sockopt / fragment / destination
+    /// override / retry 预算全在闭包内），语义与管道路径拨号逐字节一致。
+    #[must_use]
+    pub fn dial_fn(&self) -> DialFn {
+        Arc::clone(&self.dial)
     }
 
     /// 代理链失败累计（chain handler 缺失 / 无 outbound manager / 关闸拒发）。

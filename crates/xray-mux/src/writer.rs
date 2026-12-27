@@ -14,7 +14,7 @@ use xray_common::{bitmask::Bitmask, net::destination::Destination};
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
     lanes::{Lane, LaneGate},
-    scheduler::SessionKey,
+    scheduler::{SessionKey, cadence},
     session::{RegistrationToken, TransferType},
 };
 
@@ -260,6 +260,7 @@ impl MuxWriter {
             }
             // 首帧（New）走控制车道单独落盘：保持控制优先级与 New→Keep 提交语义。
             if !self.followup {
+                cadence::bump(&cadence::NEW_FRAMES);
                 let chunk = mb.split_size(STREAM_CHUNK_SIZE);
                 let target = chunk.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
                 self.write_data(chunk, target).await?;
@@ -288,6 +289,9 @@ impl MuxWriter {
         &mut self,
         batch: Vec<(MultiBuffer, Option<Destination>)>,
     ) -> Result<(), MuxError> {
+        cadence::bump(&cadence::BATCH_CALLS);
+        let fidx = batch.len().saturating_sub(1).min(3);
+        cadence::bump(&cadence::BATCH_FRAMES[fidx]);
         let key = self.schedule_key();
         let lane = lane_for(SessionStatus::Keep, true)?;
         let mut frames = MultiBuffer::with_capacity(batch.len() * 2);
