@@ -473,13 +473,19 @@ def case_env():
 
 
 def stop(ps):
-    for p in ps:
-        p.terminate()
-    for p in ps:
-        try:
-            p.wait(timeout=5)
-        except Exception:
-            p.kill()
+    """停 [server, client(, ...)] 进程组: 先停客户端并等它退出, 再停服务端.
+    ps 首元素恒为 server (run_one/run_x_one 装配序), 单元素列表退化为只停
+    server. 客户端先亡保证服务端绝不先于其下游读端消失——服务端先死会把
+    在途流量切成 0B/瞬态失败 (bd gbpgs: interop #21 停机竞态, 关闭时机治根)."""
+    clients, servers = ps[1:], ps[:1]
+    for group in (clients, servers):
+        for p in group:
+            p.terminate()
+        for p in group:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
 
 
 def log_tail(work, idx, err):
@@ -635,8 +641,11 @@ def run_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
                 # client 启动即死（如端口被残留进程占用 EADDRINUSE）——立即
                 # FAIL 并带日志尾，杜绝"残留旧实例代答导致假 PASS/模糊失败"。
                 err = 'client 启动即退出，详见 c%d.log' % idx
+            elif not wait_port(S, 15):
+                # bd gbpgs: 就绪判定收紧——socks 未监听就 curl 会把 harness
+                # 缺陷伪装成产品连接错; 失败文案必须指名真因.
+                err = 'client socks 未监听 %d (15s)' % S
             else:
-                wait_port(S, 15)
                 bp = os.path.join(work, 'b%d.body' % idx)
                 bs, ok_body, timed_out, err = curl_probe(S, bp, work, idx)
                 flag = 'PASS' if ok_body else 'FAIL'
@@ -830,8 +839,10 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             procs.append(pc)
             if pc.poll() is not None:
                 err = 'client 启动即退出，详见 c%d.log' % idx
+            elif not wait_port(S, 15):
+                # bd gbpgs: 就绪判定收紧, 同 run_one.
+                err = 'client socks 未监听 %d (15s)' % S
             else:
-                wait_port(S, 15)
                 bp = os.path.join(work, 'b%d.body' % idx)
                 bs, ok_body, timed_out, err = curl_probe(S, bp, work, idx)
                 flag = 'PASS' if ok_body else 'FAIL'
