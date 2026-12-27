@@ -8,8 +8,9 @@
 //!   侧防洪泛策略的升级，非对拍差异）。
 //! - `pubsub.Service` / `singleflight.Group`：Rust 端用 `tokio::sync::broadcast` + `Mutex<HashMap>`
 //!   简化模拟；真实订阅/去重逻辑见 `nameserver/cached.rs`。
-//! - `task.Periodic`：用 `tokio::time::interval`，经 `start_managed` 在**启动期** 注册进实例
-//!   `FxScope` 托管（P1-11：配置期零 spawn，坑约束 5）。
+//! - `task.Periodic`：周期清理任务经 `start_managed` 在**启动期**注册进实例 `FxScope`
+//!   托管（P1-11：配置期零 spawn，坑约束 5）；清理间隔与「下一到期 时刻」取小（bd 0pmgc：短 TTL
+//!   表不再滞留到固定 300s 周期，空表/长 TTL 恒 300s = Go `task.Periodic` 缺省节奏不变）。
 
 use std::{
     collections::HashMap,
@@ -47,6 +48,11 @@ pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 /// `SyncTtlCache` 给出；旧自造 FIFO 队列已删）。
 /// 16384 键 ≈ 4-5 MiB（票面：10 万键 ≈ 20-30 MiB），远高于常规解析工作集。
 pub const MAX_CACHE_ENTRIES: usize = 16384;
+
+/// 自适应清扫的最小提前量（bd 0pmgc）：到期时刻已过/极近时不零间隔空转，
+/// 精度兜底 1s（插入路径满插 retain 已兜「有写入期」的过期清扫，tick 只兜
+/// 无写入期——drain 后的回落）。
+const MIN_SWEEP_DELAY: Duration = Duration::from_secs(1);
 
 /// 条目物理保留 TTL 下限（基件 `ttl == 0` fail-fast panic）：已过期条目入表
 /// （负缓存回填/测试确定性）也给 1s 缓冲，过期判定仍由 per-family cleanup 口径
@@ -103,6 +109,10 @@ pub struct CacheController {
     stale_window: Option<Duration>,
     /// serveStale 后台刷新闸（派生件 1）：同 fqdn 同时至多一个 pull 在飞。
     stale_gate: RefreshGate<String>,
+    /// 下一次「有条目可回收」的最早时刻（bd 0pmgc）：[`Self::collect_expired_keys`]
+    /// 全表扫描顺带写出；cleanup 任务按它与固定周期取小决定提前清扫。
+    /// `None` = 空表 / 无已知到期 / 无限期陈旧服务（永不删）。
+    next_expiry: RwLock<Option<Instant>>,
 }
 
 /// singleflight 表：`Mutex` 换 `parking_lot` 短临界（guard 非 Send，锁内零 await），
@@ -140,6 +150,17 @@ pub enum CacheEvent {
 /// 表示过期后无限期可服务）。
 fn nonzero_grace(secs: u32) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(u64::from(secs)))
+}
+
+/// 下一次清理延迟（bd 0pmgc）：固定周期与「距下一到期时刻」取小，下限
+/// [`MIN_SWEEP_DELAY`]。无已知到期（空表/长 TTL/无限期陈旧）⇒ 恒 `interval`
+/// ——Go `task.Periodic` 缺省节奏不变。
+fn next_delay(interval: Duration, next_expiry: Option<Instant>, now: Instant) -> Duration {
+    let Some(due) = next_expiry else {
+        return interval;
+    };
+    let until_due = due.saturating_duration_since(now);
+    interval.min(until_due.max(MIN_SWEEP_DELAY))
 }
 
 impl CacheController {
@@ -196,6 +217,7 @@ impl CacheController {
             // Go `serveExpiredTTL == 0` ⇒ 不设上限；`serveStale == false` ⇒ 零宽限。
             stale_window: stale_window(serve_stale, nonzero_grace(serve_expired_ttl)),
             stale_gate: RefreshGate::new(),
+            next_expiry: RwLock::new(None),
         }
     }
 
@@ -222,6 +244,12 @@ impl CacheController {
     #[must_use]
     pub fn high_watermark(&self) -> usize {
         *self.high_watermark.read()
+    }
+
+    /// 下一次已知到期时刻（bd 0pmgc）：cleanup 任务提前量的数据源；诊断/测试同读。
+    #[must_use]
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        *self.next_expiry.read()
     }
 
     /// 查询缓存。对应 Go `findRecords`。
@@ -293,11 +321,14 @@ impl CacheController {
     pub fn collect_expired_keys(&self, now: Instant) -> Vec<String> {
         let len = self.ips.len();
         if len == 0 {
+            *self.next_expiry.write() = None;
             return Vec::new();
         }
         let _gate = self.write_gate.lock();
-        // 宽限大于时钟纪元时提前时刻不可表示 ⇒ 无条目早于它过期，等同空集。
+        // 宽限大于时钟纪元时提前时刻不可表示 ⇒ 无条目早于它过期，等同空集
+        // （无限期陈旧服务下永不删，hint 同步复位）。
         let Some(effective_now) = self.effective_now(now) else {
+            *self.next_expiry.write() = None;
             return Vec::new();
         };
         // 扫描面：基件 `SyncTtlCache` 无键迭代 API（迭代面只在单线程 `TtlCache`
@@ -312,6 +343,8 @@ impl CacheController {
         //    **最冷**键（LRU 尾，本来最不可能被查）。
         let mut keys = Vec::with_capacity(len / 4);
         let mut chunk: Vec<(String, Arc<Record>)> = Vec::with_capacity(CLEANUP_CHUNK.min(len));
+        // bd 0pmgc：顺带累计全表最早家族过期时刻（与下方 per-family 判定同源）。
+        let mut min_expire: Option<Instant> = None;
         // 扫描面 = 起始条数：回插的新条目不计入（否则 pop 与回插互相追逐死循环）。
         let mut remaining = len;
         while remaining > 0 {
@@ -324,6 +357,19 @@ impl CacheController {
             }
             remaining -= chunk.len();
             for (key, rec) in chunk.drain(..) {
+                let fam_min = rec
+                    .a
+                    .as_ref()
+                    .map(|r| r.expire)
+                    .into_iter()
+                    .chain(rec.aaaa.as_ref().map(|r| r.expire))
+                    .min();
+                if let Some(e) = fam_min {
+                    min_expire = Some(match min_expire {
+                        Some(m) => m.min(e),
+                        None => e,
+                    });
+                }
                 let ttl = Self::entry_retention(&rec, self.stale_window, now);
                 let a_expired = rec.a.as_ref().is_some_and(|r| r.expire < effective_now);
                 let aaaa_expired = rec.aaaa.as_ref().is_some_and(|r| r.expire < effective_now);
@@ -333,6 +379,16 @@ impl CacheController {
                 self.ips.insert(key, rec, ttl);
             }
         }
+        // hint = 家族最早过期 + serveStale 宽限提前量（与 effective_now 口径互补：
+        // expire + grace < now ⇔ expire < now - grace）。溢出 ⇒ None（下一轮重算）。
+        let next = match self.effective_now(now) {
+            None => None,
+            Some(cut) => {
+                let grace = now.checked_duration_since(cut).unwrap_or(Duration::ZERO);
+                min_expire.and_then(|e| e.checked_add(grace))
+            },
+        };
+        *self.next_expiry.write() = next;
         keys
     }
 
@@ -383,8 +439,12 @@ impl CacheController {
         let len_after = self.ips.len();
 
         if len_after == 0 {
+            // 排空 ⇒ hint 复位（残留的过期时刻指向已删条目，不再驱动提前清扫）。
+            *self.next_expiry.write() = None;
             if *high >= MIN_SIZE_FOR_EMPTY_REBUILD {
-                // 空表重建以回收内存（基件 arena 随逐条 remove 已回落；pop 兜底排空）。
+                // 空表重建（Go empty-rebuild 语义）：条目字节已随上方过期清理
+                // 释放；pop 兜底排空残余僵尸。容器容量（arena/桶）基件无缩容
+                // API，不在此回收（见下方 shrink 分支注）。
                 while self.ips.pop_lru().is_some() {}
                 *high = 0;
                 return true;
@@ -396,8 +456,12 @@ impl CacheController {
         if reduction > SHRINK_ABSOLUTE_THRESHOLD
             && (reduction as f64) > (*high as f64) * SHRINK_RATIO_THRESHOLD
         {
-            // 收缩判定保持 Go 对拍布尔语义；HashMap 重建面已随底座更换消失
-            // （基件 arena 自管理容量）。
+            // 收缩判定保持 Go 对拍布尔语义。⚠️ Go 在此重建小 map 释放桶内存；
+            // 底座换 udf SyncTtlCache 后基件无缩容 API（arena/桶惰性增长后常驻
+            // ——「自管理容量」= 只增不缩），本分支只保留判定布尔（消费方=日志），
+            // 条目字节已由上方过期清理释放。
+            // shortcut: 容器字节（cap=16384 约 1-2MB）不随条目数回落，待 udf
+            // 基件提供 resize/重建 API 后在此接线，upgrade when 基件补缩容面。
             true
         } else {
             false
@@ -454,14 +518,22 @@ impl CacheController {
         // 强环——控制器 drop 后任务不再钉住它（及其 scope），任务随 scope 收口。
         let ctrl = Arc::downgrade(self);
         let spawned = fx.spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await; // 跳过首次立即触发
             loop {
-                ticker.tick().await;
+                // 提前量自适应（bd 0pmgc）：距下一到期近则缩短睡眠；空表/长 TTL
+                // 恒 interval（Go 缺省节奏）。cleanup 完成才计下一延迟 ⇒ 慢轮
+                // 不积压（原 ticker MissedTickBehavior::Skip 等价语义）。
+                let delay = match ctrl.upgrade() {
+                    None => return, // 控制器已释放：任务自终
+                    Some(strong) => {
+                        let d =
+                            next_delay(interval, strong.next_expiry(), strong.clock.now_instant());
+                        drop(strong);
+                        d
+                    },
+                };
+                tokio::time::sleep(delay).await;
                 let Some(ctrl) = ctrl.upgrade() else {
-                    return; // 控制器已释放：任务自终
+                    return;
                 };
                 let now = ctrl.clock.now_instant();
                 let (cleaned, shrunk) = ctrl.run_cleanup(now);
@@ -1159,5 +1231,114 @@ mod tests {
         assert!(r.a.is_some(), "v4 槽位不得被 v6 upsert 覆盖丢失");
         assert!(r.aaaa.is_some(), "v6 槽位不得被 v4 upsert 覆盖丢失");
         assert_eq!(c.len(), 1, "同键两族必须合并为单条目");
+    }
+
+    /// bd 0pmgc 行为级（票面复现形态）：54k 随机域名突刺 → cap 钉顶（条目数
+    /// 不随查询量线性增长）→ drain 期 TTL 全过 → 一轮清理回收全部条目
+    /// （条目字节回落；MockClock 零真等，假 DNS TTL=60s 同票面 harness）。
+    #[test]
+    fn drain_random_domain_burst_entries_fall_back_after_expiry() {
+        let clock = Arc::new(MockClock::new());
+        let c = CacheController::with_clock("stress", false, false, 0, 0, clock.clone());
+        let now = clock.now_instant();
+        let burst = 54_844usize;
+        for i in 0..burst {
+            let rec = ip_record(
+                (i % (u16::MAX as usize)) as u16,
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                Duration::from_secs(60),
+                0,
+                now,
+            );
+            c.upsert(&format!("{i}.stress.test."), true, rec);
+        }
+        assert_eq!(c.len(), MAX_CACHE_ENTRIES, "cap 必须钉住条目数（9utc3 上界）");
+
+        // drain（无查询）：TTL 全过 ⇒ 下一轮清理回收全部，hint 复位空表。
+        clock.advance(Duration::from_secs(61));
+        let (cleaned, _) = c.run_cleanup(clock.now_instant());
+        assert!(cleaned, "drain 后一轮清理必须发生");
+        assert_eq!(c.len(), 0, "drain 后条目数必须回落到 0");
+        assert_eq!(c.next_expiry(), None, "空表 hint 复位");
+    }
+
+    /// bd 0pmgc：collect 扫描顺带写 hint = 最早家族过期 + serveStale 宽限。
+    #[test]
+    fn collect_expired_keys_records_next_expiry_hint() {
+        let clock = Arc::new(MockClock::new());
+        let c = CacheController::with_clock("test", false, false, 0, 0, clock.clone());
+        let now = clock.now_instant();
+        c.upsert(
+            "a.com.",
+            true,
+            ip_record(1, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Duration::from_secs(30), 0, now),
+        );
+        c.upsert(
+            "b.com.",
+            true,
+            ip_record(
+                2,
+                vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))],
+                Duration::from_secs(90),
+                0,
+                now,
+            ),
+        );
+        let _ = c.collect_expired_keys(now);
+        assert_eq!(c.next_expiry(), Some(now + Duration::from_secs(30)));
+
+        // 宽限折算：serveExpiredTTL=15 ⇒ 可删时刻 = expire + 15。
+        let c2 = CacheController::with_clock("test", false, true, 15, 0, clock.clone());
+        c2.upsert(
+            "g.com.",
+            true,
+            ip_record(1, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Duration::from_secs(10), 0, now),
+        );
+        let _ = c2.collect_expired_keys(now);
+        assert_eq!(c2.next_expiry(), Some(now + Duration::from_secs(25)));
+    }
+
+    /// bd 0pmgc：延迟取小口径——空表恒周期；近到期提前；已过期压到下限。
+    #[test]
+    fn next_delay_adapts_to_next_expiry_with_floor() {
+        // 时钟唯一源纪律（L3-5）：纯函数的 now 参数经 MockClock 取值。
+        let now = Arc::new(MockClock::new()).now_instant();
+        let interval = Duration::from_secs(300);
+        assert_eq!(next_delay(interval, None, now), interval);
+        assert_eq!(
+            next_delay(interval, Some(now + Duration::from_secs(60)), now),
+            Duration::from_secs(60)
+        );
+        assert_eq!(next_delay(interval, Some(now - Duration::from_secs(5)), now), MIN_SWEEP_DELAY);
+    }
+
+    /// bd 0pmgc 行为级：自适应节拍——短 TTL 表在固定周期前被提前清扫
+    /// （tokio paused timer 零真等）。写入先于 start 使首轮 delay 消费 hint
+    /// （生产为 start 后随查询写入，hint 在第二轮 delay 生效，计算逻辑同源）。
+    #[tokio::test(start_paused = true)]
+    async fn managed_cleanup_sweeps_early_for_short_ttls() {
+        let clock = Arc::new(MockClock::new());
+        let c = Arc::new(CacheController::with_clock("test", false, false, 0, 0, clock.clone()));
+        let now = clock.now_instant();
+        c.upsert(
+            "a.com.",
+            true,
+            ip_record(1, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Duration::from_secs(5), 0, now),
+        );
+        // 先跑一轮 collect 落 hint = expire = now+5s（生产在首轮固定 tick 后达到
+        // 同态：hint 只由 collect 写出）⇒ 首轮 delay = min(300s, 5s) = 5s。
+        let _ = c.collect_expired_keys(now);
+        let fx = ComponentScope::new("dns-cache-adaptive-test");
+        c.start_managed(&fx, CLEANUP_INTERVAL);
+        // 先推 tokio timer 1ms 让任务首 poll 到 sleep（此时 delay = 5s，注册于
+        // paused 0）；再推 MockClock 过 TTL + tokio timer 越过 5s 醒 ⇒ 清扫。
+        tokio::time::advance(Duration::from_millis(1)).await;
+        clock.advance(Duration::from_secs(6));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        // timer fire 唤醒的任务要等下一轮 park 才被 poll——补一次让渡再断言。
+        tokio::task::yield_now().await;
+        assert_eq!(c.len(), 0, "短 TTL 表必须被提前清扫（不等 300s 固定周期）");
+        let _ = fx.drain(Duration::from_secs(5)).await;
+        assert_eq!(fx.in_flight(), 0, "drain must zero in-flight tasks");
     }
 }
