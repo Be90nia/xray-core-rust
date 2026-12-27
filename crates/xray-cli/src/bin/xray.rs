@@ -265,6 +265,7 @@ fn normalize_go_style_args(mut argv: Vec<String>) -> Vec<String> {
 // P2 不成比例；路线 B 显式抬高上限（线程按需 spawn、闲置回收，上限本身零内存成本）
 // + 池水位周期监控，把静默饿死转成有界可观测。
 fn main() -> std::process::ExitCode {
+    lift_timer_resolution();
     let max_blocking = max_blocking_threads();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -277,6 +278,49 @@ fn main() -> std::process::ExitCode {
     xray_transport_kcp::set_pinned_recv_budget((max_blocking / 2).max(1) as u64);
     runtime.block_on(async_main())
 }
+
+/// bd vgje1 实验臂（gpw69 方案生产化评估）：清进程节流位 + 抬计时器分辨率。
+/// Windows 11 对后台/受限进程静默忽略 timeBeginPeriod——先清
+/// PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 位再抬 1ms；进程独占
+/// 生命周期，入口一次性生效，无需恢复面（退出即还原）。
+#[cfg(windows)]
+fn lift_timer_resolution() {
+    use windows_sys::Win32::{
+        Media::timeBeginPeriod,
+        System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        },
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: GetCurrentProcess 返回伪句柄；state 为合法 PROCESS_POWER_THROTTLING_STATE。
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if ok == 0 {
+        eprintln!(
+            "xray: SetProcessInformation(ProcessPowerThrottling) failed; timeBeginPeriod may be silently ignored"
+        );
+    }
+    // SAFETY: 无指针参数；进程级计时器分辨率请求，寿命=进程。
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
+}
+
+/// 非 Windows 平台无节流豁免面（timeBeginPeriod 为 Windows API）。
+#[cfg(not(windows))]
+fn lift_timer_resolution() {}
 
 /// HC-1：blocking 池上限缺省值。tokio 缺省 512 对 ≥512 并发 mKCP 钉线场景无余量；
 /// 1024 = 512 mKCP 预算 + observatory/metrics 等其余 spawn_blocking 的余量。

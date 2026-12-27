@@ -100,6 +100,12 @@ framework-assembly = [
     "dep:xray-proxy-masque",
 ]
 
+[target.'cfg(windows)'.dependencies]
+# bd vgje1 实验臂：Windows 11 后台进程节流把 tokio 定时器钉在 64Hz（15.625ms）粒度
+# （探针实证：sleep(20ms) 实走 31.25ms、interval(5ms) 实走 15.6ms），xdrive WAL 读环
+# sleep 与写 hold 全链膨胀 = 125ms 恒定吸引子。清节流位 + 抬分辨率（bd gpw69 方案）。
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Media", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"
 
