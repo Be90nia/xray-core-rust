@@ -715,6 +715,12 @@ impl AsyncRead for VmessConn {
         if let Poll::Ready(Err(e)) = me.poll_out(cx) {
             return Poll::Ready(Err(e));
         }
+        // 循环交付（bd 6eirh，对齐 Go `AuthenticationReader.ReadMultiBuffer` 的
+        // soft 批）：调用方缓冲装得下下一整个 chunk 时继续解帧续交——16KiB 响应
+        // （2 chunk）从 2 次交付收敛 1 次（大窗读腿由 `tls_readbuf_size` 供号）。
+        // `delivered` 守卫：本轮已交付字节后任何等待点都先交数据，不把已
+        // `put_slice` 进缓冲的字节吞回（AsyncRead 契约：Pending 时调用方忽略缓冲）。
+        let mut delivered = false;
         loop {
             // ① 已解出的明文交付（chunk 大于调用方缓冲时保留余量）
             if me.plain.start < me.plain.end {
@@ -722,14 +728,26 @@ impl AsyncRead for VmessConn {
                 let start = me.plain.start;
                 buf.put_slice(&me.pending[start..start + n]);
                 me.plain.start += n;
+                delivered = true;
                 if me.plain.start == me.plain.end {
                     me.pending.advance(me.plain_frame_len);
                     me.plain = 0..0;
                     me.plain_frame_len = 0;
                 }
-                return Poll::Ready(Ok(()));
+                // 缓冲装不下下一整个 chunk 明文 → 本轮到此为止（残余明文/
+                // 后续 chunk 下次续交）。up_cap 是上行侧同构容量，仅作批化
+                // 启发阈值，不承载正确性：更大的下行 chunk 由 min(remaining)
+                // 劈片交付，语义不变。
+                if buf.remaining() < me.up_cap {
+                    return Poll::Ready(Ok(()));
+                }
+                continue;
             }
             if me.down_done {
+                if delivered {
+                    // 本轮成果先交；EOF/错误下次 poll_read 上抛（端序不变）
+                    return Poll::Ready(Ok(()));
+                }
                 std::task::ready!(me.poll_drain(cx))?;
                 if let Some(e) = me.down_err.take() {
                     return Poll::Ready(Err(e));
@@ -750,7 +768,12 @@ impl AsyncRead for VmessConn {
                 match Pin::new(&mut me.wire).poll_read(cx, &mut rb) {
                     Poll::Ready(Ok(())) => rb.filled().len(),
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        if delivered {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Pending;
+                    },
                 }
             };
             if n == 0 {
@@ -763,7 +786,7 @@ impl AsyncRead for VmessConn {
                     )));
                 }
                 me.down_done = true;
-                return Poll::Ready(Ok(()));
+                continue;
             }
             // SAFETY: 刚由底层读入 `n` 个已初始化字节到 pending 的 spare 区，
             // `n ≤ spare.len()`，写入范围与已初始化范围严格一致。
@@ -836,6 +859,14 @@ impl Connection for VmessConn {
 
     fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
         Ok(None)
+    }
+
+    /// 下行 chunk 交付窗（bd 6eirh）：出站桥读腿按此给 SingleReader 大块
+    /// （`bridge_link_with_stream_full` 的三选 match），配合 [`AsyncRead::poll_read`]
+    /// 的循环交付，把 16KiB 响应（2 chunk）从 2 次交付收敛 1 次 hop。
+    /// trait 文档口径「SS 整 chunk 等各自报告其一批容量」的同族信号。
+    fn tls_readbuf_size(&self) -> usize {
+        DOWN_RESERVE
     }
 }
 
@@ -2367,6 +2398,63 @@ mod tests {
             .expect("排空完成不得挂死")
             .expect_err("响应头解密失败必须上抛，不得当 EOF");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// bd 6eirh：下行交付批化——大窗调用方一次拿多 chunk（对齐 Go soft 批），
+    /// 小窗行为不变；`tls_readbuf_size` 报下行交付窗供出站桥选大读块。
+    #[tokio::test]
+    async fn vmess_conn_downlink_batches_chunks_per_poll() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = ClientSession::with_behavior_seed(1);
+        let mut conn = VmessConn::from_conn(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            session,
+            BodyCipher::Aes(Aes128Gcm::new(&[0x42u8; 16]).expect("cipher")),
+            [0xAAu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            BodyCipher::Aes(Aes128Gcm::new(&[0x43u8; 16]).expect("cipher")),
+            [0xBBu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            true,
+        );
+        assert_eq!(conn.tls_readbuf_size(), 16 * 1024, "下行交付窗必须供号出站桥");
+
+        // 跳过响应头（由 wire 对拍/e2e 覆盖），直测 body chunk 交付批化。
+        conn.hdr_done = true;
+
+        // 响应 wire：16220B = 2 个满额 chunk（8110×2，切块公式与 up_cap 同源）+
+        // 终止 chunk；nonce 序列 = resp_iv [0xBB;16] 递增，与解密侧 resp_nonce 同构。
+        let payload = vec![0x7bu8; 16_220];
+        let mut wire = Vec::new();
+        {
+            use crate::encoding::body_chunk::{ChunkNonceAdapter, encode_chunk_stream};
+            let cipher = Aes128Gcm::new(&[0x43u8; 16]).expect("cipher");
+            let mut nonce = ChunkNonceAdapter::new(&[0xBBu8; 16], 12);
+            let mut sp = PlainSizeParser;
+            encode_chunk_stream(&mut wire, &payload, &cipher, &mut nonce, &mut sp, false, false)
+                .expect("encode response chunks");
+        }
+        server_side.write_all(&wire).await.expect("write response wire");
+        drop(server_side); // wire EOF：终止 chunk 后干净收尾
+
+        // 小窗：部分交付行为不变（单次 min(remaining, plain)）
+        let mut small = [0u8; 100];
+        let n = conn.read(&mut small).await.expect("small read");
+        assert_eq!(n, 100, "小窗必须仍是单次部分交付");
+
+        // 大窗：一次 read 吞掉剩余全部（chunk1 余量 8010 + chunk2 8110 = 16120）。
+        // 旧实现单次交付上限 = 单 chunk 明文（8110），16120 只有循环交付可达。
+        let mut big = vec![0u8; 32 * 1024];
+        let n = conn.read(&mut big).await.expect("batched read");
+        assert_eq!(n, 16_220 - 100, "大窗单次必须交付剩余两 chunk 全部明文");
+
+        // 终止 chunk 已随批消费 ⇒ 下次调用干净 EOF
+        let n = conn.read(&mut big).await.expect("eof read");
+        assert_eq!(n, 0, "终止 chunk 后必须干净 EOF");
     }
 
     /// decode_single_chunk_async：两个 chunk 的 wire 逐次解出两包；干净 EOF = None。

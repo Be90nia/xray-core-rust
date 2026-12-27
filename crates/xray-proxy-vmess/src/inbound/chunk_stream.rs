@@ -30,6 +30,10 @@ use crate::{
 /// `seal_window` 才成立）。与旧泵的明文读入区同一上界。
 const PAYLOAD_MAX: usize = 8 * 1024 - 16;
 
+/// 一次 `read_multi_buffer` 解出并交付的 chunk 上限（对齐 Go
+/// `AuthenticationReader.ReadMultiBuffer` 的 `const readSize = 16`）。
+const MAX_CHUNKS_PER_BATCH: usize = 16;
+
 /// 读半：wire 上的 chunk 帧 → 明文 MultiBuffer。
 pub(crate) struct ChunkReader<R> {
     stream: R,
@@ -42,6 +46,8 @@ pub(crate) struct ChunkReader<R> {
     /// payload 8KiB 读）收敛到 ≤1 read/帧（bd lqvkk）。与 vless
     /// `ChunkStreamReader`（持 `BufferedReader`）同构形态。
     pending: Vec<u8>,
+    /// 流已结束（终止 chunk / chunk 边界 EOF），下次调用直接交空批。
+    done: bool,
 }
 
 impl<R> ChunkReader<R> {
@@ -59,6 +65,7 @@ impl<R> ChunkReader<R> {
             size_parser,
             global_padding,
             pending: Vec::new(),
+            done: false,
         }
     }
 }
@@ -95,67 +102,94 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<MultiBuffer>> + Send + '_>> {
         Box::pin(async move {
+            // 批读（bd 6eirh，对齐 Go `AuthenticationReader.ReadMultiBuffer` 的
+            // soft 批语义）：一次交付 ≤[`MAX_CHUNKS_PER_BATCH`] 个已到齐 chunk。
+            // 单 chunk/次交付把 16KiB 应用数据（2 帧）钉成 2 次 dispatch hop
+            // （每 hop ≈20-25µs，bd 3qcfi 口径），ping-pong 往返 p50 多 +50µs
+            // ≈ 矩阵 −11.7% 吞吐差的主体。pipe（16KiB limit）对批自然回压，
+            // 背压语义不变。
+            if self.done {
+                return Ok(MultiBuffer::new());
+            }
             // 1. size 域（Plain/Shake=2B，AuthenticatedLength=18B）：缓冲不足补读。
             // 0 字节 = chunk 边界干净 EOF（交空 MultiBuffer，对齐 `SingleReader`）；
             // 半截 = 截断，必须上报（GH #537）。
             let sb = self.size_parser.size_bytes();
-            if self.pending.len() < sb && !self.fill_at_least(sb).await? {
-                return Ok(MultiBuffer::new());
-            }
-            // SHAKE128 流消费顺序：next_padding_len → decode（与 encode 侧对称）
-            let padding = if self.global_padding {
-                usize::from(self.size_parser.next_padding_len())
-            } else {
-                0
-            };
-            // 认证失败/长度不足必须上报，不得折成 size 0（0 = 已认证的终止信号）
-            let total =
-                usize::from(self.size_parser.decode(&self.pending[..sb]).map_err(Error::ReadIo)?);
-            if total == 0 {
-                self.pending.drain(..sb);
-                return Ok(MultiBuffer::new());
-            }
-            let frame_len = sb + total;
-            // 2. 整帧（size 域 + ct‖tag‖padding）进缓冲——不足补读，帧切读零额外
-            // syscall；padding 字节随帧消费，独立 read 消失。
-            if self.pending.len() < frame_len && !self.fill_at_least(frame_len).await? {
-                return Err(Error::ReadError("truncated vmess chunk body".into()));
-            }
-            let ct_len = total.saturating_sub(padding);
-            // 3. 密文（含 tag）拷进池化块 → 原地解密 → 明文即该块数据区。
-            // 拷贝 ≤8KiB/帧，换来 size+payload 两读并一读（syscall 2.0µs ≫ memcpy）。
-            let mut buf = Buffer::new_pooled(ct_len.max(1));
-            if buf.free() < ct_len {
-                return Err(Error::ReadError(format!(
-                    "vmess chunk ciphertext {ct_len} exceeds pooled buffer"
-                )));
-            }
-            // write_from（append 语义）填充：空池块 `as_mut()` 是零长切片，
-            // 直接 `as_mut()[..ct_len]` 切片写会越界（roundtrip e2e 实锤）。
-            let written = buf.write_from(&self.pending[sb..sb + ct_len]);
-            debug_assert_eq!(written, ct_len, "pooled buffer must fit ct_len after free() check");
-            let nonce = self.nonce_gen.next_ref();
-            let plaintext_len =
-                match self.cipher.open_in_place(nonce, &[], &mut buf.as_mut()[..ct_len]) {
-                    Ok(pt) => pt.len(),
-                    Err(e) => {
-                        crate::VMESS_LOG
-                            .debug(format!("vmess request body chunk open failed error={e}"));
-                        return Err(Error::ReadError(format!(
-                            "vmess request body chunk authentication failed: {e}"
-                        )));
-                    },
+            let mut mb = MultiBuffer::new();
+            for _ in 0..MAX_CHUNKS_PER_BATCH {
+                // 批内软判（Go errSoft 同构）：批已有数据且连 size 域都不齐 →
+                // 停批交付已解部分，不因批而引入等待。size 域一旦解码（SHAKE
+                // 流已消耗）就必须等齐帧体，不得中退。
+                if !mb.is_empty() && self.pending.len() < sb {
+                    break;
+                }
+                if self.pending.len() < sb && !self.fill_at_least(sb).await? {
+                    self.done = true;
+                    break;
+                }
+                // SHAKE128 流消费顺序：next_padding_len → decode（与 encode 侧对称）
+                let padding = if self.global_padding {
+                    usize::from(self.size_parser.next_padding_len())
+                } else {
+                    0
                 };
-            if plaintext_len == 0 {
-                // 终止 chunk（seal([])）→ 请求 body 结束
+                // 认证失败/长度不足必须上报，不得折成 size 0（0 = 已认证的终止信号）
+                let total = usize::from(
+                    self.size_parser.decode(&self.pending[..sb]).map_err(Error::ReadIo)?,
+                );
+                if total == 0 {
+                    self.pending.drain(..sb);
+                    self.done = true;
+                    break;
+                }
+                let frame_len = sb + total;
+                // 2. 整帧（size 域 + ct‖tag‖padding）进缓冲——不足补读，帧切读零
+                // 额外 syscall；padding 字节随帧消费，独立 read 消失。
+                // （此处挂起等齐是唯一安全形态：SHAKE 流已消耗，中退会错位后续全部 chunk。）
+                if self.pending.len() < frame_len && !self.fill_at_least(frame_len).await? {
+                    return Err(Error::ReadError("truncated vmess chunk body".into()));
+                }
+                let ct_len = total.saturating_sub(padding);
+                // 3. 密文（含 tag）拷进池化块 → 原地解密 → 明文即该块数据区。
+                // 拷贝 ≤8KiB/帧，换来 size+payload 两读并一读（syscall 2.0µs ≫ memcpy）。
+                let mut buf = Buffer::new_pooled(ct_len.max(1));
+                if buf.free() < ct_len {
+                    return Err(Error::ReadError(format!(
+                        "vmess chunk ciphertext {ct_len} exceeds pooled buffer"
+                    )));
+                }
+                // write_from（append 语义）填充：空池块 `as_mut()` 是零长切片，
+                // 直接 `as_mut()[..ct_len]` 切片写会越界（roundtrip e2e 实锤）。
+                let written = buf.write_from(&self.pending[sb..sb + ct_len]);
+                debug_assert_eq!(
+                    written, ct_len,
+                    "pooled buffer must fit ct_len after free() check"
+                );
+                let nonce = self.nonce_gen.next_ref();
+                let plaintext_len =
+                    match self.cipher.open_in_place(nonce, &[], &mut buf.as_mut()[..ct_len]) {
+                        Ok(pt) => pt.len(),
+                        Err(e) => {
+                            crate::VMESS_LOG
+                                .debug(format!("vmess request body chunk open failed error={e}"));
+                            // 认证失败 = 流已污染：丢整批返 Err（Go
+                            // ReadMultiBuffer 的 ReleaseMulti+err 同构），数据不可信。
+                            return Err(Error::ReadError(format!(
+                                "vmess request body chunk authentication failed: {e}"
+                            )));
+                        },
+                    };
                 self.pending.drain(..frame_len);
-                return Ok(MultiBuffer::new());
+                if plaintext_len == 0 {
+                    // 终止 chunk（seal([])）→ 请求 body 结束：交付已解部分，
+                    // 下次调用交空批（数据先于 EOF 信号，端序不变）。
+                    self.done = true;
+                    break;
+                }
+                buf.resize(plaintext_len);
+                mb.push(buf);
             }
-            buf.resize(plaintext_len);
-            // padding 字节（wire 布局 [size][ct‖tag][padding]）已随整帧进缓冲，
-            // 消费整帧即跳过——独立 read 消失。
-            self.pending.drain(..frame_len);
-            Ok(MultiBuffer::from_buffer(buf))
+            Ok(mb)
         })
     }
 }
@@ -445,7 +479,9 @@ mod tests {
     use xray_crypto::aead::Aes128Gcm;
 
     use super::*;
-    use crate::encoding::body_chunk::{ChunkFrame, PlainSizeParser, write_chunk_frame};
+    use crate::encoding::body_chunk::{
+        ChunkFrame, ChunkNonceAdapter, PlainSizeParser, encode_single_chunk, write_chunk_frame,
+    };
 
     fn aes_cipher(key: &[u8; 16]) -> BodyCipher {
         BodyCipher::Aes(Aes128Gcm::new(key).expect("aes key"))
@@ -606,5 +642,71 @@ mod tests {
         }
         writer_task.await.expect("writer task");
         assert_eq!(got, expected, "往返明文必须逐字节相同");
+    }
+
+    // ---- 批读（bd 6eirh）----
+
+    /// 批读：一次 `read_multi_buffer` 解出缓冲内所有完整帧（≤16/批，对齐 Go
+    /// `readSize=16`）——不等待 EOF；终止 chunk 只把批在此截断，已解部分先交付。
+    #[tokio::test]
+    async fn chunk_reader_batches_complete_frames() {
+        let key = [0x21u8; 16];
+        let iv = [0x33u8; 16];
+        // 预填 wire：3 个数据 chunk + 终止 chunk（同一 nonce 序列供解密侧递增）
+        let mut wire = Vec::new();
+        let mut nonce = ChunkNonceAdapter::new(&iv, 12);
+        let mut sp = PlainSizeParser;
+        for p in [&b"alpha"[..], &b"beta!!"[..], &b"gamma"[..]] {
+            encode_single_chunk(&mut wire, p, &aes_cipher(&key), &mut nonce, &mut sp, false)
+                .expect("encode chunk");
+        }
+        encode_single_chunk(&mut wire, b"", &aes_cipher(&key), &mut nonce, &mut sp, false)
+            .expect("encode termination");
+
+        let mut reader = ChunkReader::new(
+            std::io::Cursor::new(wire),
+            aes_cipher(&key),
+            iv,
+            Box::new(PlainSizeParser),
+            false,
+        );
+
+        let mb = reader.read_multi_buffer().await.expect("batch read");
+        assert_eq!(mb.buffer_count(), 3, "三个已到齐帧必须一次批交付（不得等待 EOF）");
+        assert_eq!(mb.len(), 16, "一次调用必须拿齐全部三帧字节（单帧交付最多 6B）");
+        assert_eq!(mb.to_vec(), b"alphabeta!!gamma");
+
+        // 终止 chunk 已随批消费 ⇒ 下次调用交空批（数据先于 EOF 信号）
+        assert!(reader.read_multi_buffer().await.expect("eof read").is_empty());
+    }
+
+    /// 批读认证失败：解到坏帧时丢整批返 Err（Go `ReleaseMulti`+err 同构），
+    /// 已解出的 chunk 不得伪装成成功交付。
+    #[tokio::test]
+    async fn chunk_reader_auth_failure_drops_batch() {
+        let key = [0x21u8; 16];
+        let iv = [0x33u8; 16];
+        let mut wire = Vec::new();
+        let mut nonce = ChunkNonceAdapter::new(&iv, 12);
+        let mut sp = PlainSizeParser;
+        encode_single_chunk(&mut wire, b"good", &aes_cipher(&key), &mut nonce, &mut sp, false)
+            .expect("encode chunk1");
+        encode_single_chunk(&mut wire, b"evil", &aes_cipher(&key), &mut nonce, &mut sp, false)
+            .expect("encode chunk2");
+        // 篡改 chunk2 密文首字节（chunk1 帧 = 2B size + 4B ct + 16B tag = 22B）
+        let tamper_at = 22 + 2;
+        wire[tamper_at] ^= 0xff;
+
+        let mut reader = ChunkReader::new(
+            std::io::Cursor::new(wire),
+            aes_cipher(&key),
+            iv,
+            Box::new(PlainSizeParser),
+            false,
+        );
+        assert!(
+            reader.read_multi_buffer().await.is_err(),
+            "chunk2 认证失败必须上抛，不得静默丢帧后返回成功批"
+        );
     }
 }
