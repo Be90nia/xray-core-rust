@@ -123,6 +123,11 @@ pub(super) async fn run_tick_writer<W: AsyncWrite + Unpin>(
     data_channel: String,
     padding_channel: String,
 ) -> bool {
+    // bd 7negh：50ms tick 节拍是 xmc 稳态吞吐的一阶乘数——Windows 缺省 15.6ms
+    // 定时器合并把 interval 抖成 50/62.5/75ms（实测 p95 107.7 vs Go 0.78ms 级，
+    // tokio#5021）。连接存活期持守卫（进程 refcount，非 Windows no-op），任务
+    // 任一路径退出即由 Drop 恢复原分辨率。
+    let _timer_resolution = crate::timer_resolution::TimerResolutionGuard::acquire();
     let local_id = local_custom_payload_id(ids, is_client);
     #[allow(
         clippy::disallowed_methods,

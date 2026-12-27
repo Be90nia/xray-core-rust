@@ -13,7 +13,8 @@
 //! cwnd 恰卡在 BDP 上、延迟 ACK/估计噪声直接变成发送停顿。
 //!
 //! Windows 11 后台/受限进程会静默忽略 `timeBeginPeriod(1)`，导致 quinn `Timer::Pacing` 退化到
-//! ~15.6ms：本 sender 持有 `timer_resolution::TimerResolutionGuard`（bd gpw69），仅在
+//! ~15.6ms：本 sender 持有 `xray_transport::timer_resolution::TimerResolutionGuard`
+//! （bd gpw69；守卫本体住 xray-transport crate，bd 7negh 迁移共享），仅在
 //! 活跃 Brutal 会话期间清扫节流位并抬升进程计时器分辨率，最后一个会话 drop 时恢复原状态
 //! （PM 拍板：不做进程全局永久抬分辨率，功耗取舍不可接受）。
 
@@ -59,7 +60,7 @@ pub struct BrutalSender {
     shared_ack_rate: Arc<Mutex<f64>>,
     /// 活跃 Brutal 会话的 Windows 计时器分辨率守卫（bd gpw69）：随本 sender 构造进入、
     /// drop 退出；进程级 refcount，仅最后会话退出时恢复原状态。
-    _timer_resolution: super::timer_resolution::TimerResolutionGuard,
+    _timer_resolution: xray_transport::timer_resolution::TimerResolutionGuard,
 }
 
 struct BrutalInner {
@@ -112,7 +113,7 @@ impl BrutalSender {
             }),
             pacer,
             shared_ack_rate,
-            _timer_resolution: super::timer_resolution::TimerResolutionGuard::acquire(),
+            _timer_resolution: xray_transport::timer_resolution::TimerResolutionGuard::acquire(),
         }
     }
 

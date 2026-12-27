@@ -84,6 +84,7 @@ pub mod splice;
 pub mod stat;
 pub mod system_dialer;
 pub mod system_listener;
+pub mod timer_resolution;
 pub mod tls_handshake_gate;
 pub mod wire;
 pub mod writeagg;
