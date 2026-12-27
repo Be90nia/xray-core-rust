@@ -14,9 +14,19 @@ xray-common = { path = "../crates/xray-common" }
 xray-frame = { path = "../crates/xray-frame" }
 xray-proxy-vmess = { path = "../crates/xray-proxy-vmess" }
 xray-transport = { path = "../crates/xray-transport" }
+xray-proto = { path = "../crates/xray-proto" }
+xray-geodata = { path = "../crates/xray-geodata" }
+xray-app-geodata = { path = "../crates/xray-app-geodata" }
+xray-app-log = { path = "../crates/xray-app-log" }
+xray-app-stats = { path = "../crates/xray-app-stats" }
+xray-app-metrics = { path = "../crates/xray-app-metrics" }
+xray-app-dns = { path = "../crates/xray-app-dns" }
+xray-conf = { path = "../crates/xray-conf" }
 criterion = { version = "0.5", features = ["html_reports"] }
 rand = { workspace = true }
 sysinfo = { workspace = true }
+prost = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "macros", "net", "sync", "time"] }
 
 [[bench]]
@@ -47,4 +57,33 @@ harness = false
 [[bench]]
 name = "vmess_bench"
 path = "vmess_bench.rs"
+harness = false
+[[bench]]
+name = "router_condition_bench"
+path = "router_condition_bench.rs"
+harness = false
+
+[[bench]]
+name = "log_bench"
+path = "log_bench.rs"
+harness = false
+
+[[bench]]
+name = "geodata_bench"
+path = "geodata_bench.rs"
+harness = false
+
+[[bench]]
+name = "stats_query_bench"
+path = "stats_query_bench.rs"
+harness = false
+
+[[bench]]
+name = "conf_bench"
+path = "conf_bench.rs"
+harness = false
+
+[[bench]]
+name = "dns_cache_bench"
+path = "dns_cache_bench.rs"
 harness = false
