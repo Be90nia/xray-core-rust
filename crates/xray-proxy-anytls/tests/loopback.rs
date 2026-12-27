@@ -23,6 +23,7 @@ use tokio::{
     net::TcpListener,
 };
 use xray_proxy_anytls::{
+    AnytlsConnection,
     client::{AnytlsClient, ClientConfig},
     server::AnytlsMockServer,
     socks::SocksAddr,
@@ -158,6 +159,46 @@ async fn loopback_large_payload() {
     let mut got = vec![0u8; payload.len()];
     conn.read_exact(&mut got).await.expect("read_exact failed");
     assert_eq!(got, payload);
+
+    let _ = client.close().await;
+    let _ = anytls_server.stop().await;
+}
+
+/// 读窗接线负向对照（F3 同型）：`AnytlsConnection` 必须报告 64KiB 读批窗口，
+/// 桥据此建 64KiB 容量读腿（配 SessionReader 排水循环一次 poll 凑满一批）。
+/// 接线回退成 0（trait 缺省）即红——12-26 读窗波同型缺口锁。
+#[tokio::test]
+async fn anytls_connection_reports_read_window() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let echo_addr = start_echo_server().await;
+    let (server_config, cert_der) = make_server_config();
+    let tls_acceptor = Arc::new(InboundTlsAcceptor::Rustls(Arc::new(server_config).into()));
+    let anytls_server =
+        AnytlsMockServer::start("127.0.0.1:0".parse().unwrap(), tls_acceptor, None).await.unwrap();
+    let anytls_addr = anytls_server.local_addr;
+
+    let client_config = ClientConfig::new(
+        format!("127.0.0.1:{}", anytls_addr.port()),
+        "localhost",
+        "test-password",
+        make_client_config(&cert_der),
+    );
+    let client = Arc::new(AnytlsClient::new(
+        client_config,
+        std::sync::Arc::new(xray_frame::PluginContext::for_plugin("anytls")),
+    ));
+    let target = SocksAddr::ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
+    let conn = tokio::time::timeout(Duration::from_secs(10), client.dial(&target))
+        .await
+        .expect("dial timed out")
+        .expect("dial failed");
+
+    let connection = AnytlsConnection::new(conn);
+    assert_eq!(
+        xray_transport::connection::Connection::tls_readbuf_size(&connection),
+        64 * 1024,
+        "读窗接线断链：AnytlsConnection 报告 0 会让桥读腿钉回 8KiB"
+    );
 
     let _ = client.close().await;
     let _ = anytls_server.stop().await;

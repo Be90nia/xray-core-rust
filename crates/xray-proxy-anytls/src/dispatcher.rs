@@ -86,6 +86,13 @@ impl Connection for AnytlsConnection {
         Ok(None)
     }
 
+    /// 读批窗口（F3 同型，见 [`crate::READ_WINDOW`]）：桥据此建 64KiB 容量读腿，
+    /// `SessionReader` 排水循环一次 poll 凑满一批。缺省 0 会让读腿钉回 8KiB
+    /// （读窗接线断链，12-26 波同型缺口）。
+    fn tls_readbuf_size(&self) -> usize {
+        crate::READ_WINDOW
+    }
+
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         Ok(None)
     }

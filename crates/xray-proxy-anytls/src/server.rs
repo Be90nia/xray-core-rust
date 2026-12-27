@@ -29,7 +29,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use xray_app_dispatcher::{DispatchHandler, udp_session::XudpWireConn};
-use xray_buf::io::{new_reader, new_writer};
+use xray_buf::io::{new_reader, new_reader_with_capacity, new_writer};
 use xray_common::{
     net::{address::Address as XAddress, destination::Destination, network::Network, port::Port},
     padding::validate_padding_len,
@@ -576,8 +576,16 @@ async fn run_session(
                 SERVER_LOG.warn("anytls uot: inbound without dispatcher cannot serve UDP");
                 return;
             };
-            serve_uot_session(session, handler, first_packet_deadline, buf[consumed..n].to_vec())
-                .await;
+            // session 管道单读者纪律：首包 reader（可能带在途 future/scratch
+            // 遗留）必须原样移交，禁再开新 reader（双读者 = 数据被吞/挂死）。
+            serve_uot_session(
+                session.clone(),
+                session_reader,
+                handler,
+                first_packet_deadline,
+                buf[consumed..n].to_vec(),
+            )
+            .await;
             return;
         }
     }
@@ -588,10 +596,15 @@ async fn run_session(
         // 多读的 payload 再透传后续 application data；writer 直接落 session 帧。
         // 无中转任务/无 duplex 环——dispatch 返回后写入已全部入队，再统一收尾。
         let dest = socks_to_destination(&target);
-        let reader = new_reader(InitialedReader::new(
-            buf[consumed..n].to_vec(),
-            SessionReader::new(session.clone()),
-        ));
+        // 读窗接线（F3 同型）：dispatch Link 读腿给 64KiB 批容量——
+        // `SessionReader` 排水循环在 8KiB 帧到达节奏下一次 poll 凑满一批，
+        // 配对出站写腿按批写。wire 上帧边界与填充零变化。
+        // session 管道单读者纪律：首包 reader 原样进 Link（排水循环会在槽内
+        // 留在途 future/scratch 遗留，换新 reader = 双读者 + 丢已读字节）。
+        let reader = new_reader_with_capacity(
+            InitialedReader::new(buf[consumed..n].to_vec(), session_reader),
+            crate::READ_WINDOW,
+        );
         let writer = new_writer(SessionWriter::new(session.clone()));
         let link = Link::new(reader, writer);
         handler.dispatch(&dest, link).await;
@@ -618,7 +631,7 @@ async fn run_session(
             }
         }
 
-        if let Err(e) = bridge(session.clone(), outbound).await {
+        if let Err(e) = bridge(session.clone(), session_reader, outbound).await {
             SERVER_LOG.debug(format!("anytls mock server: bridge ended: {e}"));
         }
     }
@@ -635,22 +648,25 @@ async fn run_session(
 /// `finish_session`（FIN 恰好一次，不重复发帧）。
 async fn serve_uot_session(
     session: Arc<Session>,
+    mut session_reader: SessionReader,
     handler: Arc<dyn DispatchHandler>,
     first_packet_deadline: xray_frame::deadline::BudgetDeadline,
     mut pre: Vec<u8>,
 ) {
     // 初始 Request 读取受同一绝对握手 deadline（GH #600）：半截 Request 不再无限
     // 占住会话任务；EOF/超时同样由调用方统一收尾。
-    let mut head =
-        InitialedReader::new(std::mem::take(&mut pre), SessionReader::new(session.clone()));
-    let (is_connect, uot_dest, used, pre_full) =
+    // 单读者纪律：head 借用首包 reader，读完归还（作用域结束），后续 join 继续
+    // 用同一个 reader——排水循环的在途 future/scratch 遗留不允许换宿主。
+    let (is_connect, uot_dest, used, pre_full) = {
+        let mut head = InitialedReader::new(std::mem::take(&mut pre), &mut session_reader);
         match read_uot_request(&mut head, first_packet_deadline).await {
             Ok(v) => v,
             Err(e) => {
                 SERVER_LOG.debug(format!("anytls uot: request head EOF or deadline elapsed: {e}"));
                 return;
             },
-        };
+        }
+    };
     if !is_connect {
         // ponytail: 每包自带目标（cone 语义）需要逐包路由决策；本实现按单目标
         // 会话处理。要支持 cone 时改为按包目标分发（sing 的 isConnect=false 形态）。
@@ -673,7 +689,7 @@ async fn serve_uot_session(
     // Request 头之后的字节（可能已随 Request 一起被读到，见 pre_full）先吐
     // 再透传 session 流。
     let stream = tokio::io::join(
-        InitialedReader::new(pre_full[used..].to_vec(), SessionReader::new(session.clone())),
+        InitialedReader::new(pre_full[used..].to_vec(), session_reader),
         SessionWriter::new(session.clone()),
     );
     let (rh, wh) = tokio::io::split(XudpWireConn::new(stream, dest.clone()));
@@ -740,13 +756,22 @@ impl<R: AsyncRead + Unpin> AsyncRead for InitialedReader<R> {
 }
 
 /// 双向桥接 anytls Session 与 TcpStream（mock 直连路径）。
-async fn bridge(session: Arc<Session>, outbound: TcpStream) -> std::io::Result<()> {
+async fn bridge(
+    session: Arc<Session>,
+    mut reader: SessionReader,
+    outbound: TcpStream,
+) -> std::io::Result<()> {
     let (mut rd, mut wr) = outbound.into_split();
-    let session_down = session.clone();
+    // 读侧必须走与首包读取**同一个** `SessionReader`：排水循环会在槽内留在途
+    // future，而 session 管道是单读者语义（PipeReader::read 等待期把 receiver
+    // 取出）——这里曾直读 `session.read`，与首包 reader 的在途 future 并发成
+    // 双读者：FIN 的 StreamEnd 被遗弃 future 吞掉/「Pipe reader already in
+    // use」，echo 连接永久泄漏（stream_close_releases_server_connection 回归
+    // 实证）。
     let down = async move {
         let mut buf = vec![0u8; 8 * 1024];
         loop {
-            match session_down.read(&mut buf).await {
+            match reader.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => wr.write_all(&buf[..n]).await?,
                 Err(e) => return Err(e),

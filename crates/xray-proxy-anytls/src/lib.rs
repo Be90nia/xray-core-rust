@@ -28,6 +28,12 @@
 //! 未实现（留 dispatcher 接入后）：
 //! - server 端 inbound（待 dispatcher 接入后做）
 
+/// 读批窗口（F3 同型，12-26 读窗波口径）：anytls session 管道按 ≤8KiB PSH 帧
+/// 到达，64KiB = 8 帧一批。配 `session_io::SessionReader` 的排水循环后，桥读腿
+/// 一次 poll 即可凑满一批，配对裸 TCP 写腿的系统调用数随之同降。
+/// 只影响读批容量，wire 上帧边界与填充行为零变化。
+pub const READ_WINDOW: usize = 64 * 1024;
+
 pub mod client;
 pub mod dispatch_adapter;
 pub mod dispatcher;
