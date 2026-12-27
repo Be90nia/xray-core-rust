@@ -4060,10 +4060,27 @@ mod tests {
         );
     }
 
-    /// 验收：一期收口配置门（bd 5nzi5）——env 未显式开启（`XRAY_MUX_DIRECT`）
-    /// 时默认关：TCP+嗅探关也同步回 None（carrier 复用语义待解，票面跟踪）。
+    /// 验收：开门（bd yxjbo/5nzi5 二期）——直派缺省开；显式 `XRAY_MUX_DIRECT=0`
+    /// 退出阀仍必须同步回 None（回退管道，cadence 照常留痕）。
+    /// 缺省开形态由 MuxR1 集成测试（directnew 套件）覆盖，此处钉退出阀。
     #[test]
-    fn direct_raw_default_gate_off_falls_back_sync() {
+    fn direct_raw_explicit_off_falls_back_sync() {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试同步窗口内恢复 env，不把测试态泄漏给同进程其它测试
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("XRAY_MUX_DIRECT", v),
+                        None => std::env::remove_var("XRAY_MUX_DIRECT"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("XRAY_MUX_DIRECT"));
+        // SAFETY: 同上；写窗口仅覆盖本同步断言
+        unsafe { std::env::set_var("XRAY_MUX_DIRECT", "0") };
+
         let h = InboundDispatchHandler::new(
             Arc::new(DefaultDispatcher::new()),
             SniffingRequest::default(),
@@ -4071,7 +4088,7 @@ mod tests {
         );
         assert!(
             h.dispatch_direct_raw(&direct_dispatch_dest(Network::TCP), "g-in").is_none(),
-            "default gate must fall back to pipe path synchronously"
+            "explicit XRAY_MUX_DIRECT=0 must fall back to pipe path synchronously"
         );
     }
 }
