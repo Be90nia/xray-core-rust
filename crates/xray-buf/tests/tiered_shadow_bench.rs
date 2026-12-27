@@ -19,10 +19,10 @@
 //!
 //! 判据（设计稿 §4 预登记；机器可读编码在 `tools/u2_shadow_criteria.py`，Rust 侧只产
 //! 原始槽记录 + 计数器 + 守恒硬断言，判据数学单一来源在脚本，禁两处各算一套）：
-//!   ① p50 借还开销：pairwise ABBA 交错（奇轮 [xbuf,udf,udf,xbuf]×2 / 偶轮反相 [udf,xbuf,xbuf,udf]×2），
-//!     轮内 4 槽取中位、10 轮中位的 median-of-medians；±3% 噪声带 + 方向跨轮稳定；
-//!   ② 拒绝等价性：同压档 `dropped_over_budget` 增量 vs udf rejected/dropped_overflow
-//!     增量；一臂丢另一臂不丢 → 先修 D1/D2 建模再重跑，禁直接裁决；
+//!   ① p50 借还开销：pairwise ABBA 交错（奇轮 [xbuf,udf,udf,xbuf]×2 / 偶轮反相
+//! [udf,xbuf,xbuf,udf]×2），     轮内 4 槽取中位、10 轮中位的 median-of-medians；±3% 噪声带 +
+//! 方向跨轮稳定；   ② 拒绝等价性：同压档 `dropped_over_budget` 增量 vs udf
+//! rejected/dropped_overflow     增量；一臂丢另一臂不丢 → 先修 D1/D2 建模再重跑，禁直接裁决；
 //!   ③ 失败路径可观测性：`attempts == granted + rejected` 守恒硬断言（见
 //!     `BareState::check_conservation`）；
 //!   ④ 治理能力 tie-break：平局归 udf（归一化纪律：性能不输即换，删本地副本优于留两套）。
@@ -46,7 +46,7 @@
 use std::sync::Mutex;
 
 use xray_buf::alloc::{
-    alloc, clear, max_retention_bytes, release, stats, SHARD_POOL_BYTE_BUDGET, TLS_BYTE_BUDGET,
+    SHARD_POOL_BYTE_BUDGET, TLS_BYTE_BUDGET, alloc, clear, max_retention_bytes, release, stats,
 };
 
 /// 全局池进程级串行锁：self-check 与（开 feature 时的）ABBA harness 互斥触碰
@@ -80,18 +80,30 @@ fn u2_shadow_self_check_xbuf() {
 
     // 借还回环 + 读数面
     let tls0 = stats().tls_bytes;
+    // TLS 记数语义 = **驻存量**（release 入缓存 +，alloc 命中缓存 −），非累计吸收量。
+    // 先整批持有 3 块（测试持有中，不在缓存、计数不动）再整批归还 → 驻存恰 3 块。
+    // 交错「alloc/release×3」会把驻存读数钉在 1 块（每对借还净变化 0），确定性断言失败。
+    let mut held = Vec::new();
     for _ in 0..3 {
-        let b = alloc(8192);
+        held.push(alloc(8192));
+    }
+    assert_eq!(
+        stats().tls_bytes.saturating_sub(tls0),
+        0,
+        "持有中的块不计 TLS 驻存（缓存只在 release 入账）"
+    );
+    for b in held {
         release(b);
     }
     let s = stats();
     assert_eq!(
         s.tls_bytes.saturating_sub(tls0),
         3 * 8192,
-        "TLS 吸收：3 对借还后本线程 TLS 计 3 块"
+        "TLS 吸收：3 块整批归还后本线程 TLS 驻存 3 块"
     );
     assert!(
-        s.shard_bytes <= u64::from(u32::try_from(SHARD_POOL_BYTE_BUDGET).expect("预算 8 MiB < u32::MAX")),
+        s.shard_bytes
+            <= u64::from(u32::try_from(SHARD_POOL_BYTE_BUDGET).expect("预算 8 MiB < u32::MAX")),
         "分片常驻 ≤ SHARD_POOL_BYTE_BUDGET"
     );
     assert!(s.dropped_over_budget >= dropped0, "丢弃计数单向不减（clear 不归零口径）");
@@ -114,18 +126,22 @@ mod shadow {
     use std::{
         io::{BufWriter, Write},
         sync::{
-            atomic::{AtomicU64, Ordering},
             Arc, Barrier,
+            atomic::{AtomicU64, Ordering},
         },
         thread,
         time::Instant,
     };
 
-    use skeleton_infra::objpool::ObjectPool;
-    use skeleton_infra::tiered_budget::{LedgerMode, TierSpec, TieredByteBudget};
-    use xray_buf::alloc::{alloc, clear, max_retention_bytes, release, stats, SHARD_POOL_BYTE_BUDGET};
+    use skeleton_infra::{
+        objpool::ObjectPool,
+        tiered_budget::{LedgerMode, TierSpec, TieredByteBudget},
+    };
+    use xray_buf::alloc::{
+        SHARD_POOL_BYTE_BUDGET, alloc, clear, max_retention_bytes, release, stats,
+    };
 
-    use super::{sc_blocks, POOL_LOCK};
+    use super::{POOL_LOCK, sc_blocks};
 
     // ---- 预登记场景参数（设计稿 §3 表；改动 = 临跑改判据，禁）----
     const RUNS: usize = 10;
@@ -200,11 +216,7 @@ mod shadow {
     fn median(mut xs: Vec<f64>) -> f64 {
         xs.sort_by(|a, b| a.partial_cmp(b).expect("计时值无 NaN"));
         let n = xs.len();
-        if n % 2 == 1 {
-            xs[n / 2]
-        } else {
-            (xs[n / 2 - 1] + xs[n / 2]) / 2.0
-        }
+        if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 }
     }
 
     /// 一轮 ABBA：偶轮 [A,B,B,A]×2 / 奇轮 [B,A,A,B]×2（反相成对对冲顺序漂移）。
@@ -263,11 +275,7 @@ mod shadow {
     }
 
     fn ledger_mode(arm: &str) -> LedgerMode {
-        if arm.ends_with("_t2") {
-            LedgerMode::Aggregated
-        } else {
-            LedgerMode::GlobalCap
-        }
+        if arm.ends_with("_t2") { LedgerMode::Aggregated } else { LedgerMode::GlobalCap }
     }
 
     // ---- xbuf 臂 ----
@@ -362,7 +370,12 @@ mod shadow {
             d
         }
 
-        fn counters_line(&mut self, scenario: &str, tier: usize, pressure: Option<usize>) -> String {
+        fn counters_line(
+            &mut self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+        ) -> String {
             let d = self.dropped_delta();
             format!(
                 r#"{{"type":"counters","scenario":"{scenario}","tier":{tier}{},"arm":"{ARM_XBUF}","dropped_over_budget_delta":{d}}}"#,
@@ -370,7 +383,13 @@ mod shadow {
             )
         }
 
-        fn resident_line(&self, scenario: &str, tier: usize, pressure: Option<usize>, threads_n: usize) -> String {
+        fn resident_line(
+            &self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            threads_n: usize,
+        ) -> String {
             let s = stats();
             format!(
                 r#"{{"type":"resident","scenario":"{scenario}","tier":{tier}{},"arm":"{ARM_XBUF}","shard_bytes":{},"shard_blocks":{},"tls_bytes":{},"max_retention_bytes":{}}}"#,
@@ -400,7 +419,8 @@ mod shadow {
         /// 漂移只修本函数与 `PoolState::new` 的构造点。
         fn new(arm: &str, total: usize, tier: usize) -> Self {
             let spec = TierSpec::single(udf_participant(), total);
-            let budget = Arc::new(TieredByteBudget::with_ledger_mode(total, spec, ledger_mode(arm)));
+            let budget =
+                Arc::new(TieredByteBudget::with_ledger_mode(total, spec, ledger_mode(arm)));
             // 预热：CAS 路径 + 内部惰性初始化不进计时
             for _ in 0..BARE_WARMUP {
                 let _ = budget.try_take_for(udf_participant(), tier);
@@ -488,7 +508,13 @@ mod shadow {
             );
         }
 
-        fn counters_line(&mut self, scenario: &str, tier: usize, pressure: Option<usize>, arm: &str) -> String {
+        fn counters_line(
+            &mut self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            arm: &str,
+        ) -> String {
             let denied_now = self.denied.load(Ordering::Relaxed);
             let denied_delta = denied_now - self.denied_last;
             self.denied_last = denied_now;
@@ -503,7 +529,13 @@ mod shadow {
             )
         }
 
-        fn resident_line(&self, scenario: &str, tier: usize, pressure: Option<usize>, arm: &str) -> String {
+        fn resident_line(
+            &self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            arm: &str,
+        ) -> String {
             format!(
                 r#"{{"type":"resident","scenario":"{scenario}","tier":{tier}{},"arm":"{arm}","total":"{}","held":"{}","available":"{}"}}"#,
                 pressure_field(pressure),
@@ -625,7 +657,13 @@ mod shadow {
             start.elapsed().as_nanos() as f64 / pairs as f64
         }
 
-        fn counters_line(&mut self, scenario: &str, tier: usize, pressure: Option<usize>, arm: &str) -> String {
+        fn counters_line(
+            &mut self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            arm: &str,
+        ) -> String {
             let now = pool_snap(&self.pool);
             let dropped = now.dropped_overflow - self.snap_last.dropped_overflow;
             let constructed = now.constructed - self.snap_last.constructed;
@@ -637,7 +675,13 @@ mod shadow {
             )
         }
 
-        fn resident_line(&self, scenario: &str, tier: usize, pressure: Option<usize>, arm: &str) -> String {
+        fn resident_line(
+            &self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            arm: &str,
+        ) -> String {
             let s = pool_snap(&self.pool);
             format!(
                 r#"{{"type":"resident","scenario":"{scenario}","tier":{tier}{},"arm":"{arm}","idle_bytes":{},"byte_budget":{}}}"#,
@@ -673,7 +717,14 @@ mod shadow {
     }
 
     impl UdfState {
-        fn slot(&mut self, shape: SlotShape, tier: usize, pairs_single: usize, blocks: usize, threads_n: usize) -> f64 {
+        fn slot(
+            &mut self,
+            shape: SlotShape,
+            tier: usize,
+            pairs_single: usize,
+            blocks: usize,
+            threads_n: usize,
+        ) -> f64 {
             match self {
                 Self::Bare(s) => match shape {
                     SlotShape::Interleaved => s.slot_single(tier, pairs_single),
@@ -688,14 +739,26 @@ mod shadow {
             }
         }
 
-        fn counters(&mut self, scenario: &str, tier: usize, pressure: Option<usize>, arm: &str) -> String {
+        fn counters(
+            &mut self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            arm: &str,
+        ) -> String {
             match self {
                 Self::Bare(s) => s.counters_line(scenario, tier, pressure, arm),
                 Self::Pool(p) => p.counters_line(scenario, tier, pressure, arm),
             }
         }
 
-        fn resident(&self, scenario: &str, tier: usize, pressure: Option<usize>, arm: &str) -> String {
+        fn resident(
+            &self,
+            scenario: &str,
+            tier: usize,
+            pressure: Option<usize>,
+            arm: &str,
+        ) -> String {
             match self {
                 Self::Bare(s) => s.resident_line(scenario, tier, pressure, arm),
                 Self::Pool(p) => p.resident_line(scenario, tier, pressure, arm),
@@ -785,13 +848,29 @@ mod shadow {
             // S-a 单线程热循环
             run_pair(
                 &e,
-                &PairCfg { scenario: "Sa", tier: TIER_SA, pressure: None, arm, pairs_single: OPS_SA, blocks: 0, warmup_pairs: WARMUP_SA },
+                &PairCfg {
+                    scenario: "Sa",
+                    tier: TIER_SA,
+                    pressure: None,
+                    arm,
+                    pairs_single: OPS_SA,
+                    blocks: 0,
+                    warmup_pairs: WARMUP_SA,
+                },
             );
             clear();
             // S-b 批式并发（现 bench 同形态）
             run_pair(
                 &e,
-                &PairCfg { scenario: "Sb", tier: TIER_SB, pressure: None, arm, pairs_single: 0, blocks: 0, warmup_pairs: 0 },
+                &PairCfg {
+                    scenario: "Sb",
+                    tier: TIER_SB,
+                    pressure: None,
+                    arm,
+                    pairs_single: 0,
+                    blocks: 0,
+                    warmup_pairs: 0,
+                },
             );
             clear();
             // S-c 窗占比扫档
