@@ -765,11 +765,13 @@ impl DispatchHandler for InboundDispatchHandler {
         // 0/false/off（回退管道，cadence 照常留痕）。
         // 嗅探开启 → 管道（首包嗅探 + dest 覆盖 + 回灌的直派留二期）。
         match std::env::var_os("XRAY_MUX_DIRECT") {
-            Some(v) if matches!(v.to_str(), Some("0") | Some("false") | Some("off") | Some("OFF")) => {
+            Some(v)
+                if matches!(v.to_str(), Some("0") | Some("false") | Some("off") | Some("OFF")) =>
+            {
                 cadence::bump(&cadence::DIRECT_FALL_ROUTE);
                 return None;
-            }
-            _ => {}
+            },
+            _ => {},
         }
         cadence::bump(&cadence::DIRECT_CALLS);
         if self.sniff.enabled {
