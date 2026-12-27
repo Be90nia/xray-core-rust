@@ -1,13 +1,18 @@
-//! Brutal 会话作用域的 Windows 计时器分辨率守卫（bd gpw69）。
+//! 进程级 Windows 计时器分辨率守卫（bd gpw69 立，bd 7negh 扩展消费面）。
 //!
 //! Windows 11 会对后台/受限进程静默忽略 `timeBeginPeriod(1)`（API 返回成功，但
-//! `Sleep(1)`/tokio 定时器仍按 ~15.6ms 合并）。quinn `Timer::Pacing` 的 1.6ms 补充周期
-//! 因此把 Brutal 实发压到约 0.2×目标。
+//! `Sleep(1)`/tokio 定时器仍按 ~15.6ms 合并）。tokio 官方无生产级解法
+//! （tokio-rs/tokio#5021/#8921），Go 1.23 起自带高分辨率定时器（~0.5ms）——同为
+//! 50ms tick 节拍，Go 精确、tokio 抖动，是 XMC −7.5% 吞吐差的一阶根因。
 //!
 //! # 作用域与功耗取舍（PM 拍板）
 //!
-//! 生产进程**不做**全局永久抬分辨率（功耗取舍不可接受）。改为按活跃 Brutal pacer
-//! 会话作用域化，由 [`super::brutal::BrutalSender`] 持有本守卫：
+//! 生产进程**不做**全局永久抬分辨率（功耗取舍不可接受）。改为按活跃定时敏感
+//! 会话作用域化：
+//!
+//! - xray-transport-quic 的 `BrutalSender` （bd gpw69，quinn `Timer::Pacing` 1.6ms 补充周期）
+//! - xmc `finalmask::xmc::tick_stream::run_tick_writer`（bd 7negh，50ms tick 节拍 =
+//!   稳态吞吐的一阶乘数）
 //!
 //! - 进程级 refcount，首个会话构造时进入：经 `GetProcessInformation` 保存当前
 //!   `PROCESS_POWER_THROTTLING_STATE`，再以 `ControlMask=IGNORE_TIMER_RESOLUTION, StateMask=0`
@@ -21,14 +26,17 @@
 //!   [`SessionCount`] 饱和/幂等保护；
 //! - 非 Windows 平台无平台动作（no-op）。
 //!
-//! 取证见 `xray-transport-hysteria/tests/brutal_pacing_e2e.rs`（该测试仍保留测试级
-//! `TimerGuard`，覆盖 handshake/热身阶段；生产守卫只覆盖 BrutalSender 存活期）。
+//! 取证：`xray-transport-hysteria/tests/brutal_pacing_e2e.rs`（hysteria 侧仍保留
+//! 测试级 `TimerGuard`）；`reports/2026-12-27-xmc-7negh-diag/REPORT.md`（xmc 侧）。
+//!
+//! udf-promotion-candidate：Windows 进程级定时器机制，零 Xray 语义——udf 接入波
+//! 统一上浮 skeleton_infra，届时两侧消费点换依赖（现在不动 udf）。
 
 use std::sync::LazyLock;
 
 use parking_lot::Mutex;
 
-/// 进程级活跃 Brutal 会话计数（平台无关，便于单测）。
+/// 进程级活跃定时敏感会话计数（平台无关，便于单测）。
 #[derive(Debug, Default)]
 struct SessionCount {
     refs: usize,
@@ -66,15 +74,15 @@ static STATE: LazyLock<Mutex<GuardState>> = LazyLock::new(|| {
     })
 });
 
-/// 活跃 Brutal 会话的 RAII 句柄：构造时进程级进入，Drop 时退出。
+/// 活跃定时敏感会话的 RAII 句柄：构造时进程级进入，Drop 时退出。
 #[derive(Debug)]
-pub(crate) struct TimerResolutionGuard {
+pub struct TimerResolutionGuard {
     _private: (),
 }
 
 impl TimerResolutionGuard {
     /// 进入（refcount）+1；首个活跃会话时抬升进程计时器分辨率。
-    pub(crate) fn acquire() -> Self {
+    pub fn acquire() -> Self {
         let mut state = STATE.lock();
         if state.sessions.enter() {
             platform_engage(&mut state);
@@ -191,6 +199,10 @@ fn platform_engage(_state: &mut GuardState) {}
 #[cfg(not(windows))]
 fn platform_restore(_state: &mut GuardState) {}
 
+// 行为测试边界：SessionCount refcount 语义与 RAII 平衡是平台无关可单测面；
+// Windows 真实 API 路径（Get/SetProcessInformation、timeBeginPeriod/EndPeriod）
+// 无法在单测内模拟断言，由 gpw69 的 brutal_pacing_e2e（hysteria 侧）与 7negh
+// 放行后的 xmc ABBA 实测覆盖。
 #[cfg(test)]
 mod tests {
     use super::*;
