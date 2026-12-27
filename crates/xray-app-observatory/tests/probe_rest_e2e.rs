@@ -119,7 +119,10 @@ fn http_executor(addr: std::net::SocketAddr) -> HttpProbeExecutor {
     HttpProbeExecutor::new(
         format!("http://{addr}/generate_204"),
         "GET",
-        std::time::Duration::from_millis(5_000),
+        // CI 负载下 worker 线程启动可被调度延迟数秒：slow 的超时发布是
+        // 「before slow completes」时序锚点，5s 会在饥饿 runner 上先于 fast
+        // 击穿（bd 2lbw2）。30s 只是兜底，正常路径毫秒级返回不触达。
+        std::time::Duration::from_millis(30_000),
     )
 }
 
@@ -172,7 +175,7 @@ async fn concurrent_start_publishes_fast_before_slow_and_handles_panic_worker() 
     );
     observer.start(Arc::new(NoopOutboundSelector::new(tags)), Arc::new(routed)).unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), slow_entered_rx)
+    tokio::time::timeout(Duration::from_secs(30), slow_entered_rx)
         .await
         .expect("slow probe reached test server in time")
         .expect("slow server accepted connection");
@@ -193,7 +196,7 @@ async fn concurrent_start_publishes_fast_before_slow_and_handles_panic_worker() 
         if fast_seen_before_slow && panic_marked_dead {
             break;
         }
-        if started.elapsed() >= Duration::from_secs(5) {
+        if started.elapsed() >= Duration::from_secs(20) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
