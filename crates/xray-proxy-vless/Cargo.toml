@@ -36,12 +36,13 @@ rand = { workspace = true }
 rand_core = "0.9"
 bytes = { workspace = true }
 prost = { workspace = true }
-# VLESS encryption（对齐 xray-reality + xray-crypto 的 RustCrypto 生态版本）
+# VLESS encryption KDF/协商原语（对齐 xray-reality + xray-crypto 的 RustCrypto 生态版本）
 ml-kem = { version = "0.3", features = ["getrandom"] }
 blake3 = "1.8"
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
-aes-gcm = "0.11.0-rc.4"
-chacha20poly1305 = "0.11.0-rc.3"
+# AEAD 本体走 ring（BoringSSL 派生汇编：AES-NI + PCLMULQDQ 硬件交错；bd 3qcfi）：
+# RustCrypto aes-gcm 0.11 的 CTR/GHASH 未交错（TODO tarcieri），单核 ~0.90 vs ~0.40 ns/B。
+ring = { workspace = true }
 # CTR stream (relay chain hash32 + XorConn) — 与 xray-crypto 对齐
 aes = "0.9"
 ctr = "0.10"

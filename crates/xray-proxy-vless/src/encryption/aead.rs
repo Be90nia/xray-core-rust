@@ -3,12 +3,13 @@
 //! 对齐 Go `proxy/vless/encryption/common.go` 的 `NewAEAD`/`Seal`/`Open`/`IncreaseNonce`：
 //! blake3 `DeriveKey` 派生 32 字节密钥 → AES-256-GCM 或 ChaCha20-Poly1305 + 自增 nonce。
 //! nonce 达到全 0xFF（MaxNonce）时调用方应重新派生 AEAD（对应 Go `MaxNonce`）。
+//!
+//! AEAD 本体走 ring（BoringSSL 派生汇编：AES-NI + PCLMULQDQ 硬件交错）——RustCrypto
+//! `aes-gcm 0.11` 的 CTR/GHASH 未交错（TODO tarcieri，AEADs#74），单核 seal+open
+//! ~0.90 ns/B vs ring ~0.40（bd 3qcfi：vision_enc 残差主导项）。同算法同 wire，
+//! 密文/tag 逐字节不变。
 
-use aes_gcm::{
-    Aes256Gcm,
-    aead::{Aead as AeadCore, AeadInOut, KeyInit, Payload},
-};
-use chacha20poly1305::ChaCha20Poly1305;
+use ring::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use xray_common::alloc_site;
 
 use crate::error::{Result, VlessError};
@@ -24,19 +25,12 @@ pub const TAG_LEN: usize = 16;
 /// nonce 达到此值后必须重新派生密钥（防 nonce 复用）。
 pub const MAX_NONCE: [u8; NONCE_LEN] = [0xFF; NONCE_LEN];
 
-/// AEAD 具体算法（按 `UseAES` 硬件支持判定选择）。
-#[allow(clippy::large_enum_variant)] // Go 对齐：双算法 variant 尺寸差异是协议事实，Box 化徒增间接
-enum AeadKind {
-    Aes(Aes256Gcm),
-    ChaCha(ChaCha20Poly1305),
-}
-
-/// VLESS 加密 AEAD：blake3 派生密钥 + AES-GCM/ChaCha20-Poly1305 + 自增 nonce。
+/// VLESS 加密 AEAD：blake3 派生密钥 + AES-GCM/ChaCha20-Poly1305（ring）+ 自增 nonce。
 ///
 /// 对应 Go 的 `*AEAD`。`nonce = None` 时先 `IncreaseNonce` 再用新 nonce（小端 +1），
 /// 与 Go `AEAD.Seal(dst, nil, ...)` 行为一致。
 pub struct Aead {
-    kind: AeadKind,
+    key: LessSafeKey,
     nonce: [u8; NONCE_LEN],
 }
 
@@ -52,12 +46,11 @@ impl Aead {
         // 安全。
         let ctx_str = unsafe { std::str::from_utf8_unchecked(context) };
         let derived = blake3::derive_key(ctx_str, key);
-        let kind = if use_aes {
-            AeadKind::Aes(Aes256Gcm::new(&derived.into()))
-        } else {
-            AeadKind::ChaCha(ChaCha20Poly1305::new(&derived.into()))
-        };
-        Self { kind, nonce: [0u8; NONCE_LEN] }
+        let algorithm = if use_aes { &AES_256_GCM } else { &CHACHA20_POLY1305 };
+        // UnboundKey::new 仅在密钥长度不匹配算法要求时失败；blake3::derive_key 恒输出
+        // 32B（两种算法的密钥长度），该分支构造上不可达。
+        let unbound = UnboundKey::new(algorithm, &derived).expect("derived key is always 32 bytes");
+        Self { key: LessSafeKey::new(unbound), nonce: [0u8; NONCE_LEN] }
     }
 
     /// 当前 nonce（不可变借用）。
@@ -113,13 +106,14 @@ impl Aead {
                 self.nonce
             },
         };
-        let payload = Payload { msg: plaintext, aad };
-        let ct = match &self.kind {
-            AeadKind::Aes(a) => a.encrypt(&used.into(), payload),
-            AeadKind::ChaCha(c) => c.encrypt(&used.into(), payload),
-        }
-        .map_err(|e| VlessError::Other(format!("AEAD seal failed: {e}")))?;
-        dst.extend_from_slice(&ct);
+        // ring 只有原地 API：握手路径经临时缓冲（明文 → 密文 + tag）再追加到 dst。
+        let mut buf = plaintext.to_vec();
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(self.nonce_value(used), Aad::from(aad), &mut buf)
+            .map_err(|e| VlessError::Other(format!("AEAD seal failed: {e}")))?;
+        dst.extend_from_slice(&buf);
+        dst.extend_from_slice(tag.as_ref());
         Ok(())
     }
 
@@ -141,13 +135,12 @@ impl Aead {
                 self.nonce
             },
         };
-        let payload = Payload { msg: ciphertext, aad };
-        let pt = match &self.kind {
-            AeadKind::Aes(a) => a.decrypt(&used.into(), payload),
-            AeadKind::ChaCha(c) => c.decrypt(&used.into(), payload),
-        }
-        .map_err(|e| VlessError::Other(format!("AEAD open failed: {e}")))?;
-        dst.extend_from_slice(&pt);
+        let mut buf = ciphertext.to_vec();
+        let pt = self
+            .key
+            .open_in_place(self.nonce_value(used), Aad::from(aad), &mut buf)
+            .map_err(|e| VlessError::Other(format!("AEAD open failed: {e}")))?;
+        dst.extend_from_slice(pt);
         Ok(())
     }
 
@@ -171,13 +164,12 @@ impl Aead {
                 self.nonce
             },
         };
-        let tag = match &self.kind {
-            AeadKind::Aes(a) => a.encrypt_inout_detached(&used.into(), aad, buf.into()),
-            AeadKind::ChaCha(c) => c.encrypt_inout_detached(&used.into(), aad, buf.into()),
-        }
-        .map_err(|e| VlessError::Other(format!("AEAD seal failed: {e}")))?;
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(self.nonce_value(used), Aad::from(aad), buf)
+            .map_err(|e| VlessError::Other(format!("AEAD seal failed: {e}")))?;
         let mut out = [0u8; TAG_LEN];
-        out.copy_from_slice(tag.as_slice());
+        out.copy_from_slice(tag.as_ref());
         Ok(out)
     }
 
@@ -201,12 +193,24 @@ impl Aead {
                 self.nonce
             },
         };
-        match &self.kind {
-            AeadKind::Aes(a) => a.decrypt_in_place(&used.into(), aad, buf),
-            AeadKind::ChaCha(c) => c.decrypt_in_place(&used.into(), aad, buf),
-        }
-        .map_err(|e| VlessError::Other(format!("AEAD open failed: {e}")))?;
+        let pt = self
+            .key
+            .open_in_place(self.nonce_value(used), Aad::from(aad), buf)
+            .map_err(|e| VlessError::Other(format!("AEAD open failed: {e}")))?;
+        // ring 成功后明文落在 buf 前缀且不自动截断；失败时缓冲内容未定义（RustCrypto
+        // 版失败清零）——调用方失败即断连，不消费残余。
+        let plain_len = pt.len();
+        buf.truncate(plain_len);
         Ok(())
+    }
+
+    /// 构造 ring `Nonce`。
+    ///
+    /// ring 文档要求同一 key 下 nonce 不重复（`assume_unique_for_key` 契约）——协议层
+    /// 满足：nonce 由 `increase_nonce` 自增管理，MaxNonce 触发调用方重建 AEAD（换 key）；
+    /// 显式 nonce 的调用方同样承担唯一性。
+    fn nonce_value(&self, used: [u8; NONCE_LEN]) -> Nonce {
+        Nonce::assume_unique_for_key(used)
     }
 }
 
