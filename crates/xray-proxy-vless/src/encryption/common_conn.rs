@@ -262,18 +262,18 @@ where
                     this.decrypted.clear();
                     this.decrypted_pos = 0;
                 }
-                // 同批合并多 record（bd 64wlg）：调用方读窗（桥层 SingleReader 容量）
-                // 大于单条 record 明文时继续填满缓冲。
-                // - 下一条完整 record 能整条装下 → 同 poll 继续解出；
-                // - 装不下整条 → 立即交付（不拆半条 record 泄进 tiny 暂存缓冲）；
-                // - raw_buf 无完整 record 且缓冲仍有空间 → 回 step 2/3 同 poll 再读 内层（btls
-                //   `SSL_read` 一次只给一条 TLS record，不重试就永远 8KiB 一批）；内层 Pending 时由
-                //   step 3 凭 `wrote` 返回已读明文。
+                // 同批合并多 record（bd 64wlg 保留面）：仅当 raw_buf 已缓冲**完整**
+                // 下一条 record 且读窗装得下整条时，才同 poll 继续解出；装不下整条
+                // 立即交付（不拆半条 record 泄进 tiny 暂存缓冲）。
+                // raw_buf 无完整下一条时必须收手（bd gbpgs）：同 poll 再拉下层会把
+                // 对端紧随 DIRECT 帧的裸流写误当 ENC 记录（AEAD open 必败）→ 杀连接
+                // 丢已交付载荷。对齐 Go CommonConn.Read 一帧一次精确读：把「继续拉」
+                // 交给外层调用循环，让上层 vision 有机会处理（可能为 DIRECT 的）帧
+                // 并翻转透传后再读下一条。
                 if drained && !this.splice.as_ref().is_some_and(|d| d.raw_read()) {
                     match this.raw_buf_next_plaintext_len() {
                         Some(next) if next <= buf.remaining() => continue,
                         Some(_) => return Poll::Ready(Ok(())),
-                        None if buf.remaining() > 0 => continue,
                         None => return Poll::Ready(Ok(())),
                     }
                 }
@@ -283,14 +283,24 @@ where
             // 2'. DIRECT 之后：payload 走 **ENC 之上** 的连接（对齐 Go
             //     `UnwrapRawConn` 的 readV 读腿，proxy/proxy.go:733-757）。仅读侧收到
             //     对端 DIRECT 才翻转；已解密的残余明文已在步骤 1 交付。
-            //     翻转即弃残留窗口：raw_buf 里只可能是「对端发完 DIRECT 就不再续写」的
-            //     半条 record（Go 同款清空，common.go 的 rawInput 亦被清），留着会让后续
-            //     透传字节被当成 record 头误解析。
+            //     翻转即接管残留窗口：窗口内只可能是对端 DIRECT 帧之后的裸流字节
+            //     （协议上 DIRECT 后不再 ENC 帧化），按裸流原样交付上层、不解析不
+            //     丢弃（bd gbpgs：内层一次 poll 可跨 record 聚合，窗口可能装着完整
+            //     裸记录，清窗丢弃 = 静默丢对端首段裸流）。
             if this.splice.as_ref().is_some_and(|d| d.raw_read()) {
-                if !this.raw_buf.is_empty() {
-                    this.raw_buf.clear();
-                    this.raw_pos = 0;
+                let avail = this.raw_buf.len() - this.raw_pos;
+                if avail > 0 && buf.remaining() > 0 {
+                    let n = avail.min(buf.remaining());
+                    buf.put_slice(&this.raw_buf[this.raw_pos..this.raw_pos + n]);
+                    this.raw_pos += n;
+                    if this.raw_pos == this.raw_buf.len() {
+                        this.raw_buf.clear();
+                        this.raw_pos = 0;
+                    }
+                    return Poll::Ready(Ok(()));
                 }
+                this.raw_buf.clear();
+                this.raw_pos = 0;
                 return Pin::new(&mut this.conn).poll_read(cx, buf);
             }
 
@@ -357,6 +367,14 @@ where
                         this.peer_aead = Some(new_aead);
                     }
                     if let Err(e) = opened {
+                        if wrote {
+                            // 已交付明文：认证失败留到下一次 poll 上报（与 decode 分支
+                            // 同形，不丢已交付字节）；先清掉未通过认证的密文残片，
+                            // 防止下次 poll 把它当明文交付。
+                            this.decrypted.clear();
+                            this.decrypted_pos = 0;
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             e.to_string(),
@@ -829,8 +847,11 @@ mod tests {
         let err = conn.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
-        // 读侧翻位（独立于写侧）：残留窗口被清空，后续字节原样读出。
+        // 读侧翻位（独立于写侧）：残留窗口按裸流交付（bd gbpgs：残留可能是对端
+        // DIRECT 后的裸流，清窗丢弃 = 静默丢数据），随后新写入原样读出。
         directives.engage_read();
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"not-a-record", "残留窗口按裸流字节交付");
         peer.write_all(b"read-plain").await.unwrap();
         let n = conn.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"read-plain");
@@ -927,10 +948,71 @@ mod tests {
         }
     }
 
-    /// bd 64wlg：大读窗下一次 poll_read 合并多条 ENC record（两条 8KiB record →
-    /// 16KiB 一批）；内层模拟 btls 一次只交付一条 record（须同 poll 重试读）；
-    /// 8KiB 窗保持每条 8KiB 一批。
-    /// 负向对照：删掉同批合并/同 poll 重试 → 16KiB 读回调回落 8192 必红。
+    /// 一次 poll_read 交付全部缓冲字节（模拟 rustls 合流：多条 record 同批进
+    /// raw_buf，逼出「raw_buf 已缓冲完整下一条」与 AEAD wrote 兜底的交互）。
+    struct DumpAll {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for DumpAll {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = buf.remaining().min(self.data.len() - self.pos);
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DumpAll {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len())) // sink：测试只读，写入即丢弃
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 经 CommonConn 产出若干条合法 ENC record 的 wire 字节（AEAD ctx=b"ctx"、
+    /// key=b"k"，nonce 从 0 起步与读侧 peer_aead 对齐）。
+    async fn enc_record_wires(chunks: &[&[u8]]) -> Vec<u8> {
+        let (w_io, mut w_peer) = tokio::io::duplex(64 * 1024);
+        let mut writer = CommonConn::new(
+            w_io,
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        for chunk in chunks {
+            writer.write_all(chunk).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        let total: usize = chunks.iter().map(|c| TLS_RECORD_HEADER_LEN + c.len() + TAG_LEN).sum();
+        let mut wire = vec![0u8; total];
+        w_peer.read_exact(&mut wire).await.unwrap();
+        wire
+    }
+
+    /// bd 64wlg 保留面 + bd gbpgs 契约：同 poll 合并仅发生在 raw_buf 已缓冲
+    /// **完整**下一条 record 且读窗装得下整条（DumpAll 合流 → 16KiB 一批）；
+    /// raw_buf 无完整下一条时一帧一次精确读（OneRecordPerPoll 下 16KiB 窗也
+    /// 分两条 8KiB 交付，对齐 Go CommonConn.Read——同 poll 再拉下层会把紧跟
+    /// DIRECT 帧的裸流误当 ENC 记录）。8KiB 窗保持每条 8KiB 一批；单条缓冲
+    /// 立即交付，不为凑批等待内层。
     #[tokio::test]
     async fn poll_read_batches_buffered_records_up_to_window() {
         let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
@@ -950,15 +1032,18 @@ mod tests {
             true,
             b"k".to_vec(),
         );
-        // 分两次 8KiB 写 → 两条 8KiB record 全部压进 duplex（容量 64KiB），
-        // 再让读端一次 poll_read（单段上限 16KiB，需两次写才成两条 record）。
+        // 分两次 8KiB 写 → 两条 8KiB record 全部压进 duplex（容量 64KiB）。
+        // bd gbpgs 后：raw_buf 无完整下一条 → 一帧一批（16KiB 窗也分两条 8KiB）。
         writer.write_all(&payload[..8 * 1024]).await.unwrap();
         writer.write_all(&payload[8 * 1024..]).await.unwrap();
         writer.flush().await.unwrap();
         let mut big = vec![0u8; 16 * 1024];
         let n = reader.read(&mut big).await.unwrap();
-        assert_eq!(n, 16 * 1024, "64KiB 读窗应一次交付两条 8KiB record（单条回落 8192）");
-        assert_eq!(&big[..n], &payload[..]);
+        assert_eq!(n, 8 * 1024, "raw_buf 无完整下一条：一帧一批（gbpgs 精确读）");
+        assert_eq!(&big[..n], &payload[..8 * 1024]);
+        let n = reader.read(&mut big).await.unwrap();
+        assert_eq!(n, 8 * 1024, "第二条 record 下一批交付");
+        assert_eq!(&big[..n], &payload[8 * 1024..]);
 
         // 8KiB 读窗：同样两条 record 分两次、每次 8KiB。
         let (c_io, d_io) = tokio::io::duplex(64 * 1024);
@@ -1006,6 +1091,144 @@ mod tests {
             .expect("单条 record 必须立即交付，不得等凑批挂起")
             .unwrap();
         assert_eq!(n, 8 * 1024);
+
+        // 保留面正向：两条 record 已同批压进 raw_buf（DumpAll 一次 pull）+
+        // 16KiB 窗装得下整条 → 同 poll 合并成一批 16KiB。
+        let wire = enc_record_wires(&[&payload[..8 * 1024], &payload[8 * 1024..]]).await;
+        let mut reader4 = CommonConn::new(
+            DumpAll { data: wire, pos: 0 },
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let n = reader4.read(&mut big).await.unwrap();
+        assert_eq!(n, 16 * 1024, "完整下一条已缓冲且窗装得下 → 同 poll 合并");
+        assert_eq!(&big[..n], &payload[..]);
+    }
+
+    /// bd gbpgs 回归（interop #21 curl 56/0B）：交付一条完整帧（恰为 vision
+    /// DIRECT 帧）后，raw_buf 无完整下一帧时不得同 poll 再拉下层——Go 客户端
+    /// 紧随 DIRECT 帧的裸流写（外层 TLS 记录头 17 03 03 形似 ENC 记录头）会被
+    /// 误当 ENC 记录 → AEAD open 失败（修复前 AEAD 分支无 wrote 兜底）→ Err
+    /// 杀连接丢已交付载荷。修复后一帧一次精确读（对齐 Go CommonConn.Read），
+    /// 裸字节留给上层（vision 翻转透传后）读取。
+    #[tokio::test]
+    async fn poll_read_returns_after_frame_leaving_bare_stream_to_upper_layer() {
+        use crate::encryption::{EncryptionConn as _, SpliceDirectives};
+
+        // 一条合法 ENC record（满段 16KiB 明文，wire 恰好填满 OneRecordPerPoll
+        // 的单 poll 上限）作 DIRECT 帧替身 → 帧交付时 raw_buf 必空，命中根修的
+        // `None` 分支（同 poll 不再拉下层）。
+        let payload = vec![0x41u8; MAX_SEGMENT];
+        let frame = enc_record_wires(&[&payload]).await;
+
+        // Go 客户端紧随 DIRECT 帧的裸流（CI 取样 66B = 17 03 03 00 3d + 61B）。
+        let mut bare = vec![0x17, 0x03, 0x03, 0x00, 0x3d];
+        bare.extend_from_slice(&[0x5au8; 61]);
+
+        // [帧][裸流] 都压进内层 duplex；OneRecordPerPoll 单 poll 上限恰等于帧
+        // wire 长度 → 帧、裸流分两次 pull，帧交付时裸流尚未离开内层。
+        let (r_io, mut feeder) = tokio::io::duplex(64 * 1024);
+        feeder.write_all(&frame).await.unwrap();
+        feeder.write_all(&bare).await.unwrap();
+        let mut conn = CommonConn::new(
+            OneRecordPerPoll { inner: r_io },
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let directives = std::sync::Arc::new(SpliceDirectives::default());
+        conn.set_splice_directives(std::sync::Arc::clone(&directives));
+
+        let mut buf = vec![0u8; 2 * MAX_SEGMENT];
+        // 修复前：帧交付后同 poll 继续拉下层 → 裸流被当 ENC 记录 → AEAD 失败 Err。
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("read1 不得挂起：帧交付即返回")
+            .unwrap();
+        assert_eq!(n, MAX_SEGMENT, "帧交付即返回，不得同 poll 再拉下层撞裸流");
+        assert_eq!(&buf[..n], &payload[..]);
+
+        // 上层处理完 DIRECT 帧后翻转透传（生产时序）：裸流字节原样过线。
+        directives.engage_read();
+        let n2 = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("read2 不得挂起：裸流字节留给上层")
+            .unwrap();
+        assert_eq!(&buf[..n2], &bare, "裸流字节必须留给上层透传");
+    }
+
+    /// bd gbpgs 纵深：已交付明文后同 poll 撞上 AEAD open 失败（[帧][裸记录]
+    /// 合流进 raw_buf → Some 分支继续）→ 延迟上报（与 decode 分支同形），
+    /// 已交付字节不丢；未通过认证的密文残片必须清掉，下次 poll 不得当明文交付。
+    #[tokio::test]
+    async fn poll_read_defers_aead_failure_after_delivered_frame() {
+        let payload = vec![0x41u8; 8 * 1024];
+        let mut wire = enc_record_wires(&[&payload]).await;
+        let mut bare = vec![0x17, 0x03, 0x03, 0x00, 0x3d];
+        bare.extend_from_slice(&[0x5au8; 61]);
+        wire.extend_from_slice(&bare);
+
+        let mut conn = CommonConn::new(
+            DumpAll { data: wire, pos: 0 },
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+
+        let mut buf = vec![0u8; 16 * 1024];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(n, 8 * 1024, "已交付字节不因后续 AEAD 失败丢失");
+        assert_eq!(&buf[..n], &payload[..]);
+
+        // 下一次 poll：重解析裸记录（wrote=false）→ 显式 InvalidData；若残片
+        // 未清，这里会先 Ok 出未认证密文（垃圾字节）而漏过断言。
+        let err = conn.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// bd gbpgs 合流纵深：[DIRECT 帧][裸记录] 被一次 pull 聚合进 raw_buf（内层
+    /// 一次 poll 可跨 record 聚合，rustls 同形态）→ 帧交付后 Some 分支继续解析
+    /// 裸记录 → AEAD 失败走 wrote 延迟上报；engage 后残留窗口按裸流交付，
+    /// 对端首段裸流零丢失。
+    #[tokio::test]
+    async fn poll_read_engage_delivers_coalesced_bare_residue() {
+        use crate::encryption::{EncryptionConn as _, SpliceDirectives};
+
+        let payload = vec![0x41u8; 8 * 1024];
+        let mut wire = enc_record_wires(&[&payload]).await;
+        let mut bare = vec![0x17, 0x03, 0x03, 0x00, 0x3d];
+        bare.extend_from_slice(&[0x5au8; 61]);
+        wire.extend_from_slice(&bare);
+
+        let mut conn = CommonConn::new(
+            DumpAll { data: wire, pos: 0 },
+            Aead::new(b"ctx", b"k", true),
+            Aead::new(b"ctx", b"k", true),
+            true,
+            b"k".to_vec(),
+        );
+        let directives = std::sync::Arc::new(SpliceDirectives::default());
+        conn.set_splice_directives(std::sync::Arc::clone(&directives));
+
+        let mut buf = vec![0u8; 2 * MAX_SEGMENT];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("read1 不得挂起：帧交付即返回")
+            .unwrap();
+        assert_eq!(n, 8 * 1024, "帧交付即返回（裸记录 AEAD 失败走延迟上报）");
+        assert_eq!(&buf[..n], &payload[..]);
+
+        // engage 后：残留窗口里的裸记录按裸流字节原样交付（不清窗丢弃）。
+        directives.engage_read();
+        let n2 = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("read2 不得挂起：残留按裸流交付")
+            .unwrap();
+        assert_eq!(&buf[..n2], &bare, "合流残留必须按裸流交付，不得丢弃");
     }
 
     /// bd 64wlg：内层读窗经 `with_inner_readbuf` 上报给 `EncryptionConn`
