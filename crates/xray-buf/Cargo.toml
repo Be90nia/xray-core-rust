@@ -14,3 +14,14 @@ tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
+# U2 账本影子比对 harness（设计稿 docs/architecture/udf-u2-账本影子比对设计稿-2026-12-26.md §3）：
+# udf 对照臂（裸 TieredByteBudget 环 + ObjectPool 整池）只活在测试面，dev-dep 不进生产构建。
+# tiered 臂代码全部 #[cfg(feature = "shadow-tiered")]，缺省 `cargo test -p xray-buf` 零门控代码编译。
+# ⚠️ TieredByteBudget（udf #348）在 U1 pin bump（01c5d106 → 3d6aef91）前不在工作副本上——
+# 开 feature 的编译在 U1 后才成立；U1 前本依赖照常编译（pin 上无 tiered_budget.rs，门内代码不编）。
+[dev-dependencies]
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra" }
+
+[features]
+# 影子比对 udf 臂开关（测试面 only；生产路径零消费）。
+shadow-tiered = []
