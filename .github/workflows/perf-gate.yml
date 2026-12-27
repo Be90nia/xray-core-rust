@@ -1,0 +1,129 @@
+# Perf Gate — nightly 性能哨兵（票 gdtm3 MVP；设计稿 reports/2026-12-27-perf-gate-design/DESIGN.md）
+#
+# 只增不减（bd 1gkcf 先例）：独立 workflow，不改 ci.yml 任何 job。
+# ⚠️ GitHub schedule 只从 default 分支触发（udf-canary 先例）——本文件必须
+# 合入 master 才会有 nightly；feature 分支上只能验 dispatch，schedule 永不触发。
+#
+# 形态论证（设计稿 §3）：nightly 哨兵 + workflow_dispatch，非 PR 门。PR required
+# 门被否决——本仓在飞 PR 的 base 是 feature/fix-inbound-parity，pull_request 只认
+# main/master，required 门守不到主力 PR；且每 PR +55-85min（构建主导）超预算一个
+# 量级，runner 假阳性会阻塞合入。哨兵 T+1 兜底「漏跑人工 A/B 门的 PR」与「多波
+# 累计漂移」，错峰不抢 PR runner 队列。
+#
+# 基线存档策略：基线 JSON 提交进仓 docs/benchmarks/perf-gate-baseline.json
+# （schema perf-gate-baseline/1，由 wrapper 的 baseline-proposal 产出、人工复核
+# 后提交）。不用 artifact 续传：artifact 到期即静默断链——哨兵失去基准却不报
+# 错的静默失败；进仓基线的缺失/损坏/变更全部 fail-visible（git 可审计）。
+#
+# 失败形态（设计 §6 + wrapper 退出码）：吞吐 median(B)/median(基线) < 1-tol →
+# bench job 红（exit 1）；> 1+tol → IMPROVEMENT 记账并写基线刷新提案（绿）；
+# 轮间离散度 >15% 重跑一窗仍超 → INCONCLUSIVE（绿但 summary 标注，不出判）；
+# 起链/密钥等基建失败 → exit 2 红且区分于回归。单晚 REGRESSION 即红；「连续
+# 2 晚同协议才开 issue」需跨 run 状态，属 Phase 2。TTFB 门 = Phase 2（本
+# harness 无 TTFB 指标；设计 §6 明确时延判罚后置）。
+#
+# 首跑校准计划（设计稿 1 周校准段）：合入 master 后首 5-7 晚处于「基线缺失 =
+# 校准记录模式」，每晚落 baseline-proposal artifact；PM 复核 runner 夜间离散度
+# 后择一晚（或多晚中位）提交为正式基线，门禁自此激活。期间任何红都是基建红
+# （exit 2），不是性能判罚红。
+
+name: Perf Gate
+
+on:
+  schedule:
+    - cron: '0 21 * * *'          # UTC 21:00 错峰，不抢 PR 门 runner 队列
+  workflow_dispatch:
+    inputs:
+      topologies:
+        description: '逗号分隔拓扑（空 = vless-xhttp-reality,vless-xhttp-h2-packetup,vmess-tcp,ss2022-tcp；可选集见 tools/loopback_alloc_bench.py TOPOLOGIES）'
+        default: ''
+      rounds:
+        description: '每拓扑每窗传输轮数'
+        default: '5'
+      tol:
+        description: '回归阈值 |ratio-1|（默认 0.05；基线 per-topo tol 优先）'
+        default: '0.05'
+      calibration:
+        description: 'true = 校准记录模式（不出判罚，只写数与基线提案）'
+        default: 'false'
+
+permissions:
+  contents: read
+
+jobs:
+  # 构建单独成 job：判红（exit 1）不再连带丢 rust-cache——bd fu2k：cache 只在
+  # job 成功时保存，单 job 形态下每次 REGRESSION = 次晚冷编 ~140min 自锁。
+  # 跨 job 传二进制在本形态合法：哨兵无 ABBA 配对侧（设计 §4.2 的 artifact
+  # 禁令只针对 A 侧混窗），吞吐绝对值只来自测量 runner 自己的窗，构建 runner
+  # 的差异不进判定。
+  build:
+    name: Build (release xray-cli)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240          # 首晚冷编 ~140min（bd fu2k 同款上界）；热缓存 ~20min
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # udf-frame 拉料（pin 钉死 + fail-closed 校验 + 导出 UDF_HEAD 缓存键），ci.yml 同源
+      - uses: ./.github/actions/fetch-udf
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable 头（ci.yml 同源）
+      # 独立 prefix-key：不与 build/test 缓存互串（24.04→22.04 跨 OS 污染教训同源）
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          prefix-key: perf-gate-v1
+          key: ${{ env.UDF_HEAD }}
+      - name: Install protoc
+        run: |
+          set -euo pipefail
+          # runner 镜像 apt 已无 protobuf-compiler；直取官方 25.1（ci.yml Linux 配方逐字）
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
+      # btls-sys bindings 注入（写 BORING_BSSL_ASSUME_PATCHED / BORING_BSSL_SOURCE_PATH），
+      # 顺序须在 rust-cache 之后（ci.yml 同源）。Linux 自带汇编，无 Windows NO_ASM 问题。
+      - uses: ./.github/actions/setup-boringssl
+      - run: cargo build --release --jobs 2 -p xray-cli
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xray-perf-gate-linux
+          path: target/release/xray
+          retention-days: 3
+
+  bench:
+    name: Bench (loopback vs baseline)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xray-perf-gate-linux
+          path: dist
+      - name: Bench vs baseline (CPU pin 2-3)
+        run: |
+          set -euo pipefail
+          chmod +x dist/xray
+          # taskset 亲和性被子进程树继承：xray srv/cli、http.server、curl 全部钉
+          # 2-3，留 0-1 给系统/harness（设计 §4.5）。收窄亲和性无需 root，不用 sudo。
+          taskset -c 2-3 python3 tools/perf_gate_run.py \
+            --xray dist/xray \
+            --baseline docs/benchmarks/perf-gate-baseline.json \
+            --out reports/perf-gate \
+            --topos "${{ inputs.topologies || '' }}" \
+            --rounds "${{ inputs.rounds || '5' }}" \
+            --tol "${{ inputs.tol || '0.05' }}" \
+            ${{ inputs.calibration == 'true' && '--calibration' || '' }}
+      - name: Step summary
+        if: always()
+        run: |
+          if [ -f reports/perf-gate/summary.md ]; then
+            cat reports/perf-gate/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: perf-gate-results
+          path: reports/perf-gate
+          retention-days: 30
