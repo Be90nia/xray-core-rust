@@ -98,7 +98,10 @@ impl Dispatcher for DispatchHandlerAdapter {
             return Ok(None);
         };
         // 内层 None = Block 预检/dial 失败等异步不满足 → Ok(None) 回退管道。
-        Ok(fut.await.map(|l| Link { reader: l.reader, writer: l.writer }))
+        Ok(fut.await.map(|l| {
+            cadence::bump(&cadence::DIRECT_DISPATCH_HITS);
+            Link { reader: l.reader, writer: l.writer }
+        }))
     }
 
     async fn dispatch(&self, dest: Destination) -> Result<Link, DispatchError> {
@@ -429,7 +432,13 @@ impl ServerWorker {
                 );
                 return Ok(());
             }
-            output.flush().await.ok();
+            // flush_pending 而非 flush：New data 可能是子流唯一上行（如 socks
+            // CONNECT 单发场景），直派/聚合写端（AggStream）的积压只有
+            // flush_pending 链才推净——flush() 只排 BufferedWriter 自身缓冲
+            // （set_buffered(false) 下恒空），内层聚合积压滞留 = 首包黑洞
+            // （bd 5nzi5：与 handle_status_keep 的 lqvkk flush 链同款纪律）。
+            let flush_r = output.flush_pending().await;
+            flush_r.ok();
         }
         session.set_output(output).await.ok().expect("fresh session is never closed");
         let session = match self.session_manager.add(session).await {

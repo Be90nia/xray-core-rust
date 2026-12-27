@@ -1373,7 +1373,9 @@ async fn writer_loop(carrier: Arc<Carrier>, slot: Arc<AsyncMutex<Option<Box<dyn 
 /// 默认零成本路径 = Relaxed `fetch_add`（~2ns/事件，语义无影响，与
 /// bridge-tax 实验同款口径）；dump 线程仅当 `XRAY_MUX_CADENCE_DUMP`
 /// 非空时启动（3s 周期 eprintln 进程累计，进程角色由 log 文件区分）。
-pub(crate) mod cadence {
+// pub：A1 直派归因诊断计数（DIRECT_*）由 xray-core wiring 侧打点（bd 5nzi5），
+// instrumentation-only，不构成稳定 API 面。
+pub mod cadence {
     use std::sync::{
         LazyLock, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -1388,6 +1390,16 @@ pub(crate) mod cadence {
     pub static CARRIER_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static CARRIER_DIRECT_WRITES: AtomicU64 = AtomicU64::new(0);
     pub static CARRIER_QUEUE_WRITES: AtomicU64 = AtomicU64::new(0);
+    /// A1 直派命中数（dispatch_direct 返回直连 Link；bd 5nzi5 归因诊断）。
+    pub static DIRECT_DISPATCH_HITS: AtomicU64 = AtomicU64::new(0);
+    /// A1 直派分环节回退计数（bd 5nzi5 归因诊断；xray-core wiring 侧打点）。
+    pub static DIRECT_FALL_SNIFF: AtomicU64 = AtomicU64::new(0);
+    pub static DIRECT_FALL_UDP: AtomicU64 = AtomicU64::new(0);
+    pub static DIRECT_FALL_ADMIT: AtomicU64 = AtomicU64::new(0);
+    pub static DIRECT_FALL_ROUTE: AtomicU64 = AtomicU64::new(0);
+    pub static DIRECT_FALL_NO_DIAL: AtomicU64 = AtomicU64::new(0);
+    pub static DIRECT_FALL_DIAL: AtomicU64 = AtomicU64::new(0);
+    pub static DIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static CARRIER_ENQUEUE_SUBMITS: AtomicU64 = AtomicU64::new(0);
     pub static CARRIER_ENQUEUE_WAITED: AtomicU64 = AtomicU64::new(0);
     pub static WRITER_LOOP_ITEMS: AtomicU64 = AtomicU64::new(0);
@@ -1518,7 +1530,15 @@ pub(crate) mod cadence {
     pub fn dump_now() {
         let t = (*T0).elapsed().as_secs_f64();
         eprintln!(
-            "mux-cadence t={t:.1} carrier_wr(c={} b={} direct={} queued={}) enqueue(s={} waited={}) wloop_items={} wrb=[{}] wgap_ns=[{}] batch(c={} f1={} f2={} f3={} f4={}) newf={} pump(c={} b={}) pullb=[{}] pullgap_ns=[{}] frames(c={} payb={})",
+            "mux-cadence t={t:.1} directnew={} dcalls={} fsniff={} fudp={} fadmit={} froute={} fnodial={} fdial={} carrier_wr(c={} b={} direct={} queued={}) enqueue(s={} waited={}) wloop_items={} wrb=[{}] wgap_ns=[{}] batch(c={} f1={} f2={} f3={} f4={}) newf={} pump(c={} b={}) pullb=[{}] pullgap_ns=[{}] frames(c={} payb={})",
+            DIRECT_DISPATCH_HITS.load(Ordering::Relaxed),
+            DIRECT_CALLS.load(Ordering::Relaxed),
+            DIRECT_FALL_SNIFF.load(Ordering::Relaxed),
+            DIRECT_FALL_UDP.load(Ordering::Relaxed),
+            DIRECT_FALL_ADMIT.load(Ordering::Relaxed),
+            DIRECT_FALL_ROUTE.load(Ordering::Relaxed),
+            DIRECT_FALL_NO_DIAL.load(Ordering::Relaxed),
+            DIRECT_FALL_DIAL.load(Ordering::Relaxed),
             CARRIER_WRITE_CALLS.load(Ordering::Relaxed),
             CARRIER_WRITE_BYTES.load(Ordering::Relaxed),
             CARRIER_DIRECT_WRITES.load(Ordering::Relaxed),

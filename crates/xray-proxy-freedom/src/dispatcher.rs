@@ -610,6 +610,10 @@ impl DispatchHandler for FreedomDispatchBridge {
         &self.tag
     }
 
+    fn handler_kind(&self) -> &'static str {
+        "freedom-bridge"
+    }
+
     fn dispatch_direct_raw(
         &self,
         dest: &Destination,

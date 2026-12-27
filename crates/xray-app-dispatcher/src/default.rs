@@ -439,6 +439,12 @@ pub trait DispatchHandler: Send + Sync + Debug {
     ) -> Option<PinFuture<Option<xray_transport::link::Link>>> {
         None
     }
+
+    /// 诊断用 handler 类型标识（A1 直派归因，bd 5nzi5）：default "generic"，
+    /// 各生产实现覆写为稳定短名。非 API 契约面，禁做行为分叉。
+    fn handler_kind(&self) -> &'static str {
+        "generic"
+    }
 }
 
 /// 入站连接的 access 上下文（对应 Go ctx 中的 `log.AccessMessage` + `session.Inbound`，
