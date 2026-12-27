@@ -2420,15 +2420,26 @@ impl DispatchHandler for DialBridge {
                     // 泵的写腿 flush 交互与壳不兼容（vless_mux 死锁缺口，矩阵
                     // 实锤 no_data）——carrier 连接不聚合（Go mux 载体，走
                     // 自身帧批 #1093），收益腿全部是普通流。
-                    let remote = if matches!(
+                    let is_mux_carrier = matches!(
                         dest.address(),
                         xray_common::net::address::Address::Domain(d) if d == "v1.mux.cool"
-                    ) {
+                    );
+                    let remote = if is_mux_carrier {
                         remote
                     } else {
                         xray_transport::writeagg::wrap_conn(remote)
                     };
-                    if let Err(e) = bridge_link_with_stream_full(link, remote, &policy).await {
+                    // 候选泵（bd ojda4）：XRAY_BRIDGE_FUSED=1 走熔合泵（读腿→写腿同
+                    // 任务直通，省每往返 2 次跨任务唤醒）。回环低 RTT 拓扑的 opt-in
+                    // 测量探针，默认关；mux carrier 恒走既有泵。ABBA 后裁定去留。
+                    let bridged = if !is_mux_carrier && xray_transport::bridge::fused_pump_enabled()
+                    {
+                        xray_transport::bridge::bridge_link_with_stream_fused(link, remote, &policy)
+                            .await
+                    } else {
+                        bridge_link_with_stream_full(link, remote, &policy).await
+                    };
+                    if let Err(e) = bridged {
                         tracing::warn!(tag = %tag, "bridge ended: {e}");
                     }
                 },

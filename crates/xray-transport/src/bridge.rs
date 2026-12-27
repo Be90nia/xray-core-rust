@@ -1292,6 +1292,329 @@ where
     first_leg_error([up_r, down_r])
 }
 
+// ==========================================================================
+// 候选：熔合泵（bd ojda4；XRAY_BRIDGE_FUSED=1 显式启用，默认关，ABBA 后裁定去留）
+// ==========================================================================
+
+/// 熔合泵启用开关（bd ojda4 候选；默认关）。
+///
+/// 与 `p7lm_trace_enabled` 同族语义（该件私有，勿改回内链形态——rustdoc
+/// private_intra_doc_links 会打红 Docs 门）：未设 → 关；显式假值
+/// （`0`/`false`/`off`/`no`/空）→ 关；其余 → 开。
+#[must_use]
+pub fn fused_pump_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| match std::env::var("XRAY_BRIDGE_FUSED") {
+            Err(_) => false,
+            Ok(v) => {
+                !v.is_empty()
+                    && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+            },
+        });
+    *ENABLED
+}
+
+/// 熔合泵（bd ojda4 候选 1）：每方向 reader+writer 合入同一任务——读到的块**就地**
+/// 写出，省掉 4 任务泵每往返 2 次「读腿 → mpsc → 写腿」跨任务唤醒。
+///
+/// # 候选地位（ABBA 后裁定去留）
+///
+/// - **收益面**：唤醒主导的延迟型拓扑（本机回环 ping-pong：bd ojda4 实测 160.87 vs Go 160.31 MB/s
+///   持平，按「Rust 应有优势」判未胜）——每次 16KiB 往返内部唤醒 4 次 → 2 次。
+/// - **已知风险（8sum 前科，禁默认开）**：4 任务 mpsc 解耦正是 8sum 的修复形态
+///   （串行泵「读→写→循环」高 RTT 下写腿阻塞 ⇒ 同向读腿停 ⇒ 对端发送窗锁步， 全链 1 窗/RTT，up 3.1
+///   vs Go 19.8 Mbps）。熔合形态带回该耦合，**只应**在 RTT≈0 的回环/同机拓扑经
+///   `XRAY_BRIDGE_FUSED=1` 显式启用作测量对照。
+/// - 语义对齐 [`bridge_link_with_stream_full`]：connIdle / 半关闭窗
+///   （downlink_only/uplink_only）、对向写出进展重置（bd zct77）、中止闸 （bd
+///   rjt2o）、双层字节闸（bd sfqlu）、收尾按理由分流（bd degg3）、下行 flush_pending 臂（bd
+///   lqvkk，biased 读优先 = 有货攒批不变）、连接数软上限 与 alloc
+///   站点归因逐一同源。差异仅两处且均为设计内：① 无 mpsc 条目缓冲 （解耦背压换唤醒，字节闸仍在）；②
+///   无跨腿原因槽（熔合后本腿原因本地可得）。
+pub async fn bridge_link_with_stream_fused<S>(
+    link: Link,
+    mut stream: S,
+    policy: &TimeoutPolicy,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Connection + 'static,
+{
+    use tokio::{io::AsyncWriteExt, time::timeout};
+    use xray_buf::io::{Reader, Writer, new_reader, new_readv_reader_whole};
+
+    let _conn_slot = ConnSlot::acquire()?;
+
+    let conn_idle = policy.connection_idle;
+    let uplink_only = policy.uplink_only;
+    let downlink_only = policy.downlink_only;
+    let p7lm_trace = p7lm_trace();
+
+    let Link { mut reader, mut writer } = link;
+    // 读腿构造与既有泵逐行同源（dup readv / frozen / tls_readbuf）。
+    let s_read_dup = (stream.is_raw_tcp() && xray_buf::readv::use_readv())
+        .then(|| stream.raw_tcp_clone())
+        .flatten()
+        .map(new_readv_reader_whole);
+    let frozen = stream.frozen_reader();
+    let tls_readbuf = stream.tls_readbuf_size();
+    let (s_read_half, mut s_write) = tokio::io::split(stream);
+    let mut s_read: Box<dyn Reader> = match (frozen, s_read_dup, tls_readbuf) {
+        (Some(r), _, _) => r,
+        (None, Some(r), _) => r,
+        (None, None, 0) => new_reader(s_read_half),
+        (None, None, cap) => xray_buf::io::new_reader_with_capacity(s_read_half, cap),
+    };
+
+    let gate_bytes = xray_frame::budget::plan::MemoryPlan::cached().bridge_gate;
+    let up_gate = ByteGate::new(gate_bytes, "up");
+    let down_gate = ByteGate::new(gate_bytes, "down");
+
+    let (up_done_tx, up_done_rx) = tokio::sync::watch::channel(None::<std::time::Duration>);
+    let (down_done_tx, down_done_rx) = tokio::sync::watch::channel(None::<std::time::Duration>);
+    let (up_written_tx, up_written_rx) = tokio::sync::watch::channel(0u64);
+    let (down_written_tx, down_written_rx) = tokio::sync::watch::channel(0u64);
+    let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+
+    // 上行熔合腿：link.reader → 就地写 s_write（窗机/中止/闸/收尾同源既有泵）。
+    let up_leg = {
+        let abort_tx = abort_tx.clone();
+        let mut abort_rx = abort_rx.clone();
+        let mut down_written = down_written_rx;
+        async move {
+            let mut down_done = down_done_rx;
+            let mut window: Option<std::time::Duration> = None;
+            let mut bytes_done: u64 = 0;
+            let exit = loop {
+                let mb = match window {
+                    None => tokio::select! {
+                        res = timeout(conn_idle, reader.read_multi_buffer()) => match res {
+                            Ok(r) => r,
+                            Err(_) => {
+                                let _ = abort_tx.send(true);
+                                break LegExit::IdleExpired;
+                            },
+                        },
+                        _ = down_done.changed() => {
+                            window = *down_done.borrow();
+                            continue;
+                        }
+                        _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
+                    },
+                    Some(d) => {
+                        let idle = async {
+                            loop {
+                                match timeout(d, down_written.changed()).await {
+                                    Ok(Ok(())) => continue,
+                                    Ok(Err(_)) => {
+                                        tokio::time::sleep(d).await;
+                                        return;
+                                    },
+                                    Err(_) => return,
+                                }
+                            }
+                        };
+                        tokio::pin!(idle);
+                        tokio::select! {
+                            r = reader.read_multi_buffer() => r,
+                            () = &mut idle => {
+                                let _ = abort_tx.send(true);
+                                break LegExit::IdleExpired;
+                            },
+                            _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
+                        }
+                    },
+                };
+                match mb {
+                    Ok(mb) if !mb.is_empty() => {
+                        if p7lm_trace {
+                            tracing::warn!(target: "p7lm", bytes = mb.len(), phase = "fused_up_read", "");
+                        }
+                        bytes_done += mb.len() as u64;
+                        let _permit = tokio::select! {
+                            _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
+                            p = up_gate.acquire(mb.len()) => p,
+                        };
+                        // 熔合点：就地写出（省 mpsc + 写腿唤醒）。
+                        let wrote = tokio::select! {
+                            _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
+                            r = write_all_mb(&mut s_write, &mb) => r,
+                        };
+                        if wrote.is_err() {
+                            break LegExit::WriteErr;
+                        }
+                        // bd zct77：写出进展发布（供对向读腿的半窗重置计时）。
+                        up_written_tx.send_replace(bytes_done);
+                    },
+                    Ok(_) => break LegExit::Eof,
+                    Err(e) => {
+                        let exit = leg_read_err("up_read", bytes_done, e);
+                        abort_on_leg_error(&exit, &abort_tx);
+                        break exit;
+                    },
+                }
+            };
+            let _ = up_done_tx.send(Some(downlink_only));
+            // 收尾按理由分流（同 up_writer：CleanEof/PeerEnded → 有序结束）。
+            match end_policy::end_action(exit.end()) {
+                end_policy::EndAction::SignalEnd => {
+                    let _ = timeout(std::time::Duration::from_secs(3), s_write.shutdown()).await;
+                },
+                end_policy::EndAction::FullClose => {
+                    tracing::warn!(
+                        target: "xray_frame::bridge",
+                        leg = "fused_up",
+                        kind = exit.end().as_str(),
+                        bytes_done,
+                        action = "full_close",
+                        "bridge leg end without ordered shutdown"
+                    );
+                },
+            }
+            exit
+        }
+    };
+
+    // 下行熔合腿：s_read → 就地写 link.writer。flush_pending 臂（bd lqvkk）
+    // biased 读优先：有货继续攒批（预算满由聚合器自推），读无货才推积压。
+    let down_leg = {
+        let abort_tx = abort_tx.clone();
+        let mut abort_rx = abort_rx.clone();
+        let mut up_written = up_written_rx;
+        async move {
+            enum DownStep {
+                Data(xray_buf::io::Result<xray_buf::multi::MultiBuffer>),
+                Expired,
+                /// `Option` 直传：sender drop 未发值时对齐原泵 `window = *borrow()`
+                /// 的 None 语义（None = 维持无窗）。
+                Window(Option<std::time::Duration>),
+                Flushed,
+                FlushErr,
+                Aborted,
+            }
+            let mut up_done = up_done_rx;
+            let mut window: Option<std::time::Duration> = None;
+            let mut bytes_done: u64 = 0;
+            let exit = loop {
+                let step = tokio::select! {
+                    biased;
+                    _ = wait_abort(&mut abort_rx) => DownStep::Aborted,
+                    out = async {
+                        match window {
+                            None => tokio::select! {
+                                res = timeout(conn_idle, read_downlink(&mut s_read)) => match res {
+                                    Ok(r) => DownStep::Data(r),
+                                    Err(_) => DownStep::Expired,
+                                },
+                                _ = up_done.changed() => DownStep::Window(*up_done.borrow()),
+                            },
+                            Some(d) => {
+                                let idle = async {
+                                    loop {
+                                        match timeout(d, up_written.changed()).await {
+                                            Ok(Ok(())) => continue,
+                                            Ok(Err(_)) => {
+                                                tokio::time::sleep(d).await;
+                                                return;
+                                            },
+                                            Err(_) => return,
+                                        }
+                                    }
+                                };
+                                tokio::pin!(idle);
+                                tokio::select! {
+                                    r = read_downlink(&mut s_read) => DownStep::Data(r),
+                                    () = &mut idle => DownStep::Expired,
+                                }
+                            },
+                        }
+                    } => out,
+                    res = writer.flush_pending(), if writer.has_pending() => if res.is_err() {
+                        DownStep::FlushErr
+                    } else {
+                        DownStep::Flushed
+                    },
+                };
+                match step {
+                    DownStep::Aborted => break LegExit::Aborted,
+                    DownStep::FlushErr => break LegExit::WriteErr,
+                    DownStep::Expired => {
+                        let _ = abort_tx.send(true);
+                        break LegExit::IdleExpired;
+                    },
+                    DownStep::Window(d) => {
+                        window = d;
+                        continue;
+                    },
+                    DownStep::Flushed => continue,
+                    DownStep::Data(mb) => match mb {
+                        Ok(mb) if !mb.is_empty() => {
+                            if p7lm_trace {
+                                tracing::warn!(target: "p7lm", bytes = mb.len(), phase = "fused_down_read", "");
+                            }
+                            bytes_done += mb.len() as u64;
+                            let _permit = tokio::select! {
+                                _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
+                                p = down_gate.acquire(mb.len()) => p,
+                            };
+                            let wrote = tokio::select! {
+                                _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
+                                r = writer.write_multi_buffer(mb) => r,
+                            };
+                            if wrote.is_err() {
+                                if p7lm_trace {
+                                    tracing::warn!(target: "p7lm", total = bytes_done, phase = "fused_down_write_err", "");
+                                }
+                                break LegExit::WriteErr;
+                            }
+                            down_written_tx.send_replace(bytes_done);
+                        },
+                        Ok(_) => break LegExit::Eof,
+                        Err(e) => {
+                            let exit = leg_read_err("down_read", bytes_done, e);
+                            abort_on_leg_error(&exit, &abort_tx);
+                            break exit;
+                        },
+                    },
+                }
+            };
+            let _ = down_done_tx.send(Some(uplink_only));
+            if p7lm_trace {
+                tracing::warn!(target: "p7lm", total = bytes_done, phase = "fused_down_shutdown_flush_begin", "");
+            }
+            // 下行收尾（同 down_writer）：flush+shutdown 3s 界 + 三态判据恒可见。
+            let flush_res =
+                timeout(std::time::Duration::from_secs(3), writer.shutdown_flush()).await;
+            match &flush_res {
+                Ok(Ok(())) => {
+                    if p7lm_trace {
+                        tracing::warn!(target: "p7lm", total = bytes_done, phase = "shutdown_flush_ok", "")
+                    }
+                },
+                Ok(Err(e)) => tracing::warn!(
+                    target: "xray_frame::bridge",
+                    leg = "fused_down",
+                    total = bytes_done,
+                    err = %e,
+                    "bridge shutdown_flush failed (buffered tail may be lost)"
+                ),
+                Err(_) => tracing::warn!(
+                    target: "xray_frame::bridge",
+                    leg = "fused_down",
+                    total = bytes_done,
+                    "bridge shutdown_flush timed out after 3s (buffered tail may be lost)"
+                ),
+            }
+            exit
+        }
+    };
+
+    let (up_exit, down_exit) = tokio::join!(
+        xray_common::alloc_site::scope(xray_common::alloc_site::BRIDGE_UP_READ, up_leg),
+        down_leg,
+    );
+    first_leg_error([up_exit, down_exit])
+}
+
 /// 默认策略的便捷包装（保留旧 API 兼容调用方）。
 pub async fn bridge_link_with_stream_full_default<S>(link: Link, stream: S) -> io::Result<()>
 where
@@ -2500,6 +2823,62 @@ mod tests {
             bridge_link_with_stream(link, client),
         );
         assert_eq!(&recv, b"downlink ok");
+    }
+
+    // ---- 熔合泵（bd ojda4 候选；XRAY_BRIDGE_FUSED=1 路径的行为门）----
+
+    #[tokio::test]
+    async fn fused_pump_relay_bidirectional_then_clean_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use xray_buf::{io::Writer, multi::MultiBuffer};
+
+        use crate::link::Link;
+
+        let (mut server, client) = tokio::io::duplex(8192);
+        let (up_r, mut up_w) = xray_buf::pipe::new();
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let link = Link::new(Box::new(up_r), Box::new(dn_w));
+
+        #[allow(clippy::disallowed_methods, reason = "测试：熔合泵桥任务")]
+        let pump = tokio::spawn(async move {
+            let policy = TimeoutPolicy::default();
+            bridge_link_with_stream_fused(
+                link,
+                Box::new(DuplexConnection::new(client)) as Box<dyn Connection>,
+                &policy,
+            )
+            .await
+        });
+
+        // 上行：pipe 写 → 熔合腿 → duplex → server 读
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"fused up");
+        up_w.write_multi_buffer(mb).await.unwrap();
+        let mut buf = vec![0u8; 64];
+        let n = server.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"fused up");
+
+        // 下行：server 写 → 熔合腿 → pipe 读
+        server.write_all(b"fused down").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), dn_r.read_multi_buffer())
+            .await
+            .expect("downlink within 2s")
+            .expect("downlink ok");
+        assert_eq!(got.to_vec(), b"fused down");
+
+        // 上行 EOF：pipe 写端 shutdown → up 腿 CleanEof → SignalEnd → server 读到 EOF
+        up_w.shutdown();
+        let mut tail = Vec::new();
+        server.read_to_end(&mut tail).await.expect("eof within window");
+        assert!(tail.is_empty(), "no tail after clean eof");
+
+        // server drop → down 腿 EOF → 泵收尾 Ok
+        drop(server);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), pump)
+            .await
+            .expect("pump must finish after both legs eof")
+            .expect("join ok");
+        assert!(res.is_ok(), "fused pump clean end: {res:?}");
     }
 
     // ---- 半关闭限窗（policy UplinkOnly/DownlinkOnly，6bg）----
