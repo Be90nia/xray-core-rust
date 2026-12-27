@@ -757,14 +757,21 @@ impl DispatchHandler for InboundDispatchHandler {
         inbound_tag: &str,
     ) -> Option<PinFuture<Option<Link>>> {
         use xray_mux::cadence;
-        // 配置门（bd 5nzi5 一期收口）：直派默认关（env 显式开启）。直派激活会
-        // 打破 client mux worker 的 carrier 复用语义（每子流独立 carrier，
-        // integration_outbound_mux_tcp_via_* carrier_count 断言实锤），根因在
-        // client worker 池层未定位——门开合入前必须解决（票面跟踪）。
+        // 配置门（bd 5nzi5 开门，bd yxjbo R1 落地）：直派默认开（A1 直派 +
+        // R1 carrier single-flight 五门全过：mux 218/24、core lib 884/0、
+        // ABBA thr 1.02/p50 0.99、queue 51%→36.95%、directnew 4/4×12 窗）。
+        // R1 解决了开门前置（carrier 复用破坏：在建拨号 single-flight 后
+        // 每目标 K 子流压缩到 ceil(K/C) 条 carrier）。显式关闭：env 置
+        // 0/false/off（回退管道，cadence 照常留痕）。
         // 嗅探开启 → 管道（首包嗅探 + dest 覆盖 + 回灌的直派留二期）。
-        if std::env::var_os("XRAY_MUX_DIRECT").is_none() {
-            cadence::bump(&cadence::DIRECT_FALL_ROUTE);
-            return None;
+        match std::env::var_os("XRAY_MUX_DIRECT") {
+            Some(v)
+                if matches!(v.to_str(), Some("0") | Some("false") | Some("off") | Some("OFF")) =>
+            {
+                cadence::bump(&cadence::DIRECT_FALL_ROUTE);
+                return None;
+            },
+            _ => {},
         }
         cadence::bump(&cadence::DIRECT_CALLS);
         if self.sniff.enabled {
@@ -4053,10 +4060,27 @@ mod tests {
         );
     }
 
-    /// 验收：一期收口配置门（bd 5nzi5）——env 未显式开启（`XRAY_MUX_DIRECT`）
-    /// 时默认关：TCP+嗅探关也同步回 None（carrier 复用语义待解，票面跟踪）。
+    /// 验收：开门（bd yxjbo/5nzi5 二期）——直派缺省开；显式 `XRAY_MUX_DIRECT=0`
+    /// 退出阀仍必须同步回 None（回退管道，cadence 照常留痕）。
+    /// 缺省开形态由 MuxR1 集成测试（directnew 套件）覆盖，此处钉退出阀。
     #[test]
-    fn direct_raw_default_gate_off_falls_back_sync() {
+    fn direct_raw_explicit_off_falls_back_sync() {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试同步窗口内恢复 env，不把测试态泄漏给同进程其它测试
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("XRAY_MUX_DIRECT", v),
+                        None => std::env::remove_var("XRAY_MUX_DIRECT"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("XRAY_MUX_DIRECT"));
+        // SAFETY: 同上；写窗口仅覆盖本同步断言
+        unsafe { std::env::set_var("XRAY_MUX_DIRECT", "0") };
+
         let h = InboundDispatchHandler::new(
             Arc::new(DefaultDispatcher::new()),
             SniffingRequest::default(),
@@ -4064,7 +4088,7 @@ mod tests {
         );
         assert!(
             h.dispatch_direct_raw(&direct_dispatch_dest(Network::TCP), "g-in").is_none(),
-            "default gate must fall back to pipe path synchronously"
+            "explicit XRAY_MUX_DIRECT=0 must fall back to pipe path synchronously"
         );
     }
 }
