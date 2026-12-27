@@ -6084,6 +6084,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
  "x25519-dalek 3.0.0",
  "x509-parser",
  "xray-app-dispatcher",
