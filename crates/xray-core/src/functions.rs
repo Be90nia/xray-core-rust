@@ -6594,9 +6594,7 @@ mod tests {
     /// vmess 出站 → vmess 入站 decode 后按 dest dispatch → MuxCarrierHandler
     /// 交 ServerWorker 解帧 → 子会话 → freedom → TCP echo。两个并发子流复用
     /// 单 carrier。
-    // multi_thread：直派 dial 在帧循环同步 await（Go 同构），current_thread 下
-    // 与 carrier 供给任务的协作调度存在饿死窗口（bd 5nzi5 排查）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn integration_outbound_mux_tcp_via_vmess_inbound() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6874,7 +6872,7 @@ mod tests {
     /// v1.mux.cool）经 vless 出站 → vless 入站 decode 后按 destination dispatch
     /// → MuxCarrierHandler（Go always.go:89 mux.NewServer 装饰器语义）交
     /// ServerWorker 解帧 → 子会话 → freedom → TCP echo。多会话复用单 carrier。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn integration_outbound_mux_tcp_via_vless_inbound() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
