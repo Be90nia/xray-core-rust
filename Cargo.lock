@@ -6742,12 +6742,10 @@ name = "xray-proxy-vless"
 version = "0.1.0"
 dependencies = [
  "aes 0.9.1",
- "aes-gcm",
  "async-channel",
  "base64",
  "blake3",
  "bytes",
- "chacha20poly1305 0.11.0-rc.3",
  "ctr",
  "futures-util",
  "ml-kem",
@@ -6756,6 +6754,7 @@ dependencies = [
  "rand 0.9.4",
  "rand_core 0.9.5",
  "rcgen 0.13.2",
+ "ring",
  "rustls",
  "serde_json",
  "thiserror 2.0.18",
