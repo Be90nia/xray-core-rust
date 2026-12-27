@@ -22,8 +22,8 @@
 //!   `timeEndPeriod(1)`；
 //! - 与其它更高分辨率请求不冲突：Windows 对 period 请求按值独立记账， `timeEndPeriod(1)`
 //!   只撤销本守卫的请求；
-//! - RAII：panic unwind 也走 Drop；refcount 只在 0↔1 边界触发平台动作，重复 acquire/release 由
-//!   内部 refcount 的饱和/幂等保护；
+//! - RAII：panic unwind 也走 Drop；refcount 只在 0↔1 边界触发平台动作，重复 acquire/release 由 内部
+//!   refcount 的饱和/幂等保护；
 //! - 非 Windows 平台无平台动作（no-op）。
 //!
 //! 取证：`xray-transport-hysteria/tests/brutal_pacing_e2e.rs`（hysteria 侧仍保留
