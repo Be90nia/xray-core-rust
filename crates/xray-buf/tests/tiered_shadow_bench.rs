@@ -135,7 +135,7 @@ mod shadow {
 
     use skeleton_infra::{
         objpool::ObjectPool,
-        tiered_budget::{LedgerMode, TierSpec, TieredByteBudget},
+        tiered_budget::{ClaimSource, LedgerMode, TierSpec, TieredByteBudget},
     };
     use xray_buf::alloc::{
         SHARD_POOL_BYTE_BUDGET, alloc, clear, max_retention_bytes, release, stats,
@@ -143,7 +143,10 @@ mod shadow {
 
     use super::{POOL_LOCK, sc_blocks};
 
-    // ---- 预登记场景参数（设计稿 §3 表；改动 = 临跑改判据，禁）----
+    // ---- 场景参数（设计稿 §3 表；判据常数在 tools/u2_shadow_criteria.py 未动）----
+    // 测量协议修订 rev2（2026-12-28 PM 授权，仅采样时长 ×4/×200——场景定义、hold/release
+    // 模式、RUNS/ABBA_GROUPS 不变）：原槽长 6µs~1ms 下 100µs 级抢占即毁 dispersion，
+    // 放大后单槽 ≥0.3ms~数 ms，抢占占比 <10%。见 reports/2026-12-28-u2-measure/REPORT.md。
     const RUNS: usize = 10;
     /// 每轮每臂 ABBA 组数：2 组 × [A,B,B,A] ⇒ 每臂 4 槽/轮取中位。设计稿「10×3
     /// median-of-medians」的 ABBA 化承载：3 子样不满足反相对称，以 2×2 组同纪律。
@@ -153,7 +156,7 @@ mod shadow {
 
     // S-a 单线程热循环（TLS LIFO 全吸收 → 无争用下界）
     const TIER_SA: usize = 8192;
-    const OPS_SA: usize = 50_000;
+    const OPS_SA: usize = 200_000;
     const WARMUP_SA: usize = 2_000;
     // S-b 批式并发（现 bench 同形态：threads() × BATCH=32，75% 分片锁）
     const TIER_SB: usize = 8192;
@@ -163,7 +166,7 @@ mod shadow {
     // S-c 窗占比扫档（TIER × TLS 配额压力档）
     const SC_TIERS: [usize; 3] = [2048, 16384, 65536];
     const SC_PRESSURE_PCTS: [usize; 3] = [25, 100, 400];
-    const CYCLES_SC: usize = 120;
+    const CYCLES_SC: usize = 24_000;
     const WARMUP_CYCLES_SC: usize = 8;
 
     // ObjectPool 整池臂形态（对照 xbuf 同层驻留面：TLS 8 块 + 分片 8×64 块量级）
@@ -189,15 +192,15 @@ mod shadow {
             Self { file }
         }
 
-        fn emit(&self, line: &str) {
+        fn emit(&mut self, line: &str) {
             println!("{line}");
-            if let Some(f) = &self.file {
+            if let Some(f) = &mut self.file {
                 writeln!(f, "{line}").expect("U2_SHADOW_OUT 写入失败");
             }
         }
 
-        fn flush(&self) {
-            if let Some(f) = &self.file {
+        fn flush(&mut self) {
+            if let Some(f) = &mut self.file {
                 f.flush().expect("U2_SHADOW_OUT flush 失败");
             }
         }
@@ -253,7 +256,7 @@ mod shadow {
         pairs: usize,
     }
 
-    fn emit_slot(e: &Emitter, r: &SlotRef, round: usize, slot_idx: usize, ns: f64) {
+    fn emit_slot(e: &mut Emitter, r: &SlotRef, round: usize, slot_idx: usize, ns: f64) {
         let pressure_field =
             r.pressure.map_or_else(String::new, |p| format!(r#","pressure_pct":{p}"#));
         e.emit(&format!(
@@ -266,12 +269,10 @@ mod shadow {
         pressure.map_or_else(String::new, |p| format!(r#","pressure_pct":{p}"#))
     }
 
-    /// udf participant 标识。
-    /// U1-ANCHOR(participant 类型)：设计稿 §1 `try_take_for(participant, n)`；
-    /// participant 具体类型（&str 或 ID 新类型）U1 首编译核对——若是新类型，
-    /// 只改本函数与两个 make_* 构造点。
-    fn udf_participant() -> &'static str {
-        "u2-shadow"
+    /// udf participant 槽位（单 participant 恒 0）。
+    /// U1 锚漂移适配：pin 3d6aef91 的 participant 是 usize 槽位索引（非 &str/新类型）。
+    fn udf_participant() -> usize {
+        0
     }
 
     fn ledger_mode(arm: &str) -> LedgerMode {
@@ -308,8 +309,10 @@ mod shadow {
         fn slot_held(&self, tier: usize, blocks: usize, cycles: usize) -> f64 {
             let pairs = blocks * cycles;
             time_ns(pairs, || {
+                // 持有容器预分配在计时窗外：每周期新建 Vec 会把堆分配/预热漂移
+                // （pool 臂 blocks=2 实测 ~45ns/对，第 5 轮堆预热后阶跃）计入借还开销。
+                let mut bufs = Vec::with_capacity(blocks);
                 for _ in 0..cycles {
-                    let mut bufs = Vec::with_capacity(blocks);
                     for _ in 0..blocks {
                         bufs.push(alloc(tier));
                     }
@@ -418,20 +421,23 @@ mod shadow {
         /// 保底 = 全预算，无 elastic 竞争面）。确切构造签名 U1 首编译核对，
         /// 漂移只修本函数与 `PoolState::new` 的构造点。
         fn new(arm: &str, total: usize, tier: usize) -> Self {
-            let spec = TierSpec::single(udf_participant(), total);
-            let budget =
-                Arc::new(TieredByteBudget::with_ledger_mode(total, spec, ledger_mode(arm)));
+            // U1 锚漂移适配：pin 3d6aef91 的 TierSpec 是 struct（无 TierSpec::single），
+            // 单 participant 保底 = 全预算 + 禁弹性（无弹性竞争面）；with_ledger_mode 直接返 Arc。
+            let spec = TierSpec { reserved_bytes: total, elastic_enabled: false };
+            let budget = TieredByteBudget::with_ledger_mode(total, &[spec], ledger_mode(arm));
             // 预热：CAS 路径 + 内部惰性初始化不进计时
             for _ in 0..BARE_WARMUP {
-                let _ = budget.try_take_for(udf_participant(), tier);
-                let _ = budget.give_back_for(udf_participant(), tier);
+                if let Ok(source) = budget.try_take_for(udf_participant(), tier) {
+                    budget.give_back_for(udf_participant(), source, tier);
+                }
             }
             Self { budget, denied: Arc::new(AtomicU64::new(0)), denied_last: 0 }
         }
 
         fn take_give(&self, sz: usize) {
-            if self.budget.try_take_for(udf_participant(), sz).is_ok() {
-                let _ = self.budget.give_back_for(udf_participant(), sz);
+            // U1 锚漂移适配：give_back_for 需原样传回 admit 返回的 ClaimSource。
+            if let Ok(source) = self.budget.try_take_for(udf_participant(), sz) {
+                self.budget.give_back_for(udf_participant(), source, sz);
             } else {
                 self.denied.fetch_add(1, Ordering::Relaxed);
             }
@@ -449,17 +455,20 @@ mod shadow {
         fn slot_held(&self, tier: usize, blocks: usize, cycles: usize) -> f64 {
             let pairs = blocks * cycles;
             time_ns(pairs, || {
+                // 来源随槽存档：give_back_for 需 ClaimSource 原样回卷（容器在计时窗外预分配）
+                let mut sources: Vec<ClaimSource> = Vec::with_capacity(blocks);
                 for _ in 0..cycles {
-                    let mut held: usize = 0;
+                    sources.clear();
                     for _ in 0..blocks {
-                        if self.budget.try_take_for(udf_participant(), tier).is_ok() {
-                            held += 1;
-                        } else {
-                            self.denied.fetch_add(1, Ordering::Relaxed);
+                        match self.budget.try_take_for(udf_participant(), tier) {
+                            Ok(source) => sources.push(source),
+                            Err(_) => {
+                                self.denied.fetch_add(1, Ordering::Relaxed);
+                            },
                         }
                     }
-                    for _ in 0..held {
-                        let _ = self.budget.give_back_for(udf_participant(), tier);
+                    for source in sources.drain(..) {
+                        self.budget.give_back_for(udf_participant(), source, tier);
                     }
                 }
             })
@@ -480,8 +489,8 @@ mod shadow {
                     bar.wait();
                     for _ in 0..cycles {
                         for _ in 0..batch {
-                            if b.try_take_for(udf_participant(), tier).is_ok() {
-                                let _ = b.give_back_for(udf_participant(), tier);
+                            if let Ok(source) = b.try_take_for(udf_participant(), tier) {
+                                b.give_back_for(udf_participant(), source, tier);
                             } else {
                                 d.fetch_add(1, Ordering::Relaxed);
                             }
@@ -584,14 +593,17 @@ mod shadow {
         /// `with_byte_quota(max, idle_cap, factory, budget, weight)` + participant
         /// 绑定，确切签名 U1 首编译核对，漂移只修本构造点。
         fn new(arm: &str, tier: usize) -> Self {
-            let spec = TierSpec::single(udf_participant(), SHARD_POOL_BYTE_BUDGET);
-            let budget = Arc::new(TieredByteBudget::with_ledger_mode(
+            // U1 锚漂移适配：pin 3d6aef91 无 ObjectPool::with_tiered_byte_budget——
+            // 单 participant 构造路 = with_tiered_byte_quota(max, idle_cap, factory, budget,
+            // participant: usize, weight)；budget 由 with_ledger_mode 直接返 Arc。
+            let spec = TierSpec { reserved_bytes: SHARD_POOL_BYTE_BUDGET, elastic_enabled: false };
+            let budget = TieredByteBudget::with_ledger_mode(
                 SHARD_POOL_BYTE_BUDGET,
-                spec,
+                &[spec],
                 ledger_mode(arm),
-            ));
+            );
             let b2 = Arc::clone(&budget);
-            let pool = Arc::new(ObjectPool::with_tiered_byte_budget(
+            let pool = Arc::new(ObjectPool::with_tiered_byte_quota(
                 POOL_MAX,
                 POOL_IDLE_CAP,
                 move || Vec::with_capacity(tier),
@@ -603,7 +615,8 @@ mod shadow {
             for _ in 0..POOL_WARMUP {
                 drop(pool.acquire());
             }
-            Self { pool, snap_last: pool_snap(&pool) }
+            let snap_last = pool_snap(&pool);
+            Self { pool, snap_last }
         }
 
         fn slot_single(&self, pairs: usize) -> f64 {
@@ -618,12 +631,13 @@ mod shadow {
         fn slot_held(&self, blocks: usize, cycles: usize) -> f64 {
             let pairs = blocks * cycles;
             time_ns(pairs, || {
+                // 持有容器预分配在计时窗外（同 XbufState::slot_held，消除堆预热漂移）
+                let mut owned = Vec::with_capacity(blocks);
                 for _ in 0..cycles {
-                    let mut owned = Vec::with_capacity(blocks);
                     for _ in 0..blocks {
                         owned.push(self.pool.acquire());
                     }
-                    drop(owned); // Pooled Drop 归还池（idle 满则 dropped_overflow 计数）
+                    owned.clear(); // Pooled Drop 归还池（idle 满则 dropped_overflow 计数）
                 }
             })
         }
@@ -779,7 +793,7 @@ mod shadow {
         warmup_pairs: usize,
     }
 
-    fn run_pair(e: &Emitter, cfg: &PairCfg) {
+    fn run_pair(e: &mut Emitter, cfg: &PairCfg) {
         let pair = format!("{ARM_XBUF}_vs_{}", cfg.arm);
         let threads_n = threads();
         let shape = shape_of(cfg.scenario);
@@ -836,7 +850,7 @@ mod shadow {
     #[test]
     fn u2_shadow_abba_ledger_comparison() {
         let _guard = POOL_LOCK.lock().expect("POOL_LOCK 未中毒");
-        let e = Emitter::open();
+        let mut e = Emitter::open();
         e.emit(&format!(
             r#"{{"type":"meta","schema":1,"runs":{RUNS},"abba_groups":{ABBA_GROUPS},"threads_sb":{},"design":"udf-u2-账本影子比对设计稿-2026-12-26"}}"#,
             threads()
@@ -847,7 +861,7 @@ mod shadow {
         for arm in UDF_ARMS {
             // S-a 单线程热循环
             run_pair(
-                &e,
+                &mut e,
                 &PairCfg {
                     scenario: "Sa",
                     tier: TIER_SA,
@@ -861,7 +875,7 @@ mod shadow {
             clear();
             // S-b 批式并发（现 bench 同形态）
             run_pair(
-                &e,
+                &mut e,
                 &PairCfg {
                     scenario: "Sb",
                     tier: TIER_SB,
@@ -878,7 +892,7 @@ mod shadow {
                 for &pct in &SC_PRESSURE_PCTS {
                     let blocks = sc_blocks(tier, pct);
                     run_pair(
-                        &e,
+                        &mut e,
                         &PairCfg {
                             scenario: "Sc",
                             tier,

@@ -14,8 +14,12 @@
                     本仓快 ≥3% 稳定 → KEEP_XBUF（留任 + 反向提炼立票）；
                     udf 快 ≥3% 稳定 → ADOPT_UDF（换装立票）；带内 → 平局走判据④。
   ② 拒绝等价性    ：同压档 xbuf dropped_over_budget 增量 vs udf（bare: rejected /
-                    pool: dropped_overflow）增量；一臂丢另一臂不丢 → NO_VERDICT
-                    （先修 D1/D2 建模再重跑，禁直接裁决）。
+                    pool: dropped_overflow）增量。⚠️ PM 裁决偏差记录（2026-12-28）：
+                    §4 原文「一臂丢另一臂不丢 → 先修 D1/D2 建模再重跑，禁直接裁决」；
+                    实测 D2「单 participant 臂下等价」被证伪（xbuf 非弹性分片碎片丢 vs
+                    udf 零拒收）且无法用 byte budget 建模对齐 ⇒ PM 授权：不等价 pair
+                    排除出 ①③④ 性能裁决（单列 D2 退化证据）；公平 pair 集为空才
+                    INDETERMINATE。
   ③ 守恒自检      ：attempts = granted + rejected（Rust 侧硬断言 + 本脚本复核）；
                     conservation_ok=false → CONSERVATION_VIOLATED。
   ④ 治理 tie-break：全 pair 平局（无 pair 本仓快）→ ADOPT_UDF（性能不输即换）。
@@ -144,9 +148,10 @@ def analyze_pair(arms, xbuf_arm="xbuf"):
         verdict = "CONTAMINATED"
     elif not stable:
         verdict = "TIE"
-    elif med >= 1 + NOISE_BAND:
-        verdict = "XBUF_FASTER"
+    # ratio = xbuf_ns / udf_ns（ratio 越小 = xbuf 越快；2026-12-28 勘误：原实现阈值方向判反）
     elif med <= 1 - NOISE_BAND:
+        verdict = "XBUF_FASTER"
+    elif med >= 1 + NOISE_BAND:
         verdict = "UDF_FASTER"
     else:
         verdict = "TIE"
@@ -194,13 +199,36 @@ def analyze(records):
         lines += [f"判据③守恒破坏：{k}" for k in bad_conservation]
         return EXIT_CONSERVATION, "VERDICT: NONE — CONSERVATION_VIOLATED（attempts≠granted+rejected）", lines
 
-    # 判据①：逐 pair
+    # 判据②：拒绝等价性（同压档 xbuf dropped 增量 vs udf rejected/dropped_overflow 增量）
+    # PM 裁决偏差记录（2026-12-28）：§4 原文「不等价 → 先修 D1/D2 建模再重跑，禁直接裁决」；
+    # 实测 D2「单 participant 臂下等价」被证伪（xbuf 非弹性分片碎片丢 vs udf 零拒收），且
+    # 任何 byte budget 建模无法只在 xbuf 丢的档位让 udf 也拒收 ⇒ PM 授权：不等价 pair
+    # 排除出 ①③④ 性能裁决（单列 D2 退化证据）；公平 pair 集为空才 INDETERMINATE。
+    mismatches = []
+    excluded_keys = set()
+    combos = {(s, t, p) for (s, t, p, _) in groups}
+    for (s, t, p) in sorted(combos, key=str):
+        xb_total = agg.get((s, t, p, "xbuf"), {}).get("sum", {}).get("dropped_over_budget_delta", 0)
+        # agg 按臂名寻址（组键是 pair 名，不能拿来查计数器）
+        udf_arms = sorted({a for (cs, ct, cp, a) in agg if (cs, ct, cp) == (s, t, p) and a != "xbuf"})
+        for uarm in udf_arms:
+            udf_total = udf_reject_total(agg, (s, t, p, uarm))
+            if (xb_total > 0) != (udf_total > 0):
+                pair = f"xbuf_vs_{uarm}"
+                mismatches.append(
+                    f"{s} tier={t} pressure={p} pair={pair}: xbuf dropped={xb_total} vs {uarm} rejects={udf_total}"
+                )
+                excluded_keys.add((s, t, p, pair))
+
+    fair_groups = {k: v for k, v in groups.items() if k not in excluded_keys}
+
+    # 判据①：逐公平 pair
     pair_results = []
     indeterminate = []
     contaminated = []
-    for key in sorted(groups, key=str):
+    for key in sorted(fair_groups, key=str):
         s, t, p, pair = key
-        res = analyze_pair(groups[key])
+        res = analyze_pair(fair_groups[key])
         res["key"] = key
         pair_results.append(res)
         if res["verdict"] == "INDETERMINATE":
@@ -220,23 +248,19 @@ def analyze(records):
         else:
             lines.append(f"① {s} tier={t} pressure={p} vs {res.get('udf_arm')}: 单轮/缺口 -> INDETERMINATE")
 
-    # 判据②：拒绝等价性（同压档一臂丢另一臂不丢 → 禁裁决）
-    mismatches = []
-    combos = {(s, t, p) for (s, t, p, _) in groups}
-    for (s, t, p) in sorted(combos, key=str):
-        xb_total = agg.get((s, t, p, "xbuf"), {}).get("sum", {}).get("dropped_over_budget_delta", 0)
-        # agg 按臂名寻址（组键是 pair 名，不能拿来查计数器）
-        udf_arms = sorted({a for (cs, ct, cp, a) in agg if (cs, ct, cp) == (s, t, p) and a != "xbuf"})
-        for uarm in udf_arms:
-            udf_total = udf_reject_total(agg, (s, t, p, uarm))
-            if (xb_total > 0) != (udf_total > 0):
-                mismatches.append(
-                    f"{s} tier={t} pressure={p}: xbuf dropped={xb_total} vs {uarm} rejects={udf_total}"
-                )
     if mismatches:
-        lines.append("判据②拒绝等价性不过（先修影子脚本 D1/D2 建模再重跑，禁直接裁决）：")
+        lines.append(
+            "判据②拒绝等价性不等价 pair（D2 退化证据；按 PM 2026-12-28 裁决排除出 ①③④ 性能裁决，"
+            "§4 原文为 NO_VERDICT）："
+        )
         lines += [f"  - {m}" for m in mismatches]
-        return EXIT_NO_VERDICT, "VERDICT: NONE — REJECT_EQUIVALENCE_MISMATCH（禁裁决）", lines
+        lines.append(f"  公平 pair 集：{len(pair_results)} / {len(groups)}")
+    if not pair_results:
+        return (
+            EXIT_INDETERMINATE,
+            "VERDICT: NONE — INDETERMINATE（公平 pair 集为空：判据②全部不等价）",
+            lines,
+        )
 
     if indeterminate:
         return EXIT_INDETERMINATE, "VERDICT: NONE — INDETERMINATE（单轮数据，补轮）", lines
@@ -296,7 +320,7 @@ def _synth_counters(scenario, tier, pressure, arm, fields, conservation_ok=True)
 
 
 def self_test():
-    """8 个判据分支的合成数据自测；全过 exit 0，任一失败 exit 1。"""
+    """10 个判据分支的合成数据自测；全过 exit 0，任一失败 exit 1。"""
     import subprocess
 
     ok = []
@@ -317,15 +341,15 @@ def self_test():
     code, verdict, _ = analyze(recs)
     check("all-tie -> ADOPT_UDF", (code, verdict.startswith("VERDICT: ADOPT_UDF")), (EXIT_OK, True))
 
-    # case 2：本仓快 ≥3% 且 10/10 轮同向 → KEEP_XBUF
-    recs = _synth_slots("Sa", 8192, None, "xbuf_vs_udf_bare_t0", [1.06, 1.05, 1.07, 1.06, 1.05, 1.06, 1.07, 1.06, 1.05, 1.06])
+    # case 2：本仓快 ≥3% 且 10/10 轮同向 → KEEP_XBUF（xbuf_ns < udf_ns，ratio=0.94 档）
+    recs = _synth_slots("Sa", 8192, None, "xbuf_vs_udf_bare_t0", [0.94, 0.95, 0.93, 0.94, 0.95, 0.94, 0.93, 0.94, 0.95, 0.94])
     recs += _synth_counters("Sa", 8192, None, "xbuf", {"dropped_over_budget_delta": 0})
     recs += _synth_counters("Sa", 8192, None, "udf_bare_t0", {"attempts": 100000, "granted": 100000, "rejected": 0})
     code, verdict, _ = analyze(recs)
     check("xbuf-faster -> KEEP_XBUF", (code, verdict.startswith("VERDICT: KEEP_XBUF")), (EXIT_OK, True))
 
-    # case 3：udf 快 ≥3% 稳定 → ADOPT_UDF
-    recs = _synth_slots("Sa", 8192, None, "xbuf_vs_udf_bare_t2", [0.95, 0.94, 0.96, 0.95, 0.94, 0.95, 0.96, 0.95, 0.94, 0.95])
+    # case 3：udf 快 ≥3% 稳定 → ADOPT_UDF（xbuf_ns > udf_ns，ratio=1.06 档）
+    recs = _synth_slots("Sa", 8192, None, "xbuf_vs_udf_bare_t2", [1.06, 1.05, 1.07, 1.06, 1.05, 1.06, 1.07, 1.06, 1.05, 1.06])
     recs += _synth_counters("Sa", 8192, None, "xbuf", {"dropped_over_budget_delta": 0})
     recs += _synth_counters("Sa", 8192, None, "udf_bare_t2", {"attempts": 100000, "granted": 100000, "rejected": 0})
     code, verdict, _ = analyze(recs)
@@ -345,12 +369,23 @@ def self_test():
     code, verdict, _ = analyze(recs)
     check("single-round -> INDETERMINATE", (code, verdict.startswith("VERDICT: NONE — INDETERMINATE")), (EXIT_INDETERMINATE, True))
 
-    # case 6：同压档一臂丢另一臂不丢 → 禁裁决（判据②）
+    # case 6：同压档一臂丢另一臂不丢 → 排除出性能裁决；公平集空 → INDETERMINATE
+    # （2026-12-28 PM 裁决偏差：原 §4 为 NO_VERDICT，实测 D2 不可建模对齐后改排除+单列）
     recs = _synth_slots("Sc", 2048, 400, "xbuf_vs_udf_bare_t0", [1.0] * 10)
     recs += _synth_counters("Sc", 2048, 400, "xbuf", {"dropped_over_budget_delta": 5})
     recs += _synth_counters("Sc", 2048, 400, "udf_bare_t0", {"attempts": 30720, "granted": 30720, "rejected": 0})
     code, verdict, _ = analyze(recs)
-    check("reject-mismatch -> NO_VERDICT", (code, verdict.startswith("VERDICT: NONE — REJECT_EQUIVALENCE_MISMATCH")), (EXIT_NO_VERDICT, True))
+    check("reject-mismatch-only -> INDETERMINATE(empty fair set)", (code, verdict.startswith("VERDICT: NONE — INDETERMINATE")), (EXIT_INDETERMINATE, True))
+
+    # case 8：不等价 pair 排除 + 公平 pair 本仓快 → KEEP_XBUF（排除不污染公平裁决）
+    recs = _synth_slots("Sa", 8192, None, "xbuf_vs_udf_bare_t0", [0.94, 0.95, 0.93, 0.94, 0.95, 0.94, 0.93, 0.94, 0.95, 0.94])
+    recs += _synth_counters("Sa", 8192, None, "xbuf", {"dropped_over_budget_delta": 0})
+    recs += _synth_counters("Sa", 8192, None, "udf_bare_t0", {"attempts": 100000, "granted": 100000, "rejected": 0})
+    recs += _synth_slots("Sb", 8192, None, "xbuf_vs_udf_bare_t0", [1.0] * 10)
+    recs += _synth_counters("Sb", 8192, None, "xbuf", {"dropped_over_budget_delta": 5})
+    recs += _synth_counters("Sb", 8192, None, "udf_bare_t0", {"attempts": 100000, "granted": 100000, "rejected": 0})
+    code, verdict, _ = analyze(recs)
+    check("mismatch-excluded+fair-xbuf-fast -> KEEP_XBUF", (code, verdict.startswith("VERDICT: KEEP_XBUF")), (EXIT_OK, True))
 
     # case 7：守恒破坏 → CONSERVATION_VIOLATED（判据③脚本复核）
     recs = _synth_slots("Sa", 8192, None, "xbuf_vs_udf_bare_t0", [1.0] * 10)
