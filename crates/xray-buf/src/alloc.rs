@@ -66,6 +66,7 @@ pub const SHARD_POOL_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 /// 上界仍硬：各分片 ≤ 1 MiB ⇒ 分片合计 ≤ [`SHARD_POOL_BYTE_BUDGET`]（静态均分只会更保守）。
 /// 代价：单分片偏热时可能先撞自己的 1 MiB 而别的分片有空余（轻微利用率损失），
 /// 稳态总量 0.3–0.7 MB ⇒ 远达不到。全局合计只按需读侧求和（不进热路径）。
+/// 片满时 `release` **先锁外轮转迁入其余分片**，8 片全满才丢弃并计数（ovbcn）。
 pub const SHARD_BYTE_BUDGET: usize = SHARD_POOL_BYTE_BUDGET / SHARD_COUNT;
 
 /// TLS 缓存**单线程**字节预算（thread_local 计数，无全局原子）：128 KiB/线程。
@@ -284,23 +285,35 @@ pub fn release(mut buf: BytesMut) {
         let buf = buf.expect("is_none 已处理");
 
         // 2. 尝试全局分片（每分片每层上限 [`SHARD_MAX_PER_TIER`] + 每分片字节预算
-        // [`SHARD_BYTE_BUDGET`]，超出丢弃；每 [`SWEEP_INTERVAL_MS`] 顺带跑一轮全分片
-        // 惰性收缩，近似 Go sync.Pool 的 GC 清池）
+        // [`SHARD_BYTE_BUDGET`]，片满先锁外轮转迁入其余分片，8 片全满才丢弃并计数；
+        // 每 [`SWEEP_INTERVAL_MS`] 顺带跑一轮全分片惰性收缩，近似 Go sync.Pool 的
+        // GC 清池）
         let shard_idx = next_shard();
-        let mut shard = SHARDS[shard_idx].lock();
         // 字节裁决 = 本分片锁内一拍加法 + 比较（零跨线程原子，见 SHARD_BYTE_BUDGET）；
         // 拒收只发生在丢弃分支（罕见路径），成功路径零全局触碰。
-        if shard.tiers[tier].len() < SHARD_MAX_PER_TIER
-            && shard.bytes + capacity <= SHARD_BYTE_BUDGET
-        {
-            shard.tiers[tier].push(buf);
-            shard.bytes += capacity;
-            tracing::trace!(tier, shard = shard_idx, "缓冲池归还到分片");
-        } else {
-            DROPPED_OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
+        // 片满迁移：逐片取锁、锁不嵌套（先放掉上一片再锁下一片），与 udf
+        // `objpool::return_to_shard` 同形态（home 满则迁片、全池满才丢）。
+        for step in 0..SHARD_COUNT {
+            let idx = (shard_idx + step) % SHARD_COUNT;
+            let mut shard = SHARDS[idx].lock();
+            if shard.tiers[tier].len() < SHARD_MAX_PER_TIER
+                && shard.bytes + capacity <= SHARD_BYTE_BUDGET
+            {
+                shard.tiers[tier].push(buf);
+                shard.bytes += capacity;
+                if step == 0 {
+                    tracing::trace!(tier, shard = idx, "缓冲池归还到分片");
+                } else {
+                    tracing::trace!(tier, shard = idx, from = shard_idx, "缓冲池满片迁移归还");
+                }
+                drop(shard);
+                // 锁外触发：锁内只做借还记账，收缩轮遍全部分片（GH #480）。
+                maintain_idle();
+                return;
+            }
         }
-        // 超上限：buf drop 归还系统——高水位由 sweep 周期回落
-        drop(shard);
+        // 全 8 片皆满：buf drop 归还系统——高水位由 sweep 周期回落。
+        DROPPED_OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
         // 锁外触发：锁内只做借还记账，收缩轮遍全部分片（GH #480）。
         maintain_idle();
     }
@@ -562,6 +575,86 @@ mod tests {
         for shard in &SHARDS {
             shard.lock().last_sweep_ms = u64::MAX;
         }
+    }
+
+    /// 填满本线程 TLS 缓存（2×64 KiB = TLS_BYTE_BUDGET），并返回一块待归还块。
+    fn quiet_block_and_full_tls() -> BytesMut {
+        let b = alloc(TIER_SIZES[4]);
+        let a1 = alloc(TIER_SIZES[4]);
+        let a2 = alloc(TIER_SIZES[4]);
+        release(a1);
+        release(a2);
+        assert_eq!(TLS_CACHE_BYTES.get(), TLS_BYTE_BUDGET, "TLS 配额应已填满");
+        b
+    }
+
+    /// 直接往指定分片塞满 64 KiB 层（16 块 = 1 MiB = SHARD_BYTE_BUDGET）。
+    fn fill_shard_with_64k(idx: usize) {
+        let mut s = SHARDS[idx].lock();
+        for _ in 0..(SHARD_BYTE_BUDGET / TIER_SIZES[4]) {
+            s.tiers[4].push(BytesMut::with_capacity(TIER_SIZES[4]));
+            s.bytes += TIER_SIZES[4];
+        }
+        assert_eq!(s.bytes, SHARD_BYTE_BUDGET, "分片 {idx} 应被字节预算填满");
+    }
+
+    /// ovbcn B0：home 片满时归还块迁入其余分片（不丢弃、计数不变）。
+    #[test]
+    fn release_migrates_when_home_shard_full() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        freeze_sweep();
+        let b = quiet_block_and_full_tls();
+        fill_shard_with_64k(0);
+        SHARD_INDEX.store(0, Ordering::Relaxed); // home = 分片 0（已满）
+
+        let dropped_before = DROPPED_OVER_BUDGET.load(Ordering::Relaxed);
+        let blocks_before = stats().shard_blocks;
+        release(b);
+
+        assert_eq!(
+            DROPPED_OVER_BUDGET.load(Ordering::Relaxed),
+            dropped_before,
+            "分片 0 满但其余片有空余 ⇒ 必须迁移，不得丢弃"
+        );
+        assert_eq!(stats().shard_blocks, blocks_before + 1, "块应落在某一分片内");
+        assert_eq!(SHARDS[0].lock().tiers[4].len() * TIER_SIZES[4], SHARD_BYTE_BUDGET);
+        let migrated = (1..SHARD_COUNT).any(|i| SHARDS[i].lock().tiers[4].len() == 1);
+        assert!(migrated, "归还块必须迁入分片 1..7 之一");
+        clear();
+    }
+
+    /// ovbcn B0：8 片全满才丢弃并计数，且每片/合计上界保持不变。
+    #[test]
+    fn release_drops_only_when_all_shards_full() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        freeze_sweep();
+        let b = quiet_block_and_full_tls();
+        for i in 0..SHARD_COUNT {
+            fill_shard_with_64k(i);
+        }
+        SHARD_INDEX.store(0, Ordering::Relaxed);
+
+        let dropped_before = DROPPED_OVER_BUDGET.load(Ordering::Relaxed);
+        let before = stats();
+        release(b);
+        let after = stats();
+
+        assert_eq!(
+            after.dropped_over_budget,
+            dropped_before + 1,
+            "8 片全满的归还必须丢弃并计数（禁静默）"
+        );
+        assert_eq!(after.shard_blocks, before.shard_blocks, "全满时不得再入池");
+        assert_eq!(after.shard_bytes, before.shard_bytes, "全满时字节账不得漂移");
+        for (i, shard) in SHARDS.iter().enumerate() {
+            let s = shard.lock();
+            assert!(s.bytes <= SHARD_BYTE_BUDGET, "分片 {i} 超每片预算");
+            assert!(s.tiers[4].len() * TIER_SIZES[4] <= SHARD_BYTE_BUDGET);
+        }
+        assert!(after.shard_bytes as usize <= SHARD_POOL_BYTE_BUDGET, "合计超 8 MiB 上界");
+        clear();
     }
 
     #[test]
