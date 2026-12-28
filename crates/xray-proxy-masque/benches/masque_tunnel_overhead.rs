@@ -67,6 +67,13 @@ const BENCH_DEST_IP: [u8; 4] = [203, 0, 113, 1];
 const BENCH_DEST_PORT: u16 = 9999;
 const DEFAULT_TCP_PAYLOAD: usize = 16 * 1024;
 const DEFAULT_UDP_PAYLOAD: usize = 1200;
+/// 单次 I/O 等待上限（挂死守卫，不是性能断言）：丢包/停滞不再无限等，
+/// 超时按错误收尾（`errors` 计数），有界失败替代静默挂死。
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// UDP ping-pong 一次响应超时后的重发次数（CONNECT-IP 栈与服务端队列按设计可丢包）。
+const UDP_RESPONSE_RETRIES: usize = 2;
+/// 客户端子进程看门狗余量：超过 `--secs + 该余量` 仍未退出即 kill（有界失败）。
+const CLIENT_WATCHDOG_EXTRA_SECS: u64 = 300;
 
 /// 默认场景套件：100/500/1000 并发 × idle/active × TCP/UDP。
 /// 1000 能否收敛受服务端共享栈上限影响（#247/#244 范围外），失败会在
@@ -265,7 +272,7 @@ fn run_driver(args: &[String]) {
     for (scenario, tunnels, secs) in suite {
         let mut server = spawn_server(&exe);
         let (port, pin) = read_server_ready(&mut server);
-        let output = Command::new(&exe)
+        let output = match Command::new(&exe)
             .arg("--role")
             .arg("client")
             .arg("--scenario")
@@ -282,7 +289,13 @@ fn run_driver(args: &[String]) {
             .arg(payload.to_string())
             .arg("--dial-concurrency")
             .arg(dial_concurrency.to_string())
-            .output();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => wait_client(child, secs),
+            Err(e) => Err(format!("spawn: {e}")),
+        };
         let _ = server.kill();
         let _ = server.wait();
         match output {
@@ -306,9 +319,56 @@ fn run_driver(args: &[String]) {
                     },
                 }
             },
-            Err(e) => println!("{scenario:<11} {tunnels:>7} FAILED spawn: {e}"),
+            Err(e) => println!("{scenario:<11} {tunnels:>7} FAILED {e}"),
         }
     }
+}
+
+/// 等客户端子进程退出并收集 stdout/stderr；超过 `secs + CLIENT_WATCHDOG_EXTRA_SECS`
+/// 仍未退出即 kill 并按超时返回 `Err`。修复前 `Command::output()` 会无限等挂死的子进程。
+fn wait_client(mut child: Child, secs: u64) -> Result<std::process::Output, String> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = std::io::Read::read_to_string(&mut p, &mut s);
+        }
+        s
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = std::io::Read::read_to_string(&mut p, &mut s);
+        }
+        s
+    });
+    let limit = Duration::from_secs(secs + CLIENT_WATCHDOG_EXTRA_SECS);
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {},
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("client try_wait: {e}"));
+            },
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(format!("watchdog timeout after {limit:?}: client hung, killed"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    status.map(|status| std::process::Output {
+        status,
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+    })
 }
 
 fn spawn_server(exe: &std::path::Path) -> Child {
@@ -702,6 +762,10 @@ async fn run_client_async(cfg: ClientRun<'_>, wakeups: &Arc<AtomicU64>) -> Value
 }
 
 /// 单隧道活跃 worker：echo 往返直到 deadline；返回 (总字节, 延迟样本 ns, 错误)。
+///
+/// 所有 I/O 都有界（`IO_TIMEOUT`）：CONNECT-IP 链路（smoltcp / 服务端有界队列）按
+/// 设计可丢包，丢一帧不得变成永久等待——UDP 等响应超时后重发 `UDP_RESPONSE_RETRIES`
+/// 次，仍无响应按错误收尾；TCP 写/读超时同样按错误收尾。
 async fn active_worker(
     mut conn: Box<dyn Connection>,
     udp: bool,
@@ -725,32 +789,48 @@ async fn active_worker(
         let mut rbuf = vec![0u8; (payload + 256).max(2048)];
         while tokio::time::Instant::now() < until {
             let t = Instant::now();
-            if conn.write_all(&frame).await.is_err() {
-                return (total, lats, true);
-            }
-            // 等一个完整响应帧。
             let mut got = false;
-            while !got {
-                match conn.read(&mut rbuf).await {
-                    Ok(0) | Err(_) => return (total, lats, true),
-                    Ok(n) => acc.extend_from_slice(&rbuf[..n]),
+            for _ in 0..=UDP_RESPONSE_RETRIES {
+                if !matches!(
+                    tokio::time::timeout(IO_TIMEOUT, conn.write_all(&frame)).await,
+                    Ok(Ok(()))
+                ) {
+                    return (total, lats, true);
                 }
-                loop {
-                    let (consumed, matched) = match classify_frame(&acc) {
-                        ParsedFrame::Frame(pkt) => (pkt.consumed, pkt.data.len() == payload),
-                        ParsedFrame::NeedMore => break,
-                        ParsedFrame::Ended | ParsedFrame::Invalid(_, _) => {
-                            return (total, lats, true);
+                // 等一个完整响应帧；单次读有界，超时即进入下一轮重发。
+                while !got {
+                    match tokio::time::timeout(IO_TIMEOUT, conn.read(&mut rbuf)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) => return (total, lats, true),
+                        Ok(Ok(n)) => acc.extend_from_slice(&rbuf[..n]),
+                        Err(_) => {
+                            acc.clear(); // 半帧随重发作废，避免与新响应错位
+                            break;
                         },
-                    };
-                    acc.drain(..consumed);
-                    if matched {
-                        total += payload as u64;
-                        lats.push(t.elapsed().as_nanos() as u64);
-                        got = true;
-                        break;
+                    }
+                    loop {
+                        let (consumed, matched) = match classify_frame(&acc) {
+                            ParsedFrame::Frame(pkt) => (pkt.consumed, pkt.data.len() == payload),
+                            ParsedFrame::NeedMore => break,
+                            ParsedFrame::Ended | ParsedFrame::Invalid(_, _) => {
+                                return (total, lats, true);
+                            },
+                        };
+                        acc.drain(..consumed);
+                        if matched {
+                            total += payload as u64;
+                            lats.push(t.elapsed().as_nanos() as u64);
+                            got = true;
+                            break;
+                        }
                     }
                 }
+                if got {
+                    break;
+                }
+            }
+            if !got {
+                // 重发耗尽仍无响应 → 记错误结束该 worker（不无限等）。
+                return (total, lats, true);
             }
         }
     } else {
@@ -758,10 +838,14 @@ async fn active_worker(
         let mut rbuf = vec![0u8; payload];
         while tokio::time::Instant::now() < until {
             let t = Instant::now();
-            if conn.write_all(&data).await.is_err() {
-                return (total, lats, true);
-            }
-            if conn.read_exact(&mut rbuf).await.is_err() {
+            let io = tokio::time::timeout(IO_TIMEOUT, async {
+                if conn.write_all(&data).await.is_err() {
+                    return false;
+                }
+                conn.read_exact(&mut rbuf).await.is_ok()
+            })
+            .await;
+            if !matches!(io, Ok(true)) {
                 return (total, lats, true);
             }
             total += payload as u64;

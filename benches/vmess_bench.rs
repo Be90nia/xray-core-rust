@@ -60,6 +60,9 @@ use xray_transport::connection::Connection;
 const UDP_SINGLE_CHUNK_CAP: usize = 8110;
 const LATENCY_RING: usize = 4096;
 const READ_CHUNK: usize = 16 * 1024;
+/// 单次等待上限（挂死守卫，不是性能断言）：dial / warmup / echo round / 就绪屏障 /
+/// 收尾 join 任一超过它即转有界失败（FAILED 行 + 非零退出），不再静默挂死。
+const WORKER_OP_TIMEOUT: Duration = Duration::from_secs(60);
 const SAMPLE_UUID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
 
 // ============================================================================
@@ -654,17 +657,49 @@ where
     r
 }
 
+/// worker 在就绪（ready）之前失败：把失败原因经 ready 通道送给主任务、再把同一
+/// 错误交还调用方。不送的话失败原因只躺在 JoinHandle 里，而主任务在等第 N 条 ready
+/// 永远等不到——其余 worker 仍持 `ready_tx` 克隆停在 `wait_start`（屏障在 start 之前）
+/// ⇒ 静默挂死。
+async fn report_pre_ready_failure(ctx: &WorkerCtx, msg: String) -> String {
+    let _ = ctx.ready_tx.send(Err(msg.clone())).await;
+    msg
+}
+
 async fn run_tcp_worker(worker_id: usize, ctx: WorkerCtx) -> Result<WorkerOut, String> {
-    let conn = (ctx.dial)(&ctx.dest).await.map_err(|e| format!("worker {worker_id} dial: {e}"))?;
+    let conn = match tokio::time::timeout(WORKER_OP_TIMEOUT, (ctx.dial)(&ctx.dest)).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            let msg = format!("worker {worker_id} dial: {e}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+        Err(_) => {
+            let msg = format!("worker {worker_id} dial timeout after {WORKER_OP_TIMEOUT:?}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+    };
     let (mut rd, mut wr) = tokio::io::split(conn);
     let payload = ctx.payload.as_slice();
     let mut rbuf = vec![0u8; READ_CHUNK.min(payload.len()).max(1)];
     let mut latencies = Vec::with_capacity(LATENCY_RING);
 
     // warm-up：覆盖响应头解码 + 首 chunk nonce，全量比对
-    tcp_echo_round(&mut rd, &mut wr, payload, &mut rbuf, true)
-        .await
-        .map_err(|e| format!("worker {worker_id} warmup: {e}"))?;
+    match tokio::time::timeout(
+        WORKER_OP_TIMEOUT,
+        tcp_echo_round(&mut rd, &mut wr, payload, &mut rbuf, true),
+    )
+    .await
+    {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => {
+            let msg = format!("worker {worker_id} warmup: {e}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+        Err(_) => {
+            let msg = format!("worker {worker_id} warmup timeout after {WORKER_OP_TIMEOUT:?}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+    }
 
     ctx.ready_tx
         .send(Ok(()))
@@ -677,9 +712,20 @@ async fn run_tcp_worker(worker_id: usize, ctx: WorkerCtx) -> Result<WorkerOut, S
     let mut rounds = 0u64;
     while !ctx.stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
-        tcp_echo_round(&mut rd, &mut wr, payload, &mut rbuf, false)
-            .await
-            .map_err(|e| format!("worker {worker_id} round {rounds}: {e}"))?;
+        match tokio::time::timeout(
+            WORKER_OP_TIMEOUT,
+            tcp_echo_round(&mut rd, &mut wr, payload, &mut rbuf, false),
+        )
+        .await
+        {
+            Ok(Ok(())) => {},
+            Ok(Err(e)) => return Err(format!("worker {worker_id} round {rounds}: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "worker {worker_id} round {rounds}: timeout after {WORKER_OP_TIMEOUT:?}"
+                ));
+            },
+        }
         let ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         record_latency(&mut latencies, rounds, ns);
         bytes += payload.len() as u64;
@@ -749,8 +795,17 @@ async fn udp_echo_round(
 }
 
 async fn run_udp_worker(worker_id: usize, ctx: WorkerCtx) -> Result<WorkerOut, String> {
-    let mut conn =
-        (ctx.dial)(&ctx.dest).await.map_err(|e| format!("worker {worker_id} dial: {e}"))?;
+    let mut conn = match tokio::time::timeout(WORKER_OP_TIMEOUT, (ctx.dial)(&ctx.dest)).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            let msg = format!("worker {worker_id} dial: {e}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+        Err(_) => {
+            let msg = format!("worker {worker_id} dial timeout after {WORKER_OP_TIMEOUT:?}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+    };
     let payload = ctx.payload.as_slice();
     let new_frame = xudp_frame(payload, true);
     let keep_frame = xudp_frame(payload, false);
@@ -758,9 +813,22 @@ async fn run_udp_worker(worker_id: usize, ctx: WorkerCtx) -> Result<WorkerOut, S
     let mut unframer = XudpUnframer::new();
     let mut latencies = Vec::with_capacity(LATENCY_RING);
 
-    udp_echo_round(&mut conn, &new_frame, payload, &mut rbuf, &mut unframer, true)
-        .await
-        .map_err(|e| format!("worker {worker_id} warmup: {e}"))?;
+    match tokio::time::timeout(
+        WORKER_OP_TIMEOUT,
+        udp_echo_round(&mut conn, &new_frame, payload, &mut rbuf, &mut unframer, true),
+    )
+    .await
+    {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => {
+            let msg = format!("worker {worker_id} warmup: {e}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+        Err(_) => {
+            let msg = format!("worker {worker_id} warmup timeout after {WORKER_OP_TIMEOUT:?}");
+            return Err(report_pre_ready_failure(&ctx, msg).await);
+        },
+    }
 
     ctx.ready_tx
         .send(Ok(()))
@@ -773,9 +841,20 @@ async fn run_udp_worker(worker_id: usize, ctx: WorkerCtx) -> Result<WorkerOut, S
     let mut rounds = 0u64;
     while !ctx.stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
-        udp_echo_round(&mut conn, &keep_frame, payload, &mut rbuf, &mut unframer, false)
-            .await
-            .map_err(|e| format!("worker {worker_id} round {rounds}: {e}"))?;
+        match tokio::time::timeout(
+            WORKER_OP_TIMEOUT,
+            udp_echo_round(&mut conn, &keep_frame, payload, &mut rbuf, &mut unframer, false),
+        )
+        .await
+        {
+            Ok(Ok(())) => {},
+            Ok(Err(e)) => return Err(format!("worker {worker_id} round {rounds}: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "worker {worker_id} round {rounds}: timeout after {WORKER_OP_TIMEOUT:?}"
+                ));
+            },
+        }
         let ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         record_latency(&mut latencies, rounds, ns);
         bytes += payload.len() as u64;
@@ -858,21 +937,40 @@ async fn run_load(
     }
     drop(ready_tx);
 
+    // 就绪屏障（有界）：任一 worker 就绪前失败会经 ready 通道送来 `Err`（立即解挂并
+    // 保留根因，见 `report_pre_ready_failure`）；全员失联/panic 由超时兜底。修复前
+    // 失败 worker 不发消息、其余 worker 持 sender 停在 `wait_start` ⇒ recv 永久阻塞。
     let mut setup_err: Option<String> = None;
-    for _ in 0..concurrency {
-        match ready_rx.recv().await {
-            Some(Ok(())) => {},
-            Some(Err(e)) => {
-                setup_err.get_or_insert(e);
-            },
-            None => {
-                setup_err.get_or_insert_with(|| "worker exited before ready".into());
-            },
+    let barrier = tokio::time::timeout(WORKER_OP_TIMEOUT, async {
+        for _ in 0..concurrency {
+            match ready_rx.recv().await {
+                Some(Ok(())) => {},
+                Some(Err(e)) => {
+                    setup_err.get_or_insert(e);
+                    break;
+                },
+                None => {
+                    setup_err.get_or_insert_with(|| "worker exited before ready".into());
+                    break;
+                },
+            }
         }
+    })
+    .await;
+    if barrier.is_err() {
+        setup_err.get_or_insert_with(|| {
+            format!(
+                "setup timeout: not all {concurrency} workers reported ready within {WORKER_OP_TIMEOUT:?} (a worker may have panicked before ready)"
+            )
+        });
     }
     if let Some(e) = setup_err {
+        // 有界失败：abort 全部 worker（不 await 卡住者的自然结束）→ 只剩 abort 收尾。
         stop.store(true, Ordering::Relaxed);
         let _ = start_tx.send(true);
+        for h in &handles {
+            h.abort();
+        }
         for h in handles {
             let _ = h.await;
         }
@@ -904,16 +1002,31 @@ async fn run_load(
 
     let mut results = Vec::with_capacity(concurrency);
     let mut run_err: Option<String> = None;
-    for h in handles {
-        match h.await {
-            Ok(Ok(out)) => results.push(out),
-            Ok(Err(e)) => {
-                run_err.get_or_insert(e);
-            },
-            Err(e) => {
-                run_err.get_or_insert(format!("worker join error: {e}"));
-            },
+    // 有界收割（挂死守卫）：echo round 内已有单 op 超时，这里兜底 join 整体不前进。
+    let joined = tokio::time::timeout(WORKER_OP_TIMEOUT, async {
+        for h in &mut handles {
+            match h.await {
+                Ok(Ok(out)) => results.push(out),
+                Ok(Err(e)) => {
+                    run_err.get_or_insert(e);
+                },
+                Err(e) => {
+                    run_err.get_or_insert(format!("worker join error: {e}"));
+                },
+            }
         }
+    })
+    .await;
+    if joined.is_err() {
+        for h in &handles {
+            h.abort();
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        return Err(format!(
+            "teardown timeout: workers did not finish within {WORKER_OP_TIMEOUT:?}"
+        ));
     }
     let elapsed = start.elapsed();
     // 数据面 alloc 快照必须在合批/排序/清理等待之前取。
@@ -1010,6 +1123,31 @@ impl CsvRow {
                 conc
             ),
         }
+    }
+
+    /// 有界失败行（比 `ok`/`skipped` 少写的列补空）：该 combo/repeat 不再让 bench
+    /// 静默挂死，而是落一行 `failed` + 可读原因，主流程继续跑其余组合。
+    fn failed(
+        transport: Transport,
+        cipher: Cipher,
+        payload: usize,
+        conc: usize,
+        repeat: usize,
+        reason: &str,
+    ) -> Self {
+        let note = reason.replace([',', '\n', '\r'], "; ");
+        let cols = CSV_HEADER.matches(',').count() + 1;
+        let mut fields = vec![
+            "failed".to_owned(),
+            transport.name().to_owned(),
+            cipher.name().to_owned(),
+            payload.to_string(),
+            conc.to_string(),
+            repeat.to_string(),
+        ];
+        fields.resize(cols - 1, String::new());
+        fields.push(note);
+        Self { line: fields.join(",") }
     }
 
     fn ok(
@@ -1131,7 +1269,7 @@ async fn run_combo(
     payload_len: usize,
     conc: usize,
     writer: &mut Option<BufWriter<File>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut push_row = |row: CsvRow| -> Result<(), String> {
         if let Some(w) = writer.as_mut() {
             writeln!(w, "{}", row.line).map_err(|e| format!("write csv: {e}"))?;
@@ -1144,7 +1282,7 @@ async fn run_combo(
         );
         println!("[skip {}/udp/{}B/c{}] {note}", cipher.name(), payload_len, conc);
         push_row(CsvRow::skipped(transport, cipher, payload_len, conc, &note))?;
-        return Ok(());
+        return Ok(false);
     }
 
     let listener =
@@ -1197,25 +1335,52 @@ async fn run_combo(
         ctx: Arc::clone(&ctx),
     };
 
-    if opts.warmup_ms > 0 {
-        run_load(&env, conc, opts.warmup_ms)
-            .await
-            .map_err(|e| format!("warmup {} {}B c{conc}: {e}", transport.name(), payload_len))?;
+    let mut failed_any = false;
+    if opts.warmup_ms > 0
+        && let Err(e) = run_load(&env, conc, opts.warmup_ms).await
+    {
+        let reason = format!("warmup {} {}B c{conc}: {e}", transport.name(), payload_len);
+        println!("[failed/c{conc} {}/{}B] {reason}", cipher.name(), payload_len);
+        push_row(CsvRow::failed(transport, cipher, payload_len, conc, 0, &reason))?;
+        failed_any = true;
     }
 
     let mut measured = Vec::with_capacity(opts.repeats);
-    for repeat in 0..opts.repeats {
-        let m = run_load(&env, conc, opts.duration_ms).await.map_err(|e| {
-            format!("run {} {}B c{conc} repeat {repeat}: {e}", transport.name(), payload_len)
-        })?;
-        push_row(CsvRow::ok(transport, cipher, payload_len, conc, repeat, &m))?;
-        measured.push(m);
+    if !failed_any {
+        for repeat in 0..opts.repeats {
+            match run_load(&env, conc, opts.duration_ms).await {
+                Ok(m) => {
+                    push_row(CsvRow::ok(transport, cipher, payload_len, conc, repeat, &m))?;
+                    measured.push(m);
+                },
+                Err(e) => {
+                    let reason = format!(
+                        "run {} {}B c{conc} repeat {repeat}: {e}",
+                        transport.name(),
+                        payload_len
+                    );
+                    println!("[failed/c{conc} {}/{}B] {reason}", cipher.name(), payload_len);
+                    push_row(CsvRow::failed(
+                        transport,
+                        cipher,
+                        payload_len,
+                        conc,
+                        repeat,
+                        &reason,
+                    ))?;
+                    failed_any = true;
+                    break;
+                },
+            }
+        }
     }
-    summarize(transport, cipher, payload_len, conc, &measured, idle_live_mb, idle_rss_mb);
+    if !measured.is_empty() {
+        summarize(transport, cipher, payload_len, conc, &measured, idle_live_mb, idle_rss_mb);
+    }
 
     server_handle.abort();
     let _ = server_handle.await;
-    Ok(())
+    Ok(failed_any)
 }
 
 // ============================================================================
@@ -1272,16 +1437,19 @@ fn main() {
     );
 
     let result = rt.block_on(async {
+        let mut any_failed = false;
         for transport in &opts.transports {
             for cipher in &opts.ciphers {
                 for &payload in &opts.payloads {
                     for &conc in &opts.concurrency {
-                        run_combo(&opts, *transport, *cipher, payload, conc, &mut writer).await?;
+                        any_failed |=
+                            run_combo(&opts, *transport, *cipher, payload, conc, &mut writer)
+                                .await?;
                     }
                 }
             }
         }
-        Ok::<(), String>(())
+        Ok::<bool, String>(any_failed)
     });
 
     if let Some(w) = writer.as_mut()
@@ -1290,8 +1458,17 @@ fn main() {
         eprintln!("vmess_bench: flush csv: {e}");
         std::process::exit(1);
     }
-    if let Err(e) = result {
-        eprintln!("vmess_bench: FAILED: {e}");
-        std::process::exit(1);
+    match result {
+        Ok(false) => {},
+        Ok(true) => {
+            eprintln!(
+                "vmess_bench: FAILED: at least one combo failed (see [failed/...] lines / CSV rows)"
+            );
+            std::process::exit(1);
+        },
+        Err(e) => {
+            eprintln!("vmess_bench: FAILED: {e}");
+            std::process::exit(1);
+        },
     }
 }
