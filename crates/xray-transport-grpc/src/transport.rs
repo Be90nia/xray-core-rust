@@ -561,7 +561,10 @@ async fn connect_transport(
     security_json: Option<&serde_json::Value>,
     tcpmask: &xray_transport::finalmask::TcpmaskManager,
     sockopt: &xray_transport::sockopt::SocketOptions,
-) -> io::Result<(client::SendRequest<Bytes>, client::Connection<Box<dyn Connection>, Bytes>)> {
+) -> io::Result<(
+    client::SendRequest<Bytes>,
+    client::Connection<h2::batch_io::BatchIo<Box<dyn Connection>>, Bytes>,
+)> {
     // r7a9：拨号外层 timeout 包装。Go xray-core system_dialer 用 DefaultSystemDialer
     // 16s 超时；这里与 system_dialer::DEFAULT_DIAL_TIMEOUT 对齐（与 hysteria/quic 拨号同源）。
     // 域名前置（CDN 后端）下 IP 直连极快；DNS hang/路由黑洞下裸 connect 永不返回。
@@ -662,7 +665,7 @@ fn validate_grpc_status(headers: &http::HeaderMap) -> io::Result<()> {
 async fn handshake_h2<T>(
     conn: T,
     cfg: &Config,
-) -> io::Result<(client::SendRequest<Bytes>, client::Connection<T, Bytes>)>
+) -> io::Result<(client::SendRequest<Bytes>, client::Connection<h2::batch_io::BatchIo<T>, Bytes>)>
 where
     T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -686,7 +689,11 @@ where
         // 连接窗先封顶）。GH #479 起同 key 会话共用一条连接，账面按**连接数**计。
         .initial_connection_window_size(32 * 1024 * 1024)
         .max_send_buffer_size(16 * 1024 * 1024);
-    builder.handshake(conn).await.map_err(io_err)
+    // [本仓 vendor/h2 C4] 写侧多帧 staging + 延迟 flush：多流复用同一条 h2 连接
+    // 时，同唤醒周期入队的多帧合并进同一次 TLS write，并以有界 probe 自唤醒代
+    // 替逐帧冷唤醒（根因见 reports/2026-12-28-grpc-rootcause/REPORT.md）。单流
+    // 与控制帧路径字节级透传，w1 语义零变化。
+    builder.handshake(h2::batch_io::BatchIo::client(conn)).await.map_err(io_err)
 }
 
 /// 在共享 h2 连接上开一条独立 RPC stream（每条逻辑连接一条）。
@@ -1141,7 +1148,7 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     let mut h2_srv = tokio::select! {
         r = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            builder.handshake::<_, Bytes>(conn),
+            builder.handshake::<_, Bytes>(h2::batch_io::BatchIo::server(conn)),
         ) => match r {
             Ok(Ok(s)) => s,
             _ => return,
