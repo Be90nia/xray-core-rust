@@ -49,7 +49,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use skeleton::{Effect, EffectId, EffectWriter, Fragment, JournalPort, Reducer, Store};
 use skeleton_infra::{
-    combine, compose::TreeRoot,
+    combine,
+    compose::TreeRoot,
     journal::JournalError,
     runtime::{AdmissionOutcome, CloseReportOutcome, DispatchOutcome, SyncStore},
     shutdown::{ComponentOutcome, OutcomeKind, ShutdownCoordinator, ShutdownReport},
