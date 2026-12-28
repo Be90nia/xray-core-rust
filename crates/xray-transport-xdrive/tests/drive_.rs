@@ -495,7 +495,7 @@ fn drive_settings(service: &str) -> StreamSettings {
             "pollIntervalMs": 5,
             "maxPollIntervalMs": 20,
             "eagerWindowMs": 200,
-            "sessionTtlSeconds": 1,
+            "sessionTtlSeconds": 3,
         },
     })))
 }
