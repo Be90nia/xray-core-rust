@@ -464,7 +464,7 @@ mod shadow {
                             Ok(source) => sources.push(source),
                             Err(_) => {
                                 self.denied.fetch_add(1, Ordering::Relaxed);
-                            }
+                            },
                         }
                     }
                     for source in sources.drain(..) {
