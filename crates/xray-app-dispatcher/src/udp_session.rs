@@ -1270,6 +1270,16 @@ impl Writer for XudpFramingWriter {
     fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         self.inner.shutdown_flush()
     }
+
+    /// 写聚合积压穿透（bd 1fipc）：包装层藏住 has_pending/flush_pending 会让
+    /// 泵回合边界 flush 臂失明（内层 AggWriter 积压永不下发）。
+    fn has_pending(&self) -> bool {
+        self.inner.has_pending()
+    }
+
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        self.inner.flush_pending()
+    }
 }
 
 /// 帧 scratch 容量保留下限 = 一次读块（8KiB）：低于它回收会立刻再长回去。

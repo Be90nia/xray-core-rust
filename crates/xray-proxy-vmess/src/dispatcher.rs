@@ -18,7 +18,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use bytes::{Buf, BufMut, BytesMut};
@@ -275,6 +275,7 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
         let target_addr = dest.address().clone();
         let target_port = dest.port();
         let is_udp = dest.is_udp();
+        let is_mux_carrier = matches!(&target_addr, Address::Domain(d) if d == "v1.mux.cool");
         Box::pin(async move {
             let server_dest = config.server_destination();
             let sockopt =
@@ -296,14 +297,6 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
                 })
                 .await
                 .map_err(|e| format!("failed to find an available destination: {e}"))?;
-            // 写聚合（bd lqvkk）：请求帧写进积压攒批（预算 32KiB），读腿
-            // （响应解帧读）回合边界非阻塞推积压。env 门 XRAY_WRITE_AGG=0 关。
-            // **mux carrier（v1.mux.cool）排除**：carrier 不聚合（vless_mux 死锁
-            // 缺口；mux 走自身帧批 #1093）。
-            if !matches!(&target_addr, Address::Domain(d) if d == "v1.mux.cool") {
-                conn = xray_transport::writeagg::wrap_conn(conn);
-            }
-
             // 2. 解析 security：Auto → 具体算法（与 server 端 has_aes_gcm_hardware_support
             //    同语义）。 客户端发送具体 security 字节，服务端直接使用 → 两端 body 算法必一致。
             let security = resolve_security(config.security)
@@ -368,6 +361,16 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
                 .map_err(|e| format!("vmess encode header: {e}"))?;
             conn.write_all(&sealed).await.map_err(|e| format!("vmess write header: {e}"))?;
             conn.flush().await.map_err(|e| format!("vmess flush header: {e}"))?;
+
+            // 写聚合（bd lqvkk）：body 写进积压攒批（预算 32KiB），读腿（响应
+            // 解帧读）回合边界非阻塞推积压。env 门 XRAY_WRITE_AGG=0 关。
+            // **mux carrier（v1.mux.cool）排除**：carrier 不聚合（vless_mux 死锁
+            // 缺口；mux 走自身帧批 #1093）。
+            // **Command::Udp 排除**（bd 1fipc）：VmessUdpConn 一包一 chunk 无聚合
+            // 收益，且读写分任务（down pump 持读半），写入积压无读腿可推。
+            if command != Command::Udp && !is_mux_carrier {
+                conn = xray_transport::writeagg::wrap_conn(conn);
+            }
 
             // 5. 构造 body 加密状态（request_body_key/iv 加密上行，response_body_key/iv
             //    解密下行）。 响应头解码移入 down pump（与上行并发）：Go 服务端把响应头缓冲到首块
@@ -493,6 +496,9 @@ pub struct VmessConn {
     /// 响应头解码失败后仍须从 wire 读掉并丢弃的字节数（Go DecodeResponseHeader
     /// 的 readDrainer 余量；0 = 不排空）。
     drain_left: usize,
+    /// 读半 parked 挂起的 waker（`poll_read` 返 Pending 登记）：`poll_write`
+    /// 末帧未落线时唤醒读半，由其 `poll_read` 首步续推 `poll_out`（bd 1fipc）。
+    read_waker: Option<Waker>,
 }
 
 impl VmessConn {
@@ -540,6 +546,7 @@ impl VmessConn {
             down_done: false,
             down_err: None,
             drain_left: 0,
+            read_waker: None,
         }
     }
 
@@ -704,13 +711,14 @@ impl VmessConn {
     }
 }
 
-impl AsyncRead for VmessConn {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl VmessConn {
+    /// 读半 poll 本体（`poll_read` 外壳按结果登记/清除 parked 读半 waker）。
+    fn poll_read_inner(
+        &mut self,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let me = self.get_mut();
+        let me = self;
         // 写半顺带推进：下行等响应期间上行帧不能停在暂存里（旧泵两 task 并发同效）
         if let Poll::Ready(Err(e)) = me.poll_out(cx) {
             return Poll::Ready(Err(e));
@@ -795,6 +803,22 @@ impl AsyncRead for VmessConn {
     }
 }
 
+impl AsyncRead for VmessConn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        let res = me.poll_read_inner(cx, buf);
+        match &res {
+            Poll::Pending => me.read_waker = Some(cx.waker().clone()),
+            Poll::Ready(_) => me.read_waker = None,
+        }
+        res
+    }
+}
+
 impl AsyncWrite for VmessConn {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -821,9 +845,19 @@ impl AsyncWrite for VmessConn {
                 return Poll::Ready(Err(std::io::Error::other(format!("vmess chunk frame: {e}"))));
             }
             // ③ 立刻落线；wire Pending 时帧留存、本轮已收下的明文照常返回
-            if let Poll::Ready(Err(e)) = me.poll_out(cx) {
-                me.up_done = true;
-                return Poll::Ready(Err(e));
+            match me.poll_out(cx) {
+                Poll::Ready(Ok(())) => {},
+                Poll::Ready(Err(e)) => {
+                    me.up_done = true;
+                    return Poll::Ready(Err(e));
+                },
+                Poll::Pending => {
+                    // 末帧未落线：唤醒 parked 读半，由其 poll_read 首步续推
+                    // poll_out（读写分任务时读半不会自己再 poll，不唤醒即互锁）。
+                    if let Some(w) = me.read_waker.take() {
+                        w.wake();
+                    }
+                },
             }
         }
         Poll::Ready(Ok(n))
@@ -1971,6 +2005,166 @@ mod tests {
             body_arrived.load(Ordering::SeqCst),
             "server must receive body without having sent the response header"
         );
+    }
+
+    /// bd 1fipc 回归夹具：单连接 VMess chunk echo 对端（TCP/UDP 同构）——
+    /// 解请求头 → 回响应头（AES-128-GCM）→ 逐 chunk 解密后同明文加密回传。
+    async fn spawn_chunk_echo_peer() -> u16 {
+        use xray_common::protocol::ResponseHeader;
+
+        use crate::{
+            encoding::{
+                body_chunk::decode_single_chunk_async,
+                server::{ServerSession, SessionHistory},
+            },
+            validator::{MemoryUser, TimedUserValidator, Validator},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let validator = TimedUserValidator::new();
+        let uuid = UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid");
+        validator
+            .add(MemoryUser::new("t@example.com", MemoryAccount::new(uuid)))
+            .expect("add user");
+        let history = SessionHistory::new();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut server = ServerSession::new(&validator, &history);
+            let Ok((req, _)) = server.decode_request_header_async(&mut sock).await else {
+                return;
+            };
+            let resp = ResponseHeader::new(req.command);
+            if server.encode_response_header_async(&resp, &mut sock).await.is_err() {
+                return;
+            }
+            let Ok(req_aead) = Aes128Gcm::new(&server.request_body_key) else {
+                return;
+            };
+            let Ok(resp_aead) = Aes128Gcm::new(&server.response_body_key) else {
+                return;
+            };
+            let req_cipher = BodyCipher::Aes(req_aead);
+            let resp_cipher = BodyCipher::Aes(resp_aead);
+            let masking = req.option.has(request_option::CHUNK_MASKING);
+            let padding = req.option.has(request_option::GLOBAL_PADDING);
+            let mut req_sp: Box<dyn SizeParser + Send> = if masking {
+                Box::new(ShakeSizeParserAdapter::new(&server.request_body_iv))
+            } else {
+                Box::new(PlainSizeParser)
+            };
+            let mut resp_sp: Box<dyn SizeParser + Send> = if masking {
+                Box::new(ShakeSizeParserAdapter::new(&server.response_body_iv))
+            } else {
+                Box::new(PlainSizeParser)
+            };
+            let mut req_nonce = ChunkNonceAdapter::new(&server.request_body_iv, 12);
+            let mut resp_nonce = ChunkNonceGenerator::new(&server.response_body_iv, 12);
+            let mut frame = Vec::new();
+            while let Ok(Some(pkt)) = decode_single_chunk_async(
+                &mut sock,
+                &req_cipher,
+                &mut req_nonce,
+                req_sp.as_mut(),
+                padding,
+            )
+            .await
+            {
+                let nonce = resp_nonce.next_ref();
+                if encode_frame_into(
+                    &mut frame,
+                    &pkt,
+                    &resp_cipher,
+                    nonce,
+                    resp_sp.as_mut(),
+                    padding,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                if sock.write_all(&frame).await.is_err() {
+                    break;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+        port
+    }
+
+    fn echo_peer_cfg(port: u16) -> Arc<VmessOutboundConfig> {
+        Arc::new(
+            VmessOutboundConfig::new(
+                UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid"),
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(port),
+            )
+            .with_security(SecurityType::Aes128Gcm),
+        )
+    }
+
+    /// bd 1fipc：默认写聚合开时，UDP 小帧（<32KiB 预算）写入后**不显式 flush**
+    /// 也必须抵达对端并收到回包（VmessUdpConn 读半在独立 down pump 任务里）。
+    #[tokio::test]
+    async fn vmess_udp_small_frame_reaches_peer_without_explicit_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let port = spawn_chunk_echo_peer().await;
+        let dial = make_vmess_dial_fn(echo_peer_cfg(port), test_ctx());
+        let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
+        let mut conn = tokio::time::timeout(std::time::Duration::from_secs(5), dial(&dest))
+            .await
+            .expect("dial timeout")
+            .expect("dial");
+        let payload = vec![0x5Au8; 64];
+        let frame = xudp_frame(&payload, true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            conn.write_all(&frame).await.expect("write udp frame");
+            // 不调用 flush：积压必须由写半唤醒读半的回合边界推上线。
+            let mut got = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                let n = conn.read(&mut buf).await.expect("read udp response");
+                assert!(n > 0, "udp echo peer closed early");
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(payload.len()).any(|w| w == payload.as_slice()) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("UDP small frame must flush without explicit flush (bd 1fipc)");
+    }
+
+    /// bd 1fipc：默认写聚合开时，TCP 写半在不显式 flush 下写完末 chunk 尾部
+    /// （<32KiB 积压），独立读任务必须被唤醒推进 flush 并收到回显。
+    #[tokio::test]
+    async fn vmess_tcp_small_tail_write_progresses_without_explicit_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let port = spawn_chunk_echo_peer().await;
+        let dial = make_vmess_dial_fn(echo_peer_cfg(port), test_ctx());
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(80), Network::TCP);
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(5), dial(&dest))
+            .await
+            .expect("dial timeout")
+            .expect("dial");
+        let (mut rd, mut wr) = tokio::io::split(conn);
+        let payload = Arc::new(vec![0xA5u8; 64 * 1024]);
+        let want = Arc::clone(&payload);
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; want.len()];
+            rd.read_exact(&mut got).await.expect("read tcp echo");
+            assert_eq!(got, *want);
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            wr.write_all(&payload).await.expect("write tcp payload without flush");
+            reader.await.expect("reader task");
+        })
+        .await
+        .expect("TCP tail write must flush via read-half pump boundary (bd 1fipc)");
     }
 
     /// 响应头**分两段到达**（第一段 < 18B 长度段）时，直挂读半不得报错/丢字节：

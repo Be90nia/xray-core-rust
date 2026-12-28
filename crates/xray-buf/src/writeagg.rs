@@ -11,7 +11,9 @@
 //!
 //! 1. 预算满（32KiB）：`poll_write` 收下即推，不攒第二窗；
 //! 2. 读侧事件（泵回合边界）：`poll_read` 前非阻塞推积压——对端没数据给
-//!    我们时正是下发我们积压的时机（echo 串行因果链由此保进度）；
+//!    我们时正是下发我们积压的时机（echo 串行因果链由此保进度）；读写分任务
+//!    （`tokio::io::split`）时读半 parked 在 `poll_read` 上，写半追加积压后
+//!    唤醒它重入回合边界（不唤醒 = 读半永不再 poll，积压滞留死锁）；
 //! 3. 显式 `poll_flush`（协议控制帧/收尾点）；
 //! 4. `poll_shutdown`（连接收尾，bd VISIONMAC 教训：收尾必须排空）。
 //!
@@ -26,7 +28,7 @@ use std::{
         LazyLock,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -104,11 +106,14 @@ impl Pending {
 pub struct AggStream<S> {
     inner: S,
     pending: Pending,
+    /// 读半 parked 挂起的 waker（`poll_read` 返 Pending 时登记）：写半积压后
+    /// 唤醒读半重入 `poll_read` 回合边界推积压（split 读写分任务拓扑保进度）。
+    read_waker: Option<Waker>,
 }
 
 impl<S> AggStream<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, pending: Pending::default() }
+        Self { inner, pending: Pending::default(), read_waker: None }
     }
 
     pub fn into_inner(self) -> S {
@@ -130,6 +135,15 @@ impl<S> AggStream<S> {
     #[must_use]
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// 唤醒 parked 的读半（若 `poll_read` 曾经 Pending 登记过）。写半积压后调：
+    /// 读半醒来在 `poll_read` 回合边界非阻塞推积压（tokio split 读写分任务时
+    /// 读半不会自己再被 poll）。
+    fn wake_read_side(&mut self) {
+        if let Some(w) = self.read_waker.take() {
+            w.wake();
+        }
     }
 
     /// 推积压到内层直到净 / 写满（Pending）。`blocking=true`（预算满/flush/
@@ -173,7 +187,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AggStream<S> {
                 Poll::Pending => {},
             }
         }
-        Pin::new(&mut this.inner).poll_read(cx, rbuf)
+        let res = Pin::new(&mut this.inner).poll_read(cx, rbuf);
+        match &res {
+            Poll::Pending => this.read_waker = Some(cx.waker().clone()),
+            Poll::Ready(_) => this.read_waker = None,
+        }
+        res
     }
 }
 
@@ -191,9 +210,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AggStream<S> {
         let need_drain = this.pending.buf.len() >= MAX_PENDING
             || this.pending.buf.len() + buf.len() >= WRITE_AGG_BUDGET;
         if need_drain && !this.pending.is_empty() {
-            std::task::ready!(this.drain_pending(cx, true))?;
+            match this.drain_pending(cx, true) {
+                Poll::Ready(Ok(())) => {},
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    // 未推净：写 future 若被调用方当已完成（如 VmessConn 包一层
+                    // 转发），唤醒读半接手续推。
+                    this.wake_read_side();
+                    return Poll::Pending;
+                },
+            }
         }
         this.pending.extend(buf);
+        // 收下即返 Ready：读半若 parked 在 poll_read 上必须唤醒，否则积压
+        // （<预算）永无 trigger（split 读写分任务死锁，bd 1fipc）。
+        if !this.pending.is_empty() {
+            this.wake_read_side();
+        }
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -396,6 +429,31 @@ mod tests {
         assert!(got.iter().all(|&b| b == 7));
     }
 
+    /// split 读写分任务（tokio::io::split）：读半 parked 在 read 上时写半
+    /// 追加 <预算 的小数据，必须唤醒读半重入回合边界把积压推上线（bd 1fipc：
+    /// 不唤醒时读半永不再 poll，对端收不到字节，写侧已返 Ready → 挂死）。
+    #[tokio::test]
+    async fn split_read_half_parked_woken_by_small_write() {
+        let (a_side, mut b_side) = tokio::io::duplex(64 * 1024);
+        let agg = AggStream::new(a_side);
+        let (mut r, mut w) = tokio::io::split(agg);
+        // 读半任务 park 在 poll_read（Pending，登记 read_waker）。
+        let reader = tokio::spawn(async move {
+            let mut scratch = [0u8; 64];
+            let _ = r.read(&mut scratch).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // 4B << 32KiB 预算：写半只入 pending，不显式 flush。
+        w.write_all(b"ping").await.unwrap();
+        let mut peer = [0u8; 4];
+        timeout(Duration::from_secs(5), b_side.read_exact(&mut peer))
+            .await
+            .expect("read half must be woken to flush pending")
+            .unwrap();
+        assert_eq!(&peer, b"ping");
+        reader.abort();
+    }
+
     /// 串行因果链：写 16KiB（<预算，不主动发）→ 读腿（对端还没回包，读将
     /// Pending）→ 读腿 flush 必须先把请求发下去，否则对端 read 挂死。
     #[tokio::test]
@@ -451,6 +509,27 @@ mod tests {
         assert_eq!(got.len(), 32 * 1024);
         assert!(got[..16 * 1024].iter().all(|&b| b == 1));
         assert!(got[16 * 1024..].iter().all(|&b| b == 2));
+    }
+
+    /// flush 臂契约（泵回合边界 `has_pending` + `flush_pending`）：<预算 写入
+    /// 后 has_pending 置真，flush_pending 推净后置假且对端收到全部字节。
+    #[tokio::test]
+    async fn agg_writer_flush_arm_pushes_pending() {
+        use crate::{buffer::Buffer, io::Writer as _};
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut w = AggWriter::new(client);
+        w.write_multi_buffer(MultiBuffer::from_buffers(vec![Buffer::from_vec(vec![5u8; 1024])]))
+            .await
+            .unwrap();
+        assert!(w.has_pending(), "1KiB < 32KiB 预算：积压未净");
+        w.flush_pending().await.unwrap();
+        assert!(!w.has_pending(), "flush_pending 后积压必须归零");
+        let mut got = vec![0u8; 1024];
+        timeout(Duration::from_secs(5), server.read_exact(&mut got))
+            .await
+            .expect("flush_pending must push pending bytes")
+            .unwrap();
+        assert!(got.iter().all(|&b| b == 5));
     }
 
     #[test]
