@@ -253,6 +253,16 @@ impl Writer for EndpointOverrideWriter {
             self.inner.shutdown_flush().await
         })
     }
+
+    /// 只透传内层可推积压；自身 `pending` 是半帧改写残留（不可 flush，待后续
+    /// 写补齐），纳入 has_pending 会让泵 flush 臂空转（bd 1fipc）。
+    fn has_pending(&self) -> bool {
+        self.inner.has_pending()
+    }
+
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        self.inner.flush_pending()
+    }
 }
 
 #[cfg(test)]

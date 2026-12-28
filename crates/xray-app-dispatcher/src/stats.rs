@@ -76,6 +76,16 @@ impl Writer for SizeStatWriter {
     fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
         self.writer.shutdown_flush()
     }
+
+    /// 写聚合积压状态穿透（bd 1fipc）：包装层吞掉 has_pending/flush_pending 会让
+    /// 泵回合边界 flush 臂失明（内层 AggWriter/AggStream 积压永不下发）。
+    fn has_pending(&self) -> bool {
+        self.writer.has_pending()
+    }
+
+    fn flush_pending(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        self.writer.flush_pending()
+    }
 }
 
 impl SizeStatWriter {
@@ -409,6 +419,50 @@ mod tests {
         assert!(matches!(sw.poll_write_multi_buffer(&mut cx, &mut mb), Poll::Ready(Ok(()))));
         assert_eq!(counter.value(), 5, "Ready 计数恰一次");
         assert!(mb.is_empty());
+    }
+
+    /// bd 1fipc：写聚合积压 hook 穿透——包装层吞掉 has_pending/flush_pending 会
+    /// 让泵回合边界 flush 臂失明（内层 AggWriter/AggStream 积压永不下发）。
+    #[test]
+    fn size_stat_writer_forwards_aggregate_pending_hooks() {
+        struct PendingHookWriter {
+            pending: Arc<std::sync::atomic::AtomicBool>,
+            flushed: Arc<AtomicUsize>,
+        }
+        impl Writer for PendingHookWriter {
+            fn write_multi_buffer(
+                &mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = IoResult<()>> + Send + '_>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn has_pending(&self) -> bool {
+                self.pending.load(Ordering::SeqCst)
+            }
+
+            fn flush_pending(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+                self.pending.store(false, Ordering::SeqCst);
+                self.flushed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flushed = Arc::new(AtomicUsize::new(0));
+        let mut sw = SizeStatWriter::new(
+            Arc::new(TestCounter::default()) as Arc<dyn Counter>,
+            Box::new(PendingHookWriter {
+                pending: Arc::clone(&pending),
+                flushed: Arc::clone(&flushed),
+            }),
+        );
+        assert!(sw.has_pending(), "has_pending must penetrate stats wrapper");
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        rt.block_on(sw.flush_pending()).expect("flush_pending");
+        assert!(!sw.has_pending());
+        assert_eq!(flushed.load(Ordering::SeqCst), 1, "flush_pending must penetrate stats wrapper");
     }
 
     /// 同款锚定读端：Pending 不计数、waker 注册；Ready 计数恰一次。
