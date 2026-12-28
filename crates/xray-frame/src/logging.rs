@@ -589,7 +589,7 @@ impl skeleton::Reducer for LogAudit {
         &self,
         state: &LogAuditState,
         action: LogAuditAction,
-        _out: &mut skeleton::EffectBuf<LogAuditAction, Infallible>,
+        _out: &mut skeleton::EffectWriter<LogAuditAction, Infallible>,
     ) -> LogAuditState {
         let mut next = *state;
         match action {

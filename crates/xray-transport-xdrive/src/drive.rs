@@ -1741,7 +1741,7 @@ async fn consume_media_stream(
 impl Storage for DriveStorage {
     async fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
         let mut raw = [0u8; 16];
-        let _ = RandomId::fill(&mut raw);
+        let _ = RandomId::fill_bytes(&mut raw);
         let id = hex_encode(&raw, HexCase::Lower);
         let (description, payload) = if data.len() <= DRIVE_INLINE_LIMIT {
             (base64_encode(data, Base64Alphabet::Std, true), None)
@@ -2016,7 +2016,7 @@ fn encode_drive_file(f: &DriveFile) -> Vec<u8> {
 
 fn random_boundary() -> String {
     let mut raw = [0u8; 16];
-    let _ = RandomId::fill(&mut raw);
+    let _ = RandomId::fill_bytes(&mut raw);
     hex_encode(&raw, HexCase::Lower)
 }
 
@@ -2106,7 +2106,7 @@ pub(crate) fn jitter(backoff: Duration) -> Duration {
         return backoff;
     }
     let mut buf = [0u8; 8];
-    let _ = RandomId::fill(&mut buf);
+    let _ = RandomId::fill_bytes(&mut buf);
     let pick = u64::from_le_bytes(buf) % half.as_nanos() as u64;
     half + Duration::from_nanos(pick)
 }
