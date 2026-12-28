@@ -6054,6 +6054,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "udf-skeleton-infra",
  "windows-sys 0.59.0",
 ]
 
@@ -7205,7 +7206,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
- "windows-sys 0.59.0",
  "xray-buf",
  "xray-common",
  "xray-frame",

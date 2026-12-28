@@ -11,7 +11,7 @@
 //!
 //! | udf 基件 | 本层派生 | 消费点 |
 //! |---|---|---|
-//! | `skeleton::Reducer` + `skeleton::EffectBuf` | `LifecycleReducer`（相位迁移 + 效果派发）、`AuditReducer`（轨迹派生） | [`AssemblyLoop`] 的 store 排空环 |
+//! | `skeleton::Reducer` + `skeleton::EffectWriter` | `LifecycleReducer`（相位迁移 + 效果派发）、`AuditReducer`（轨迹派生） | [`AssemblyLoop`] 的 store 排空环 |
 //! | `skeleton_infra::runtime::SyncStore` | 同步排空至 idle 的状态环载体 | `Framework::bring_up` / `shutdown` |
 //! | `skeleton_infra::compose::combine` | `AssemblyRoot`（父状态 = 生命周期分片 + 审计分片） | 同上（两分片同动作流） |
 //! | `skeleton::JournalPort` + `skeleton_infra::journal::JsonlJournal` | 审计轨迹落盘（**用户显式配置才写**） | `FrameworkBuilder::with_journal` |
@@ -34,7 +34,7 @@
 //!
 //! # 深度纪律
 //!
-//! 效果派发与结果回灌都**只在驱动层**发生：reducer 只产出效果（`EffectBuf`），解释器
+//! 效果派发与结果回灌都**只在驱动层**发生：reducer 只产出效果（`EffectWriter` 视图），解释器
 //! 只执行效果并把结果写入共享槽位，驱动层再把结果作为一次外部派发落账本 + 迁移相位。
 //! 回灌链深度恒为 0（无同栈回灌），不随插件数增长（udf 回灌预算 64 的纪律）。
 
@@ -47,9 +47,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use skeleton::{Effect, EffectBuf, EffectId, Fragment, JournalPort, Reducer, Store};
+use skeleton::{Effect, EffectId, EffectWriter, Fragment, JournalPort, Reducer, Store};
 use skeleton_infra::{
     combine,
+    compose::TreeRoot,
     journal::JournalError,
     runtime::{AdmissionOutcome, CloseReportOutcome, DispatchOutcome, SyncStore},
     shutdown::{ComponentOutcome, OutcomeKind, ShutdownCoordinator, ShutdownReport},
@@ -433,7 +434,7 @@ impl Reducer for LifecycleReducer {
         &self,
         state: &LifecycleSlice,
         action: LifecycleAction,
-        out: &mut EffectBuf<LifecycleAction, AssemblyOp>,
+        out: &mut EffectWriter<LifecycleAction, AssemblyOp>,
     ) -> LifecycleSlice {
         let mut next = state.clone();
         let (allowed, what) = action_gate(&action);
@@ -526,7 +527,7 @@ impl Reducer for AuditReducer {
         &self,
         state: &AuditSlice,
         action: LifecycleAction,
-        _out: &mut EffectBuf<LifecycleAction, AssemblyOp>,
+        _out: &mut EffectWriter<LifecycleAction, AssemblyOp>,
     ) -> AuditSlice {
         let mut next = state.clone();
         next.entries.extend(entries_for(&action, state.entries.len() as u64));
@@ -553,7 +554,7 @@ impl AssemblyRoot {
     fn new(plan: Arc<Plan>) -> Self {
         // 生命周期分片：唯一派效果的子片 → lift 显式转发 Run / Cancel（Emit 由
         // combine 核心代上浮）。
-        let lifecycle = combine!(
+        let lifecycle = TreeRoot::new(combine!(
             LifecycleReducer { plan: Arc::clone(&plan) },
             AssemblyState.lifecycle,
             wrap: AssemblyAction::Lifecycle,
@@ -561,7 +562,7 @@ impl AssemblyRoot {
                 AssemblyAction::Lifecycle(inner) => Some(inner.clone()),
             },
             lift: |effect: Effect<LifecycleAction, AssemblyOp>,
-                   out: &mut EffectBuf<AssemblyAction, AssemblyOp>| {
+                   out: &mut EffectWriter<AssemblyAction, AssemblyOp>| {
                 match effect {
                     Effect::Run { id, op } => out.push(Effect::Run { id, op }),
                     Effect::Cancel { id } => out.push(Effect::Cancel { id }),
@@ -569,12 +570,12 @@ impl AssemblyRoot {
                     _ => {},
                 }
             },
-        );
+        ));
         // 审计分片：只记账不派效果（`reduce` 只写 `next.entries`，不 push）→
         // 省略 `lift` 会被上游的零效果闸拦（子件 `Op` 须为 `Infallible`，而
         // AuditReducer 的词表是 `AssemblyOp`）→ 走 `discard_effects` 臂：效果
         // 丢弃这一决定显式写在调用点（上游三档：lift / discard_effects / 零效果闸）。
-        let audit = combine!(
+        let audit = TreeRoot::new(combine!(
             AuditReducer,
             AssemblyState.audit,
             wrap: AssemblyAction::Lifecycle,
@@ -582,7 +583,7 @@ impl AssemblyRoot {
                 AssemblyAction::Lifecycle(inner) => Some(inner.clone()),
             },
             discard_effects,
-        );
+        ));
         Self {
             lifecycle: Box::new(lifecycle),
             audit: Box::new(audit),
@@ -604,7 +605,7 @@ impl Reducer for AssemblyRoot {
         &self,
         state: &AssemblyState,
         action: AssemblyAction,
-        out: &mut EffectBuf<AssemblyAction, AssemblyOp>,
+        out: &mut EffectWriter<AssemblyAction, AssemblyOp>,
     ) -> AssemblyState {
         let gate_rejection = match &action {
             AssemblyAction::Lifecycle(inner) => gate_reason(state.lifecycle.phase, inner),
