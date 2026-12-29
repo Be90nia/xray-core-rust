@@ -44,6 +44,14 @@ pub const SHARD_MAX_PER_TIER: usize = 64;
 /// 的节拍（[`sweep_idle`] 的调用方按它推进注入时钟）。
 pub const SWEEP_INTERVAL_MS: u64 = 60_000;
 
+/// 每线程每多少次 `release` 才采样一次墙钟（bd 5bdkl）。分片 pair 里最大未测项就是
+/// 每次归还都付的 `SystemTime::now()`（本机实测 ≈24 ns/次；W1 每进程 ~2.4 万次/s），
+/// 惰性采样把它摊薄到 1/N，代价是到期判定最多晚 N 次归还。
+///
+/// shortcut: 到期判定延迟 ≤ [`SWEEP_SAMPLE_EVERY`] 次归还（稀疏负载下 ≈ N × 归还间隔）；
+/// 要严格墙钟节拍就由外部周期任务直调 [`sweep_idle`]（已是 pub）。
+const SWEEP_SAMPLE_EVERY: u32 = 16;
+
 /// **分片池**常驻字节预算（bd f516k；契约口径见 GH #681）：8 个全局分片的
 /// **合计**常驻上界，超限归还即丢弃（块归还系统，不累积）。
 ///
@@ -99,6 +107,7 @@ static LAST_SWEEP_PASS_MS: AtomicU64 = AtomicU64::new(0);
 
 // 数据面零时钟纪律的唯一登记点：池惰性清扫时戳锚（SWEEP_INTERVAL_MS 周期去重），
 // 非时限语义；本 crate 零 skeleton 依赖（接 udf Clock = 新增依赖，红线），故留裸取时。
+// bd 5bdkl：只每 SWEEP_SAMPLE_EVERY 次归还付一次（见 `maintain_idle_with`）。
 #[allow(
     clippy::disallowed_methods,
     reason = "池惰性清扫时戳锚（非时限语义）：xray-buf 零 skeleton 依赖纪律，接 udf Clock 需新增依赖（红线）；唯一登记点，无第二处"
@@ -177,6 +186,9 @@ thread_local! {
     /// 本线程 TLS 缓存的字节合计（配额见 [`TLS_BYTE_BUDGET`]）：thread_local 计数
     /// ⇒ 读写都是线程私有，无原子、无共享。
     static TLS_CACHE_BYTES: Cell<usize> = const { Cell::new(0) };
+    /// 本线程距上次墙钟采样的 `release` 次数（bd 5bdkl）：thread_local ⇒ 零共享写、
+    /// 零系统调用。初值 `SWEEP_SAMPLE_EVERY - 1` ⇒ 首次归还即采样（保留启动轮）。
+    static SWEEP_SAMPLE_TICKS: Cell<u32> = const { Cell::new(SWEEP_SAMPLE_EVERY - 1) };
 }
 
 /// 根据请求大小选择合适的分层索引。
@@ -342,10 +354,29 @@ pub fn sweep_idle(now_ms: u64) {
     drop(retired);
 }
 
-/// `release` 路径顺带的惰性维护触发：每 [`SWEEP_INTERVAL_MS`] 至多跑一轮
-/// [`sweep_idle`]。
+/// `release` 路径顺带的惰性维护触发：每 [`SWEEP_SAMPLE_EVERY`] 次归还才采样一次墙钟
+/// （bd 5bdkl），采样命中且到期才跑一轮 [`sweep_idle`]。
 fn maintain_idle() {
-    maintain_idle_at(now_ms());
+    maintain_idle_with(now_ms);
+}
+
+/// [`maintain_idle`] 的时源注入形态（生产只传 [`now_ms`]）。
+///
+/// 未命中采样窗直接返回：既不付 `SystemTime::now()`，也不读共享时戳那条 cache line。
+fn maintain_idle_with(clock: impl FnOnce() -> u64) {
+    let sample = SWEEP_SAMPLE_TICKS.with(|ticks| {
+        let next = ticks.get().wrapping_add(1);
+        if next >= SWEEP_SAMPLE_EVERY {
+            ticks.set(0);
+            true
+        } else {
+            ticks.set(next);
+            false
+        }
+    });
+    if sample {
+        maintain_idle_at(clock());
+    }
 }
 
 /// [`maintain_idle`] 的注入时钟形态（生产只经 [`maintain_idle`] 走真实墙钟）。
@@ -1045,6 +1076,59 @@ mod tests {
             base + 2 * SWEEP_INTERVAL_MS,
             "满下一个周期必须再跑一轮"
         );
+        clear();
+    }
+
+    /// bd 5bdkl 回归①：惰性采样（每 N 次归还才取一次墙钟）下，60 s 周期仍按时触发。
+    ///
+    /// 每次归还墙钟只推进 1 s（远小于 60 s 周期）⇒ 只有采样窗能跨周期。5 分钟（=5 个
+    /// 周期）内必须跑满 ≥3 轮：N=16 时实测 4 轮（采样点在第 1/17/33… 次，到期后每 64 s
+    /// 一轮）。**反向自检锚点**：采样门恒假（清扫永不判定）时 rounds=0，本断言必红。
+    #[test]
+    fn lazy_sampling_still_sweeps_every_period() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        let base = u64::MAX / 4;
+        pin_sweep_clock(base);
+        SWEEP_SAMPLE_TICKS.with(|t| t.set(SWEEP_SAMPLE_EVERY - 1));
+
+        let mut rounds = 0;
+        for step in 1..=300u64 {
+            let now = base + step * 1_000;
+            let before = SHARDS[0].lock().last_sweep_ms;
+            maintain_idle_with(|| now);
+            if SHARDS[0].lock().last_sweep_ms > before {
+                rounds += 1;
+            }
+        }
+        assert!(rounds >= 3, "5 分钟内必须跑满 ≥3 轮（实测 {rounds}）——惰性采样不得饿死清扫");
+        clear();
+    }
+
+    /// bd 5bdkl 回归②：高频归还下时源调用次数必须显著下降（每 N 次才取一次墙钟）。
+    ///
+    /// **反向自检锚点**：把 `maintain_idle_with` 的采样门恒真（回到「每次归还都
+    /// `SystemTime::now()`」的旧形态），本断言必红（1000 次归还 = 1000 次取时）。
+    #[test]
+    fn high_frequency_release_cuts_clock_samples() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        let base = u64::MAX / 4;
+        pin_sweep_clock(base);
+        SWEEP_SAMPLE_TICKS.with(|t| t.set(SWEEP_SAMPLE_EVERY - 1));
+
+        let samples = Cell::new(0u32);
+        for step in 1..=1000u64 {
+            let now = base + step * 1_000;
+            maintain_idle_with(|| {
+                samples.set(samples.get() + 1);
+                now
+            });
+        }
+        let n = samples.get();
+        let limit = 1000 / SWEEP_SAMPLE_EVERY + 1;
+        assert!(n >= 1, "至少采样一次（否则清扫永不判定）");
+        assert!(n <= limit, "1000 次归还只许采样 ≤ {limit} 次（实测 {n}）——旧形态是 1000 次");
         clear();
     }
 }
