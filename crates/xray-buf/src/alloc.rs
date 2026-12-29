@@ -87,9 +87,14 @@ pub const fn max_retention_bytes(threads: usize) -> usize {
 /// 测试里别的线程读数凭空消失）。
 static DROPPED_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 
-/// 上次全分片维护通过的时间（unix ms）。只决定「这一轮要不要跑」——各分片自己
-/// 的到期判定住在 [`Shard::last_sweep_ms`]。`fetch_max` 天然去重并发触发，
+/// 上次**实际跑过**一轮全分片维护的时间（unix ms）。只决定「这一轮要不要跑」——
+/// 各分片自己的到期判定住在 [`Shard::last_sweep_ms`]。到期才 CAS 抢本轮去重权
 /// ⇒ 每 [`SWEEP_INTERVAL_MS`] 至多跑一轮全分片维护（GH #480）。
+///
+/// **时戳只跟实际清扫走、不跟触发尝试走**（bd umytn）：早先用 `fetch_max(now)`，
+/// 等于把时戳推到最近一次「触发尝试」——归还间隔 < [`SWEEP_INTERVAL_MS`] 的持续
+/// 负载下 `now - last` 恒小于间隔，60 s 周期在数学上永不到期（R5 实测 12/12 进程
+/// 只清扫过启动那一轮，高水位回落语义在生产失效）。
 static LAST_SWEEP_PASS_MS: AtomicU64 = AtomicU64::new(0);
 
 // 数据面零时钟纪律的唯一登记点：池惰性清扫时戳锚（SWEEP_INTERVAL_MS 周期去重），
@@ -338,12 +343,23 @@ pub fn sweep_idle(now_ms: u64) {
 }
 
 /// `release` 路径顺带的惰性维护触发：每 [`SWEEP_INTERVAL_MS`] 至多跑一轮
-/// [`sweep_idle`]（`fetch_max` 去重并发触发）。
+/// [`sweep_idle`]。
 fn maintain_idle() {
-    let now = now_ms();
-    let last = LAST_SWEEP_PASS_MS.fetch_max(now, Ordering::Relaxed);
+    maintain_idle_at(now_ms());
+}
+
+/// [`maintain_idle`] 的注入时钟形态（生产只经 [`maintain_idle`] 走真实墙钟）。
+///
+/// 未到期**只读**时戳（不写共享 cache line，比原 `fetch_max` 少一次 RMW）；到期才
+/// CAS 抢本轮去重权，抢到才推进时戳并真跑一轮——时戳必须跟实际清扫走（bd umytn）。
+fn maintain_idle_at(now: u64) {
+    let last = LAST_SWEEP_PASS_MS.load(Ordering::Relaxed);
     if now.saturating_sub(last) < SWEEP_INTERVAL_MS {
         return;
+    }
+    if LAST_SWEEP_PASS_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return; // 并发的另一个线程已抢到本轮
     }
     sweep_idle(now);
 }
@@ -957,6 +973,78 @@ mod tests {
         assert_eq!(alloc(16 * 1024).capacity(), 16 * 1024, "16KiB 读窗必须精确命中 16K 档");
         assert_eq!(alloc(8193).capacity(), 16 * 1024, "8193 向上取进 16K 档");
         assert_eq!(alloc(16 * 1024 + 1).capacity(), 32 * 1024, "16385 向上取进 32K 档");
+        clear();
+    }
+
+    /// 把去重时戳与全部分片时戳对齐到假时基（取在真实墙钟之上：并行未持锁的
+    /// `release()` 走真实 `now_ms()`，其 `now - last` 饱和为 0 ⇒ 抢不到本轮、
+    /// 也不写时戳，故不干扰本用例）。
+    fn pin_sweep_clock(base: u64) {
+        LAST_SWEEP_PASS_MS.store(base, Ordering::Relaxed);
+        for shard in &SHARDS {
+            shard.lock().last_sweep_ms = base;
+        }
+    }
+
+    /// bd umytn 回归①：归还间隔 < 60 s 的持续触发下，60 s 周期必须**再次到期**。
+    ///
+    /// **反向自检锚点**：把 `maintain_idle_at` 的门改回 `fetch_max(now)`（时戳跟
+    /// 触发尝试走），本断言必红——间隔 1 s 的持续触发下 `now - last` 恒为 1 s，
+    /// 一轮都跑不起来（R5 实测：12/12 进程整生命周期只清扫过启动那一轮）。
+    #[test]
+    fn sustained_sub_interval_triggers_still_sweep_every_period() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        let base = u64::MAX / 4;
+        pin_sweep_clock(base);
+
+        // 间隔 1 s 的持续触发，跨 3 个周期；`sweep_idle` 每跑一轮都会把分片时戳推到 now。
+        let mut rounds = 0;
+        for step in 1..=(3 * SWEEP_INTERVAL_MS / 1_000) {
+            let now = base + step * 1_000;
+            let before = SHARDS[0].lock().last_sweep_ms;
+            maintain_idle_at(now);
+            if SHARDS[0].lock().last_sweep_ms > before {
+                rounds += 1;
+            }
+        }
+        assert_eq!(rounds, 3, "间隔 1s 的持续触发跨 3 个周期必须跑满 3 轮（实测 {rounds}）");
+        clear();
+    }
+
+    /// bd umytn 回归②：距上一轮**真实清扫**不足 60 s 的触发不得再跑一轮（去重不变），
+    /// 且去重时戳不得被「触发尝试」推进。
+    #[test]
+    fn sub_interval_triggers_after_a_real_sweep_do_not_re_sweep() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        let base = u64::MAX / 4;
+        pin_sweep_clock(base);
+
+        maintain_idle_at(base + SWEEP_INTERVAL_MS); // 第一轮真清扫
+        let after_first = SHARDS[0].lock().last_sweep_ms;
+        assert_eq!(after_first, base + SWEEP_INTERVAL_MS, "满一个周期必须真跑一轮");
+
+        for step in 1..(SWEEP_INTERVAL_MS / 1_000) {
+            maintain_idle_at(base + SWEEP_INTERVAL_MS + step * 1_000); // 59 次，每次 1 s
+        }
+        assert_eq!(
+            SHARDS[0].lock().last_sweep_ms,
+            after_first,
+            "距上一轮不足 60s 的触发不得再跑一轮（去重必须保留）"
+        );
+        assert_eq!(
+            LAST_SWEEP_PASS_MS.load(Ordering::Relaxed),
+            base + SWEEP_INTERVAL_MS,
+            "去重时戳只跟实际清扫走，不得被触发尝试推进"
+        );
+
+        maintain_idle_at(base + 2 * SWEEP_INTERVAL_MS);
+        assert_eq!(
+            SHARDS[0].lock().last_sweep_ms,
+            base + 2 * SWEEP_INTERVAL_MS,
+            "满下一个周期必须再跑一轮"
+        );
         clear();
     }
 }
