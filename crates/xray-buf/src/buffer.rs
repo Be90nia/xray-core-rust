@@ -24,6 +24,16 @@ enum Inner {
     Frozen(Bytes),
 }
 
+/// 池化块降级为非池：切分后两半共享同一父分配，回池会让账本按半块容量记账、
+/// 真实驻留却是整块父分配（见 [`Buffer::split_to`]）。
+fn demote_pooled(inner: &mut Inner) {
+    let owned = match inner {
+        Inner::Pooled(m) => std::mem::take(m),
+        Inner::Unmanaged(_) | Inner::Frozen(_) => return,
+    };
+    *inner = Inner::Unmanaged(owned);
+}
+
 /// 核心缓冲区，封装 `BytesMut`（或冻结 `Bytes`）并维护读写游标。
 ///
 /// - `start`: 读游标（已读数据起始位置）
@@ -575,23 +585,36 @@ impl Buffer {
     /// `Bytes::slice`（姊妹份共享底层分配，与 `BytesMut::split_to().freeze()`
     /// 的零拷贝语义同源）。
     ///
+    /// **切分产物不回池**：两半共享同一父分配（引用计数），而
+    /// [`crate::alloc::release`] 只按 `capacity` 选层记账；前段 cap 被 bytes 钳到
+    /// 切点 ⇒ 入池即「按半块记账、钉住整块父分配」，账本低估真实驻留（GH #681
+    /// 的 8 MiB 承诺失真）。唯一例外是前段独占整块分配（无已读前缀且父半容量
+    /// 归零）——此时账本与物理一致，仍回池。
+    ///
     /// # Panics
     /// 如果 n 超过未读数据长度会 panic。
     pub fn split_to(&mut self, n: usize) -> Buffer {
         assert!(n <= self.len(), "split_to {n} 超过未读数据长度 {}", self.len());
         let split_end = self.start + n;
         let remaining = self.len() - n;
+        let mut demote = false;
         let new_inner = match &mut self.inner {
             Inner::Pooled(m) => {
                 // O(1) 引用计数分割：先摘走已读前缀，再摘出前 n 字节；
                 // 原缓冲余量随之从 0 起（end 之后不可见区保持不可见）
-                if self.start > 0 {
-                    m.advance(self.start);
+                let start = self.start;
+                if start > 0 {
+                    m.advance(start);
                 }
                 let front = m.split_to(n);
                 self.start = 0;
                 self.end = remaining;
-                Inner::Pooled(front)
+                if start == 0 && m.capacity() == 0 {
+                    Inner::Pooled(front)
+                } else {
+                    demote = true;
+                    Inner::Unmanaged(front)
+                }
             },
             Inner::Unmanaged(m) => {
                 // 同 Pooled 的 O(1) 分割，两半都保持非池所有权。
@@ -610,25 +633,36 @@ impl Buffer {
                 Inner::Frozen(front)
             },
         };
+        if demote {
+            demote_pooled(&mut self.inner);
+        }
         Buffer { inner: new_inner, start: 0, end: n, udp: None }
     }
 
     /// 在 n 字节处分割，保留后段，返回前段。
     ///
-    /// 原缓冲区保留第 n 字节之后的数据。零拷贝语义同 [`Buffer::split_to`]。
+    /// 原缓冲区保留第 n 字节之后的数据。零拷贝语义同 [`Buffer::split_to`]
+    /// （含「切分产物不回池」）。
     pub fn split_off(&mut self, n: usize) -> Buffer {
         assert!(n <= self.len(), "split_off {n} 超过未读数据长度 {}", self.len());
         let split_end = self.start + n;
         let remaining = self.len() - n;
+        let mut demote = false;
         let new_inner = match &mut self.inner {
             Inner::Pooled(m) => {
-                if self.start > 0 {
-                    m.advance(self.start);
+                let start = self.start;
+                if start > 0 {
+                    m.advance(start);
                 }
                 let front = m.split_to(n);
                 self.start = 0;
                 self.end = remaining;
-                Inner::Pooled(front)
+                if start == 0 && m.capacity() == 0 {
+                    Inner::Pooled(front)
+                } else {
+                    demote = true;
+                    Inner::Unmanaged(front)
+                }
             },
             Inner::Unmanaged(m) => {
                 if self.start > 0 {
@@ -645,6 +679,9 @@ impl Buffer {
                 Inner::Frozen(front)
             },
         };
+        if demote {
+            demote_pooled(&mut self.inner);
+        }
         Buffer { inner: new_inner, start: 0, end: n, udp: None }
     }
 
