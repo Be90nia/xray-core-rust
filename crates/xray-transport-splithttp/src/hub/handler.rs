@@ -101,6 +101,16 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + Unpin + BodyExt + 'static,
     B::Error: Send + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    // 0. h1 头限（Go `http.Server.MaxHeaderBytes` → 431）：hyper 1.x 的 h1 `max_buf_size`
+    //    同时是写缓冲上限，头限不再经它表达（见 transport.rs `h1_max_buf_size`），改在
+    //    此判定；h2/h3 仍由各自的 header 限额管，行为不变。
+    if matches!(req.version(), http::Version::HTTP_10 | http::Version::HTTP_11)
+        && request_head_bytes(&req)
+            > ctx.config.normalized_server_max_header_bytes().max(8192) as usize
+    {
+        return status_response(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+
     // 1. Host 验证（Go internet.IsValidHTTPHost internet.go:8-16——lowercase + 剥端口 +
     //    精确匹配；此前双向 contains 是子串匹配可绕过）。 Host 来源对齐 Go net/http
     //    r.Host（r2lq）：h2 请求没有 Host header， host 在 :authority 伪头（hyper 挂在 URI
@@ -1118,6 +1128,20 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, ()> {
 /// `mode` 配置（零命中），三闸全缺。
 fn mode_allows(configured: &str, allowed: &[&str]) -> bool {
     configured.is_empty() || configured == "auto" || allowed.contains(&configured)
+}
+
+/// 请求头字节数（Go `MaxHeaderBytes` 口径：请求行 + 各 header 的 `name: value\r\n`）。
+fn request_head_bytes<B>(req: &Request<B>) -> usize {
+    // "HTTP/1.0" 与 "HTTP/1.1" 同为 8 字节。
+    let request_line = req.method().as_str().len()
+        + 1
+        + req.uri().path_and_query().map_or(0, |pq| pq.as_str().len())
+        + 1
+        + 8
+        + 2;
+    req.headers()
+        .iter()
+        .fold(request_line, |acc, (name, value)| acc + name.as_str().len() + 2 + value.len() + 2)
 }
 
 /// 构造空 body 状态响应。
@@ -2254,6 +2278,29 @@ mod tests {
             lines.iter().any(|l| l.contains("HTTP/1.1") && l.contains("203.0.113.7:4444")),
             "会话交接必须留 HTTP 版本 + peer，实际捕获：{lines:?}"
         );
+    }
+
+    /// 头限语义不变：h1 请求头超 `serverMaxHeaderBytes` → 431；配置调大后同一请求放行。
+    #[tokio::test]
+    async fn h1_header_limit_still_enforced() {
+        let big = "X".repeat(9000);
+        let req = || {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .version(http::Version::HTTP_11)
+                .header("X-Big", big.as_str())
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+
+        let resp = dispatch_request(req(), "127.0.0.1:2".parse().unwrap(), &make_ctx("")).await;
+        assert_eq!(resp.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+
+        let config = Config { server_max_header_bytes: 65536, ..Config::default() };
+        let ctx = make_ctx_with_config(config);
+        let resp = dispatch_request(req(), "127.0.0.1:2".parse().unwrap(), &ctx).await;
+        assert_ne!(resp.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
     }
 
     /// issue #42：stream-one 请求体在交付一段合法数据后中途失败 → dispatcher 侧
