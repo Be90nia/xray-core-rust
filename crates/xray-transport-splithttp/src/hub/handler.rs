@@ -101,6 +101,16 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + Unpin + BodyExt + 'static,
     B::Error: Send + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    // 0. h1 头限（Go `http.Server.MaxHeaderBytes` → 431）：hyper 1.x 的 h1 `max_buf_size`
+    //    同时是写缓冲上限，头限不再经它表达（见 transport.rs `h1_max_buf_size`），改在
+    //    此判定；h2/h3 仍由各自的 header 限额管，行为不变。
+    if matches!(req.version(), http::Version::HTTP_10 | http::Version::HTTP_11)
+        && request_head_bytes(&req)
+            > ctx.config.normalized_server_max_header_bytes().max(8192) as usize
+    {
+        return status_response(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+
     // 1. Host 验证（Go internet.IsValidHTTPHost internet.go:8-16——lowercase + 剥端口 +
     //    精确匹配；此前双向 contains 是子串匹配可绕过）。 Host 来源对齐 Go net/http
     //    r.Host（r2lq）：h2 请求没有 Host header， host 在 :authority 伪头（hyper 挂在 URI
@@ -456,6 +466,8 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + Unpin + BodyExt + 'static,
     B::Error: Send + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    // E1：`req` 会在 stream-one 分支被 into_body 移走 ⇒ 版本先取（Version 是 Copy）。
+    let http_version = req.version();
     // 上行管道：reader → dispatcher
     let (upload_tx, upload_rx) = tokio::io::duplex(DUPLEX_BUF);
     // 上行管道终止错误槽（issue #42）：写端中途失败时记录，读端字节耗尽后呈现 Err。
@@ -592,6 +604,13 @@ where
         local_addr: ctx.local_addr,
         close_signal: conn_close_signal,
     };
+    // E1 观测缺口：dispatcher 的 access log 在 vless/vmess/ss 路径 `from` 为空（trojan
+    // 有值），origin 腿 HTTP 版本与来源地址拿不到 ⇒ 每会话交接 dispatcher 处留一行，
+    // 记录形态对齐 trojan 的 `peer={peer}` key=value。
+    crate::hot_log!(
+        tracing::Level::INFO,
+        "xhttp session peer={peer_addr} version={http_version:?}"
+    );
     ctx.conn_handler.add_conn(conn);
 
     // 返回 streaming response（连接持续到 body stream 结束）
@@ -1109,6 +1128,20 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, ()> {
 /// `mode` 配置（零命中），三闸全缺。
 fn mode_allows(configured: &str, allowed: &[&str]) -> bool {
     configured.is_empty() || configured == "auto" || allowed.contains(&configured)
+}
+
+/// 请求头字节数（Go `MaxHeaderBytes` 口径：请求行 + 各 header 的 `name: value\r\n`）。
+fn request_head_bytes<B>(req: &Request<B>) -> usize {
+    // "HTTP/1.0" 与 "HTTP/1.1" 同为 8 字节。
+    let request_line = req.method().as_str().len()
+        + 1
+        + req.uri().path_and_query().map_or(0, |pq| pq.as_str().len())
+        + 1
+        + 8
+        + 2;
+    req.headers()
+        .iter()
+        .fold(request_line, |acc, (name, value)| acc + name.as_str().len() + 2 + value.len() + 2)
 }
 
 /// 构造空 body 状态响应。
@@ -2177,6 +2210,97 @@ mod tests {
             sc_max_each_post_bytes: 1024 * 1024,
         };
         (ctx, rx)
+    }
+
+    /// E1：会话交接 dispatcher 必须留下 HTTP 版本 + peer（access log 的 `from` 在
+    /// vless/vmess/ss 路径为空，归因只能靠这一行）。
+    #[tokio::test]
+    async fn session_handoff_logs_http_version_and_peer() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _a: &tracing::span::Id, _b: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Msg(String);
+                impl tracing::field::Visit for Msg {
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        if field.name() == "message" {
+                            self.0.push_str(value);
+                        }
+                    }
+
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0.push_str(&format!("{value:?}"));
+                        }
+                    }
+                }
+                let mut v = Msg(String::new());
+                event.record(&mut v);
+                self.0.lock().expect("capture lock").push(v.0);
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (ctx, _conn_rx) = make_capturing_ctx();
+        let req = Request::builder()
+            .method(Method::GET)
+            .version(http::Version::HTTP_11)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        let resp = handle_stream_down(req, "203.0.113.7:4444".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let lines = capture.0.lock().expect("capture lock").clone();
+        assert!(
+            lines.iter().any(|l| l.contains("HTTP/1.1") && l.contains("203.0.113.7:4444")),
+            "会话交接必须留 HTTP 版本 + peer，实际捕获：{lines:?}"
+        );
+    }
+
+    /// 头限语义不变：h1 请求头超 `serverMaxHeaderBytes` → 431；配置调大后同一请求放行。
+    #[tokio::test]
+    async fn h1_header_limit_still_enforced() {
+        let big = "X".repeat(9000);
+        let req = || {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .version(http::Version::HTTP_11)
+                .header("X-Big", big.as_str())
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+
+        let resp = dispatch_request(req(), "127.0.0.1:2".parse().unwrap(), &make_ctx("")).await;
+        assert_eq!(resp.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+
+        let config = Config { server_max_header_bytes: 65536, ..Config::default() };
+        let ctx = make_ctx_with_config(config);
+        let resp = dispatch_request(req(), "127.0.0.1:2".parse().unwrap(), &ctx).await;
+        assert_ne!(resp.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
     }
 
     /// issue #42：stream-one 请求体在交付一段合法数据后中途失败 → dispatcher 侧

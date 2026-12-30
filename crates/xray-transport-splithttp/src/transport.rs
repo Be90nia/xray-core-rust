@@ -42,6 +42,23 @@ use crate::{
 /// h1 请求头读取超时。对应 Go hub.go:570 `ReadHeaderTimeout: time.Second * 4`。
 const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// h1 连接缓冲上限的缺省值（hyper `DEFAULT_MAX_BUFFER_SIZE` = 8192 + 4096 × 100）。
+const H1_DEFAULT_MAX_BUF_SIZE: usize = 8192 + 4096 * 100;
+
+/// h1 连接缓冲上限（hyper 1.x 的 `max_buf_size` 是**读+写共用**的单旋钮：
+/// `WriteBuf::can_buffer` 以 `remaining() < max_buf_size` 为门）。
+///
+/// 把它钉成 `serverMaxHeaderBytes`（缺省 8192）会把 h1 下行**写**缓冲一起压到
+/// 8 KiB（缺省 417,792）⇒ 每 flush 只能攒 ~8 KiB。头限语义不变（缺省 8192，由
+/// handler 侧判定回 431），写缓冲取 hyper 缺省；只有配置头限超过缺省时才抬高——
+/// 否则大 `serverMaxHeaderBytes` 会被 hyper 读缓冲先一步拒掉、头限语义静默失效。
+///
+/// 代价：h1 读缓冲上限同抬（自适应增长，只有请求头真那么大时才长到上限），超限请求
+/// 由 handler 判定回 431 —— 比 hyper 原地拒连多缓冲一段头字节。
+fn h1_max_buf_size(max_head_bytes: usize) -> usize {
+    H1_DEFAULT_MAX_BUF_SIZE.max(max_head_bytes)
+}
+
 /// serve 空闲兜底窗（bd lfeu：hyper h2 serve 对客户端 hard-close/静默对端
 /// 不退出——724cc20 ws serve_h2_reject 同族 N-1）。与 ws 的差异：serve_http_conn
 /// 承载长活数据流（GET 下行流随代理会话存活），硬杀全连接会切断 >30s 活跃
@@ -606,14 +623,15 @@ where
         xray_common::alloc_site::scope(xray_common::alloc_site::XHTTP_SRV_H2CONN, async move {
             // 窗组 = 静态保底（RTT 阶梯已撤；服务端 accept 计时随之删除，lf51l）。
             let win = crate::flow_window::server_windows();
-            // hyper 对应 Go 的 MaxHeaderBytes：h1 head 缓冲上限
-            // （协议下限 8192，已在上面钳住）+ h2 `SETTINGS_MAX_HEADER_LIST_SIZE`。
+            // h1 头限不再经 `max_buf_size` 表达（它同时是写缓冲上限，见
+            // [`h1_max_buf_size`]；头限由 handler 侧判定回 431）；h2 侧仍是
+            // `SETTINGS_MAX_HEADER_LIST_SIZE`。
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             builder
                 .http1()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(READ_HEADER_TIMEOUT)
-                .max_buf_size(max_head_bytes as usize);
+                .max_buf_size(h1_max_buf_size(max_head_bytes as usize));
             // r2lq：默认 ALPN=["h2","http/1.1"]（xray-tls server_config.rs:246）时协商
             // 走 h2；无显式 .http2() 时 h2 路径落默认 Builder（Time::Empty），依赖 timer
             // 的路径 panic / 行为不完整。Go hub.go:564-578 同一 http.Server 启 h1+h2。
@@ -1353,6 +1371,15 @@ mod tests {
     use xray_transport::connection::Connection;
 
     use super::*;
+
+    /// h1 写缓冲不得再随 `serverMaxHeaderBytes` 缩放（hyper 的 `max_buf_size` 是
+    /// 读+写共用单旋钮）；头限超过 hyper 缺省时才抬高，保证大配置仍读得到。
+    #[test]
+    fn h1_write_buffer_does_not_scale_with_header_limit() {
+        assert_eq!(h1_max_buf_size(8192), H1_DEFAULT_MAX_BUF_SIZE);
+        assert_eq!(h1_max_buf_size(16384), H1_DEFAULT_MAX_BUF_SIZE);
+        assert_eq!(h1_max_buf_size(1 << 20), 1 << 20);
+    }
 
     /// ADR-0004 §2.6 A4：hub 账本无自引用环 —— 每连接任务经 `Arc<HandlerContext>`
     /// → `Arc<SessionMap>` 反向持有会话表，而会话表只持弱引用句柄，故：①在途任务
