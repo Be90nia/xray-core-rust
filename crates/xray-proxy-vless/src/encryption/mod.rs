@@ -145,15 +145,19 @@ pub trait EncryptionConn:
 /// 自动重试以该子串识别（单向错误通道里 `io::ErrorKind` 不够区分）。
 pub(crate) const TICKET_REJECTED_MSG: &str = "vless enc 0-RTT ticket rejected";
 
-/// 0-RTT 缓存条目（pfs_key/ticket/expire）。
+/// 0-RTT 缓存条目（pfs_key/ticket/expire/ttl）。
 ///
 /// `expire` = 墙钟（Go `time.Now().Round(0)`）：服务端按墙钟丢弃 ticket，
 /// 单调钟在设备休眠（Android）时会停走，用 Instant 会让本地票据活得比服务端久。
+/// `ttl_secs` = 服务端写入该票的秒数（Go client.go:186 DecodeLength）：临期续票
+/// 判定（剩余 < TTL×10%）需要它——只有 expire 分不出「刚发的短票」与「将过期
+/// 的长票」。None = 不可得 → 不续票（退化为现状，禁猜测）。
 #[derive(Debug, Default, Clone)]
 struct ZeroRttEntry {
     pfs_key: Option<Vec<u8>>,
     ticket: Option<[u8; 16]>,
     expire: Option<SystemTime>,
+    ttl_secs: Option<u32>,
 }
 
 /// 墙钟过期判定（Go `time.Now().Round(0).Before(i.Expire)` 的反面）。
@@ -183,6 +187,20 @@ impl ZeroRttCache {
     /// 清空全部缓存（失效后下条连接回到 1-RTT 慢路径）。
     pub(crate) fn clear(&self) {
         *self.entry.write() = ZeroRttEntry::default();
+    }
+
+    /// 临期判定（续票触发条件）：票未过期且剩余寿命 < TTL×10%。
+    /// 已过期 → false（由下次拨号的完整握手自然刷新，续票只为「还没冷但快冷」
+    /// 的窗口抢跑）；expire/TTL 缺失 → false（不可得按现状退化，禁猜测）。
+    pub(crate) fn near_expiry(&self, now: SystemTime) -> bool {
+        let e = self.entry.read();
+        let (Some(expire), Some(ttl)) = (e.expire, e.ttl_secs) else {
+            return false;
+        };
+        !zero_rtt_expired(now, expire)
+            && expire.duration_since(now).is_ok_and(|remaining| {
+                remaining < std::time::Duration::from_secs(u64::from(ttl)) / 10
+            })
     }
 }
 
@@ -459,6 +477,12 @@ impl ClientInstance {
         Ok(PfsKeyExchange { mlkem_dk, x25519_priv, pfs_public_key })
     }
 
+    /// 缓存票是否临期（剩余 < TTL×10%，续票触发判据；详见
+    /// [`ZeroRttCache::near_expiry`]）。
+    pub(crate) fn ticket_near_expiry(&self) -> bool {
+        self.cache.near_expiry(xray_frame::compat::clock().now_system())
+    }
+
     /// 与服务端 1-RTT 握手（对齐 Go `client.go Handshake`）。
     ///
     /// 完整流程：relay chain → pfsKeyExchange → 发送 clientHello → 读服务端响应 →
@@ -493,6 +517,30 @@ impl ClientInstance {
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
     {
+        self.handshake_inner(conn, readbuf_size, true).await
+    }
+
+    /// 0-RTT 票据临期续票专用完整握手：跳过快路径（临期票也算「未过期」，直接
+    /// [`Self::handshake`] 会复用旧票），强制 PFS 重协商换新票。票据由握手内部
+    /// 步骤 13 原子写缓存，返回的连接只为拿票、用完即弃。
+    pub(crate) async fn handshake_refresh<C>(&self, conn: C) -> Result<Box<dyn EncryptionConn>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+    {
+        self.handshake_inner(conn, 0, false).await
+    }
+
+    /// [`Self::handshake_with_readbuf`] 实现体；`allow_zero_rtt=false` 跳过
+    /// 0-RTT 快路径（续票路径专用）。
+    async fn handshake_inner<C>(
+        &self,
+        conn: C,
+        readbuf_size: usize,
+        allow_zero_rtt: bool,
+    ) -> Result<Box<dyn EncryptionConn>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+    {
         use ml_kem::kem::TryDecapsulate;
         use rand_core::RngCore;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -510,7 +558,7 @@ impl ClientInstance {
         //      Sessions[ticket].PfsKey + 本次 nfs_key，Go server.go:226）；
         //   3. 上行 AEAD context = 加密后 ticket 32B（Go client.go:122）；下行 AEAD context =
         //      server 首发的 16B 随机数（CommonConn 首次读时建立， Go common.go:84-93）。
-        if self.seconds > 0 {
+        if allow_zero_rtt && self.seconds > 0 {
             // 单锁快照 clone（合锁后一次读锁拿全三字段；parking_lot 守卫 !Send，
             // 必须在 await 前 clone 出 owned——let-chain 禁止）。
             let snap = self.cache.entry.read().clone();
@@ -725,6 +773,7 @@ impl ClientInstance {
                 pfs_key: Some(pfs_key),
                 ticket: Some(ticket16),
                 expire: Some(expire),
+                ttl_secs: Some(server_seconds),
             };
             ENC_LOG.debug(format!(
                 "vless enc: 0-RTT credentials cached (pfs_key 64B + ticket, expires in {server_seconds}s)"
@@ -2300,6 +2349,7 @@ mod tests {
             pfs_key: Some(vec![0xAA; 64]),
             ticket: Some([0xBB; 16]),
             expire: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(60)),
+            ttl_secs: None,
         };
         let mut server = ServerInstance::new();
         server.init(server_skeys.clone(), 0, 0, 0, "", test_ctx()).unwrap();
@@ -2433,5 +2483,254 @@ mod tests {
             return;
         }
         panic!("0-RTT handshake failed after 32 attempts");
+    }
+
+    // === 0-RTT 票据临期续票（dispatcher::spawn_ticket_refresh_if_needed 四验收）===
+
+    use std::{
+        future::Future,
+        io,
+        net::SocketAddr,
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll},
+    };
+
+    use xray_frame::scope::ComponentScope;
+    use xray_transport::connection::Connection;
+
+    use crate::dispatcher::{TicketRefreshCtl, spawn_ticket_refresh_if_needed};
+
+    /// 续票 connect 闭包返回的 boxed future（std Result = 拨号失败语义，与
+    /// `spawn_ticket_refresh_if_needed` 的 connect 契约一致；std Result 显式
+    /// 全路径——本模块 `use super::*` 已有 crate error::Result）。
+    type RefreshConnectFut =
+        Pin<Box<dyn Future<Output = std::result::Result<Box<dyn Connection>, String>> + Send>>;
+
+    /// DuplexStream → Connection 测试壳：续票 connect 闭包返回类型须装箱为
+    /// `Box<dyn Connection>`，测试用 duplex 当传输层。
+    struct DuplexConn(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncRead for DuplexConn {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DuplexConn {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl Connection for DuplexConn {
+        fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+
+        fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+    }
+
+    /// 1-RTT 握手直到缓存写入（client seconds=600 开 0-RTT + server
+    /// seconds_from=to=600 固定发票 TTL）。X25519 ephemeral pub highest bit
+    /// ~50% 失败 → 整连重试 32 次（同 [`handshake_with_retry`]）。
+    /// 返回 (Arc client, server skeys)。
+    async fn one_rtt_handshake_cached() -> (std::sync::Arc<ClientInstance>, Vec<Vec<u8>>) {
+        let (client_pkeys, server_skeys) = x25519_keypair();
+        for _ in 0..32 {
+            let mut c = ClientInstance::new();
+            c.init(client_pkeys.clone(), 0, 600, "").unwrap();
+            let mut server = ServerInstance::new();
+            server.init(server_skeys.clone(), 0, 600, 600, "", test_ctx()).unwrap();
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (c_res, s_res) = tokio::join!(c.handshake(client_io), server.handshake(server_io));
+            if matches!((c_res, s_res), (Ok(_), Ok(_))) {
+                return (std::sync::Arc::new(c), server_skeys);
+            }
+        }
+        panic!("1-RTT handshake failed after 32 attempts");
+    }
+
+    /// 续票 connect：duplex 一端装箱给续票任务，另一端挂真 ServerInstance
+    /// 并发跑完整握手换新票。
+    fn refresh_connect(server_skeys: Vec<Vec<u8>>) -> impl FnOnce() -> RefreshConnectFut + Send {
+        move || {
+            let skeys = server_skeys;
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let mut server = ServerInstance::new();
+                server.init(skeys, 0, 600, 600, "", test_ctx()).unwrap();
+                // 服务端并发驱动；其握手失败（X25519 highest bit 拒）= 续票失败，
+                // 由测试外层整轮重试（生产同语义：失败静默，下次拨号再试）。
+                tokio::spawn(async move {
+                    let _ = server.handshake(server_io).await;
+                });
+                Ok(Box::new(DuplexConn(client_io)) as Box<dyn Connection>)
+            }) as RefreshConnectFut
+        }
+    }
+
+    /// 等续票任务收尾：`inflight` 复位是任务体最后一条语句（成功/失败/超时
+    /// 都执行）。
+    async fn wait_refresh_done(inflight: &AtomicUsize) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while inflight.load(Ordering::SeqCst) == 1 {
+            assert!(tokio::time::Instant::now() < deadline, "refresh task did not finish in 5s");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// ①临期触发续票：注入 expire = now+30s（< TTL 600s×10% = 60s 窗）→
+    /// 后台完整握手换新票：ticket 变更、TTL 回满（剩余 >90% TTL）、inflight
+    /// 复位。服务端 X25519 highest bit ~50% 拒 → 该轮续票失败静默（生产
+    /// 语义），整轮重试兜底。
+    #[tokio::test]
+    async fn ticket_refresh_triggered_when_near_expiry() {
+        for _ in 0..32 {
+            let (client, server_skeys) = one_rtt_handshake_cached().await;
+            let old = client.cache.entry.read().clone();
+            assert_eq!(old.ttl_secs, Some(600), "1-RTT 缓存必须带服务端 TTL");
+            let now = xray_frame::compat::clock().now_system();
+            client.cache.entry.write().expire = Some(now + std::time::Duration::from_secs(30));
+            let ctl = TicketRefreshCtl {
+                fx: ComponentScope::new("vless-test-refresh"),
+                inflight: std::sync::Arc::new(AtomicUsize::new(0)),
+            };
+            spawn_ticket_refresh_if_needed(
+                std::sync::Arc::clone(&client),
+                &ctl,
+                std::time::Duration::from_secs(5),
+                refresh_connect(server_skeys),
+            );
+            wait_refresh_done(&ctl.inflight).await;
+            let new = client.cache.entry.read().clone();
+            if new.ticket != old.ticket {
+                let now2 = xray_frame::compat::clock().now_system();
+                let remaining = new.expire.unwrap().duration_since(now2).unwrap();
+                assert!(
+                    remaining > std::time::Duration::from_secs(540),
+                    "fresh ticket must have >90% TTL left, got {remaining:?}"
+                );
+                assert_eq!(new.ttl_secs, Some(600), "新票必须带服务端 TTL");
+                return;
+            }
+        }
+        panic!("ticket refresh never succeeded within 32 rounds");
+    }
+
+    /// ②single-flight：inflight 已占位（模拟在飞续票）→ 触发被拒：不拨号、
+    /// 缓存不动、在飞标志不被旁路复位。
+    #[tokio::test]
+    async fn ticket_refresh_single_flight_rejects_concurrent_trigger() {
+        let (client, _skeys) = one_rtt_handshake_cached().await;
+        let old = client.cache.entry.read().clone();
+        let now = xray_frame::compat::clock().now_system();
+        client.cache.entry.write().expire = Some(now + std::time::Duration::from_secs(30));
+        let ctl = TicketRefreshCtl {
+            fx: ComponentScope::new("vless-test-refresh-sf"),
+            inflight: std::sync::Arc::new(AtomicUsize::new(1)),
+        };
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let dials = std::sync::Arc::clone(&calls);
+        spawn_ticket_refresh_if_needed(
+            std::sync::Arc::clone(&client),
+            &ctl,
+            std::time::Duration::from_secs(5),
+            move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err::<Box<dyn Connection>, _>("single-flight must not dial".to_string())
+                }) as RefreshConnectFut
+            },
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "在飞期间不得再拨号");
+        assert_eq!(ctl.inflight.load(Ordering::SeqCst), 1, "被拒调用不得复位在飞标志");
+        assert_eq!(client.cache.entry.read().ticket, old.ticket, "缓存不得被动");
+    }
+
+    /// ③fresh ticket（1-RTT 刚缓存，剩余 >90% TTL）不触发：不拨号、缓存不变。
+    #[tokio::test]
+    async fn ticket_refresh_skipped_when_fresh() {
+        let (client, _skeys) = one_rtt_handshake_cached().await;
+        let old = client.cache.entry.read().clone();
+        let now = xray_frame::compat::clock().now_system();
+        let remaining = old.expire.unwrap().duration_since(now).unwrap();
+        assert!(
+            remaining > std::time::Duration::from_secs(540),
+            "刚缓存的票必须 fresh（>90% TTL），got {remaining:?}"
+        );
+        let ctl = TicketRefreshCtl {
+            fx: ComponentScope::new("vless-test-refresh-fresh"),
+            inflight: std::sync::Arc::new(AtomicUsize::new(0)),
+        };
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let dials = std::sync::Arc::clone(&calls);
+        spawn_ticket_refresh_if_needed(
+            std::sync::Arc::clone(&client),
+            &ctl,
+            std::time::Duration::from_secs(5),
+            move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err::<Box<dyn Connection>, _>("fresh ticket must not dial".to_string())
+                }) as RefreshConnectFut
+            },
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fresh 票不得触发拨号");
+        assert_eq!(client.cache.entry.read().ticket, old.ticket, "缓存不得被动");
+    }
+
+    /// ④续票失败不影响拨号主路径：connect 拨号即败 → 任务静默收尾（缓存
+    /// 保持旧票）+ inflight 复位 → 可再次触发（重入验证两轮）。
+    #[tokio::test]
+    async fn ticket_refresh_failure_leaves_dial_path_intact() {
+        let (client, _skeys) = one_rtt_handshake_cached().await;
+        let old = client.cache.entry.read().clone();
+        let now = xray_frame::compat::clock().now_system();
+        client.cache.entry.write().expire = Some(now + std::time::Duration::from_secs(30));
+        let ctl = TicketRefreshCtl {
+            fx: ComponentScope::new("vless-test-refresh-fail"),
+            inflight: std::sync::Arc::new(AtomicUsize::new(0)),
+        };
+        for round in 0..2 {
+            spawn_ticket_refresh_if_needed(
+                std::sync::Arc::clone(&client),
+                &ctl,
+                std::time::Duration::from_secs(5),
+                move || {
+                    Box::pin(async move {
+                        Err::<Box<dyn Connection>, _>(format!("dial refused (round {round})"))
+                    }) as RefreshConnectFut
+                },
+            );
+            wait_refresh_done(&ctl.inflight).await;
+            assert_eq!(client.cache.entry.read().ticket, old.ticket, "失败续票不得动缓存");
+        }
     }
 } // closes mod tests

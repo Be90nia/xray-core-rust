@@ -18,7 +18,10 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -45,6 +48,10 @@ use crate::{
 /// 无效），迁移为唯一关红路径。域 = "vless"，target `xray_frame::vless` +
 /// mask_secrets。只在拨号失败分支发射（200ms 周期重试路径，非数据面热路径）。
 static PRECONN_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("vless", vec![]));
+
+/// 0-RTT 票据续票诊断门面（同 [`PRECONN_LOG`] 形态）：只在续票失败/拒发/超时
+/// 分支发射，成功一条 debug；成功或失败都不影响拨号主路径（fire-and-forget）。
+static TICKET_REFRESH_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("vless", vec![]));
 
 /// VLESS outbound 配置。
 #[derive(Debug, Clone)]
@@ -332,6 +339,67 @@ type EstablishFn = Arc<
         + Sync,
 >;
 
+/// 临期续票控制件（托管 scope + single-flight inflight）：两者同生命周期
+/// （dial 闭包持有，handler 释放即随闭包丢弃并 abort 在途续票收摊），成对
+/// 流转故收拢为一个参数对象。
+#[derive(Clone)]
+pub(crate) struct TicketRefreshCtl {
+    /// 续票任务托管 scope（①类：寿命 = dial 闭包，与 preconn scope 同型）。
+    pub(crate) fx: ComponentScope,
+    /// single-flight 在飞标志：0 = 无在飞续票，1 = 已有（CAS 0→1 抢占）。
+    pub(crate) inflight: Arc<AtomicUsize>,
+}
+
+/// 0-RTT 票据临期 single-flight 续票（拨号路径尾部调用）：缓存票剩余寿命
+/// < TTL×10% 时，后台新建一条到同一 vless-enc 服务端的完整握手连接（只为换
+/// 新票——票据由 [`ClientInstance::handshake_refresh`] 内部原子写缓存），成功
+/// 即替换、失败静默放弃（下次拨号重试）。拨号热路径绝不等待（fire-and-forget）。
+///
+/// single-flight：`inflight` CAS 0→1，已有在飞续票则直接返回；任务收尾无条件
+/// 复位（任务被 scope abort 时随 dial 闭包一起丢弃，无泄漏）。任务归 `fx`
+/// 托管（①类：寿命 = dial 闭包，handler 释放即 abort 收摊，与 preconn scope
+/// 同型）；spawn 拒发 typed 消费 + debug 留痕，不 panic（bd 4l6c6 同型）。
+pub(crate) fn spawn_ticket_refresh_if_needed(
+    client: Arc<crate::encryption::ClientInstance>,
+    ctl: &TicketRefreshCtl,
+    handshake_timeout: Duration,
+    connect: impl FnOnce() -> Pin<Box<dyn Future<Output = Result<Box<dyn Connection>, String>> + Send>>
+    + Send
+    + 'static,
+) {
+    if !client.ticket_near_expiry() {
+        return;
+    }
+    if ctl.inflight.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let inflight_task = Arc::clone(&ctl.inflight);
+    let refreshed = ctl.fx.spawn(async move {
+        let dial_and_handshake = async {
+            let conn = connect().await?;
+            client
+                .handshake_refresh(conn)
+                .await
+                .map_err(|e| format!("vless enc refresh handshake: {e}"))
+        };
+        match Budget::tokio().deadline(handshake_timeout).timeout(dial_and_handshake).await {
+            Ok(Ok(_)) => {
+                TICKET_REFRESH_LOG.debug("vless enc: 0-RTT ticket refreshed in background");
+            },
+            Ok(Err(e)) => TICKET_REFRESH_LOG.debug(format!(
+                "vless enc: background ticket refresh failed (retries on next dial) error={e}"
+            )),
+            Err(_) => TICKET_REFRESH_LOG
+                .debug("vless enc: background ticket refresh timed out (retries on next dial)"),
+        }
+        inflight_task.store(0, Ordering::Release);
+    });
+    if refreshed.is_err() {
+        ctl.inflight.store(0, Ordering::Release);
+        TICKET_REFRESH_LOG.debug("vless enc: ticket refresh spawn rejected (retries on next dial)");
+    }
+}
+
 /// 构造 VLESS 的 DialFn 闭包。
 ///
 /// 闭包捕获 `Arc<VlessOutboundConfig>`，每次调用：
@@ -419,16 +487,22 @@ pub fn make_dial_fn_with_handshake_timeout(
         // 周期，handler 释放即随闭包丢弃并 abort 在途拨号收摊）；拒发（bd 4l6c6）
         // 走 typed 消费 + 留痕计数，不 panic。
         let preconn_fx = ComponentScope::new("xray_proxy_vless::preconn");
+        // 临期续票 single-flight 件（与 dial 闭包同生命周期：handler 释放即
+        // 随闭包丢弃并 abort 在途续票收摊，与 preconn_fx 同型）。
+        let refresh_ctl = TicketRefreshCtl {
+            fx: ComponentScope::new("xray_proxy_vless::ticket_refresh"),
+            inflight: Arc::new(AtomicUsize::new(0)),
+        };
         Arc::new(move |dest: &Destination| {
             let config = Arc::clone(&config);
             let enc_client = enc_client.clone();
             let pre_conns = pre_conns.clone();
             let preconn_once = Arc::clone(&preconn_once);
             let preconn_fx = preconn_fx.clone();
-            let target_addr = dest.address().clone();
-            let target_port = dest.port();
+            let refresh_ctl = refresh_ctl.clone();
             // 命令决策先于拨号：反向域名未装配 reverse / 非法端口在此报错，不开 socket。
             let command = outbound_command(&config, dest);
+            let target = dest.clone();
             Box::pin(async move {
                 let command = command?;
                 if let Some(pool) = pre_conns.as_ref() {
@@ -444,9 +518,9 @@ pub fn make_dial_fn_with_handshake_timeout(
                     enc_client,
                     pre_conns,
                     command,
-                    target_addr,
-                    target_port,
+                    target,
                     handshake_timeout,
+                    refresh_ctl,
                 )
                 .await
             })
@@ -473,10 +547,12 @@ async fn establish_conn(
     enc_client: Option<Arc<crate::encryption::ClientInstance>>,
     pre_conns: Option<Arc<PreConns>>,
     command: VlessCommand,
-    target_addr: Address,
-    target_port: Port,
+    target: Destination,
     handshake_timeout: std::time::Duration,
+    refresh_ctl: TicketRefreshCtl,
 ) -> Result<Box<dyn Connection>, String> {
+    let target_addr = target.address().clone();
+    let target_port = target.port();
     // Go outbound.go:246-258 + 303-306：XRV 的 UDP 一律转 mux 承载
     // （命令= Mux、地址固定 `v1.mux.cool`、端口 666）；`-udp443` 只是「放行
     // UDP/443」的配置门，不是「不走 mux」。UDP/443 的拒绝在请求头之前发生
@@ -512,7 +588,7 @@ async fn establish_conn(
         .enc_params
         .as_ref()
         .map(|_| std::sync::Arc::new(crate::encryption::SpliceDirectives::default()));
-    if let Some(client) = enc_client {
+    if let Some(client) = enc_client.as_ref() {
         // 读批窗口（bd 64wlg）：ENC 层下面就是传输连接（TLS 等）；握手泛型不约束
         // Connection，装箱前先取号交 CommonConn，经 EncryptionConn::tls_readbuf_size
         // → EncConnectionAdapter → 桥层读器按窗建（缺省 0 = 池化 8KiB）。
@@ -610,6 +686,26 @@ async fn establish_conn(
             conn,
             Destination::udp(target_addr.clone(), target_port),
         ));
+    }
+    // 临期续票（fire-and-forget，见 [`spawn_ticket_refresh_if_needed`]）：
+    // 0-RTT 命中且缓存票进入临期窗口（剩余 < TTL×10%）→ 后台换新票；完整
+    // 握手路径缓存刚刷新必然 fresh，检查即返回。连接同 [`dial_server_conn`]
+    // 拨向同一 vless-enc 服务端。
+    if let Some(client) = enc_client.as_ref() {
+        let connect = {
+            let config = Arc::clone(&config);
+            move || {
+                let config = Arc::clone(&config);
+                Box::pin(async move { dial_server_conn(&config).await })
+                    as Pin<Box<dyn Future<Output = Result<Box<dyn Connection>, String>> + Send>>
+            }
+        };
+        spawn_ticket_refresh_if_needed(
+            Arc::clone(client),
+            &refresh_ctl,
+            handshake_timeout,
+            connect,
+        );
     }
     // conn 现在是 "已握手完成的 TCP"，bridge_link_with_stream 直接用
     Ok(conn)
@@ -940,9 +1036,12 @@ mod tests {
             None,
             None,
             VlessCommand::Udp,
-            Address::from_ipv4_bytes([8, 8, 8, 8]),
-            Port::new(443),
+            Destination::udp(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(443)),
             std::time::Duration::from_secs(1),
+            TicketRefreshCtl {
+                fx: ComponentScope::new("xray_proxy_vless::ticket_refresh-test"),
+                inflight: Arc::new(AtomicUsize::new(0)),
+            },
         )
         .await
         {
