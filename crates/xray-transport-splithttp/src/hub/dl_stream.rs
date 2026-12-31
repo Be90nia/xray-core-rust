@@ -7,12 +7,15 @@
 //! - **帧缓冲池化（bd gbtw0）**：每帧从 64 KiB 共享块池（`pool_stream` 的 `UPLINK_CHUNK`
 //!   class）借块拷贝、`Bytes::from_owner` 交付——hyper 释放帧时句柄 Drop
 //!   按已写区清零并回池，稳态零堆分配（替代每帧 `Bytes::copy_from_slice`）。
-//! - **64 KiB 聚批（bd e02mh）**：① `poll_write_vectored`（`is_write_vectored()=true`）
-//!   把一次向量写里的全部切片拷进同一条 ≤64 KiB 帧（trojan `SequentialWriter` 的
-//!   `write_multi_buffer` 批 / VLESS `CoalescingWriter` 的 vectored 直通 / SS 头+体 两段）；②
-//!   `DownlinkFrameStream` 合并 mpsc 里**已就绪**的相邻数据帧到 ≤64 KiB
-//!   （单帧直通零拷贝、绝不等待新帧 ⇒ 零新增延迟）——非 vectored 写者（vmess 16 KiB chunk 帧、SS
-//!   拆段）在背压积压时并成 64 KiB 帧。wire 字节内容与顺序不变。
+//! - **64 KiB 聚批（bd e02mh）+ 256 KiB 下行攒批（argo-m4 REPORT §4.1 Fix B）**：①
+//!   `poll_write_vectored`（`is_write_vectored()=true`）把一次向量写里的全部切片拷进同一条 ≤64 KiB
+//!   帧（trojan `SequentialWriter` 的 `write_multi_buffer` 批 / VLESS `CoalescingWriter` 的
+//!   vectored 直通 / SS 头+体 两段）；② `DownlinkFrameStream` 双阈值 攒批（MIN 16 KiB 立即吐 / MAX
+//!   256 KiB 顶格吐 / LINGER 1 ms 低延迟兜底）把已就绪相邻帧 并到 ≤256
+//!   KiB，单帧仍零拷贝直通——两腿语义：h2 腿 hyper 32 MiB send buf 已自行聚合 DATA，攒批层对 h2
+//!   无害；h1 腿（argo 隧道）64 KiB chunk 过 cloudflared ≈15 ms/块闸是 本次靶（三协议被旧 64 KiB
+//!   合并上限钉成同一 chunk 尺寸 ⇒ 实测 4.3 MB/s，批到 256 KiB 后 chunk 数 ↓~4×）。wire
+//!   字节内容与顺序不变。
 //!
 //! `PoolStream` 本体（池化读流）仍被 dialer 上行消费（`UPLINK_CHUNK`）；下行帧与其
 //! 共享同一 64 KiB class 池（进程级一份，预算 `POOL_BYTE_BUDGET`）。
@@ -26,21 +29,31 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use hyper::body::Frame;
-use skeleton_infra::{ObjectPool, Owned};
+use skeleton_infra::ObjectPool;
 use tokio::{
     io::AsyncWrite,
     sync::mpsc::{self, OwnedPermit, error::TrySendError},
+    time::Sleep,
 };
 
 use crate::pool_stream::{self, UPLINK_CHUNK};
 
 /// 下行单帧字节上限 = 共享块池 class 大小（64 KiB）。
 pub(crate) const DOWNLINK_CHUNK: usize = UPLINK_CHUNK;
+
+/// 攒批下限（argo-m4 REPORT §4.1 Fix B）：已攒 ≥ 此值立即吐帧，不等下一帧也不启 linger。
+const DOWNLINK_BATCH_MIN: usize = 16 * 1024;
+/// 攒批单帧上限（= 旧 64 KiB 合并上限 ×4）：批顶到此必吐；单帧 ≥ 此值零拷贝直通不入批。
+const DOWNLINK_BATCH_MAX: usize = 256 * 1024;
+/// 已攒 >0 且 <MIN 时的最长等待：到期即吐 ⇒ 低档流量（ping/交互）首字节延迟 ≤ 1 ms
+/// （相对 argo 边缘 RTT 163 ms 可忽略）。
+const DOWNLINK_BATCH_LINGER: Duration = Duration::from_millis(1);
 
 /// 满仓时的容量预约 future：**必须跨 poll 存活**（bd 34nk 同族——每次 poll 重建会
 /// 在 Drop 时撤掉 waker 注册，满仓后容量释放无人唤醒 ⇒ 写半永久停摆）。
@@ -211,27 +224,101 @@ fn downlink_closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "downlink body dropped")
 }
 
-/// 下行 body 帧流：`mpsc<Frame>` → 合并**已就绪**的相邻数据帧到 ≤[`DOWNLINK_CHUNK`]。
+/// 下行 body 帧流：`mpsc<Frame>` → 双阈值攒批（[`DOWNLINK_BATCH_MIN`] /
+/// [`DOWNLINK_BATCH_MAX`] / linger [`DOWNLINK_BATCH_LINGER`]），把下行 body 帧（= h1 chunk）
+/// 从 64 KiB 提到 ≤256 KiB。
 ///
-/// 只合并 `try_recv` 立即可得的帧，绝不等待新帧（不新增延迟）：队首帧单独就绪时原样
-/// 直通（零拷贝）；已积压多帧时把字节拷进一块共享池块产单帧（非 vectored 写者的
-/// 64 KiB 聚批）。非数据帧/错误帧与放不下的帧进 `deferred`，按原序交付。
+/// 两腿语义（argo-m4 REPORT §4.1 Fix B）：直连 CF 腿是 h2——hyper 32 MiB send buf 已自行
+/// 聚合 DATA，本层对 h2 无害；argo 隧道腿是明文 h1.1 chunked——cloudflared 逐 chunk 搬运
+/// ≈15 ms/64 KiB（实测 4.3 MB/s 钉死三协议），chunk 数是本次靶。批输出用一次性 `BytesMut`
+/// （**不进** 64 KiB 共享池、不占池预算）；单帧直通仍零拷贝。
+///
+/// 不变量（步骤 9 硬约束）：
+/// - 字节内容与顺序不变；非数据帧/错误帧相对顺序不变（攒批字节比 `deferred` item 早入队， 交付序 =
+///   攒批字节 → `deferred` → 新帧 → EOF 尾 → None）；
+/// - `acc` 为空绝不吐空帧；EOF 后不再吐帧；
+/// - 两条唤醒源（`rx.poll_recv` 与 linger）都在返回 `Pending` 前注册，poll 不丢 waker。
 pub(crate) struct DownlinkFrameStream {
     rx: mpsc::Receiver<io::Result<Frame<Bytes>>>,
-    pool: Arc<ObjectPool<Vec<u8>>>,
     deferred: VecDeque<io::Result<Frame<Bytes>>>,
+    /// 队首帧零拷贝暂存（与 `acc` 互斥持字节；`acc` 可为保留容量的空缓冲）。
+    pending_first: Option<Bytes>,
+    /// 攒批缓冲：一次性 `BytesMut` ≤[`DOWNLINK_BATCH_MAX`]；吐批掏空字节后队列非空则
+    /// 保留容量复用，队列已空即 `None` 释放（空闲会话零常驻）。
+    acc: Option<BytesMut>,
+    /// 当前批已攒帧数（hot_log 观测）。
+    batched_frames: usize,
+    /// <MIN 挂起等待的兜底时钟：**跨 poll 存活**（每次 poll 重建会丢 waker 注册——
+    /// `MpscDownlinkWriter::poll_capacity` 的 reserve 同族教训）。
+    linger: Option<Pin<Box<Sleep>>>,
+    /// linger 起点（waited_us 观测）。
+    linger_since: Option<Instant>,
 }
 
 impl DownlinkFrameStream {
     pub(crate) fn new(rx: mpsc::Receiver<io::Result<Frame<Bytes>>>) -> Self {
-        Self::with_pool(rx, pool_stream::downlink_pool())
+        Self {
+            rx,
+            deferred: VecDeque::new(),
+            pending_first: None,
+            acc: None,
+            batched_frames: 0,
+            linger: None,
+            linger_since: None,
+        }
     }
 
-    fn with_pool(
-        rx: mpsc::Receiver<io::Result<Frame<Bytes>>>,
-        pool: Arc<ObjectPool<Vec<u8>>>,
-    ) -> Self {
-        Self { rx, pool, deferred: VecDeque::new() }
+    /// 当前攒批字节数（`pending_first` 或 `acc` 持有，二者互斥）。
+    fn batched_len(&self) -> usize {
+        if let Some(first) = &self.pending_first {
+            return first.len();
+        }
+        self.acc.as_ref().map_or(0, BytesMut::len)
+    }
+
+    /// 追加一帧进攒批：首次合并时物化 `acc`（容量 min(MAX, 2×已攒)），`pending_first`
+    /// 一并拷入；上次 flush 保留容量的空 `acc` 直接续用（免重新分配）。
+    fn append_to_batch(&mut self, data: Bytes) {
+        if let Some(first) = self.pending_first.take() {
+            match self.acc.as_mut() {
+                Some(acc) => acc.extend_from_slice(&first),
+                None => {
+                    let total = first.len() + data.len();
+                    let mut acc = BytesMut::with_capacity(DOWNLINK_BATCH_MAX.min(total * 2));
+                    acc.extend_from_slice(&first);
+                    self.acc = Some(acc);
+                },
+            }
+        }
+        let acc = self.acc.as_mut().expect("append requires a seeded batch buffer");
+        acc.extend_from_slice(&data);
+        self.batched_frames += 1;
+    }
+
+    /// 吐出当前攒批（调用前提：[`Self::batched_len`] > 0）：解除 linger、发一条 hot_log
+    /// 观测（DEBUG，缺省级别不输出）、队列已空即释放批缓冲。
+    fn flush_batched(&mut self) -> Frame<Bytes> {
+        let frames = std::mem::take(&mut self.batched_frames);
+        let waited_us =
+            self.linger_since.take().map_or(0, |t: Instant| t.elapsed().as_micros() as u64);
+        self.linger = None;
+        let data = match self.pending_first.take() {
+            Some(first) => first,
+            None => {
+                let acc = self.acc.as_mut().expect("flush called only with batched bytes");
+                // split 掏空字节、保留容量：队列非空时下一批复用（步骤 8）。
+                acc.split().freeze()
+            },
+        };
+        let bytes = data.len();
+        if self.rx.is_empty() {
+            self.acc = None;
+        }
+        crate::hot_log!(
+            DEBUG,
+            "dl batch flush frames={frames} bytes={bytes} waited_us={waited_us}"
+        );
+        Frame::data(data)
     }
 }
 
@@ -240,75 +327,131 @@ impl Stream for DownlinkFrameStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if let Some(item) = this.deferred.pop_front() {
-            return Poll::Ready(Some(item));
-        }
-        let first = match this.rx.poll_recv(cx) {
-            Poll::Ready(Some(item)) => item,
-            Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Pending => return Poll::Pending,
-        };
-        let first_data = match first {
-            Ok(frame) => match frame.into_data() {
-                Ok(data) => data,
-                Err(frame) => return Poll::Ready(Some(Ok(frame))),
-            },
-            Err(e) => return Poll::Ready(Some(Err(e))),
-        };
-        if first_data.is_empty() || first_data.len() >= DOWNLINK_CHUNK {
-            return Poll::Ready(Some(Ok(Frame::data(first_data))));
-        }
-        let mut pending_first = Some(first_data);
-        let mut merged: Option<(Owned<Vec<u8>>, usize)> = None;
         loop {
-            if merged.as_ref().is_some_and(|(_, len)| *len >= DOWNLINK_CHUNK) {
-                break;
+            // 攒批字节最先交付（比 deferred/后续队列帧早入队）：≥MIN 立即吐；<MIN 但
+            // deferred 非空时也必须先吐——保序压过 linger 低延迟优化。
+            if this.batched_len() >= DOWNLINK_BATCH_MIN
+                || (this.batched_len() > 0 && !this.deferred.is_empty())
+            {
+                return Poll::Ready(Some(Ok(this.flush_batched())));
             }
-            match this.rx.try_recv() {
-                Ok(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => {
-                        if data.is_empty() {
+            if let Some(item) = this.deferred.pop_front() {
+                return Poll::Ready(Some(item));
+            }
+            match this.rx.poll_recv(cx) {
+                // EOF：先吐攒批尾巴再 None（步骤 2；linger 一并解除），deferred 交由
+                // 后续 poll 按序交付。
+                Poll::Ready(None) => {
+                    this.linger = None;
+                    this.linger_since = None;
+                    if this.batched_len() > 0 {
+                        return Poll::Ready(Some(Ok(this.flush_batched())));
+                    }
+                    return Poll::Ready(None);
+                },
+                Poll::Pending => {
+                    // 无新帧：linger 到期 → 立即吐（步骤 7，低档流量延迟上限 = LINGER）；
+                    // 未到期 → Pending（rx waker 已由本分支 poll_recv 注册、linger waker
+                    // 已在下方 step 7 poll 注册，两条唤醒源都不丢）。
+                    if let Some(linger) = this.linger.as_mut() {
+                        if linger.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Some(Ok(this.flush_batched())));
+                        }
+                    }
+                    return Poll::Pending;
+                },
+                Poll::Ready(Some(item)) => match item {
+                    Ok(frame) => match frame.into_data() {
+                        // 空数据帧不进批：批空时原样直通（同旧路径），在攒时跳过（不产空输出）。
+                        Ok(data) if data.is_empty() => {
+                            if this.batched_len() == 0 {
+                                return Poll::Ready(Some(Ok(Frame::data(data))));
+                            }
                             continue;
-                        }
-                        let cur_len = match &merged {
-                            Some((_, len)) => *len,
-                            None => pending_first.as_ref().map_or(0, Bytes::len),
-                        };
-                        if cur_len + data.len() > DOWNLINK_CHUNK {
-                            this.deferred.push_back(Ok(Frame::data(data)));
-                            break;
-                        }
-                        if merged.is_none() {
-                            let mut block = pool_stream::acquire_pooled_block(&this.pool);
-                            let first =
-                                pending_first.take().expect("first frame kept until merge copy");
-                            block[..first.len()].copy_from_slice(&first);
-                            merged = Some((block, first.len()));
-                        }
-                        let (block, len) = merged.as_mut().expect("merged just ensured");
-                        block[*len..*len + data.len()].copy_from_slice(&data);
-                        *len += data.len();
+                        },
+                        // 单帧 ≥MAX：永不入批，零拷贝直通（步骤 4）；批已在攒时入 deferred，
+                        // 由循环顶先吐攒批字节保序。
+                        Ok(data) if data.len() >= DOWNLINK_BATCH_MAX => {
+                            if this.batched_len() > 0 {
+                                this.deferred.push_back(Ok(Frame::data(data)));
+                                continue;
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        },
+                        // 批空：新批种子——零拷贝暂存，第二帧就绪才物化 acc（步骤 5 前置）。
+                        Ok(data) if this.batched_len() == 0 => {
+                            this.pending_first = Some(data);
+                            this.batched_frames = 1;
+                        },
+                        Ok(data) => this.append_to_batch(data),
+                        // 非数据帧（步骤 3）：无攒批在前立即原样上浮（不延后错误）；有则
+                        // deferred 保序（攒批字节在前）。
+                        Err(frame) => {
+                            if this.batched_len() == 0 {
+                                return Poll::Ready(Some(Ok(frame)));
+                            }
+                            this.deferred.push_back(Ok(frame));
+                            continue;
+                        },
                     },
-                    Err(frame) => {
-                        this.deferred.push_back(Ok(frame));
+                    Err(e) => {
+                        if this.batched_len() == 0 {
+                            return Poll::Ready(Some(Err(e)));
+                        }
+                        this.deferred.push_back(Err(e));
+                        continue;
+                    },
+                },
+            }
+            // 攒批循环（步骤 5）：只取 try_recv 立即可得的帧，直到 MAX / 空 / 非数据帧（保序）。
+            loop {
+                let Ok(item) = this.rx.try_recv() else { break };
+                match item {
+                    Ok(frame) => match frame.into_data() {
+                        Ok(data) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if this.batched_len() + data.len() > DOWNLINK_BATCH_MAX {
+                                this.deferred.push_back(Ok(Frame::data(data)));
+                                break;
+                            }
+                            this.append_to_batch(data);
+                        },
+                        Err(frame) => {
+                            this.deferred.push_back(Ok(frame));
+                            break;
+                        },
+                    },
+                    Err(e) => {
+                        this.deferred.push_back(Err(e));
                         break;
                     },
-                },
-                Ok(Err(e)) => {
-                    this.deferred.push_back(Err(e));
-                    break;
-                },
-                Err(_) => break,
+                }
             }
-        }
-        match merged {
-            Some((block, len)) => {
-                Poll::Ready(Some(Ok(Frame::data(pool_stream::freeze_pooled_block(block, len)))))
-            },
-            None => {
-                let first = pending_first.expect("first frame kept when no merge happened");
-                Poll::Ready(Some(Ok(Frame::data(first))))
-            },
+            // 步骤 6：≥MIN 立即吐，不启 linger。
+            if this.batched_len() >= DOWNLINK_BATCH_MIN {
+                return Poll::Ready(Some(Ok(this.flush_batched())));
+            }
+            // 步骤 7：0 < len < MIN——首次进入 arm linger（跨 poll 存活）并 poll 它；
+            // 到期吐，未到期回循环顶（rx Pending → 两条 waker 挂齐 → Pending）。
+            if this.batched_len() > 0 {
+                if this.linger.is_none() {
+                    this.linger = Some(Box::pin(tokio::time::sleep(DOWNLINK_BATCH_LINGER)));
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "waited_us 仅 hot_log 观测字段（DEBUG 缺省不输出，不涉行为语义）；linger 行为由 tokio::time::Sleep 运行时时钟驱动；splithttp 传输层无 Clock 注入面（同 mux 池 TTL 缓存锚点判定）"
+                    )]
+                    let started = Instant::now();
+                    this.linger_since = Some(started);
+                }
+                let fired =
+                    this.linger.as_mut().expect("linger armed above").as_mut().poll(cx).is_ready();
+                if fired {
+                    return Poll::Ready(Some(Ok(this.flush_batched())));
+                }
+            }
+            // batched == 0：无产出，回循环顶（poll_recv Pending → Pending）。
         }
     }
 }
@@ -464,7 +607,7 @@ mod tests {
         }
         writer.shutdown().await.expect("shutdown");
 
-        let mut stream = DownlinkFrameStream::with_pool(rx, pool);
+        let mut stream = DownlinkFrameStream::new(rx);
         let mut frames = Vec::new();
         while let Some(item) = stream.next().await {
             frames.push(item.expect("io ok").into_data().expect("data frame"));
@@ -473,26 +616,28 @@ mod tests {
         assert_eq!(frames[0].as_ref(), payload.as_slice(), "合并后字节序不变");
     }
 
-    /// 合并受 64 KiB 上限约束：10×16KiB 帧 → 首帧顶满 64 KiB，其余按序交付。
+    /// 合并受 256 KiB 攒批上限约束（取代旧 64 KiB 上限，argo-m4 REPORT §4.1）：
+    /// 32×16KiB 帧 → 首批顶满 [`DOWNLINK_BATCH_MAX`]，顶格时下一帧入 `deferred`
+    /// 保序、余量再攒一批。
     #[tokio::test]
-    async fn frame_stream_caps_merged_frame_at_chunk_and_preserves_order() {
-        let pool = pool_stream::isolated_pool_for_tests(DOWNLINK_CHUNK);
+    async fn frame_stream_caps_merged_frame_at_batch_max_and_preserves_order() {
         let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
-        let payload: Vec<u8> = (0..10 * 16 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..32 * 16 * 1024u32).map(|i| (i % 251) as u8).collect();
         for part in payload.chunks(16 * 1024) {
             tx.try_send(Ok(Frame::data(Bytes::copy_from_slice(part)))).expect("queued");
         }
         drop(tx);
 
-        let mut stream = DownlinkFrameStream::with_pool(rx, pool);
+        let mut stream = DownlinkFrameStream::new(rx);
         let mut frames = Vec::new();
         while let Some(item) = stream.next().await {
             let frame = item.expect("io ok").into_data().expect("data frame");
-            assert!(frame.len() <= DOWNLINK_CHUNK, "单帧不得超 64 KiB");
+            assert!(frame.len() <= DOWNLINK_BATCH_MAX, "单帧不得超 256 KiB");
             frames.push(frame);
         }
-        assert!(frames.len() >= 3, "160 KiB 至少 3 帧（64+64+32）");
-        assert_eq!(frames[0].len(), DOWNLINK_CHUNK, "首帧顶满 64 KiB（4×16KiB）");
+        assert_eq!(frames[0].len(), DOWNLINK_BATCH_MAX, "首批顶满 256 KiB（16×16KiB）");
+        assert_eq!(frames[1].len(), 16 * 1024, "顶格让位的帧经 deferred 原序单吐");
+        assert!(frames.len() >= 3, "512 KiB ≥ 3 帧（256+16+240）");
         let mut joined = Vec::new();
         for f in &frames {
             joined.extend_from_slice(f);
@@ -510,9 +655,153 @@ mod tests {
         writer.shutdown().await.expect("shutdown");
         assert_eq!(pool.metrics().core.borrowed, 1, "写侧借 1 块");
 
-        let mut stream = DownlinkFrameStream::with_pool(rx, pool.clone());
+        let mut stream = DownlinkFrameStream::new(rx);
         let frame = stream.next().await.expect("frame").expect("io ok").into_data().expect("data");
         assert_eq!(frame.as_ref(), b"single-small-frame");
         assert_eq!(pool.metrics().core.borrowed, 1, "单帧直通零复制（不得再借块）");
+    }
+
+    // ===== Fix B 攒批层单测（argo-m4 REPORT §4.4 六条）=====
+
+    /// 1 快生产者：64×1KiB 帧一次性就绪 → 并成单批 64 KiB（≤8 chunk、每 chunk ≥MIN、
+    /// 字节完整有序）。反向锚点：攒批退化成逐帧时 64 chunk 直接爆 ≤8 断言。
+    #[tokio::test]
+    async fn fast_producer_small_frames_coalesce_into_few_chunks() {
+        let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
+        let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        for part in payload.chunks(1024) {
+            tx.try_send(Ok(Frame::data(Bytes::copy_from_slice(part)))).expect("queued");
+        }
+        drop(tx);
+
+        let mut stream = DownlinkFrameStream::new(rx);
+        let mut chunks = Vec::new();
+        while let Some(item) = stream.next().await {
+            chunks.push(item.expect("io ok").into_data().expect("data frame"));
+        }
+        assert!(chunks.len() <= 8, "64 KiB 必须并成 ≤8 chunk，实际 {}", chunks.len());
+        assert!(chunks.iter().all(|c| c.len() >= DOWNLINK_BATCH_MIN), "每 chunk ≥ 16 KiB");
+        let mut joined = Vec::new();
+        for c in &chunks {
+            joined.extend_from_slice(c);
+        }
+        assert_eq!(joined, payload, "字节完整且顺序正确");
+    }
+
+    /// 2 慢生产者：<MIN 单帧在无后续写入时由 linger 兜底吐出——linger 未 arm / 永不
+    /// 到期会在此卡死超时（抓「linger 拖死低延迟 / 吐空帧」）。1 ms linger 在 Windows
+    /// 计时器粒度（后台进程 ~15.6 ms 漂移）下可能迟到 ~16 ms，超时闸取 50 ms 只拦真回归。
+    #[tokio::test]
+    async fn slow_producer_frames_flush_within_linger_without_empty_frames() {
+        let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
+        let mut stream = DownlinkFrameStream::new(rx);
+        for i in 0..4u8 {
+            let fill = i * 16 + 1;
+            tx.send(Ok(Frame::data(Bytes::from(vec![fill; 1024])))).await.expect("send");
+            let frame = tokio::time::timeout(std::time::Duration::from_millis(50), stream.next())
+                .await
+                .expect("单帧必须由 linger 兜底及时吐出（linger 未 arm / 未到期则卡死）")
+                .expect("stream item")
+                .expect("io ok")
+                .into_data()
+                .expect("data frame");
+            assert_eq!(frame.len(), 1024, "不得吐空帧/丢帧");
+            assert!(frame.iter().all(|&b| b == fill), "帧 {i} 内容原样");
+        }
+        drop(tx);
+        assert!(stream.next().await.is_none(), "EOF 后必须收口 None");
+    }
+
+    /// 3 单帧 64 KiB（写侧单帧上限 = 旧 ≥64 KiB 直通边界）零拷贝直通：批缓冲不物化、
+    /// 池借出块原样交付（借出数不变 = 零复制、无提前回池）。
+    #[tokio::test]
+    async fn single_64k_frame_passes_through_zero_copy() {
+        let pool = pool_stream::isolated_pool_for_tests(DOWNLINK_CHUNK);
+        let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
+        let mut writer = MpscDownlinkWriter::with_pool(tx, pool.clone());
+        let payload: Vec<u8> = (0..DOWNLINK_CHUNK).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&payload).await.expect("write");
+        writer.shutdown().await.expect("shutdown");
+        assert_eq!(pool.metrics().core.borrowed, 1, "写侧借 1 块");
+
+        let mut stream = DownlinkFrameStream::new(rx);
+        let frame = stream.next().await.expect("frame").expect("io ok").into_data().expect("data");
+        assert_eq!(frame.len(), DOWNLINK_CHUNK, "64 KiB 单帧原样");
+        assert_eq!(frame.as_ref(), payload.as_slice(), "内容不变");
+        assert_eq!(pool.metrics().core.borrowed, 1, "直通零复制（不得再借块/提前回池）");
+    }
+
+    /// 4 非数据帧/错误帧保序：数据 / trailers / 数据 / Err 交错 → 交付顺序与输入一致
+    /// （错误不因攒批延后越过更早的数据字节，也不被后续数据越过）。
+    #[tokio::test]
+    async fn non_data_and_error_frames_keep_order() {
+        use http::HeaderMap;
+        let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
+        let data_a = vec![0xAu8; 16 * 1024];
+        let data_b = vec![0xBu8; 16 * 1024];
+        tx.try_send(Ok(Frame::data(Bytes::from(data_a.clone())))).expect("queued");
+        tx.try_send(Ok(Frame::<Bytes>::trailers(HeaderMap::new()))).expect("queued");
+        tx.try_send(Ok(Frame::data(Bytes::from(data_b.clone())))).expect("queued");
+        tx.try_send(Err(io::Error::other("boom"))).expect("queued");
+        drop(tx);
+
+        let mut stream = DownlinkFrameStream::new(rx);
+        let first = stream.next().await.expect("item").expect("io ok");
+        assert!(first.is_data(), "1: 数据帧在前");
+        assert_eq!(first.into_data().expect("data").as_ref(), data_a.as_slice());
+        let second = stream.next().await.expect("item").expect("io ok");
+        assert!(second.is_trailers(), "2: trailers 原序");
+        let third = stream.next().await.expect("item").expect("io ok");
+        assert!(third.is_data(), "3: 数据帧原序");
+        assert_eq!(third.into_data().expect("data").as_ref(), data_b.as_slice());
+        let fourth = stream.next().await.expect("item");
+        assert_eq!(fourth.expect_err("io error 原序").to_string(), "boom");
+        assert!(stream.next().await.is_none(), "EOF 收口");
+    }
+
+    /// 5 EOF 吐尾：shutdown 后 <MIN 尾帧先交付再 None（抓「EOF 吞尾巴」）。
+    #[tokio::test]
+    async fn eof_flushes_tail_then_none() {
+        let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
+        let mut writer = MpscDownlinkWriter::new(tx);
+        writer.write_all(&[0x7u8; 3 * 1024]).await.expect("write");
+        writer.shutdown().await.expect("shutdown");
+
+        let mut stream = DownlinkFrameStream::new(rx);
+        let tail = stream
+            .next()
+            .await
+            .expect("尾帧必须先于 EOF 交付")
+            .expect("io ok")
+            .into_data()
+            .expect("data");
+        assert_eq!(tail.len(), 3 * 1024);
+        assert!(tail.iter().all(|&b| b == 0x7));
+        assert!(stream.next().await.is_none(), "尾巴之后才是 None");
+    }
+
+    /// 6 空闲释放：首批顶格吐出后队列仍有就绪帧 ⇒ 保留容量继续攒（步骤 8）；队列
+    /// 排空后 `acc` 释放为 `None`（256 KiB 瞬态、空闲会话零常驻）。
+    #[tokio::test]
+    async fn idle_session_releases_accumulator() {
+        let (tx, rx) = mpsc::channel::<io::Result<Frame<Bytes>>>(DOWNLINK_QUEUE_CAP);
+        let payload: Vec<u8> = (0..18 * 16 * 1024u32).map(|i| (i % 251) as u8).collect();
+        for part in payload.chunks(16 * 1024) {
+            tx.try_send(Ok(Frame::data(Bytes::copy_from_slice(part)))).expect("queued");
+        }
+        drop(tx);
+
+        let mut stream = DownlinkFrameStream::new(rx);
+        let first = stream.next().await.expect("首批").expect("io ok").into_data().expect("data");
+        assert_eq!(first.len(), DOWNLINK_BATCH_MAX, "首批顶满 256 KiB");
+        assert!(stream.acc.is_some(), "队列仍有就绪帧 ⇒ 保留容量继续攒");
+
+        let mut joined = first.as_ref().to_vec();
+        while let Some(item) = stream.next().await {
+            joined.extend_from_slice(item.expect("io ok").into_data().expect("data").as_ref());
+        }
+        assert_eq!(stream.acc, None, "队列空 ⇒ 批缓冲释放（空闲零常驻）");
+        assert_eq!(stream.pending_first, None, "种子槽清空");
+        assert_eq!(joined, payload, "字节完整且顺序正确");
     }
 }
