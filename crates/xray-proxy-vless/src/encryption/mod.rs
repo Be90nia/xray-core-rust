@@ -145,15 +145,19 @@ pub trait EncryptionConn:
 /// 自动重试以该子串识别（单向错误通道里 `io::ErrorKind` 不够区分）。
 pub(crate) const TICKET_REJECTED_MSG: &str = "vless enc 0-RTT ticket rejected";
 
-/// 0-RTT 缓存条目（pfs_key/ticket/expire）。
+/// 0-RTT 缓存条目（pfs_key/ticket/expire/ttl）。
 ///
 /// `expire` = 墙钟（Go `time.Now().Round(0)`）：服务端按墙钟丢弃 ticket，
 /// 单调钟在设备休眠（Android）时会停走，用 Instant 会让本地票据活得比服务端久。
+/// `ttl_secs` = 服务端写入该票的秒数（Go client.go:186 DecodeLength）：临期续票
+/// 判定（剩余 < TTL×10%）需要它——只有 expire 分不出「刚发的短票」与「将过期
+/// 的长票」。None = 不可得 → 不续票（退化为现状，禁猜测）。
 #[derive(Debug, Default, Clone)]
 struct ZeroRttEntry {
     pfs_key: Option<Vec<u8>>,
     ticket: Option<[u8; 16]>,
     expire: Option<SystemTime>,
+    ttl_secs: Option<u32>,
 }
 
 /// 墙钟过期判定（Go `time.Now().Round(0).Before(i.Expire)` 的反面）。
@@ -183,6 +187,20 @@ impl ZeroRttCache {
     /// 清空全部缓存（失效后下条连接回到 1-RTT 慢路径）。
     pub(crate) fn clear(&self) {
         *self.entry.write() = ZeroRttEntry::default();
+    }
+
+    /// 临期判定（续票触发条件）：票未过期且剩余寿命 < TTL×10%。
+    /// 已过期 → false（由下次拨号的完整握手自然刷新，续票只为「还没冷但快冷」
+    /// 的窗口抢跑）；expire/TTL 缺失 → false（不可得按现状退化，禁猜测）。
+    pub(crate) fn near_expiry(&self, now: SystemTime) -> bool {
+        let e = self.entry.read();
+        let (Some(expire), Some(ttl)) = (e.expire, e.ttl_secs) else {
+            return false;
+        };
+        !zero_rtt_expired(now, expire)
+            && expire.duration_since(now).is_ok_and(|remaining| {
+                remaining < std::time::Duration::from_secs(u64::from(ttl)) / 10
+            })
     }
 }
 
@@ -459,6 +477,12 @@ impl ClientInstance {
         Ok(PfsKeyExchange { mlkem_dk, x25519_priv, pfs_public_key })
     }
 
+    /// 缓存票是否临期（剩余 < TTL×10%，续票触发判据；详见
+    /// [`ZeroRttCache::near_expiry`]）。
+    pub(crate) fn ticket_near_expiry(&self) -> bool {
+        self.cache.near_expiry(xray_frame::compat::clock().now_system())
+    }
+
     /// 与服务端 1-RTT 握手（对齐 Go `client.go Handshake`）。
     ///
     /// 完整流程：relay chain → pfsKeyExchange → 发送 clientHello → 读服务端响应 →
@@ -493,6 +517,30 @@ impl ClientInstance {
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
     {
+        self.handshake_inner(conn, readbuf_size, true).await
+    }
+
+    /// 0-RTT 票据临期续票专用完整握手：跳过快路径（临期票也算「未过期」，直接
+    /// [`Self::handshake`] 会复用旧票），强制 PFS 重协商换新票。票据由握手内部
+    /// 步骤 13 原子写缓存，返回的连接只为拿票、用完即弃。
+    pub(crate) async fn handshake_refresh<C>(&self, conn: C) -> Result<Box<dyn EncryptionConn>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+    {
+        self.handshake_inner(conn, 0, false).await
+    }
+
+    /// [`Self::handshake_with_readbuf`] 实现体；`allow_zero_rtt=false` 跳过
+    /// 0-RTT 快路径（续票路径专用）。
+    async fn handshake_inner<C>(
+        &self,
+        conn: C,
+        readbuf_size: usize,
+        allow_zero_rtt: bool,
+    ) -> Result<Box<dyn EncryptionConn>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+    {
         use ml_kem::kem::TryDecapsulate;
         use rand_core::RngCore;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -510,7 +558,7 @@ impl ClientInstance {
         //      Sessions[ticket].PfsKey + 本次 nfs_key，Go server.go:226）；
         //   3. 上行 AEAD context = 加密后 ticket 32B（Go client.go:122）；下行 AEAD context =
         //      server 首发的 16B 随机数（CommonConn 首次读时建立， Go common.go:84-93）。
-        if self.seconds > 0 {
+        if allow_zero_rtt && self.seconds > 0 {
             // 单锁快照 clone（合锁后一次读锁拿全三字段；parking_lot 守卫 !Send，
             // 必须在 await 前 clone 出 owned——let-chain 禁止）。
             let snap = self.cache.entry.read().clone();
@@ -725,6 +773,7 @@ impl ClientInstance {
                 pfs_key: Some(pfs_key),
                 ticket: Some(ticket16),
                 expire: Some(expire),
+                ttl_secs: Some(server_seconds),
             };
             ENC_LOG.debug(format!(
                 "vless enc: 0-RTT credentials cached (pfs_key 64B + ticket, expires in {server_seconds}s)"
@@ -2300,6 +2349,7 @@ mod tests {
             pfs_key: Some(vec![0xAA; 64]),
             ticket: Some([0xBB; 16]),
             expire: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(60)),
+            ttl_secs: None,
         };
         let mut server = ServerInstance::new();
         server.init(server_skeys.clone(), 0, 0, 0, "", test_ctx()).unwrap();
