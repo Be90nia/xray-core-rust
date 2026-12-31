@@ -573,7 +573,8 @@ where
 
     // 下行 body = mpsc 直推帧（C3）：dispatcher 写半 → ServerConn.writer
     // （MpscDownlinkWriter：池化块拷贝产 Bytes / vectored 批聚单帧 ≤64 KiB）→
-    // DownlinkFrameStream（已就绪相邻帧合到 ≤64 KiB，单帧直通零拷贝）→ hyper h2 DATA。
+    // DownlinkFrameStream（双阈值攒批 ≤256 KiB / MIN 16 KiB / linger 1 ms，单帧直通零拷贝）
+    // → hyper h2 DATA（h2 腿）或 h1 chunked（argo 腿——攒批正是为它而设，Fix B）。
     // 对照 Go：dispatcher MultiBuffer 合并写 + httpServerConn.Write 每写即 Flush（1 写
     // 1 Flush 无中转）。
     // guard 随响应 body 存活：GET 响应终结（流结束或 hyper drop body）即触发
